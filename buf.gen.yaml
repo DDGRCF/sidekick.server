@@ -1,0 +1,7 @@
+version: v2
+managed:
+  enabled: false
+plugins:
+  - local: [go, tool, -modfile=tools/go.mod, protoc-gen-go]
+    out: gen/go
+    opt: paths=source_relative
