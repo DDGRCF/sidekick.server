@@ -50,6 +50,7 @@ type Service struct {
 	Audit    *audit.Logger
 	History  *history.Registry
 	Media    *MediaStore
+	files    *fileIndexCache
 	StateDir string
 }
 
@@ -71,6 +72,7 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 		Audit:    audit.New(cfg.AuditLog),
 		History:  history.NewRegistry(nil),
 		Media:    NewMediaStore(cfg.Workspaces),
+		files:    newFileIndexCache(),
 		StateDir: stateDir,
 	}, nil
 }
@@ -114,7 +116,7 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 	}
 	return &sidekickv1.Hello{
 		Agent:        agent,
-		Capabilities: []string{"terminal", "history", "media"},
+		Capabilities: []string{"terminal", "history", "media", "files", "commands"},
 		Tools:        tools,
 		Workspaces:   workspaces,
 	}
