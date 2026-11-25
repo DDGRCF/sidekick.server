@@ -27,7 +27,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { ApiError, listUsers, setUserDisabled, type AdminUser } from "@/lib/api"
-import { formatTime, shortId } from "@/lib/format"
+import { formatAge, formatTime, shortId } from "@/lib/format"
 
 export default function UsersPage() {
   const [users, setUsers] = useState<AdminUser[] | null>(null)
@@ -60,7 +60,9 @@ export default function UsersPage() {
     const q = query.trim().toLowerCase()
     if (!q) return users
     return users.filter(
-      (u) => u.login.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q),
+      (u) =>
+        u.login.toLowerCase().includes(q) ||
+        u.display_name.toLowerCase().includes(q),
     )
   }, [users, query])
 
@@ -69,6 +71,7 @@ export default function UsersPage() {
       total: users?.length ?? 0,
       disabled: users?.filter((u) => u.disabled_at).length ?? 0,
       totp: users?.filter((u) => u.totp_enabled).length ?? 0,
+      events: users?.reduce((sum, u) => sum + (u.audit_events || 0), 0) ?? 0,
     }),
     [users],
   )
@@ -77,14 +80,19 @@ export default function UsersPage() {
     setBusyId(user.id)
     try {
       await setUserDisabled(user.id, disabled)
-      setUsers((prev) =>
-        prev?.map((u) =>
-          u.id === user.id ? { ...u, disabled_at: disabled ? Date.now() : undefined } : u,
-        ) ?? prev,
+      setUsers(
+        (prev) =>
+          prev?.map((u) =>
+            u.id === user.id
+              ? { ...u, disabled_at: disabled ? Date.now() : undefined }
+              : u,
+          ) ?? prev,
       )
       toast.success(disabled ? `已禁用 ${user.login}` : `已恢复 ${user.login}`)
     } catch (err) {
-      toast.error(err instanceof ApiError ? `${err.code}: ${err.message}` : String(err))
+      toast.error(
+        err instanceof ApiError ? `${err.code}: ${err.message}` : String(err),
+      )
     } finally {
       setBusyId(null)
       setPending(null)
@@ -113,6 +121,11 @@ export default function UsersPage() {
             <dd className="text-sm text-foreground">{counts.totp}</dd>
             <dt>2FA</dt>
           </div>
+          <span className="h-3 w-px bg-border" />
+          <div className="flex items-baseline gap-1.5">
+            <dd className="text-sm text-foreground">{counts.events}</dd>
+            <dt>审计</dt>
+          </div>
         </dl>
       }
     >
@@ -129,7 +142,12 @@ export default function UsersPage() {
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-        <Button variant="ghost" size="icon" aria-label="刷新" onClick={() => setReloadKey((k) => k + 1)}>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="刷新"
+          onClick={() => setReloadKey((k) => k + 1)}
+        >
           <RefreshCwIcon className="size-4" strokeWidth={1.5} />
         </Button>
       </div>
@@ -145,11 +163,21 @@ export default function UsersPage() {
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead className="w-[38%] pl-4 text-xs font-medium text-muted-foreground">账号</TableHead>
-              <TableHead className="text-xs font-medium text-muted-foreground">GitHub ID</TableHead>
-              <TableHead className="w-20 text-xs font-medium text-muted-foreground">2FA</TableHead>
-              <TableHead className="w-28 text-xs font-medium text-muted-foreground">状态</TableHead>
-              <TableHead className="w-36 text-xs font-medium text-muted-foreground">注册</TableHead>
+              <TableHead className="w-[38%] pl-4 text-xs font-medium text-muted-foreground">
+                账号
+              </TableHead>
+              <TableHead className="w-32 text-xs font-medium text-muted-foreground">
+                最近活动
+              </TableHead>
+              <TableHead className="w-24 text-xs font-medium text-muted-foreground">
+                审计条数
+              </TableHead>
+              <TableHead className="w-28 text-xs font-medium text-muted-foreground">
+                状态
+              </TableHead>
+              <TableHead className="w-36 text-xs font-medium text-muted-foreground">
+                注册
+              </TableHead>
               <TableHead className="w-24 pr-4 text-right text-xs font-medium text-muted-foreground">
                 操作
               </TableHead>
@@ -168,7 +196,10 @@ export default function UsersPage() {
               </TableRow>
             ) : filtered.length === 0 ? (
               <TableRow className="hover:bg-transparent">
-                <TableCell colSpan={6} className="h-24 text-center font-mono text-xs text-muted-foreground">
+                <TableCell
+                  colSpan={6}
+                  className="h-24 text-center font-mono text-xs text-muted-foreground"
+                >
                   {query ? "没有匹配的账号" : "还没有账号登录过"}
                 </TableCell>
               </TableRow>
@@ -178,28 +209,37 @@ export default function UsersPage() {
                   <TableCell className="pl-4">
                     <div className="flex items-center gap-2.5">
                       <Led tone={user.disabled_at ? "bad" : "on"} />
+                      <Avatar user={user} />
                       <span className="text-sm font-medium">@{user.login}</span>
                       <span className="truncate text-xs text-muted-foreground">
                         {user.display_name || shortId(user.id)}
                       </span>
                     </div>
                   </TableCell>
+                  <TableCell
+                    className="font-mono text-xs text-muted-foreground tabular-nums"
+                    title={
+                      user.last_seen_at
+                        ? formatTime(user.last_seen_at)
+                        : undefined
+                    }
+                  >
+                    {user.last_seen_at ? formatAge(user.last_seen_at) : "—"}
+                  </TableCell>
                   <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
-                    {user.gh_id}
+                    {user.audit_events || "—"}
                   </TableCell>
-                  <TableCell className="font-mono text-xs">
-                    {user.totp_enabled ? (
-                      <span className="text-foreground">on</span>
-                    ) : (
-                      <span className="text-muted-foreground">—</span>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-sm">
-                    {user.disabled_at ? (
-                      <span className="text-destructive">已禁用</span>
-                    ) : (
-                      <span className="text-secondary-foreground">正常</span>
-                    )}
+                  <TableCell>
+                    <div className="flex items-center gap-2 text-sm">
+                      {user.disabled_at ? (
+                        <span className="text-destructive">已禁用</span>
+                      ) : (
+                        <span className="text-secondary-foreground">正常</span>
+                      )}
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {user.totp_enabled ? "2fa" : "—"}
+                      </span>
+                    </div>
                   </TableCell>
                   <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
                     {formatTime(user.created_at)}
@@ -233,12 +273,16 @@ export default function UsersPage() {
         </Table>
       </div>
 
-      <Dialog open={pending !== null} onOpenChange={(open) => (open ? null : setPending(null))}>
+      <Dialog
+        open={pending !== null}
+        onOpenChange={(open) => (open ? null : setPending(null))}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>禁用 @{pending?.login}</DialogTitle>
             <DialogDescription>
-              该账号会被立即拒绝登录与 API 访问，已连接的设备也会被拒绝。可以随时在这里恢复。
+              该账号会被立即拒绝登录与 API
+              访问，已连接的设备也会被拒绝。可以随时在这里恢复。
             </DialogDescription>
           </DialogHeader>
           <DialogFooter showCloseButton={false}>
@@ -258,5 +302,32 @@ export default function UsersPage() {
         </DialogContent>
       </Dialog>
     </AdminShell>
+  )
+}
+
+function Avatar({ user }: { user: AdminUser }) {
+  const [failed, setFailed] = useState(false)
+  const initials = (user.display_name || user.login).slice(0, 2).toUpperCase()
+
+  if (!user.avatar_url || failed) {
+    return (
+      <span className="grid size-6 shrink-0 place-items-center rounded-full bg-secondary font-mono text-[10px] text-muted-foreground ring-1 ring-border">
+        {initials}
+      </span>
+    )
+  }
+  return (
+    // Plain img: the static export has no next/image optimisation available.
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={user.avatar_url}
+      alt=""
+      width={24}
+      height={24}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="size-6 shrink-0 rounded-full ring-1 ring-border"
+    />
   )
 }

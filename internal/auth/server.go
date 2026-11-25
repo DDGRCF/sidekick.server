@@ -99,6 +99,7 @@ func (s *Server) Router() *gin.Engine {
 	{
 		admGroup.GET("/users", s.handleAdminUsers)
 		admGroup.GET("/audit", s.handleAdminAudit)
+		admGroup.GET("/audit/stats", s.handleAdminAuditStats)
 		admGroup.PATCH("/users/:id", s.handleAdminPatchUser)
 	}
 
@@ -1064,28 +1065,106 @@ func (s *Server) handleAdminUsers(c *gin.Context) {
 		jsonErr(c, http.StatusInternalServerError, "internal", "failed to list users")
 		return
 	}
+	// Per-user audit footprint gives the console a "last seen / event count"
+	// column without a second request per row.
+	activity, err := s.Store.UserActivityByUser(c.Request.Context())
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, "internal", "failed to aggregate user activity")
+		return
+	}
+
 	type userView struct {
 		ID          string `json:"id"`
 		GHID        int64  `json:"gh_id"`
 		Login       string `json:"login"`
 		DisplayName string `json:"display_name"`
+		AvatarURL   string `json:"avatar_url,omitempty"`
 		TOTPEnabled bool   `json:"totp_enabled"`
 		DisabledAt  *int64 `json:"disabled_at,omitempty"`
 		CreatedAt   int64  `json:"created_at"`
+		LastSeenAt  int64  `json:"last_seen_at,omitempty"`
+		AuditEvents int64  `json:"audit_events"`
 	}
 	out := make([]userView, 0, len(users))
 	for _, u := range users {
-		out = append(out, userView{
+		view := userView{
 			ID:          u.ID,
 			GHID:        u.GHID,
 			Login:       u.Login,
 			DisplayName: u.DisplayName,
+			AvatarURL:   u.AvatarURL,
 			TOTPEnabled: u.TOTPEnabled,
 			DisabledAt:  u.DisabledAt,
 			CreatedAt:   u.CreatedAt,
-		})
+		}
+		if a, ok := activity[u.ID]; ok {
+			view.LastSeenAt = a.LastSeen
+			view.AuditEvents = a.Events
+		}
+		out = append(out, view)
 	}
 	c.JSON(http.StatusOK, gin.H{"users": out})
+}
+
+// auditDaily is one bar of the console's 14-day activity histogram.
+type auditDaily struct {
+	DayStart int64 `json:"day_start"`
+	Total    int   `json:"total"`
+	Negative int   `json:"negative"`
+}
+
+// negativeEvents are the audit events that end or refuse access; the console
+// paints only these in red.
+var negativeEvents = map[string]struct{}{
+	"login_denied":       {},
+	"account_disabled":   {},
+	"device_revoked":     {},
+	"device_revoke":      {},
+	"refresh_replay":     {},
+	"totp_failed":        {},
+	"admin_user_patched": {},
+	"device_code_denied": {},
+}
+
+// handleAdminAuditStats returns per-day event counts for the last `days` local
+// days, so the console can draw activity without paging the whole audit log.
+func (s *Server) handleAdminAuditStats(c *gin.Context) {
+	days, _ := strconv.Atoi(c.Query("days"))
+	if days <= 0 || days > 90 {
+		days = 14
+	}
+	now := time.Now()
+	firstDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).
+		AddDate(0, 0, -(days - 1))
+
+	rows, err := s.Store.AuditEventCountsSince(c.Request.Context(), firstDay.UnixMilli(), 20000)
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, "internal", "failed to aggregate audit events")
+		return
+	}
+
+	buckets := make([]auditDaily, days)
+	for i := range buckets {
+		buckets[i].DayStart = firstDay.AddDate(0, 0, i).UnixMilli()
+	}
+	index := func(ts int64) int {
+		t := time.UnixMilli(ts).In(now.Location())
+		day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+		offset := int(day.Sub(firstDay).Hours() / 24)
+		if offset < 0 || offset >= days {
+			return -1
+		}
+		return offset
+	}
+	for _, row := range rows {
+		if i := index(row.TS); i >= 0 {
+			buckets[i].Total++
+			if _, bad := negativeEvents[row.Event]; bad {
+				buckets[i].Negative++
+			}
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"days": buckets})
 }
 
 func (s *Server) handleAdminAudit(c *gin.Context) {

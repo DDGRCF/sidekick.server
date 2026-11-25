@@ -375,3 +375,94 @@ func TestAdminUIConsoleRedirectAndMount(t *testing.T) {
 		t.Fatalf("admin/users = %d body=%s", admRec.Code, admRec.Body.String())
 	}
 }
+
+func TestAdminAuditStatsAndUserActivity(t *testing.T) {
+	srv, h, st := newTestAuthEnv(t, false)
+	ctx := context.Background()
+
+	// Two users, three events: one refusal, two normal, across two days.
+	cb := doJSON(t, h, http.MethodGet, "/auth/github/start", "", nil)
+	loc, _ := url.Parse(cb.Header().Get("Location"))
+	cbRec := doJSON(t, h, http.MethodGet, "/auth/github/callback?code=ok_code&state="+url.QueryEscape(loc.Query().Get("state")), "", nil)
+	if cbRec.Code != http.StatusOK {
+		t.Fatalf("callback = %d %s", cbRec.Code, cbRec.Body.String())
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+		UserID      string `json:"user_id"`
+	}
+	_ = json.Unmarshal(cbRec.Body.Bytes(), &tok)
+
+	for _, ev := range []string{"login_oauth", "totp_verified", "login_denied"} {
+		if err := st.AddAuditEvent(ctx, tok.UserID, "", ev, "", "203.0.113.9"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	users := doJSON(t, h, http.MethodGet, "/admin/users", tok.AccessToken, nil)
+	if users.Code != http.StatusOK {
+		t.Fatalf("admin/users = %d", users.Code)
+	}
+	var usersBody struct {
+		Users []struct {
+			ID          string `json:"id"`
+			AuditEvents int64  `json:"audit_events"`
+			LastSeenAt  int64  `json:"last_seen_at"`
+		} `json:"users"`
+	}
+	_ = json.Unmarshal(users.Body.Bytes(), &usersBody)
+	if len(usersBody.Users) != 1 {
+		t.Fatalf("users = %d, want 1", len(usersBody.Users))
+	}
+	if got := usersBody.Users[0].AuditEvents; got < 3 {
+		t.Fatalf("audit_events = %d, want >= 3", got)
+	}
+	if usersBody.Users[0].LastSeenAt == 0 {
+		t.Fatal("last_seen_at not set")
+	}
+
+	stats := doJSON(t, h, http.MethodGet, "/admin/audit/stats?days=7", tok.AccessToken, nil)
+	if stats.Code != http.StatusOK {
+		t.Fatalf("admin/audit/stats = %d %s", stats.Code, stats.Body.String())
+	}
+	var statsBody struct {
+		Days []struct {
+			DayStart int64 `json:"day_start"`
+			Total    int   `json:"total"`
+			Negative int   `json:"negative"`
+		} `json:"days"`
+	}
+	_ = json.Unmarshal(stats.Body.Bytes(), &statsBody)
+	if len(statsBody.Days) != 7 {
+		t.Fatalf("days = %d, want 7", len(statsBody.Days))
+	}
+	var total, negative int
+	for _, d := range statsBody.Days {
+		total += d.Total
+		negative += d.Negative
+	}
+	if total < 3 {
+		t.Fatalf("total events = %d, want >= 3", total)
+	}
+	if negative < 1 {
+		t.Fatalf("negative events = %d, want >= 1", negative)
+	}
+	if statsBody.Days[6].Total == 0 {
+		t.Fatal("today bucket is empty, want seeded events")
+	}
+
+	// Days are clamped and non-admins stay out.
+	clamped := doJSON(t, h, http.MethodGet, "/admin/audit/stats?days=999", tok.AccessToken, nil)
+	var clampedBody struct {
+		Days []struct{} `json:"days"`
+	}
+	_ = json.Unmarshal(clamped.Body.Bytes(), &clampedBody)
+	if len(clampedBody.Days) != 14 {
+		t.Fatalf("clamped days = %d, want default 14", len(clampedBody.Days))
+	}
+	srv.Cfg.AdminLogins = []string{"someone-else"}
+	denied := doJSON(t, h, http.MethodGet, "/admin/audit/stats", tok.AccessToken, nil)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("non-admin stats = %d, want 403", denied.Code)
+	}
+}

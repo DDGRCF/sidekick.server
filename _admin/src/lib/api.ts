@@ -95,9 +95,18 @@ export type AdminUser = {
   gh_id: number
   login: string
   display_name: string
+  avatar_url?: string
   totp_enabled: boolean
   disabled_at?: number
   created_at: number
+  last_seen_at?: number
+  audit_events: number
+}
+
+export type AuditDay = {
+  day_start: number
+  total: number
+  negative: number
 }
 
 export type AuditEvent = {
@@ -120,6 +129,11 @@ export function setUserDisabled(id: string, disabled: boolean): Promise<{ ok: bo
     method: "PATCH",
     body: JSON.stringify({ disabled }),
   })
+}
+
+export async function listAuditStats(days = 14): Promise<AuditDay[]> {
+  const data = await authed<{ days: AuditDay[] }>(`/admin/audit/stats?days=${days}`)
+  return data.days ?? []
 }
 
 export async function listAudit(limit: number, offset: number): Promise<AuditEvent[]> {

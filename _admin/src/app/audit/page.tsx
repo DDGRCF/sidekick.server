@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { ChevronLeftIcon, ChevronRightIcon, RefreshCwIcon } from "lucide-react"
 
+import { ActivityChart, type AuditDay } from "@/components/activity-chart"
 import { AdminShell } from "@/components/admin-shell"
 import { Led } from "@/components/led"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -16,8 +17,14 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { ApiError, listAudit, type AuditEvent } from "@/lib/api"
-import { formatTime, shortId } from "@/lib/format"
+import { ApiError, listAudit, listAuditStats, type AuditEvent } from "@/lib/api"
+import {
+  dayStart,
+  formatClock,
+  formatDayLabel,
+  formatTime,
+  shortId,
+} from "@/lib/format"
 
 const PAGE_SIZE = 50
 
@@ -35,9 +42,24 @@ const NEGATIVE = new Set([
 
 export default function AuditPage() {
   const [events, setEvents] = useState<AuditEvent[] | null>(null)
+  const [stats, setStats] = useState<AuditDay[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
   const [reloadKey, setReloadKey] = useState(0)
+
+  useEffect(() => {
+    let alive = true
+    listAuditStats(14)
+      .then((data) => {
+        if (alive) setStats(data)
+      })
+      .catch(() => {
+        // The histogram is supporting detail; a failure must not block the log.
+      })
+    return () => {
+      alive = false
+    }
+  }, [reloadKey])
 
   useEffect(() => {
     let alive = true
@@ -73,18 +95,37 @@ export default function AuditPage() {
         </div>
       }
     >
+      <section className="rounded-xl bg-card px-5 py-4 ring-1 ring-border">
+        <ActivityChart days={stats} />
+      </section>
+
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page === 0}
+            onClick={() => setPage((p) => p - 1)}
+          >
             <ChevronLeftIcon className="size-4" strokeWidth={1.5} />
             上一页
           </Button>
-          <Button variant="outline" size="sm" disabled={!hasNext} onClick={() => setPage((p) => p + 1)}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!hasNext}
+            onClick={() => setPage((p) => p + 1)}
+          >
             下一页
             <ChevronRightIcon className="size-4" strokeWidth={1.5} />
           </Button>
         </div>
-        <Button variant="ghost" size="icon" aria-label="刷新" onClick={() => setReloadKey((k) => k + 1)}>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="刷新"
+          onClick={() => setReloadKey((k) => k + 1)}
+        >
           <RefreshCwIcon className="size-4" strokeWidth={1.5} />
         </Button>
       </div>
@@ -100,11 +141,21 @@ export default function AuditPage() {
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead className="w-40 pl-4 text-xs font-medium text-muted-foreground">时间</TableHead>
-              <TableHead className="w-56 text-xs font-medium text-muted-foreground">事件</TableHead>
-              <TableHead className="text-xs font-medium text-muted-foreground">详情</TableHead>
-              <TableHead className="w-32 text-xs font-medium text-muted-foreground">用户</TableHead>
-              <TableHead className="w-32 pr-4 text-xs font-medium text-muted-foreground">IP</TableHead>
+              <TableHead className="w-40 pl-4 text-xs font-medium text-muted-foreground">
+                时间
+              </TableHead>
+              <TableHead className="w-56 text-xs font-medium text-muted-foreground">
+                事件
+              </TableHead>
+              <TableHead className="text-xs font-medium text-muted-foreground">
+                详情
+              </TableHead>
+              <TableHead className="w-32 text-xs font-medium text-muted-foreground">
+                用户
+              </TableHead>
+              <TableHead className="w-32 pr-4 text-xs font-medium text-muted-foreground">
+                IP
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -120,36 +171,70 @@ export default function AuditPage() {
               </TableRow>
             ) : events && events.length === 0 ? (
               <TableRow className="hover:bg-transparent">
-                <TableCell colSpan={5} className="h-24 text-center font-mono text-xs text-muted-foreground">
+                <TableCell
+                  colSpan={5}
+                  className="h-24 text-center font-mono text-xs text-muted-foreground"
+                >
                   这一页没有记录
                 </TableCell>
               </TableRow>
             ) : (
-              (events ?? []).map((event) => (
-                <TableRow key={event.id} className="h-10">
-                  <TableCell className="pl-4 font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                    {formatTime(event.ts)}
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex items-center gap-2.5">
-                      <Led tone={NEGATIVE.has(event.event) ? "bad" : "off"} />
-                      <span className="font-mono text-xs text-foreground">{event.event}</span>
-                    </div>
-                  </TableCell>
-                  <TableCell
-                    className="max-w-[36ch] truncate text-sm text-secondary-foreground"
-                    title={event.detail}
-                  >
-                    {event.detail || "—"}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground">
-                    {event.user_id ? shortId(event.user_id) : "—"}
-                  </TableCell>
-                  <TableCell className="pr-4 font-mono text-xs text-muted-foreground tabular-nums">
-                    {event.ip || "—"}
-                  </TableCell>
-                </TableRow>
-              ))
+              (events ?? []).map((event, index, all) => {
+                const day = dayStart(event.ts)
+                const prev = index > 0 ? dayStart(all[index - 1].ts) : null
+                const dayTotal = all.filter(
+                  (e) => dayStart(e.ts) === day,
+                ).length
+                return [
+                  day !== prev ? (
+                    <TableRow
+                      key={`day-${day}`}
+                      className="hover:bg-transparent"
+                    >
+                      <TableCell
+                        colSpan={5}
+                        className="h-9 bg-secondary/60 py-0 pl-4"
+                      >
+                        <div className="flex items-center gap-3 font-mono text-xs text-muted-foreground tabular-nums">
+                          <span className="text-foreground">
+                            {formatDayLabel(day)}
+                          </span>
+                          <span className="h-3 w-px bg-border" />
+                          <span>{dayTotal} 条</span>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ) : null,
+                  <TableRow key={event.id} className="h-10">
+                    <TableCell
+                      className="pl-4 font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums"
+                      title={formatTime(event.ts)}
+                    >
+                      {formatClock(event.ts)}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-2.5">
+                        <Led tone={NEGATIVE.has(event.event) ? "bad" : "off"} />
+                        <span className="font-mono text-xs text-foreground">
+                          {event.event}
+                        </span>
+                      </div>
+                    </TableCell>
+                    <TableCell
+                      className="max-w-[36ch] truncate text-sm text-secondary-foreground"
+                      title={event.detail}
+                    >
+                      {event.detail || "—"}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {event.user_id ? shortId(event.user_id) : "—"}
+                    </TableCell>
+                    <TableCell className="pr-4 font-mono text-xs text-muted-foreground tabular-nums">
+                      {event.ip || "—"}
+                    </TableCell>
+                  </TableRow>,
+                ]
+              })
             )}
           </TableBody>
         </Table>

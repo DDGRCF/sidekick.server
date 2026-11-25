@@ -844,3 +844,68 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit, offset int) ([]Audit
 	}
 	return out, rows.Err()
 }
+
+// UserActivity summarizes one user's audit footprint.
+type UserActivity struct {
+	UserID   string
+	LastSeen int64
+	Events   int64
+}
+
+// UserActivityByUser aggregates audit_events per user, newest activity included.
+func (s *Store) UserActivityByUser(ctx context.Context) (map[string]UserActivity, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT user_id, MAX(ts) AS last_seen, COUNT(*) AS events
+		FROM audit_events
+		WHERE user_id IS NOT NULL
+		GROUP BY user_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+	out := make(map[string]UserActivity)
+	for rows.Next() {
+		var a UserActivity
+		if err := rows.Scan(&a.UserID, &a.LastSeen, &a.Events); err != nil {
+			return nil, err
+		}
+		out[a.UserID] = a
+	}
+	return out, rows.Err()
+}
+
+// AuditEventCount is one row of the audit activity histogram.
+type AuditEventCount struct {
+	TS    int64
+	Event string
+}
+
+// AuditEventCountsSince returns (ts, event) pairs at or after fromMs, oldest first.
+// The caller buckets them; rows are capped by limit to bound memory.
+func (s *Store) AuditEventCountsSince(ctx context.Context, fromMs int64, limit int) ([]AuditEventCount, error) {
+	if limit <= 0 || limit > 20000 {
+		limit = 20000
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ts, event FROM audit_events
+		WHERE ts >= ?
+		ORDER BY ts ASC
+		LIMIT ?`, fromMs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+	out := make([]AuditEventCount, 0, 256)
+	for rows.Next() {
+		var e AuditEventCount
+		if err := rows.Scan(&e.TS, &e.Event); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
