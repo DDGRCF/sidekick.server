@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="sidekick relay">
+  <rect width="32" height="32" rx="0" fill="#171717" />
+  <rect x="6.75" y="10.75" width="18.5" height="10.5" rx="2" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1.5" />
+  <circle cx="11" cy="16" r="2" fill="#ffffff" />
+  <circle cx="16" cy="16" r="2" fill="#ffffff" />
+  <circle cx="21" cy="16" r="2" fill="#ffffff" />
+</svg>

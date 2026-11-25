@@ -1,0 +1,8 @@
+_admin/node_modules
+_admin/.next
+_admin/out
+internal/adminui/dist
+bin
+dist
+tools
+.git

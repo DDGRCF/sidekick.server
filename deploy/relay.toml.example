@@ -1,0 +1,7 @@
+listen = "0.0.0.0:8080"
+public_url = "https://relay.example.com"
+gh_allowed_logins = ["DDGRCF"]
+admin_logins = ["DDGRCF"]
+require_totp = true
+access_ttl = "15m"
+refresh_ttl = "720h"

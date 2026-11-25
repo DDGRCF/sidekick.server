@@ -1,0 +1,350 @@
+// Package relayhub implements the relay's WSS /ws/device routing hub.
+// It inspects only the L1 JSON handshake and the 16-byte destination UUID prefix
+// on binary frames, forwarding encrypted Noise payloads verbatim.
+package relayhub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/DDGRCF/sidekick.server/internal/auth"
+	"github.com/DDGRCF/sidekick.server/internal/store"
+	"github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+)
+
+const (
+	// CloseCodeRevoked is sent when a device is revoked while connected.
+	CloseCodeRevoked websocket.StatusCode = 4401
+	// CloseCodeForbiddenRoute is sent when routing to an unauthorized/invalid peer.
+	CloseCodeForbiddenRoute websocket.StatusCode = 4404
+)
+
+// L1Handshake is the client->relay initial JSON frame on /ws/device.
+type L1Handshake struct {
+	DeviceID        string `json:"device_id"`
+	Kind            string `json:"kind"`
+	ProtocolVersion int    `json:"protocol_version"`
+}
+
+// PairedDevice describes an online/offline peer device returned in L1 response.
+type PairedDevice struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Name   string `json:"name"`
+	Pubkey string `json:"pubkey"`
+	Online bool   `json:"online"`
+}
+
+// L1HandshakeAck is the relay->client JSON response after L1 handshake.
+type L1HandshakeAck struct {
+	OK            bool           `json:"ok"`
+	PairedDevices []PairedDevice `json:"paired_devices"`
+}
+
+type peerConn struct {
+	deviceID string
+	userID   string
+	kind     string
+	conn     *websocket.Conn
+	sendCh   chan outMsg
+	cancel   context.CancelFunc
+}
+
+type outMsg struct {
+	typ  websocket.MessageType
+	data []byte
+}
+
+// Hub manages active /ws/device WebSocket connections and forwards L2 ciphertext frames.
+type Hub struct {
+	Store        *store.Store
+	PrivKey      interface{ Public() any }
+	PingInterval time.Duration
+	PongTimeout  time.Duration
+
+	mu    sync.RWMutex
+	conns map[string]*peerConn
+}
+
+// New constructs a Hub with 30s ping / 10s pong defaults.
+func New(st *store.Store) *Hub {
+	return &Hub{
+		Store:        st,
+		PingInterval: 30 * time.Second,
+		PongTimeout:  10 * time.Second,
+		conns:        make(map[string]*peerConn),
+	}
+}
+
+// IsOnline reports whether deviceID currently has an active WSS connection.
+func (h *Hub) IsOnline(deviceID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := h.conns[deviceID]
+	return ok
+}
+
+// RevokeDevice closes any active connection for deviceID with code 4401 and notifies peers.
+func (h *Hub) RevokeDevice(deviceID string) {
+	h.mu.Lock()
+	pc, ok := h.conns[deviceID]
+	if ok {
+		delete(h.conns, deviceID)
+	}
+	h.mu.Unlock()
+	if ok {
+		_ = pc.conn.Close(CloseCodeRevoked, "device revoked")
+		pc.cancel()
+		h.broadcastStatus(pc.userID, pc.deviceID, pc.kind, false)
+	}
+}
+
+// ServeGin is the Gin handler for GET /ws/device (expected behind authn middleware).
+func (h *Hub) ServeGin(c *gin.Context) {
+	claimsVal, ok := c.Get("auth_claims")
+	if !ok {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"code": "unauthorized", "message": "missing auth claims"}})
+		return
+	}
+	claims := claimsVal.(*auth.Claims)
+	if claims.DeviceID == "" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": gin.H{"code": "device_required", "message": "jwt missing device_id"}})
+		return
+	}
+	ctx := c.Request.Context()
+	dev, err := h.Store.GetDevice(ctx, claims.DeviceID)
+	if err != nil || dev.RevokedAt != nil || dev.UserID != claims.Subject {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"code": "device_revoked", "message": "device invalid or revoked"}})
+		return
+	}
+
+	wsConn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // TLS & origin handled by reverse proxy/Caddy
+	})
+	if err != nil {
+		return
+	}
+	wsConn.SetReadLimit(128 * 1024)
+
+	connCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// L1 JSON handshake.
+	hsCtx, hsCancel := context.WithTimeout(connCtx, 10*time.Second)
+	typ, hsRaw, err := wsConn.Read(hsCtx)
+	hsCancel()
+	if err != nil || typ != websocket.MessageText {
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "expected L1 JSON handshake")
+		return
+	}
+	var hs L1Handshake
+	if err := json.Unmarshal(hsRaw, &hs); err != nil || hs.DeviceID != dev.ID || hs.Kind != dev.Kind || hs.ProtocolVersion != 1 {
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "invalid L1 handshake")
+		return
+	}
+
+	pc := &peerConn{
+		deviceID: dev.ID,
+		userID:   dev.UserID,
+		kind:     dev.Kind,
+		conn:     wsConn,
+		sendCh:   make(chan outMsg, 256),
+		cancel:   cancel,
+	}
+
+	// Replace any stale connection for the same deviceID.
+	h.mu.Lock()
+	if old, exists := h.conns[dev.ID]; exists {
+		_ = old.conn.Close(websocket.StatusNormalClosure, "replaced")
+		old.cancel()
+	}
+	h.conns[dev.ID] = pc
+	h.mu.Unlock()
+	_ = h.Store.TouchDevice(context.Background(), dev.ID)
+
+	defer func() {
+		h.mu.Lock()
+		if cur, ok := h.conns[dev.ID]; ok && cur == pc {
+			delete(h.conns, dev.ID)
+		}
+		h.mu.Unlock()
+		_ = wsConn.CloseNow()
+		h.broadcastStatus(dev.UserID, dev.ID, dev.Kind, false)
+	}()
+
+	// Send L1 ack with complementary paired devices.
+	paired, err := h.pairedDevices(context.Background(), dev.UserID, dev.Kind)
+	if err != nil {
+		_ = wsConn.Close(websocket.StatusInternalError, "failed to load devices")
+		return
+	}
+	ackBytes, _ := json.Marshal(L1HandshakeAck{OK: true, PairedDevices: paired})
+	pc.send(outMsg{typ: websocket.MessageText, data: ackBytes})
+
+	// Notify online complementary peers that we came online.
+	h.broadcastStatus(dev.UserID, dev.ID, dev.Kind, true)
+
+	// Writer + keepalive ping goroutine.
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		h.writeLoop(connCtx, pc)
+	}()
+
+	// Reader / router loop.
+	for {
+		msgTyp, data, err := wsConn.Read(connCtx)
+		if err != nil {
+			cancel()
+			<-writeDone
+			return
+		}
+		if msgTyp != websocket.MessageBinary {
+			continue
+		}
+		if err := h.routeBinary(connCtx, pc, data); err != nil {
+			var codeErr *closeErr
+			if errors.As(err, &codeErr) {
+				_ = wsConn.Close(codeErr.code, codeErr.msg)
+			} else {
+				_ = wsConn.Close(CloseCodeForbiddenRoute, err.Error())
+			}
+			cancel()
+			<-writeDone
+			return
+		}
+	}
+}
+
+type closeErr struct {
+	code websocket.StatusCode
+	msg  string
+}
+
+func (e *closeErr) Error() string { return e.msg }
+
+func (pc *peerConn) send(m outMsg) {
+	select {
+	case pc.sendCh <- m:
+	default:
+		// Slow consumer; drop oldest or close.
+	}
+}
+
+func (h *Hub) writeLoop(ctx context.Context, pc *peerConn) {
+	pingInterval := h.PingInterval
+	if pingInterval <= 0 {
+		pingInterval = 30 * time.Second
+	}
+	pongTimeout := h.PongTimeout
+	if pongTimeout <= 0 {
+		pongTimeout = 10 * time.Second
+	}
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-pc.sendCh:
+			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := pc.conn.Write(wctx, msg.typ, msg.data)
+			cancel()
+			if err != nil {
+				pc.cancel()
+				return
+			}
+		case <-ticker.C:
+			pctx, cancel := context.WithTimeout(ctx, pongTimeout)
+			err := pc.conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				_ = pc.conn.Close(websocket.StatusGoingAway, "ping timeout")
+				pc.cancel()
+				return
+			}
+		}
+	}
+}
+
+func (h *Hub) pairedDevices(ctx context.Context, userID, myKind string) ([]PairedDevice, error) {
+	devs, err := h.Store.ListDevicesByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	var out []PairedDevice
+	for _, d := range devs {
+		if d.Kind == myKind {
+			continue
+		}
+		out = append(out, PairedDevice{
+			ID:     d.ID,
+			Kind:   d.Kind,
+			Name:   d.Name,
+			Pubkey: d.Pubkey,
+			Online: h.IsOnline(d.ID),
+		})
+	}
+	return out, nil
+}
+
+func (h *Hub) broadcastStatus(userID, deviceID, kind string, online bool) {
+	payload, _ := json.Marshal(map[string]any{
+		"event":     "updated",
+		"device_id": deviceID,
+		"kind":      kind,
+		"online":    online,
+	})
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, pc := range h.conns {
+		if pc.userID == userID && pc.kind != kind && pc.deviceID != deviceID {
+			pc.send(outMsg{typ: websocket.MessageText, data: payload})
+		}
+	}
+}
+
+func (h *Hub) routeBinary(ctx context.Context, sender *peerConn, data []byte) error {
+	if len(data) < 17 {
+		return &closeErr{code: CloseCodeForbiddenRoute, msg: "missing 16B destination device id"}
+	}
+	targetUUID, err := uuid.FromBytes(data[:16])
+	if err != nil {
+		return &closeErr{code: CloseCodeForbiddenRoute, msg: "invalid target uuid"}
+	}
+	targetID := targetUUID.String()
+
+	targetDev, err := h.Store.GetDevice(ctx, targetID)
+	if err != nil || targetDev.RevokedAt != nil || targetDev.UserID != sender.userID || targetDev.Kind == sender.kind {
+		return &closeErr{code: CloseCodeForbiddenRoute, msg: "unauthorized target device"}
+	}
+
+	h.mu.RLock()
+	targetConn, online := h.conns[targetID]
+	h.mu.RUnlock()
+	if !online {
+		errBytes, _ := json.Marshal(map[string]string{
+			"error":        "peer_offline",
+			"to_device_id": targetID,
+		})
+		sender.send(outMsg{typ: websocket.MessageText, data: errBytes})
+		return nil
+	}
+
+	fromUUID, err := uuid.Parse(sender.deviceID)
+	if err != nil {
+		return &closeErr{code: CloseCodeForbiddenRoute, msg: "invalid sender uuid"}
+	}
+	fwd := make([]byte, len(data))
+	copy(fwd[:16], fromUUID[:])
+	copy(fwd[16:], data[16:])
+	targetConn.send(outMsg{typ: websocket.MessageBinary, data: fwd})
+	return nil
+}

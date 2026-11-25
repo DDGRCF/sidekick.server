@@ -6,9 +6,11 @@ Go backend for sidekick.nvim remote sync: `sidekick-bridge` (local daemon) and
 ## Commands
 
 - `make generate` — regenerate protobuf Go code into `gen/` via `go tool -modfile=tools/go.mod buf generate`
-- `make build` — build `bin/sidekick-bridge` and `bin/sidekick-relay`
+- `make build` — build `bin/sidekick-bridge` and `bin/sidekick-relay` (depends on `admin-ui`)
+- `make admin-ui` — `npm ci` + `next build` the admin console in `_admin/`, then stage the
+  static export into `internal/adminui/dist` for `go:embed`
 - `make test` — `go test -race ./...`
-- `make lint` — `golangci-lint run` + `go tool buf lint`
+- `make lint` — `golangci-lint run` + `next lint` (in `_admin`) + `go tool buf lint`
 - `make tidy` — `go mod tidy`
 
 ## Notes

@@ -66,5 +66,31 @@ func TestSIDVectors(t *testing.T) {
 		if got != c.Out {
 			t.Errorf("SID(%q, %q, %q) = %q, want %q", c.Tool, c.Cwd, c.InstanceID, got, c.Out)
 		}
+		parsed, ok := Parse(got)
+		if !ok {
+			t.Errorf("Parse(%q) = false, want true", got)
+			continue
+		}
+		if parsed.Tool != c.Tool || parsed.InstanceID != c.InstanceID {
+			t.Errorf("Parse(%q) = %+v, want tool=%q instance=%q", got, parsed, c.Tool, c.InstanceID)
+		}
+	}
+}
+
+func TestParseInvalid(t *testing.T) {
+	invalid := []string{
+		"",
+		"codex",
+		"codex 59bb842411d a947bb91 extra",
+		"codex wronglen a947bb91",
+		"codex 59bb842411Z a947bb91",
+		"codex 59bb842411d bad_iid",
+		"codex 59bb842411d ABCDEF12",
+		" 59bb842411d",
+	}
+	for _, name := range invalid {
+		if p, ok := Parse(name); ok {
+			t.Errorf("Parse(%q) = %+v, want false", name, p)
+		}
 	}
 }

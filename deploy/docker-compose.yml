@@ -1,0 +1,29 @@
+services:
+  relay:
+    build: ..
+    restart: unless-stopped
+    volumes:
+      - relay-data:/data
+      - ./relay.toml:/etc/sidekick-relay/relay.toml:ro
+    environment:
+      RELAY_GH_CLIENT_ID: ${RELAY_GH_CLIENT_ID}
+      RELAY_GH_CLIENT_SECRET: ${RELAY_GH_CLIENT_SECRET}
+      RELAY_JWT_KEY_PATH: /data/jwt-ed25519.pem
+      RELAY_DB_PATH: /data/relay.db
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - relay
+
+volumes:
+  relay-data:
+  caddy-data:

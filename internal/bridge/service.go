@@ -1,0 +1,435 @@
+// Package bridge coordinates mux backends, launch helper, state reading,
+// history parsing, and audit logging for both local ctl and remote E2E clients.
+package bridge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/audit"
+	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/history"
+	"github.com/DDGRCF/sidekick.server/internal/launch"
+	"github.com/DDGRCF/sidekick.server/internal/mux"
+	"github.com/DDGRCF/sidekick.server/internal/sid"
+	"github.com/DDGRCF/sidekick.server/internal/state"
+)
+
+// Error wraps an error with a protocol ErrorCode.
+type Error struct {
+	Code    sidekickv1.ErrorCode
+	Message string
+	Err     error
+}
+
+func (e *Error) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %s: %v", e.Code.String(), e.Message, e.Err)
+	}
+	return fmt.Sprintf("%s: %s", e.Code.String(), e.Message)
+}
+
+func (e *Error) Unwrap() error { return e.Err }
+
+func newErr(code sidekickv1.ErrorCode, msg string, err error) error {
+	return &Error{Code: code, Message: msg, Err: err}
+}
+
+// Service implements all local and remote bridge operations.
+type Service struct {
+	Cfg      config.BridgeConfig
+	Tmux     mux.Backend
+	Zellij   mux.Backend
+	Launcher *launch.Launcher
+	Audit    *audit.Logger
+	History  *history.Registry
+	Media    *MediaStore
+	StateDir string
+}
+
+// NewService constructs a bridge Service from cfg.
+func NewService(cfg config.BridgeConfig) (*Service, error) {
+	stateDir := cfg.StateDir
+	if stateDir == "" {
+		var err error
+		stateDir, err = state.DefaultDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Service{
+		Cfg:      cfg,
+		Tmux:     mux.NewTmux(cfg.TmuxSocket),
+		Zellij:   mux.NewZellij(),
+		Launcher: launch.New(cfg.NvimRepo, stateDir),
+		Audit:    audit.New(cfg.AuditLog),
+		History:  history.NewRegistry(nil),
+		Media:    NewMediaStore(cfg.Workspaces),
+		StateDir: stateDir,
+	}, nil
+}
+
+func (s *Service) backends() []mux.Backend {
+	var out []mux.Backend
+	if s.Tmux != nil {
+		out = append(out, s.Tmux)
+	}
+	if s.Zellij != nil {
+		out = append(out, s.Zellij)
+	}
+	return out
+}
+
+// HelloInfo builds the bridge's Hello message describing tools and workspaces.
+func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool) *sidekickv1.Hello {
+	tools := make([]*sidekickv1.ToolInfo, 0, len(s.Cfg.Tools))
+	for _, t := range s.Cfg.Tools {
+		bin := t
+		if t == "antigravity" {
+			bin = "agy"
+		}
+		_, err := exec.LookPath(bin)
+		structured := false
+		if structuredHistoryFn != nil {
+			structured = structuredHistoryFn(t)
+		}
+		tools = append(tools, &sidekickv1.ToolInfo{
+			Name:              t,
+			Installed:         err == nil,
+			StructuredHistory: structured,
+		})
+	}
+	workspaces := make([]*sidekickv1.Workspace, 0, len(s.Cfg.Workspaces))
+	for _, ws := range s.Cfg.Workspaces {
+		workspaces = append(workspaces, &sidekickv1.Workspace{
+			Cwd:  ws,
+			Name: filepath.Base(ws),
+		})
+	}
+	return &sidekickv1.Hello{
+		Agent:        agent,
+		Capabilities: []string{"terminal", "history", "media"},
+		Tools:        tools,
+		Workspaces:   workspaces,
+	}
+}
+
+// ListSessions merges live mux sessions with persisted nvim state metadata.
+func (s *Service) ListSessions(ctx context.Context) ([]*sidekickv1.Session, error) {
+	recs, _ := state.List(s.StateDir)
+	byKey := make(map[string]state.Record, len(recs))
+	for _, r := range recs {
+		byKey[r.Key] = r
+	}
+
+	var out []*sidekickv1.Session
+	seen := make(map[string]bool)
+	for _, b := range s.backends() {
+		sessions, err := b.List(ctx)
+		if err != nil {
+			continue
+		}
+		for _, ms := range sessions {
+			if seen[ms.ID] {
+				continue
+			}
+			seen[ms.ID] = true
+			ps := &sidekickv1.Session{
+				Id:                 ms.ID,
+				Tool:               ms.Tool,
+				InstanceId:         ms.InstanceID,
+				Backend:            ms.Backend,
+				Live:               true,
+				AttachedLocally:    ms.AttachedLocally,
+				LastActivityUnixMs: ms.LastActivityUnixMs,
+			}
+			if rec, ok := byKey[ms.ID]; ok {
+				ps.Cwd = rec.Cwd
+				ps.Title = rec.Title
+				if ps.InstanceId == "" {
+					ps.InstanceId = rec.InstanceID
+				}
+				if rec.Conversation != nil {
+					ps.Conversation = &sidekickv1.Conversation{
+						Id:        rec.Conversation.ID,
+						Provider:  rec.Conversation.Provider,
+						Resumable: rec.Conversation.Resumable,
+					}
+				}
+			}
+			out = append(out, ps)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LastActivityUnixMs > out[j].LastActivityUnixMs
+	})
+	return out, nil
+}
+
+func (s *Service) findSessionBackend(ctx context.Context, id string) (mux.Backend, *mux.Session, error) {
+	if _, ok := sid.Parse(id); !ok {
+		return nil, nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "invalid session id", nil)
+	}
+	for _, b := range s.backends() {
+		list, err := b.List(ctx)
+		if err != nil {
+			continue
+		}
+		for i := range list {
+			if list[i].ID == id {
+				return b, &list[i], nil
+			}
+		}
+	}
+	return nil, nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "session not found", mux.ErrNotFound)
+}
+
+func (s *Service) auditAction(deviceID, action, sessionID string, nbytes int, detail string, allowed bool, reason string) {
+	var hash string
+	if detail != "" {
+		hash = audit.HashDetail(detail)
+	}
+	_ = s.Audit.Append(audit.Record{
+		DeviceID:   deviceID,
+		Action:     action,
+		SessionID:  sessionID,
+		Bytes:      nbytes,
+		DetailHash: hash,
+		Allowed:    allowed,
+		Reason:     reason,
+	})
+}
+
+// StartSession validates tool & workspace, runs remote.lua, and starts a tmux session.
+func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string) (*sidekickv1.Session, error) {
+	if !s.Cfg.ValidateTool(tool) {
+		s.auditAction(deviceID, "start", "", 0, tool, false, "tool not allowed")
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+	}
+	resolvedCwd, err := s.Cfg.ValidateWorkspace(cwd)
+	if err != nil {
+		s.auditAction(deviceID, "start", "", 0, cwd, false, err.Error())
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, err.Error(), err)
+	}
+	if s.Tmux == nil {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tmux backend unavailable", mux.ErrUnsupported)
+	}
+
+	spec, err := s.Launcher.Prepare(ctx, tool, resolvedCwd, resumeConvID, instanceID)
+	if err != nil {
+		s.auditAction(deviceID, "start", "", 0, tool+":"+resolvedCwd, false, err.Error())
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE, "launch helper failed", err)
+	}
+
+	ms, err := s.Tmux.Start(ctx, mux.StartSpec{
+		SID:      spec.SID,
+		Cwd:      spec.Cwd,
+		Cmd:      spec.Cmd,
+		Env:      spec.Env,
+		MuxFocus: spec.MuxFocus,
+	})
+	if err != nil {
+		_ = s.Launcher.Cleanup(context.Background(), spec.SID)
+		s.auditAction(deviceID, "start", spec.SID, 0, tool, false, err.Error())
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, "failed to start mux session", err)
+	}
+
+	s.auditAction(deviceID, "start", spec.SID, 0, tool+":"+spec.Cwd, true, "")
+	out := &sidekickv1.Session{
+		Id:                 spec.SID,
+		Tool:               tool,
+		Cwd:                spec.Cwd,
+		InstanceId:         spec.InstanceID,
+		Backend:            ms.Backend,
+		Live:               true,
+		AttachedLocally:    ms.AttachedLocally,
+		LastActivityUnixMs: ms.LastActivityUnixMs,
+	}
+	if spec.Conversation != nil {
+		out.Conversation = &sidekickv1.Conversation{
+			Id:        spec.Conversation.ID,
+			Provider:  spec.Conversation.Provider,
+			Resumable: spec.Conversation.Resumable,
+		}
+	}
+	return out, nil
+}
+
+// Capture grabs a full terminal screen snapshot for sessionID.
+func (s *Service) Capture(ctx context.Context, sessionID string, lines int) (mux.ScreenCapture, error) {
+	b, _, err := s.findSessionBackend(ctx, sessionID)
+	if err != nil {
+		return mux.ScreenCapture{}, err
+	}
+	if lines <= 0 {
+		lines = s.Cfg.MuxDumpLines
+	}
+	capture, err := b.Capture(ctx, sessionID, lines)
+	if err != nil {
+		return mux.ScreenCapture{}, mapMuxErr(err)
+	}
+	return capture, nil
+}
+
+// Input pastes text (and optional Enter) into sessionID.
+func (s *Service) Input(ctx context.Context, deviceID, sessionID, text string, submit bool) error {
+	if len(text) > s.Cfg.MaxInputBytes {
+		s.auditAction(deviceID, "input", sessionID, len(text), text, false, "max_input_bytes exceeded")
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "input exceeds max_input_bytes", nil)
+	}
+	b, ms, err := s.findSessionBackend(ctx, sessionID)
+	if err != nil {
+		s.auditAction(deviceID, "input", sessionID, len(text), text, false, err.Error())
+		return err
+	}
+	if !s.Cfg.ValidateTool(ms.Tool) {
+		s.auditAction(deviceID, "input", sessionID, len(text), text, false, "tool not allowed")
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+	}
+	muxFocus := ms.Tool == "gemini"
+	if err := b.Input(ctx, sessionID, text, submit, muxFocus); err != nil {
+		s.auditAction(deviceID, "input", sessionID, len(text), text, false, err.Error())
+		return mapMuxErr(err)
+	}
+	s.auditAction(deviceID, "input", sessionID, len(text), text, true, "")
+	return nil
+}
+
+// Keys sends allowlisted special keys to sessionID.
+func (s *Service) Keys(ctx context.Context, deviceID, sessionID string, keys []sidekickv1.Key) error {
+	detail := keysSummary(keys)
+	b, ms, err := s.findSessionBackend(ctx, sessionID)
+	if err != nil {
+		s.auditAction(deviceID, "keys", sessionID, len(keys), detail, false, err.Error())
+		return err
+	}
+	if !s.Cfg.ValidateTool(ms.Tool) {
+		s.auditAction(deviceID, "keys", sessionID, len(keys), detail, false, "tool not allowed")
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+	}
+	if err := b.Keys(ctx, sessionID, keys); err != nil {
+		s.auditAction(deviceID, "keys", sessionID, len(keys), detail, false, err.Error())
+		return mapMuxErr(err)
+	}
+	s.auditAction(deviceID, "keys", sessionID, len(keys), detail, true, "")
+	return nil
+}
+
+// StopSession terminates the mux session.
+func (s *Service) StopSession(ctx context.Context, deviceID, sessionID string) error {
+	b, _, err := s.findSessionBackend(ctx, sessionID)
+	if err != nil {
+		s.auditAction(deviceID, "stop", sessionID, 0, "", false, err.Error())
+		return err
+	}
+	if err := b.Stop(ctx, sessionID); err != nil {
+		s.auditAction(deviceID, "stop", sessionID, 0, "", false, err.Error())
+		return mapMuxErr(err)
+	}
+	s.auditAction(deviceID, "stop", sessionID, 0, "", true, "")
+	return nil
+}
+
+// ListHistory returns stored conversations filtered by tool/cwd and linked to live sessions.
+func (s *Service) ListHistory(ctx context.Context, tool, cwd string, limit uint32, pageToken string) ([]*sidekickv1.HistoryEntry, string, error) {
+	if s.History == nil {
+		return nil, "", nil
+	}
+	entries, next, err := s.History.ListHistory(ctx, tool, cwd, limit, pageToken)
+	if err != nil {
+		return nil, "", err
+	}
+	live, _ := s.ListSessions(ctx)
+	convToSid := make(map[string]string)
+	for _, ls := range live {
+		if ls.Conversation != nil && ls.Conversation.Id != "" {
+			convToSid[ls.Tool+":"+ls.Conversation.Id] = ls.Id
+		}
+	}
+	for _, e := range entries {
+		if e.Conversation != nil {
+			if sidVal, ok := convToSid[e.Tool+":"+e.Conversation.Id]; ok {
+				e.SessionId = sidVal
+			}
+		}
+	}
+	return entries, next, nil
+}
+
+// GetMessages returns normalized messages for tool/convID after afterSeq.
+func (s *Service) GetMessages(ctx context.Context, tool, convID string, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	if s.History == nil {
+		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "history registry unavailable", nil)
+	}
+	if !s.Cfg.ValidateTool(tool) || !s.History.SupportsStructured(tool) {
+		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tool does not support structured history", nil)
+	}
+	msgs, more, err := s.History.GetMessages(ctx, tool, convID, afterSeq, limit)
+	if err != nil {
+		if errors.Is(err, history.ErrNotFound) {
+			return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error(), err)
+		}
+		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+	}
+	if s.Media != nil {
+		convCwd := s.conversationCwd(ctx, tool, convID)
+		msgs = s.Media.EnrichMessages(convCwd, msgs)
+	}
+	return msgs, more, nil
+}
+
+// GetMedia returns one chunk of cached image bytes for mediaID.
+func (s *Service) GetMedia(deviceID, mediaID string, offset uint64, limit uint32) (*sidekickv1.GetMediaResponse, error) {
+	if s.Media == nil {
+		s.auditAction(deviceID, "get_media", mediaID, 0, "", false, "media store unavailable")
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE, "media store unavailable", nil)
+	}
+	resp, err := s.Media.GetChunk(mediaID, offset, limit)
+	if err != nil {
+		s.auditAction(deviceID, "get_media", mediaID, 0, "", false, err.Error())
+		return nil, err
+	}
+	s.auditAction(deviceID, "get_media", mediaID, len(resp.Data), "", true, "")
+	return resp, nil
+}
+
+func (s *Service) conversationCwd(ctx context.Context, tool, convID string) string {
+	if h, _, err := s.History.Find(ctx, tool, convID); err == nil && h.Cwd != "" {
+		return h.Cwd
+	}
+	if sessions, err := s.ListSessions(ctx); err == nil {
+		for _, ls := range sessions {
+			if ls.Conversation != nil && ls.Conversation.Id == convID && ls.Cwd != "" {
+				return ls.Cwd
+			}
+		}
+	}
+	return ""
+}
+
+func keysSummary(keys []sidekickv1.Key) string {
+	names := make([]string, len(keys))
+	for i, k := range keys {
+		names[i] = k.String()
+	}
+	return strings.Join(names, ",")
+}
+
+func mapMuxErr(err error) error {
+	switch {
+	case errors.Is(err, mux.ErrNotFound):
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error(), err)
+	case errors.Is(err, mux.ErrUnsupported):
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, err.Error(), err)
+	case errors.Is(err, mux.ErrInvalidKey):
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, err.Error(), err)
+	default:
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+	}
+}

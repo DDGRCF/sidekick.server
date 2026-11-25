@@ -59,6 +59,56 @@ func SID(tool, cwd, instanceID string) (string, error) {
 	return base, nil
 }
 
+// Parsed holds the components of a sidekick session id.
+type Parsed struct {
+	Tool       string
+	Hash       string
+	InstanceID string
+}
+
+// Parse splits a sidekick session name ("<tool> <hash>[ <instance_id>]") into
+// its components, validating the hash length and optional 8-hex instance id.
+func Parse(name string) (Parsed, bool) {
+	parts := strings.Split(name, " ")
+	if len(parts) != 2 && len(parts) != 3 {
+		return Parsed{}, false
+	}
+	tool, hash := parts[0], parts[1]
+	if tool == "" {
+		return Parsed{}, false
+	}
+	var wantHashLen int
+	switch {
+	case len(tool) < 16:
+		wantHashLen = 16 - len(tool)
+	case len(tool) == 16:
+		wantHashLen = 0
+	default:
+		wantHashLen = max(64+1+(16-len(tool)), 0)
+	}
+	if len(hash) != wantHashLen || !isLowerHex(hash) {
+		return Parsed{}, false
+	}
+	var iid string
+	if len(parts) == 3 {
+		iid = parts[2]
+		if len(iid) != 8 || !isLowerHex(iid) {
+			return Parsed{}, false
+		}
+	}
+	return Parsed{Tool: tool, Hash: hash, InstanceID: iid}, true
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // luaSub implements Lua string.sub(s, i, j) on a 1-based string.
 func luaSub(s string, i, j int) string {
 	l := len(s)

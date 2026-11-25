@@ -1,0 +1,13 @@
+[Unit]
+Description=sidekick.nvim remote bridge daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sidekick-bridge serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

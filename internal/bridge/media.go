@@ -1,0 +1,417 @@
+package bridge
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"image"
+	"image/color"
+	_ "image/gif" // Register GIF decoder for image.Decode / DecodeConfig.
+	"image/jpeg"
+	"image/png"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/config"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	// MaxInlineMediaBytes caps total media payload cached/served over Noise Tier A.
+	MaxInlineMediaBytes = 6 * 1024 * 1024
+	// DefaultMediaChunkBytes is the default chunk size returned by GetMedia.
+	DefaultMediaChunkBytes = 256 * 1024
+	// MaxMediaChunkBytes caps single GetMedia chunk size below L2 transport limits.
+	MaxMediaChunkBytes = 512 * 1024
+	// MaxThumbnailBytes caps thumbnail bytes inlined directly into Message parts.
+	MaxThumbnailBytes = 24 * 1024
+	// ThumbnailMaxDim caps thumbnail width/height in pixels.
+	ThumbnailMaxDim = 320
+	maxCachedMedia  = 256
+)
+
+type mediaEntry struct {
+	data     []byte
+	mimeType string
+	filename string
+	sha256   []byte
+	width    uint32
+	height   uint32
+	thumb    []byte
+}
+
+// MediaStore resolves workspace-scoped images and serves chunked payloads over GetMedia.
+type MediaStore struct {
+	workspaces []string
+
+	mu    sync.RWMutex
+	items map[string]mediaEntry
+	order []string
+}
+
+// NewMediaStore constructs a MediaStore bounded to allowlisted workspaces.
+func NewMediaStore(workspaces []string) *MediaStore {
+	return &MediaStore{
+		workspaces: workspaces,
+		items:      make(map[string]mediaEntry),
+	}
+}
+
+var (
+	mdImageRe   = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)`)
+	pathImageRe = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif))(?:\b|$)`)
+)
+
+// EnrichMessages clones msgs, downscales inline image thumbnails while caching full
+// payloads, and attaches verified workspace image references as MediaPart entries.
+func (m *MediaStore) EnrichMessages(convCwd string, msgs []*sidekickv1.Message) []*sidekickv1.Message {
+	if m == nil || len(msgs) == 0 {
+		return msgs
+	}
+	out := make([]*sidekickv1.Message, len(msgs))
+	for i, msg := range msgs {
+		out[i] = m.enrichMessage(convCwd, msg)
+	}
+	return out
+}
+
+func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sidekickv1.Message {
+	if msg == nil {
+		return nil
+	}
+	cloned := proto.Clone(msg).(*sidekickv1.Message)
+	seen := make(map[string]bool)
+
+	for _, p := range cloned.Parts {
+		if mp := p.GetMedia(); mp != nil {
+			seen[mp.MediaId] = true
+			if len(mp.Thumbnail) > 0 {
+				entry := m.registerBytes(mp.Thumbnail, mp.MimeType, mp.Filename)
+				mp.MediaId = entryShaID(entry.sha256)
+				mp.SizeBytes = uint64(len(entry.data))
+				mp.Sha256Plain = entry.sha256
+				mp.Width = entry.width
+				mp.Height = entry.height
+				mp.Thumbnail = entry.thumb
+				if mp.Filename == "" {
+					mp.Filename = entry.filename
+				}
+			}
+		}
+	}
+
+	var candidates []string
+	for _, p := range cloned.Parts {
+		if tp := p.GetText(); tp != nil {
+			candidates = append(candidates, extractImageCandidates(tp.Text)...)
+		}
+		if tr := p.GetToolResult(); tr != nil {
+			candidates = append(candidates, extractImageCandidates(tr.Output)...)
+		}
+	}
+
+	for _, cand := range candidates {
+		resolved, ok := m.resolveWorkspaceImage(convCwd, cand)
+		if !ok {
+			continue
+		}
+		raw, err := os.ReadFile(resolved)
+		if err != nil || len(raw) == 0 || len(raw) > MaxInlineMediaBytes {
+			continue
+		}
+		mime := detectImageMime(resolved, raw)
+		entry := m.registerBytes(raw, mime, filepath.Base(resolved))
+		id := entryShaID(entry.sha256)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		cloned.Parts = append(cloned.Parts, &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Media{Media: &sidekickv1.MediaPart{
+				MediaId:     id,
+				Kind:        sidekickv1.MediaKind_MEDIA_KIND_IMAGE,
+				MimeType:    entry.mimeType,
+				Filename:    entry.filename,
+				SizeBytes:   uint64(len(entry.data)),
+				Width:       entry.width,
+				Height:      entry.height,
+				Sha256Plain: entry.sha256,
+				Thumbnail:   entry.thumb,
+			}},
+		})
+	}
+	return cloned
+}
+
+// GetChunk returns a chunk of the cached media payload for GetMediaRequest.
+func (m *MediaStore) GetChunk(mediaID string, offset uint64, limit uint32) (*sidekickv1.GetMediaResponse, error) {
+	if m == nil || mediaID == "" {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "media_id required", nil)
+	}
+	m.mu.RLock()
+	entry, ok := m.items[mediaID]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "media not found", nil)
+	}
+
+	total := uint64(len(entry.data))
+	if offset > total {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "offset exceeds media size", nil)
+	}
+	chunkLen := uint64(limit)
+	if chunkLen == 0 {
+		chunkLen = DefaultMediaChunkBytes
+	}
+	if chunkLen > MaxMediaChunkBytes {
+		chunkLen = MaxMediaChunkBytes
+	}
+	end := offset + chunkLen
+	if end > total {
+		end = total
+	}
+	chunk := make([]byte, end-offset)
+	copy(chunk, entry.data[offset:end])
+	return &sidekickv1.GetMediaResponse{
+		MediaId:     mediaID,
+		MimeType:    entry.mimeType,
+		Data:        chunk,
+		TotalSize:   total,
+		NextOffset:  end,
+		Eof:         end >= total,
+		Sha256Plain: append([]byte(nil), entry.sha256...),
+	}, nil
+}
+
+func (m *MediaStore) registerBytes(raw []byte, mimeType, filename string) mediaEntry {
+	sum := sha256.Sum256(raw)
+	id := entryShaID(sum[:])
+
+	m.mu.RLock()
+	if existing, ok := m.items[id]; ok {
+		m.mu.RUnlock()
+		return existing
+	}
+	m.mu.RUnlock()
+
+	var w, h uint32
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
+		if cfg.Width > 0 {
+			w = uint32(cfg.Width)
+		}
+		if cfg.Height > 0 {
+			h = uint32(cfg.Height)
+		}
+	}
+	if mimeType == "" {
+		mimeType = detectImageMime(filename, raw)
+	}
+	thumb := makeThumbnail(raw, mimeType)
+
+	entry := mediaEntry{
+		data:     append([]byte(nil), raw...),
+		mimeType: mimeType,
+		filename: filename,
+		sha256:   sum[:],
+		width:    w,
+		height:   h,
+		thumb:    thumb,
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.items[id]; ok {
+		return existing
+	}
+	m.items[id] = entry
+	m.order = append(m.order, id)
+	for len(m.order) > maxCachedMedia {
+		evict := m.order[0]
+		m.order = m.order[1:]
+		delete(m.items, evict)
+	}
+	return entry
+}
+
+func entryShaID(sum []byte) string {
+	if len(sum) >= 12 {
+		return hex.EncodeToString(sum[:12])
+	}
+	return hex.EncodeToString(sum)
+}
+
+func (m *MediaStore) resolveWorkspaceImage(convCwd, rawPath string) (string, bool) {
+	if rawPath == "" || strings.Contains(rawPath, "://") || strings.HasPrefix(rawPath, "data:") {
+		return "", false
+	}
+	clean := strings.Trim(rawPath, `"'<>`)
+	expanded, err := config.ExpandHome(clean)
+	if err != nil {
+		return "", false
+	}
+
+	var attempts []string
+	if filepath.IsAbs(expanded) {
+		attempts = append(attempts, expanded)
+	} else {
+		if convCwd != "" {
+			attempts = append(attempts, filepath.Join(convCwd, expanded))
+		}
+		for _, ws := range m.workspaces {
+			attempts = append(attempts, filepath.Join(ws, expanded))
+		}
+	}
+
+	for _, cand := range attempts {
+		resolved, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxInlineMediaBytes {
+			continue
+		}
+		if !isInsideAllowlistedWorkspace(m.workspaces, resolved) {
+			continue
+		}
+		return resolved, true
+	}
+	return "", false
+}
+
+func isInsideAllowlistedWorkspace(workspaces []string, resolvedFile string) bool {
+	if len(workspaces) == 0 {
+		return false
+	}
+	dir := filepath.Dir(resolvedFile)
+	for _, ws := range workspaces {
+		wsExp, err := config.ExpandHome(ws)
+		if err != nil {
+			continue
+		}
+		wsRes, err := filepath.EvalSymlinks(wsExp)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(wsRes, dir)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractImageCandidates(text string) []string {
+	if text == "" {
+		return nil
+	}
+	var out []string
+	for _, sub := range mdImageRe.FindAllStringSubmatch(text, -1) {
+		if len(sub) > 1 {
+			out = append(out, sub[1])
+		}
+	}
+	for _, sub := range pathImageRe.FindAllStringSubmatch(text, -1) {
+		if len(sub) > 1 {
+			out = append(out, sub[1])
+		}
+	}
+	return out
+}
+
+func detectImageMime(filename string, raw []byte) string {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	}
+	if len(raw) >= 8 && string(raw[:8]) == "\x89PNG\r\n\x1a\n" {
+		return "image/png"
+	}
+	if len(raw) >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
+		return "image/jpeg"
+	}
+	if len(raw) >= 12 && string(raw[:4]) == "RIFF" && string(raw[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	return "application/octet-stream"
+}
+
+func makeThumbnail(raw []byte, mimeType string) []byte {
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		// Fallback for formats not decoded by stdlib (e.g. WebP) when already tiny.
+		if len(raw) <= MaxThumbnailBytes {
+			return append([]byte(nil), raw...)
+		}
+		return nil
+	}
+	b := src.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return nil
+	}
+	if len(raw) <= MaxThumbnailBytes && srcW <= ThumbnailMaxDim && srcH <= ThumbnailMaxDim {
+		return append([]byte(nil), raw...)
+	}
+
+	dstW, dstH := fitBounds(srcW, srcH, ThumbnailMaxDim)
+	dst := scaleNearest(src, dstW, dstH)
+
+	var buf bytes.Buffer
+	if mimeType == "image/png" {
+		if err := png.Encode(&buf, dst); err == nil && buf.Len() <= MaxThumbnailBytes {
+			return buf.Bytes()
+		}
+		buf.Reset()
+	}
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 78}); err == nil && buf.Len() <= MaxThumbnailBytes {
+		return buf.Bytes()
+	}
+	return nil
+}
+
+func fitBounds(w, h, maxDim int) (int, int) {
+	if w <= maxDim && h <= maxDim {
+		return w, h
+	}
+	if w >= h {
+		nh := h * maxDim / w
+		if nh < 1 {
+			nh = 1
+		}
+		return maxDim, nh
+	}
+	nw := w * maxDim / h
+	if nw < 1 {
+		nw = 1
+	}
+	return nw, maxDim
+}
+
+func scaleNearest(src image.Image, dstW, dstH int) *image.RGBA {
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for y := 0; y < dstH; y++ {
+		sy := sb.Min.Y + y*srcH/dstH
+		for x := 0; x < dstW; x++ {
+			sx := sb.Min.X + x*srcW/dstW
+			c := color.RGBAModel.Convert(src.At(sx, sy)).(color.RGBA)
+			dst.SetRGBA(x, y, c)
+		}
+	}
+	return dst
+}

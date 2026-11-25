@@ -1,2 +1,10 @@
-bin/
-dist/
+/bin/
+/dist/
+
+# Admin console: Node project (_admin) and the export embedded by
+# internal/adminui/adminui.go. Only the mount point marker is tracked.
+_admin/node_modules/
+_admin/.next/
+_admin/out/
+internal/adminui/dist/*
+!internal/adminui/dist/.gitkeep

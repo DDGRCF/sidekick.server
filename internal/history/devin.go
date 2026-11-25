@@ -1,0 +1,405 @@
+package history
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	_ "modernc.org/sqlite" // register sqlite driver
+)
+
+// DevinParser parses Devin CLI sessions stored in ~/.local/share/devin/cli/sessions.db.
+type DevinParser struct{}
+
+// Provider returns "devin".
+func (DevinParser) Provider() string { return "devin" }
+
+// Roots returns the devin sessions.db file path(s).
+func (DevinParser) Roots(cfg ToolCfg) []string {
+	if cfg.Root != "" {
+		return []string{expandHome(cfg.Root)}
+	}
+	return []string{expandHome("~/.local/share/devin/cli/sessions.db")}
+}
+
+func openDevinRO(dbPath string) (*sql.DB, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, err
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", dbPath)
+	return sql.Open("sqlite", dsn)
+}
+
+type devinNode struct {
+	rowID    int64
+	nodeID   int64
+	parentID sql.NullInt64
+	rawMsg   string
+	created  int64
+}
+
+type devinChatMsg struct {
+	MessageID  string `json:"message_id"`
+	Role       string `json:"role"`
+	Content    string `json:"content"`
+	ToolCallID string `json:"tool_call_id"`
+	Thinking   any    `json:"thinking"`
+	ToolCalls  []struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		Arguments any    `json:"arguments"`
+		Kind      string `json:"kind"`
+	} `json:"tool_calls"`
+}
+
+// List queries Devin sessions (hidden = 0) sorted by last_activity_at descending.
+func (p DevinParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
+	db, err := openDevinRO(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT s.id, s.working_directory, s.model, s.created_at, s.last_activity_at, COALESCE(s.title, ''), COALESCE(s.main_chain_id, 0)
+		FROM sessions s
+		WHERE COALESCE(s.hidden, 0) = 0
+		ORDER BY s.last_activity_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	type sessRow struct {
+		id, cwd, model, title string
+		createdAt, updatedAt  int64
+		mainChainID           int64
+	}
+	var list []sessRow
+	for rows.Next() {
+		var r sessRow
+		if err := rows.Scan(&r.id, &r.cwd, &r.model, &r.createdAt, &r.updatedAt, &r.title, &r.mainChainID); err != nil {
+			return nil, err
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	entries := make([]*sidekickv1.HistoryEntry, 0, len(list))
+	for _, r := range list {
+		msgs, _, _ := loadDevinChainTx(ctx, tx, r.id, r.model, r.mainChainID)
+		entries = append(entries, &sidekickv1.HistoryEntry{
+			Conversation: &sidekickv1.Conversation{
+				Id:        r.id,
+				Provider:  p.Provider(),
+				Resumable: true,
+			},
+			Tool:          p.Provider(),
+			Cwd:           r.cwd,
+			Title:         r.title,
+			CreatedUnixMs: ParseTimestamp(r.createdAt),
+			UpdatedUnixMs: ParseTimestamp(r.updatedAt),
+			MessageCount:  uint32(len(msgs)),
+			Preview:       lastPreview(msgs),
+		})
+	}
+	return entries, nil
+}
+
+// Find checks whether convID exists in Devin's sessions.db.
+func (p DevinParser) Find(ctx context.Context, root, convID string) (Handle, error) {
+	db, err := openDevinRO(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Handle{}, ErrNotFound
+		}
+		return Handle{}, err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	var cwd string
+	err = db.QueryRowContext(ctx, `SELECT working_directory FROM sessions WHERE id = ?`, convID).Scan(&cwd)
+	if err == sql.ErrNoRows {
+		return Handle{}, ErrNotFound
+	}
+	if err != nil {
+		return Handle{}, err
+	}
+	return Handle{Provider: p.Provider(), ConversationID: convID, Path: root, Cwd: cwd, Resumable: true}, nil
+}
+
+func loadDevinChain(ctx context.Context, dbPath, convID string) ([]*sidekickv1.Message, int64, int64, error) {
+	db, err := openDevinRO(dbPath)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var model string
+	var mainChainID sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT model, main_chain_id FROM sessions WHERE id = ?`, convID).Scan(&model, &mainChainID)
+	if err == sql.ErrNoRows {
+		return nil, 0, 0, ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if !mainChainID.Valid {
+		return nil, 0, 0, nil
+	}
+	msgs, maxRowID, err := loadDevinChainTx(ctx, tx, convID, model, mainChainID.Int64)
+	return msgs, mainChainID.Int64, maxRowID, err
+}
+
+func loadDevinChainTx(ctx context.Context, tx *sql.Tx, convID, model string, mainChainID int64) ([]*sidekickv1.Message, int64, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT row_id, node_id, parent_node_id, chat_message, created_at
+		FROM message_nodes
+		WHERE session_id = ?`, convID)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	nodes := make(map[int64]devinNode)
+	var maxRowID int64
+	for rows.Next() {
+		var n devinNode
+		if err := rows.Scan(&n.rowID, &n.nodeID, &n.parentID, &n.rawMsg, &n.created); err != nil {
+			return nil, 0, err
+		}
+		if n.rowID > maxRowID {
+			maxRowID = n.rowID
+		}
+		nodes[n.nodeID] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if mainChainID == 0 {
+		return nil, maxRowID, nil
+	}
+
+	var chain []devinNode
+	visited := make(map[int64]bool)
+	cur := mainChainID
+	hasCur := true
+	for hasCur && !visited[cur] {
+		visited[cur] = true
+		n, ok := nodes[cur]
+		if !ok {
+			break
+		}
+		chain = append(chain, n)
+		if n.parentID.Valid {
+			cur = n.parentID.Int64
+		} else {
+			hasCur = false
+		}
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+
+	msgs := make([]*sidekickv1.Message, 0, len(chain))
+	var seq uint64
+	for _, n := range chain {
+		m := parseDevinChatMessage(n, model)
+		if m == nil {
+			continue
+		}
+		seq++
+		m.Seq = seq
+		msgs = append(msgs, m)
+	}
+	return msgs, maxRowID, nil
+}
+
+func parseDevinChatMessage(n devinNode, model string) *sidekickv1.Message {
+	var cm devinChatMsg
+	if err := json.Unmarshal([]byte(n.rawMsg), &cm); err != nil {
+		return nil
+	}
+	var role sidekickv1.Role
+	switch strings.ToLower(cm.Role) {
+	case "user":
+		role = sidekickv1.Role_ROLE_USER
+	case "assistant":
+		role = sidekickv1.Role_ROLE_ASSISTANT
+	case "system":
+		role = sidekickv1.Role_ROLE_SYSTEM
+	case "tool":
+		role = sidekickv1.Role_ROLE_TOOL
+	default:
+		return nil
+	}
+
+	var parts []*sidekickv1.Part
+	if th := extractDevinThinking(cm.Thinking); th != "" {
+		parts = append(parts, &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Thinking{Thinking: &sidekickv1.ThinkingPart{Text: th}},
+		})
+	}
+	if cm.Content != "" {
+		if role == sidekickv1.Role_ROLE_TOOL {
+			out, trunc := TruncateOutput(cm.Content)
+			parts = append(parts, &sidekickv1.Part{
+				Kind: &sidekickv1.Part_ToolResult{ToolResult: &sidekickv1.ToolResultPart{
+					CallId:    cm.ToolCallID,
+					Output:    out,
+					Truncated: trunc,
+				}},
+			})
+		} else {
+			parts = append(parts, &sidekickv1.Part{
+				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: cm.Content}},
+			})
+		}
+	}
+	for _, tc := range cm.ToolCalls {
+		parts = append(parts, &sidekickv1.Part{
+			Kind: &sidekickv1.Part_ToolCall{ToolCall: &sidekickv1.ToolCallPart{
+				CallId:    tc.ID,
+				Name:      tc.Name,
+				InputJson: jsonString(tc.Arguments),
+				Status:    sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED,
+			}},
+		})
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return &sidekickv1.Message{
+		Id:            cm.MessageID,
+		Role:          role,
+		Parts:         parts,
+		CreatedUnixMs: ParseTimestamp(n.created),
+		Model:         model,
+	}
+}
+
+func extractDevinThinking(v any) string {
+	switch tv := v.(type) {
+	case string:
+		return tv
+	case map[string]any:
+		if s, ok := tv["thinking"].(string); ok {
+			return s
+		}
+		if s, ok := tv["text"].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// Messages loads the main chain for h and paginates after afterSeq.
+func (DevinParser) Messages(ctx context.Context, h Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	msgs, _, _, err := loadDevinChain(ctx, h.Path, h.ConversationID)
+	if err != nil {
+		return nil, false, err
+	}
+	out, more := paginateMessages(msgs, afterSeq, limit)
+	return out, more, nil
+}
+
+// Watch polls Devin's WAL SQLite DB for new main-chain nodes or main_chain_id switches.
+func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
+	msgs, _, lastRowID, err := loadDevinChain(ctx, h.Path, h.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	prevIDs := make([]string, len(msgs))
+	for i, m := range msgs {
+		prevIDs[i] = m.Id
+	}
+
+	ch := make(chan Event, 32)
+	go func() {
+		defer close(ch)
+		ticker := time.NewTicker(150 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				curMsgs, _, curMaxRow, err := loadDevinChain(ctx, h.Path, h.ConversationID)
+				if err != nil {
+					continue
+				}
+				if curMaxRow == lastRowID && len(curMsgs) == len(prevIDs) {
+					continue
+				}
+				lastRowID = curMaxRow
+
+				prefixMatches := len(curMsgs) >= len(prevIDs)
+				if prefixMatches {
+					for i := range prevIDs {
+						if curMsgs[i].Id != prevIDs[i] {
+							prefixMatches = false
+							break
+						}
+					}
+				}
+				if !prefixMatches {
+					prevIDs = nil
+					select {
+					case ch <- Event{Reset: true}:
+					case <-ctx.Done():
+						return
+					}
+				}
+				start := len(prevIDs)
+				for i := start; i < len(curMsgs); i++ {
+					select {
+					case ch <- Event{Message: curMsgs[i]}:
+					case <-ctx.Done():
+						return
+					}
+				}
+				prevIDs = make([]string, len(curMsgs))
+				for i, m := range curMsgs {
+					prevIDs[i] = m.Id
+				}
+			}
+		}
+	}()
+	return ch, nil
+}

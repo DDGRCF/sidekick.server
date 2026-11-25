@@ -1,0 +1,286 @@
+package history
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+)
+
+func createTestDevinDB(t *testing.T, dbPath string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	schema := `
+	PRAGMA journal_mode=WAL;
+	CREATE TABLE sessions (
+		id TEXT PRIMARY KEY,
+		working_directory TEXT NOT NULL,
+		backend_type TEXT NOT NULL,
+		model TEXT NOT NULL,
+		agent_mode TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		last_activity_at INTEGER NOT NULL,
+		title TEXT,
+		main_chain_id INTEGER,
+		hidden INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE message_nodes (
+		row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT NOT NULL,
+		node_id INTEGER NOT NULL,
+		parent_node_id INTEGER,
+		chat_message TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	);
+	INSERT INTO sessions VALUES ('devin-conv-1', '/home/r/Scripts/demo', 'local', 'claude-opus', 'build', 1793440100, 1793440200, 'Devin demo', 4, 0);
+	INSERT INTO sessions VALUES ('devin-hidden', '/home/r/Scripts/demo', 'local', 'claude-opus', 'build', 1793440100, 1793440200, 'Hidden', 1, 1);
+	INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at) VALUES
+		('devin-conv-1', 1, NULL, '{"message_id":"dm1","role":"user","content":"Hello Devin"}', 1793440101),
+		('devin-conv-1', 99, 1, '{"message_id":"dm_dead","role":"assistant","content":"Dead fork"}', 1793440102),
+		('devin-conv-1', 2, 1, '{"message_id":"dm2","role":"assistant","content":"","thinking":{"thinking":"Plan"},"tool_calls":[{"id":"dtc1","name":"shell","arguments":"ls","kind":"exec"}]}', 1793440103),
+		('devin-conv-1', 3, 2, '{"message_id":"dm3","role":"tool","tool_call_id":"dtc1","content":"ok"}', 1793440104),
+		('devin-conv-1', 4, 3, '{"message_id":"dm4","role":"assistant","content":"All done."}', 1793440105);
+	`
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProvidersTable(t *testing.T) {
+	ctx := context.Background()
+	devinDB := filepath.Join(t.TempDir(), "sessions.db")
+	createTestDevinDB(t, devinDB)
+
+	cases := []struct {
+		name      string
+		parser    Parser
+		root      string
+		convID    string
+		wantCount int
+		wantTitle string
+		wantPrev  string
+	}{
+		{
+			name:      "codex",
+			parser:    CodexParser{},
+			root:      filepath.Join("testdata", "codex"),
+			convID:    "codex-conv-1",
+			wantCount: 5,
+			wantTitle: "Explain main.go please",
+			wantPrev:  "It prints hello.",
+		},
+		{
+			name:      "claude",
+			parser:    ClaudeParser{},
+			root:      filepath.Join("testdata", "claude"),
+			convID:    "claude-conv-1",
+			wantCount: 4,
+			wantTitle: "Fix auth bug",
+			wantPrev:  "Auth looks good.",
+		},
+		{
+			name:      "pi",
+			parser:    PiParser{},
+			root:      filepath.Join("testdata", "pi"),
+			convID:    "pi-conv-1",
+			wantCount: 4,
+			wantTitle: "List files",
+			wantPrev:  "Found go.mod and main.go.",
+		},
+		{
+			name:      "devin",
+			parser:    DevinParser{},
+			root:      devinDB,
+			convID:    "devin-conv-1",
+			wantCount: 4,
+			wantTitle: "Devin demo",
+			wantPrev:  "All done.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entries, err := tc.parser.List(ctx, tc.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("List got %d entries, want 1", len(entries))
+			}
+			e := entries[0]
+			if e.Conversation.Id != tc.convID || e.Title != tc.wantTitle || e.Preview != tc.wantPrev {
+				t.Fatalf("entry mismatch: %+v", e)
+			}
+			if e.Cwd != "/home/r/Scripts/demo" {
+				t.Fatalf("unexpected cwd: %q", e.Cwd)
+			}
+			if e.CreatedUnixMs < 1_000_000_000_000 {
+				t.Fatalf("expected unix ms, got %d", e.CreatedUnixMs)
+			}
+
+			h, err := tc.parser.Find(ctx, tc.root, tc.convID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msgs, more, err := tc.parser.Messages(ctx, h, 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if more || len(msgs) != tc.wantCount {
+				t.Fatalf("Messages got %d (more=%v), want %d", len(msgs), more, tc.wantCount)
+			}
+			for i, m := range msgs {
+				if m.Seq != uint64(i+1) {
+					t.Fatalf("seq[%d] = %d, want %d", i, m.Seq, i+1)
+				}
+			}
+
+			// Verify pagination with afterSeq and limit.
+			page, hasMore, err := tc.parser.Messages(ctx, h, 1, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !hasMore || len(page) != 2 || page[0].Seq != 2 || page[1].Seq != 3 {
+				t.Fatalf("pagination mismatch: len=%d more=%v", len(page), hasMore)
+			}
+		})
+	}
+}
+
+func TestCodexWatchAppendAndTruncateReset(t *testing.T) {
+	tmp := t.TempDir()
+	src, err := os.ReadFile(filepath.Join("testdata", "codex", "2026", "11", "23", "rollout-20261123-codex-conv-1.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fPath := filepath.Join(tmp, "rollout-codex-conv-1.jsonl")
+	if err := os.WriteFile(fPath, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := CodexParser{}
+	ch, err := p.Watch(ctx, Handle{Provider: "codex", ConversationID: "codex-conv-1", Path: fPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Append a new message and verify event arrives <200ms (allow generous 500ms in CI).
+	f, err := os.OpenFile(fPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"timestamp":"2026-11-23T10:00:08Z","type":"response_item","payload":{"type":"message","id":"m3","role":"user","content":[{"type":"input_text","text":"Next question"}]}}` + "\n")
+	_ = f.Close()
+
+	select {
+	case ev := <-ch:
+		if ev.Reset || ev.Message == nil || ev.Message.Seq != 6 {
+			t.Fatalf("expected seq 6 message event, got %+v", ev)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for append event")
+	}
+
+	// Truncate and rewrite -> expect Reset followed by new msg seq 1.
+	rewritten := `{"timestamp":"2026-11-23T10:00:00Z","type":"session_meta","payload":{"id":"codex-conv-1","cwd":"/home/r/Scripts/demo"}}` + "\n" +
+		`{"timestamp":"2026-11-23T10:01:00Z","type":"response_item","payload":{"type":"message","id":"m_new","role":"user","content":[{"type":"input_text","text":"Fresh"}]}}` + "\n"
+	if err := os.WriteFile(fPath, []byte(rewritten), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotReset, gotMsg bool
+	deadline := time.After(500 * time.Millisecond)
+	for !gotReset || !gotMsg {
+		select {
+		case ev := <-ch:
+			if ev.Reset {
+				gotReset = true
+			} else if ev.Message != nil && ev.Message.Seq == 1 && ev.Message.Id == "m_new" {
+				gotMsg = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for reset+msg (reset=%v msg=%v)", gotReset, gotMsg)
+		}
+	}
+}
+
+func TestDevinWatchMainChainSwitchReset(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	createTestDevinDB(t, dbPath)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := DevinParser{}
+	ch, err := p.Watch(ctx, Handle{Provider: "devin", ConversationID: "devin-conv-1", Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch main_chain_id to the alternate fork node 99 -> must emit Reset + dm_dead.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	if _, err := db.Exec(`UPDATE sessions SET main_chain_id = 99 WHERE id = 'devin-conv-1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotReset, gotForkMsg bool
+	deadline := time.After(800 * time.Millisecond)
+	for !gotReset || !gotForkMsg {
+		select {
+		case ev := <-ch:
+			if ev.Reset {
+				gotReset = true
+			} else if ev.Message != nil && ev.Message.Id == "dm_dead" && ev.Message.Seq == 2 {
+				gotForkMsg = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for devin main_chain_id switch (reset=%v msg=%v)", gotReset, gotForkMsg)
+		}
+	}
+}
+
+func TestRegistryAndAntigravity(t *testing.T) {
+	empty := t.TempDir()
+	reg := NewRegistry(map[string]ToolCfg{
+		"codex":  {Root: filepath.Join("testdata", "codex")},
+		"claude": {Root: filepath.Join(empty, "claude")},
+		"pi":     {Root: filepath.Join("testdata", "pi")},
+		"devin":  {Root: filepath.Join(empty, "devin.db")},
+	})
+	if !reg.SupportsStructured("codex") || reg.SupportsStructured("antigravity") {
+		t.Fatalf("unexpected structured support flags")
+	}
+	entries, _, err := reg.ListHistory(context.Background(), "", "", 50, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Tool != "pi" || entries[1].Tool != "codex" {
+		t.Fatalf("unexpected sorted history: %+v", entries)
+	}
+	msgs, _, err := reg.GetMessages(context.Background(), "codex", "codex-conv-1", 0, 10)
+	if err != nil || len(msgs) != 5 {
+		t.Fatalf("GetMessages = (%d, %v)", len(msgs), err)
+	}
+	if msgs[0].Role != sidekickv1.Role_ROLE_USER {
+		t.Fatalf("unexpected first role: %v", msgs[0].Role)
+	}
+}

@@ -1,0 +1,122 @@
+package history
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"sort"
+	"strconv"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+)
+
+// Registry manages all supported structured-history parsers.
+type Registry struct {
+	parsers map[string]Parser
+	cfgs    map[string]ToolCfg
+}
+
+// NewRegistry builds a Registry with codex, claude, pi, and devin parsers.
+func NewRegistry(cfgs map[string]ToolCfg) *Registry {
+	parsers := map[string]Parser{
+		"codex":  CodexParser{},
+		"claude": ClaudeParser{},
+		"pi":     PiParser{},
+		"devin":  DevinParser{},
+	}
+	return &Registry{
+		parsers: parsers,
+		cfgs:    cfgs,
+	}
+}
+
+// SupportsStructured returns true if tool has a structured history parser (false for antigravity).
+func (r *Registry) SupportsStructured(tool string) bool {
+	_, ok := r.parsers[tool]
+	return ok
+}
+
+// Parser returns the parser for tool if supported.
+func (r *Registry) Parser(tool string) (Parser, bool) {
+	p, ok := r.parsers[tool]
+	return p, ok
+}
+
+// ListHistory aggregates and sorts history entries across matching providers with cursor pagination.
+func (r *Registry) ListHistory(ctx context.Context, tool, cwd string, limit uint32, pageToken string) ([]*sidekickv1.HistoryEntry, string, error) {
+	if limit == 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	var all []*sidekickv1.HistoryEntry
+	for name, p := range r.parsers {
+		if tool != "" && name != tool {
+			continue
+		}
+		cfg := r.cfgs[name]
+		for _, root := range p.Roots(cfg) {
+			entries, err := p.List(ctx, root)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if cwd != "" && e.Cwd != cwd {
+					continue
+				}
+				all = append(all, e)
+			}
+		}
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].UpdatedUnixMs > all[j].UpdatedUnixMs
+	})
+
+	offset := 0
+	if pageToken != "" {
+		if b, err := base64.RawURLEncoding.DecodeString(pageToken); err == nil {
+			if n, err := strconv.Atoi(string(b)); err == nil && n >= 0 {
+				offset = n
+			}
+		}
+	}
+	if offset >= len(all) {
+		return nil, "", nil
+	}
+	end := offset + int(limit)
+	var next string
+	if end < len(all) {
+		next = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(end)))
+	} else {
+		end = len(all)
+	}
+	return all[offset:end], next, nil
+}
+
+// Find locates convID for tool across configured roots.
+func (r *Registry) Find(ctx context.Context, tool, convID string) (Handle, Parser, error) {
+	p, ok := r.parsers[tool]
+	if !ok {
+		return Handle{}, nil, fmt.Errorf("unsupported history tool %q", tool)
+	}
+	cfg := r.cfgs[tool]
+	for _, root := range p.Roots(cfg) {
+		h, err := p.Find(ctx, root, convID)
+		if err == nil {
+			return h, p, nil
+		}
+	}
+	return Handle{}, nil, ErrNotFound
+}
+
+// GetMessages finds convID and returns messages after afterSeq.
+func (r *Registry) GetMessages(ctx context.Context, tool, convID string, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	h, p, err := r.Find(ctx, tool, convID)
+	if err != nil {
+		return nil, false, err
+	}
+	return p.Messages(ctx, h, afterSeq, limit)
+}
