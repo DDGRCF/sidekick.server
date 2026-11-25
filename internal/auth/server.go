@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/DDGRCF/sidekick.server/internal/adminui"
 	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/logging"
 	"github.com/DDGRCF/sidekick.server/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -67,7 +69,7 @@ func NewServer(cfg config.RelayConfig, st *store.Store, priv ed25519.PrivateKey)
 func (s *Server) Router() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), s.slogMiddleware())
+	r.Use(requestIDMiddleware(), recoveryMiddleware(), s.slogMiddleware())
 
 	authGroup := r.Group("/auth", s.rateLimitMiddleware())
 	{
@@ -131,26 +133,88 @@ func jsonErr(c *gin.Context, status int, code, msg string) {
 	})
 }
 
+// requestIDKey is echoed back as X-Request-Id so a log line can be tied to a
+// specific request by whoever reported the problem.
+const requestIDKey = "request_id"
+
+// requestIDMiddleware attaches a short request id, reusing the inbound header
+// when the caller supplied one.
+func requestIDMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := strings.TrimSpace(c.GetHeader("X-Request-Id"))
+		if id == "" || len(id) > 64 {
+			id = uuid.NewString()[:8]
+		}
+		c.Set(requestIDKey, id)
+		c.Header("X-Request-Id", id)
+		c.Next()
+	}
+}
+
+// isQuietPath reports requests that are noise in an access log: the embedded
+// console's hashed assets are fetched dozens of times per page load.
+func isQuietPath(path string) bool {
+	return strings.HasPrefix(path, adminui.BasePath+"/_next/") ||
+		strings.HasPrefix(path, adminui.BasePath+"/favicon") ||
+		strings.HasPrefix(path, adminui.BasePath+"/icon") ||
+		strings.HasPrefix(path, adminui.BasePath+"/apple-icon")
+}
+
 func (s *Server) slogMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
-		path := c.Request.URL.Path
-		rawQuery := c.Request.URL.RawQuery
 		c.Next()
 
-		// Redact query parameters on sensitive auth/poll routes.
-		loggedPath := path
-		if rawQuery != "" && !strings.HasPrefix(path, "/auth/") && !strings.HasPrefix(path, "/devices/enroll") {
-			loggedPath = path + "?" + rawQuery
-		}
-		slog.Info("http",
+		status := c.Writer.Status()
+		attrs := []any{
 			"method", c.Request.Method,
-			"path", loggedPath,
-			"status", c.Writer.Status(),
+			"path", logging.RedactQuery(c.Request.URL.Path, c.Request.URL.RawQuery),
+			"status", status,
 			"dur_ms", time.Since(start).Milliseconds(),
 			"ip", c.ClientIP(),
-		)
+			"rid", c.GetString(requestIDKey),
+			"bytes", c.Writer.Size(),
+		}
+		if u, ok := c.Get(ctxUserKey); ok {
+			if user, isUser := u.(store.User); isUser {
+				attrs = append(attrs, "user", user.Login)
+			}
+		}
+		if claims, ok := c.Get(ctxClaimsKey); ok {
+			if cl, isClaims := claims.(Claims); isClaims && cl.DeviceID != "" {
+				attrs = append(attrs, "device", cl.DeviceID)
+			}
+		}
+		if errs := c.Errors.String(); errs != "" {
+			attrs = append(attrs, "err", strings.TrimSpace(errs))
+		}
+
+		switch {
+		case status >= http.StatusInternalServerError:
+			slog.Error("http", attrs...)
+		case status >= http.StatusBadRequest:
+			slog.Warn("http", attrs...)
+		case isQuietPath(c.Request.URL.Path):
+			slog.Debug("http", attrs...)
+		default:
+			slog.Info("http", attrs...)
+		}
 	}
+}
+
+// recoveryMiddleware logs panics through slog instead of gin's plain stderr dump.
+func recoveryMiddleware() gin.HandlerFunc {
+	return gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, recovered any) {
+		slog.Error("http panic",
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+			"ip", c.ClientIP(),
+			"rid", c.GetString(requestIDKey),
+			"panic", fmt.Sprint(recovered),
+			"stack", string(debug.Stack()),
+		)
+		jsonErr(c, http.StatusInternalServerError, "internal", "internal error")
+	})
 }
 
 func (s *Server) rateLimitMiddleware() gin.HandlerFunc {

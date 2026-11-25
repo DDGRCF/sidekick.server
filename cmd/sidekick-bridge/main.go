@@ -18,6 +18,7 @@ import (
 
 	"github.com/DDGRCF/sidekick.server/internal/bridge"
 	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/logging"
 	"github.com/DDGRCF/sidekick.server/internal/noise"
 	"github.com/DDGRCF/sidekick.server/internal/relayclient"
 )
@@ -104,6 +105,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	logger := logging.Setup(logging.Options{Level: cfg.LogLevel, Format: cfg.LogFormat})
 	svc, err := bridge.NewService(cfg)
 	if err != nil {
 		return err
@@ -166,7 +168,16 @@ func runServe(args []string) error {
 	}
 
 	srv := bridge.NewSocketServer(svc, *sockPath, extra, stop)
-	slog.Info("sidekick-bridge serving", "version", version, "socket", *sockPath, "relay_enabled", rc != nil)
+	logger.Info("sidekick-bridge starting",
+		"version", version,
+		"socket", *sockPath,
+		"relay_enabled", rc != nil,
+		"relay_url", cfg.RelayURL,
+		"workspaces", len(cfg.Workspaces),
+		"tools", len(cfg.Tools),
+		"log_level", logging.ParseLevel(cfg.LogLevel).String(),
+		"log_format", cfg.LogFormat,
+	)
 	return srv.ListenAndServe(ctx)
 }
 

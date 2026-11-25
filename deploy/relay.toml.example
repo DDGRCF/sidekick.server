@@ -6,6 +6,11 @@ require_totp = true
 access_ttl = "15m"
 refresh_ttl = "720h"
 
+# debug | info | warn | error, and text | json. JSON is what you want under
+# Docker/journald; text is easier to read in a terminal.
+log_level = "info"
+log_format = "text"
+
 # Development only: lets a client on the relay host mint an admin session
 # without GitHub OAuth (POST /auth/dev/login). Loopback-only; never enable this
 # on a relay reachable from the network.

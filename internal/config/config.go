@@ -33,6 +33,8 @@ type BridgeConfig struct {
 	ScreenIdleMs  int      `toml:"screen_idle_ms"`
 	MuxDumpLines  int      `toml:"mux_dump_lines"`
 	MaxInputBytes int      `toml:"max_input_bytes"`
+	LogLevel      string   `toml:"log_level"`
+	LogFormat     string   `toml:"log_format"`
 }
 
 // RelayConfig configures the public sidekick-relay server.
@@ -52,6 +54,9 @@ type RelayConfig struct {
 	// DevLogin enables a password-less local admin session for development.
 	// It is only honoured for loopback clients; see auth.Server.handleDevLogin.
 	DevLogin bool `toml:"dev_login"`
+
+	LogLevel  string `toml:"log_level"`
+	LogFormat string `toml:"log_format"`
 }
 
 // DefaultBridgeConfig returns sensible defaults for sidekick-bridge.
@@ -62,6 +67,8 @@ func DefaultBridgeConfig() BridgeConfig {
 		ScreenIdleMs:  DefaultScreenIdleMs,
 		MuxDumpLines:  DefaultMuxDumpLines,
 		MaxInputBytes: DefaultMaxInputBytes,
+		LogLevel:      "info",
+		LogFormat:     "text",
 	}
 }
 
@@ -215,6 +222,8 @@ func DefaultRelayConfig() RelayConfig {
 		RefreshTTL:  "720h",
 		DBPath:      "relay.db",
 		JWTKeyPath:  "jwt-ed25519.pem",
+		LogLevel:    "info",
+		LogFormat:   "text",
 	}
 }
 
@@ -248,6 +257,12 @@ func LoadRelay(path string) (RelayConfig, error) {
 	}
 	if v := os.Getenv("RELAY_DEV_LOGIN"); v != "" {
 		cfg.DevLogin = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("RELAY_LOG_LEVEL"); v != "" {
+		cfg.LogLevel = v
+	}
+	if v := os.Getenv("RELAY_LOG_FORMAT"); v != "" {
+		cfg.LogFormat = v
 	}
 	return cfg, nil
 }

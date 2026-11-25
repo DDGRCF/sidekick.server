@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -82,6 +83,13 @@ func New(st *store.Store) *Hub {
 	}
 }
 
+// onlineCount reports how many device sockets the hub holds right now.
+func (h *Hub) onlineCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.conns)
+}
+
 // IsOnline reports whether deviceID currently has an active WSS connection.
 func (h *Hub) IsOnline(deviceID string) bool {
 	h.mu.RLock()
@@ -140,11 +148,20 @@ func (h *Hub) ServeGin(c *gin.Context) {
 	typ, hsRaw, err := wsConn.Read(hsCtx)
 	hsCancel()
 	if err != nil || typ != websocket.MessageText {
+		slog.Warn("ws handshake failed", "device", dev.ID, "kind", dev.Kind, "err", err)
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "expected L1 JSON handshake")
 		return
 	}
 	var hs L1Handshake
 	if err := json.Unmarshal(hsRaw, &hs); err != nil || hs.DeviceID != dev.ID || hs.Kind != dev.Kind || hs.ProtocolVersion != 1 {
+		slog.Warn("ws handshake rejected",
+			"device", dev.ID,
+			"kind", dev.Kind,
+			"claimed_device", hs.DeviceID,
+			"claimed_kind", hs.Kind,
+			"version", hs.ProtocolVersion,
+			"err", err,
+		)
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "invalid L1 handshake")
 		return
 	}
@@ -176,6 +193,12 @@ func (h *Hub) ServeGin(c *gin.Context) {
 		h.mu.Unlock()
 		_ = wsConn.CloseNow()
 		h.broadcastStatus(dev.UserID, dev.ID, dev.Kind, false)
+		slog.Info("device disconnected",
+			"device", dev.ID,
+			"kind", dev.Kind,
+			"user_id", dev.UserID,
+			"online", h.onlineCount(),
+		)
 	}()
 
 	// Send L1 ack with complementary paired devices.
@@ -186,6 +209,15 @@ func (h *Hub) ServeGin(c *gin.Context) {
 	}
 	ackBytes, _ := json.Marshal(L1HandshakeAck{OK: true, PairedDevices: paired})
 	pc.send(outMsg{typ: websocket.MessageText, data: ackBytes})
+
+	slog.Info("device connected",
+		"device", dev.ID,
+		"kind", dev.Kind,
+		"user_id", dev.UserID,
+		"ip", c.ClientIP(),
+		"peers", len(paired),
+		"online", h.onlineCount(),
+	)
 
 	// Notify online complementary peers that we came online.
 	h.broadcastStatus(dev.UserID, dev.ID, dev.Kind, true)

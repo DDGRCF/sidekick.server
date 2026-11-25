@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/logging"
 	"github.com/DDGRCF/sidekick.server/internal/store"
 	"github.com/pquerna/otp/totp"
 )
@@ -548,5 +549,29 @@ func TestDevLoginIsOptInAndLoopbackOnly(t *testing.T) {
 	info := doJSON(t, h, http.MethodGet, "/auth/relay", "", nil)
 	if !strings.Contains(info.Body.String(), `"dev_login":false`) {
 		t.Fatalf("relay info should hide dev_login from a non-loopback caller: %s", info.Body.String())
+	}
+}
+
+func TestAccessLogRequestIDAndLevels(t *testing.T) {
+	_, h, _ := newTestAuthEnv(t, false)
+
+	// Inbound id is reused so a caller can quote it.
+	req := httptest.NewRequest(http.MethodGet, "/auth/relay", nil)
+	req.Header.Set("X-Request-Id", "abc12345")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if got := rec.Header().Get("X-Request-Id"); got != "abc12345" {
+		t.Fatalf("X-Request-Id = %q, want the inbound value", got)
+	}
+
+	// Without one, the middleware mints and echoes a short id.
+	rec2 := doJSON(t, h, http.MethodGet, "/auth/relay", "", nil)
+	if got := rec2.Header().Get("X-Request-Id"); len(got) == 0 || len(got) > 64 {
+		t.Fatalf("generated X-Request-Id = %q", got)
+	}
+
+	// Query strings on /auth/* must not reach the log (RedactQuery covers it).
+	if got := logging.RedactQuery("/auth/github/callback", "code=secret"); strings.Contains(got, "secret") {
+		t.Fatalf("redacted path leaked a code: %q", got)
 	}
 }

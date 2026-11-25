@@ -60,6 +60,23 @@ dev_login = true   # 或 RELAY_DEV_LOGIN=1
 
 生产 `relay.toml` 里不要开这个开关；`deploy/relay.toml.example` 里已注释掉。
 
+## 日志
+
+relay 与 bridge 都通过 `slog`（`internal/logging`）输出：
+
+```toml
+log_level  = "info"    # debug | info | warn | error
+log_format = "text"    # text | json
+```
+
+也可以 `RELAY_LOG_LEVEL=debug RELAY_LOG_FORMAT=json` 覆盖。
+
+- 每条 HTTP 日志带 `rid`（响应头 `X-Request-Id` 回显，可用 `X-Request-Id` 传入）、`status`、`dur_ms`、`bytes`，鉴权通过后带 `user`/`device`。
+- `/auth/*`、`/devices/enroll*`、`/admin/ui/*` 的 query 一律不落日志（含 `code`/`token`）。
+- 状态码 >=500 记 `error`，>=400 记 `warn`，`/_next/`、`favicon` 等静态资源成功请求记 `debug`。
+- `debug` 级别会带 `source`（file:line）；panic 走 `slog` 并附堆栈。
+- WSS `/ws/device` 记设备上线/下线（`device`/`kind`/`online` 总数）与握手失败原因。
+
 ## 视觉方向（改样式前先读）
 
 `unslop` 之后定下的方向，改 UI 时保持它，别再退回通用模板：

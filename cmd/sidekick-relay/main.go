@@ -16,6 +16,7 @@ import (
 
 	"github.com/DDGRCF/sidekick.server/internal/auth"
 	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/logging"
 	"github.com/DDGRCF/sidekick.server/internal/relayhub"
 	"github.com/DDGRCF/sidekick.server/internal/store"
 )
@@ -37,6 +38,7 @@ func main() {
 		slog.Error("load relay config", "err", err)
 		os.Exit(1)
 	}
+	logger := logging.Setup(logging.Options{Level: cfg.LogLevel, Format: cfg.LogFormat})
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		slog.Error("open sqlite db", "err", err)
@@ -78,7 +80,17 @@ func main() {
 		_ = httpSrv.Shutdown(shCtx)
 	}()
 
-	slog.Info("sidekick-relay listening", "version", version, "addr", cfg.Listen)
+	logger.Info("sidekick-relay starting",
+		"version", version,
+		"addr", cfg.Listen,
+		"public_url", cfg.PublicURL,
+		"db", cfg.DBPath,
+		"admins", len(cfg.AdminLogins),
+		"require_totp", cfg.RequireTOTP,
+		"dev_login", cfg.DevLogin,
+		"log_level", logging.ParseLevel(cfg.LogLevel).String(),
+		"log_format", cfg.LogFormat,
+	)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("relay listen failed", "err", err)
 		os.Exit(1)
