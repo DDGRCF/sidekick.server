@@ -7,7 +7,7 @@ import { Mark } from "@/components/led"
 import { Button } from "@/components/ui/button"
 import { cn } from "cn"
 import { logout } from "@/lib/api"
-import { getSession, goTo } from "@/lib/session"
+import { goTo, isSessionUsable } from "@/lib/session"
 
 const NAV = [
   { href: "/users/", label: "用户" },
@@ -31,7 +31,7 @@ export function AdminShell({
 }) {
   useEffect(() => {
     // Fast path only; authed() also bounces on 401.
-    if (!getSession()) goTo("/login/")
+    if (!isSessionUsable()) goTo("/login/")
   }, [])
 
   return (

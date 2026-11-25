@@ -12,7 +12,7 @@ import { Led, Mark } from "@/components/led"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { loginURL, relayInfo, type RelayInfo } from "@/lib/api"
-import { getSession, goTo } from "@/lib/session"
+import { goTo, isSessionUsable } from "@/lib/session"
 
 const ERRORS: Record<string, string> = {
   forbidden:
@@ -21,6 +21,7 @@ const ERRORS: Record<string, string> = {
   account_disabled: "账号已被禁用。",
   invalid_state: "登录状态已过期，请重试。",
   oauth_failed: "GitHub 授权失败，请重试。",
+  expired: "会话已过期，请重新登录。",
 }
 
 export default function LoginPage() {
@@ -29,9 +30,15 @@ export default function LoginPage() {
   const [info, setInfo] = useState<RelayInfo | null>(null)
 
   useEffect(() => {
-    if (getSession()) goTo("/users/")
-    const code = new URLSearchParams(window.location.search).get("error")
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- mount-time read of ?error=
+    const params = new URLSearchParams(window.location.search)
+    // Only leave when the stored session can actually be used; a stale access
+    // token used to send us to /users/ and straight back here, forever.
+    if (!params.has("expired") && isSessionUsable()) {
+      goTo("/users/")
+      return
+    }
+    const code = params.get("expired") ? "expired" : params.get("error")
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- mount-time read of the query string
     if (code) setError(ERRORS[code] ?? `登录失败：${code}`)
     relayInfo()
       .then(setInfo)

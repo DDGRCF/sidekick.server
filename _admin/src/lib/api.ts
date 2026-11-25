@@ -119,7 +119,9 @@ export async function authed<T>(
   if (res.status === 401 && (await refreshSession())) res = await attempt()
   if (res.status === 401) {
     clearSession()
-    goTo("/login/")
+    // `expired=1` tells the login page to stay put and explain, instead of
+    // bouncing back into the page that just rejected the token.
+    goTo("/login/?expired=1")
     throw new ApiError(401, "unauthorized", "session expired")
   }
   return parse<T>(res)

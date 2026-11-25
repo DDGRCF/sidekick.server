@@ -27,6 +27,20 @@ export function getSession(): TokenResponse | null {
   }
 }
 
+/**
+ * A stored session is only usable if the access token has not expired, or a
+ * refresh token is present that can mint a new one. Without this check the
+ * login page treats any leftover token as "already signed in" and bounces to
+ * /users/, which 401s and sends it straight back — an endless ping-pong.
+ */
+export function isSessionUsable(
+  s: TokenResponse | null = getSession(),
+): boolean {
+  if (!s) return false
+  if (s.refresh_token) return true
+  return s.expires_at_ms > Date.now()
+}
+
 export function saveSession(t: TokenResponse): void {
   sessionStorage.setItem(K_ACCESS, t.access_token)
   sessionStorage.setItem(K_REFRESH, t.refresh_token)
@@ -35,7 +49,8 @@ export function saveSession(t: TokenResponse): void {
 }
 
 export function clearSession(): void {
-  for (const k of [K_ACCESS, K_REFRESH, K_EXP, K_USER]) sessionStorage.removeItem(k)
+  for (const k of [K_ACCESS, K_REFRESH, K_EXP, K_USER])
+    sessionStorage.removeItem(k)
 }
 
 export function goTo(path: string): void {
