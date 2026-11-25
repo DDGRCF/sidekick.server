@@ -18,13 +18,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { ApiError, listAudit, listAuditStats, type AuditEvent } from "@/lib/api"
-import {
-  dayStart,
-  formatClock,
-  formatDayLabel,
-  formatTime,
-  shortId,
-} from "@/lib/format"
+import { dayStart, formatDayLabel, formatStamp, formatTime, shortId } from "@/lib/format"
 
 const PAGE_SIZE = 50
 
@@ -87,48 +81,10 @@ export default function AuditPage() {
       title="审计日志"
       description="登录、配对、设备撤销与管理操作的记录，按时间倒序。每一行是一次已经发生的事实。"
       path="/admin/ui/audit/"
-      toolbar={
-        <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground tabular-nums">
-          <span>第 {page + 1} 页</span>
-          <span className="h-3 w-px bg-border" />
-          <span>{PAGE_SIZE} 条/页</span>
-        </div>
-      }
     >
       <section className="rounded-xl bg-card px-5 py-4 ring-1 ring-border">
         <ActivityChart days={stats} />
       </section>
-
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={page === 0}
-            onClick={() => setPage((p) => p - 1)}
-          >
-            <ChevronLeftIcon className="size-4" strokeWidth={1.5} />
-            上一页
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!hasNext}
-            onClick={() => setPage((p) => p + 1)}
-          >
-            下一页
-            <ChevronRightIcon className="size-4" strokeWidth={1.5} />
-          </Button>
-        </div>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="刷新"
-          onClick={() => setReloadKey((k) => k + 1)}
-        >
-          <RefreshCwIcon className="size-4" strokeWidth={1.5} />
-        </Button>
-      </div>
 
       {error ? (
         <Alert variant="destructive">
@@ -141,7 +97,7 @@ export default function AuditPage() {
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead className="w-40 pl-4 text-xs font-medium text-muted-foreground">
+              <TableHead className="w-32 pl-4 text-xs font-medium text-muted-foreground">
                 时间
               </TableHead>
               <TableHead className="w-56 text-xs font-medium text-muted-foreground">
@@ -185,8 +141,9 @@ export default function AuditPage() {
                 const dayTotal = all.filter(
                   (e) => dayStart(e.ts) === day,
                 ).length
+                const showDay = day !== prev && dayTotal > 1
                 return [
-                  day !== prev ? (
+                  showDay ? (
                     <TableRow
                       key={`day-${day}`}
                       className="hover:bg-transparent"
@@ -210,7 +167,7 @@ export default function AuditPage() {
                       className="pl-4 font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums"
                       title={formatTime(event.ts)}
                     >
-                      {formatClock(event.ts)}
+                      {formatStamp(event.ts)}
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-2.5">
@@ -238,6 +195,42 @@ export default function AuditPage() {
             )}
           </TableBody>
         </Table>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground tabular-nums">
+          <span>第 {page + 1} 页</span>
+          <span className="h-3 w-px bg-border" />
+          <span>{PAGE_SIZE} 条/页</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page === 0}
+            onClick={() => setPage((p) => p - 1)}
+          >
+            <ChevronLeftIcon className="size-4" strokeWidth={1.5} />
+            上一页
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!hasNext}
+            onClick={() => setPage((p) => p + 1)}
+          >
+            下一页
+            <ChevronRightIcon className="size-4" strokeWidth={1.5} />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="刷新"
+            onClick={() => setReloadKey((k) => k + 1)}
+          >
+            <RefreshCwIcon className="size-4" strokeWidth={1.5} />
+          </Button>
+        </div>
       </div>
     </AdminShell>
   )

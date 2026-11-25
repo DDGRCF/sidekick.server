@@ -66,6 +66,12 @@ export default function UsersPage() {
     )
   }, [users, query])
 
+  const maxEvents = useMemo(
+    () =>
+      (users ?? []).reduce((max, u) => Math.max(max, u.audit_events || 0), 0),
+    [users],
+  )
+
   const counts = useMemo(
     () => ({
       total: users?.length ?? 0,
@@ -226,8 +232,20 @@ export default function UsersPage() {
                   >
                     {user.last_seen_at ? formatAge(user.last_seen_at) : "—"}
                   </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
-                    {user.audit_events || "—"}
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      <span className="w-6 shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+                        {user.audit_events || "—"}
+                      </span>
+                      <span className="h-1 flex-1 rounded-full bg-secondary">
+                        <span
+                          className="block h-1 rounded-full bg-foreground/25"
+                          style={{
+                            width: `${maxEvents ? Math.max(4, (user.audit_events / maxEvents) * 100) : 0}%`,
+                          }}
+                        />
+                      </span>
+                    </div>
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2 text-sm">
