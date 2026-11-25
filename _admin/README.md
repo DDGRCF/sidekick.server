@@ -41,6 +41,25 @@ cd _admin && npm run dev    # http://localhost:3000/admin/ui
 
 `next dev` 会因为没有反向代理拿不到 `/auth/*`、`/admin/*` 接口；联调时把 `next.config.ts` 里的 `basePath` 暂时设为空并把请求代理到真实 relay，或直接在 relay 上用 `make admin-ui` 验证。
 
+## 本地免登录（debug 通路）
+
+改 UI 时不想走 GitHub OAuth，用这条服务端强约束的通路：
+
+```toml
+# relay.toml
+dev_login = true   # 或 RELAY_DEV_LOGIN=1
+```
+
+登录页会出现「免登录进入（debug）」按钮，点击即 `POST /auth/dev/login` 换令牌。
+约束在服务端，不在前端：
+
+- 默认关闭，没开就是 403。
+- 只认**回环 socket**：`RemoteAddr` 必须是 127.0.0.1/::1。
+- 同时校验 `c.ClientIP()`，伪造 `X-Forwarded-For: 127.0.0.1` 仍是 403（有单测）。
+- 用 `admin_logins[0]` 建账号，并写一条 `dev_login` 审计事件 + `WARN` 日志。
+
+生产 `relay.toml` 里不要开这个开关；`deploy/relay.toml.example` 里已注释掉。
+
 ## 视觉方向（改样式前先读）
 
 `unslop` 之后定下的方向，改 UI 时保持它，别再退回通用模板：

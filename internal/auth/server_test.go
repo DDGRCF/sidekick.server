@@ -492,3 +492,61 @@ func TestRelayInfoIsPublicAndMinimal(t *testing.T) {
 		}
 	}
 }
+
+func TestDevLoginIsOptInAndLoopbackOnly(t *testing.T) {
+	srv, h, _ := newTestAuthEnv(t, false)
+
+	// 1. Disabled by default -> 403 even from loopback.
+	off := doJSON(t, h, http.MethodPost, "/auth/dev/login", "", nil)
+	if off.Code != http.StatusForbidden {
+		t.Fatalf("dev login while disabled = %d, want 403", off.Code)
+	}
+
+	srv.Cfg.DevLogin = true
+
+	// 2. Enabled, but a non-loopback socket must still be refused.
+	remote := httptest.NewRequest(http.MethodPost, "/auth/dev/login", nil)
+	remote.RemoteAddr = "203.0.113.7:51234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, remote)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("dev login from remote = %d, want 403", rec.Code)
+	}
+
+	// 3. Enabled + loopback -> tokens, and the session is really usable.
+	req := httptest.NewRequest(http.MethodPost, "/auth/dev/login", nil)
+	req.RemoteAddr = "127.0.0.1:51234"
+	ok := httptest.NewRecorder()
+	h.ServeHTTP(ok, req)
+	if ok.Code != http.StatusOK {
+		t.Fatalf("dev login from loopback = %d %s", ok.Code, ok.Body.String())
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+		UserID      string `json:"user_id"`
+	}
+	_ = json.Unmarshal(ok.Body.Bytes(), &tok)
+	if tok.AccessToken == "" || tok.UserID == "" {
+		t.Fatalf("dev login tokens missing: %s", ok.Body.String())
+	}
+	adm := doJSON(t, h, http.MethodGet, "/admin/users", tok.AccessToken, nil)
+	if adm.Code != http.StatusOK {
+		t.Fatalf("dev session cannot use admin API: %d %s", adm.Code, adm.Body.String())
+	}
+
+	// 4. A spoofed proxy header must not turn a remote socket into loopback.
+	spoof := httptest.NewRequest(http.MethodPost, "/auth/dev/login", nil)
+	spoof.RemoteAddr = "203.0.113.7:51234"
+	spoof.Header.Set("X-Forwarded-For", "127.0.0.1")
+	spoofRec := httptest.NewRecorder()
+	h.ServeHTTP(spoofRec, spoof)
+	if spoofRec.Code != http.StatusForbidden {
+		t.Fatalf("spoofed X-Forwarded-For = %d, want 403", spoofRec.Code)
+	}
+
+	// 5. /auth/relay advertises availability only when enabled.
+	info := doJSON(t, h, http.MethodGet, "/auth/relay", "", nil)
+	if !strings.Contains(info.Body.String(), `"dev_login":false`) {
+		t.Fatalf("relay info should hide dev_login from a non-loopback caller: %s", info.Body.String())
+	}
+}

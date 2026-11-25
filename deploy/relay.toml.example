@@ -5,3 +5,8 @@ admin_logins = ["DDGRCF"]
 require_totp = true
 access_ttl = "15m"
 refresh_ttl = "720h"
+
+# Development only: lets a client on the relay host mint an admin session
+# without GitHub OAuth (POST /auth/dev/login). Loopback-only; never enable this
+# on a relay reachable from the network.
+# dev_login = false

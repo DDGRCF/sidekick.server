@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -76,6 +77,7 @@ func (s *Server) Router() *gin.Engine {
 		authGroup.POST("/device/code", s.handleDeviceCode)
 		authGroup.GET("/device/approve", s.handleDeviceApprovePage)
 		authGroup.GET("/relay", s.handleRelayInfo)
+		authGroup.POST("/dev/login", s.rateLimitMiddleware(), s.handleDevLogin)
 		authGroup.POST("/device/approve", s.authn(), s.handleDeviceApprove)
 		authGroup.POST("/device/token", s.handleDeviceToken)
 		authGroup.POST("/totp/verify", s.handleTOTPVerify)
@@ -511,7 +513,51 @@ func (s *Server) handleRelayInfo(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"public_url":   strings.TrimRight(s.Cfg.PublicURL, "/"),
 		"require_totp": s.Cfg.RequireTOTP,
+		"dev_login":    s.devLoginAvailable(c.ClientIP(), c.Request.RemoteAddr),
 	})
+}
+
+// devLoginAvailable reports whether the password-less path may be used at all.
+// Two independent conditions: the operator opted in, and the caller is on the
+// loopback interface. c.ClientIP() honours proxy headers, so the raw socket
+// address is checked as well — otherwise a spoofed X-Forwarded-For: 127.0.0.1
+// would be enough to walk in.
+func (s *Server) devLoginAvailable(clientIP, remoteAddr string) bool {
+	if !s.Cfg.DevLogin {
+		return false
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
+	// A real proxy in front of the relay makes even loopback sockets remote.
+	return net.ParseIP(clientIP) == nil || net.ParseIP(clientIP).IsLoopback()
+}
+
+// handleDevLogin mints an admin session without OAuth. Development only: opt in
+// with `dev_login = true` in relay.toml (or RELAY_DEV_LOGIN=1) and call from the
+// relay host itself.
+func (s *Server) handleDevLogin(c *gin.Context) {
+	if !s.devLoginAvailable(c.ClientIP(), c.Request.RemoteAddr) {
+		jsonErr(c, http.StatusForbidden, "dev_login_disabled", "dev login is disabled or not a loopback client")
+		return
+	}
+	login := "dev"
+	if len(s.Cfg.AdminLogins) > 0 {
+		login = s.Cfg.AdminLogins[0]
+	}
+	user, err := s.Store.UpsertGitHubUser(c.Request.Context(), uuid.NewString(), 0, login, login, "")
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, "internal", "failed to upsert dev user")
+		return
+	}
+	_ = s.Store.AddAuditEvent(c.Request.Context(), user.ID, "", "dev_login", login, c.ClientIP())
+	slog.Warn("dev login used", "login", login, "ip", c.ClientIP())
+	s.issueTokenPair(c, user.ID, "")
 }
 
 func (s *Server) handleDeviceApprovePage(c *gin.Context) {

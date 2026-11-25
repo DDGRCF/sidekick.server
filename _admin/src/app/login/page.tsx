@@ -10,9 +10,10 @@ import {
 
 import { Led, Mark } from "@/components/led"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { ApiError } from "@/lib/api"
 import { Button } from "@/components/ui/button"
-import { loginURL, relayInfo, type RelayInfo } from "@/lib/api"
-import { goTo, isSessionUsable } from "@/lib/session"
+import { devLogin, loginURL, relayInfo, type RelayInfo } from "@/lib/api"
+import { goTo, isSessionUsable, saveSession } from "@/lib/session"
 
 const ERRORS: Record<string, string> = {
   forbidden:
@@ -101,6 +102,38 @@ export default function LoginPage() {
               <LogInIcon className="size-4" strokeWidth={1.5} />
               使用 GitHub 登录
             </Button>
+
+            {info?.dev_login ? (
+              <div className="space-y-2 rounded-lg border border-dashed border-border p-3">
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  调试通路 · 仅本机可用 · dev_login = true
+                </p>
+                <Button
+                  variant="secondary"
+                  className="h-9 w-full"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true)
+                    setError(null)
+                    devLogin()
+                      .then((t) => {
+                        saveSession(t)
+                        goTo("/users/")
+                      })
+                      .catch((err: unknown) => {
+                        setBusy(false)
+                        setError(
+                          err instanceof ApiError
+                            ? `${err.code}: ${err.message}`
+                            : String(err),
+                        )
+                      })
+                  }}
+                >
+                  免登录进入（debug）
+                </Button>
+              </div>
+            ) : null}
 
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 border-t border-border pt-4 font-mono text-xs">
               <dt className="text-muted-foreground">2fa</dt>

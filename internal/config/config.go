@@ -48,6 +48,10 @@ type RelayConfig struct {
 	RefreshTTL      string   `toml:"refresh_ttl"`
 	DBPath          string   `toml:"db_path"`
 	JWTKeyPath      string   `toml:"jwt_key_path"`
+
+	// DevLogin enables a password-less local admin session for development.
+	// It is only honoured for loopback clients; see auth.Server.handleDevLogin.
+	DevLogin bool `toml:"dev_login"`
 }
 
 // DefaultBridgeConfig returns sensible defaults for sidekick-bridge.
@@ -241,6 +245,9 @@ func LoadRelay(path string) (RelayConfig, error) {
 	}
 	if v := os.Getenv("RELAY_REQUIRE_TOTP"); v != "" {
 		cfg.RequireTOTP = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("RELAY_DEV_LOGIN"); v != "" {
+		cfg.DevLogin = v == "1" || strings.EqualFold(v, "true")
 	}
 	return cfg, nil
 }

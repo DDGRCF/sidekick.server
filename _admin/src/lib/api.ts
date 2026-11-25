@@ -75,6 +75,12 @@ export function verifyTOTP(
 export type RelayInfo = {
   public_url: string
   require_totp: boolean
+  dev_login: boolean
+}
+
+/** Development shortcut: only the relay host itself can use this. */
+export function devLogin(): Promise<TokenResponse> {
+  return plain<TokenResponse>("/auth/dev/login", { method: "POST" })
 }
 
 export function relayInfo(): Promise<RelayInfo> {
