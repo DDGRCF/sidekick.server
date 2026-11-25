@@ -466,3 +466,29 @@ func TestAdminAuditStatsAndUserActivity(t *testing.T) {
 		t.Fatalf("non-admin stats = %d, want 403", denied.Code)
 	}
 }
+
+func TestRelayInfoIsPublicAndMinimal(t *testing.T) {
+	srv, h, _ := newTestAuthEnv(t, true)
+
+	rec := doJSON(t, h, http.MethodGet, "/auth/relay", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/relay = %d %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		PublicURL   string `json:"public_url"`
+		RequireTOTP bool   `json:"require_totp"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body.PublicURL != srv.Cfg.PublicURL {
+		t.Fatalf("public_url = %q, want %q", body.PublicURL, srv.Cfg.PublicURL)
+	}
+	if !body.RequireTOTP {
+		t.Fatal("require_totp should follow relay config")
+	}
+	// It must not leak secrets or user data.
+	for _, leak := range []string{"gh_client_secret", "csec", "jwt", "secret"} {
+		if strings.Contains(rec.Body.String(), leak) {
+			t.Fatalf("auth/relay leaked %q: %s", leak, rec.Body.String())
+		}
+	}
+}

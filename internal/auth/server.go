@@ -75,6 +75,7 @@ func (s *Server) Router() *gin.Engine {
 		authGroup.POST("/token/exchange", s.handleTokenExchange)
 		authGroup.POST("/device/code", s.handleDeviceCode)
 		authGroup.GET("/device/approve", s.handleDeviceApprovePage)
+		authGroup.GET("/relay", s.handleRelayInfo)
 		authGroup.POST("/device/approve", s.authn(), s.handleDeviceApprove)
 		authGroup.POST("/device/token", s.handleDeviceToken)
 		authGroup.POST("/totp/verify", s.handleTOTPVerify)
@@ -500,6 +501,16 @@ func (s *Server) handleDeviceCode(c *gin.Context) {
 		"verification_uri": strings.TrimRight(s.Cfg.PublicURL, "/") + "/auth/device/approve",
 		"expires_in":       int(ttl.Seconds()),
 		"interval":         intervalS,
+	})
+}
+
+// handleRelayInfo exposes the two facts the login screen needs before anyone
+// is authenticated: which instance this is, and whether it enforces TOTP.
+// Both are already public (the URL is where the caller landed).
+func (s *Server) handleRelayInfo(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"public_url":   strings.TrimRight(s.Cfg.PublicURL, "/"),
+		"require_totp": s.Cfg.RequireTOTP,
 	})
 }
 

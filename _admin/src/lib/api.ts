@@ -1,4 +1,11 @@
-import { UI_BASE, clearSession, getSession, goTo, saveSession, type TokenResponse } from "./session"
+import {
+  UI_BASE,
+  clearSession,
+  getSession,
+  goTo,
+  saveSession,
+  type TokenResponse,
+} from "./session"
 
 export class ApiError extends Error {
   status: number
@@ -26,7 +33,11 @@ async function parse<T>(res: Response): Promise<T> {
   }
   if (!res.ok) {
     const err = (body as ErrorBody | null)?.error
-    throw new ApiError(res.status, err?.code ?? "error", err?.message ?? res.statusText)
+    throw new ApiError(
+      res.status,
+      err?.code ?? "error",
+      err?.message ?? res.statusText,
+    )
   }
   return body as T
 }
@@ -43,14 +54,31 @@ function jsonPost(body: unknown): RequestInit {
   }
 }
 
-export type LoginResult = TokenResponse | { mfa_required: true; mfa_ticket: string; totp_enrolled: boolean }
+export type LoginResult =
+  | TokenResponse
+  | { mfa_required: true; mfa_ticket: string; totp_enrolled: boolean }
 
 export function exchangeCode(code: string): Promise<LoginResult> {
   return plain<LoginResult>("/auth/token/exchange", jsonPost({ code }))
 }
 
-export function verifyTOTP(mfaTicket: string, code: string): Promise<LoginResult> {
-  return plain<LoginResult>("/auth/totp/verify", jsonPost({ mfa_ticket: mfaTicket, code }))
+export function verifyTOTP(
+  mfaTicket: string,
+  code: string,
+): Promise<LoginResult> {
+  return plain<LoginResult>(
+    "/auth/totp/verify",
+    jsonPost({ mfa_ticket: mfaTicket, code }),
+  )
+}
+
+export type RelayInfo = {
+  public_url: string
+  require_totp: boolean
+}
+
+export function relayInfo(): Promise<RelayInfo> {
+  return plain<RelayInfo>("/auth/relay", { method: "GET" })
 }
 
 export function loginURL(): string {
@@ -62,7 +90,10 @@ async function refreshSession(): Promise<boolean> {
   const s = getSession()
   if (!s) return false
   try {
-    const t = await plain<TokenResponse>("/auth/token/refresh", jsonPost({ refresh_token: s.refresh_token }))
+    const t = await plain<TokenResponse>(
+      "/auth/token/refresh",
+      jsonPost({ refresh_token: s.refresh_token }),
+    )
     saveSession(t)
     return true
   } catch {
@@ -72,11 +103,15 @@ async function refreshSession(): Promise<boolean> {
 }
 
 /** Bearer-authenticated call that refreshes once on 401 and bounces to login when that fails. */
-export async function authed<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function authed<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
   const attempt = async (): Promise<Response> => {
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${getSession()?.access_token ?? ""}`)
-    if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json")
+    if (init.body && !headers.has("content-type"))
+      headers.set("content-type", "application/json")
     return fetch(path, { ...init, headers })
   }
 
@@ -124,7 +159,10 @@ export async function listUsers(): Promise<AdminUser[]> {
   return data.users ?? []
 }
 
-export function setUserDisabled(id: string, disabled: boolean): Promise<{ ok: boolean }> {
+export function setUserDisabled(
+  id: string,
+  disabled: boolean,
+): Promise<{ ok: boolean }> {
   return authed<{ ok: boolean }>(`/admin/users/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify({ disabled }),
@@ -132,19 +170,29 @@ export function setUserDisabled(id: string, disabled: boolean): Promise<{ ok: bo
 }
 
 export async function listAuditStats(days = 14): Promise<AuditDay[]> {
-  const data = await authed<{ days: AuditDay[] }>(`/admin/audit/stats?days=${days}`)
+  const data = await authed<{ days: AuditDay[] }>(
+    `/admin/audit/stats?days=${days}`,
+  )
   return data.days ?? []
 }
 
-export async function listAudit(limit: number, offset: number): Promise<AuditEvent[]> {
-  const data = await authed<{ events: AuditEvent[] }>(`/admin/audit?limit=${limit}&offset=${offset}`)
+export async function listAudit(
+  limit: number,
+  offset: number,
+): Promise<AuditEvent[]> {
+  const data = await authed<{ events: AuditEvent[] }>(
+    `/admin/audit?limit=${limit}&offset=${offset}`,
+  )
   return data.events ?? []
 }
 
 export function logout(): void {
   const s = getSession()
   if (s) {
-    void fetch("/auth/logout", jsonPost({ refresh_token: s.refresh_token })).catch(() => {})
+    void fetch(
+      "/auth/logout",
+      jsonPost({ refresh_token: s.refresh_token }),
+    ).catch(() => {})
   }
   clearSession()
   goTo("/login/")

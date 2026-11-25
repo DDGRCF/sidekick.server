@@ -311,7 +311,7 @@ function Avatar({ user }: { user: AdminUser }) {
 
   if (!user.avatar_url || failed) {
     return (
-      <span className="grid size-6 shrink-0 place-items-center rounded-full bg-secondary font-mono text-[10px] text-muted-foreground ring-1 ring-border">
+      <span className="grid size-6 shrink-0 place-items-center rounded-full bg-secondary font-mono text-[11px] text-muted-foreground ring-1 ring-border">
         {initials}
       </span>
     )
