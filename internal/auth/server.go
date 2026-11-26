@@ -598,14 +598,31 @@ func (s *Server) devLoginAvailable(clientIP, remoteAddr string) bool {
 	if ip == nil || !ip.IsLoopback() {
 		return false
 	}
-	// A real proxy in front of the relay makes even loopback sockets remote.
 	return net.ParseIP(clientIP) == nil || net.ParseIP(clientIP).IsLoopback()
+}
+
+// hasProxyHeaders reports whether the request arrived through a reverse proxy.
+// Caddy/nginx rewrite the socket to loopback and derive the client IP from a
+// header the caller can set, which would turn the loopback check into a
+// formality, so any proxied request is refused outright.
+func hasProxyHeaders(c *gin.Context) bool {
+	for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Forwarded", "X-Forwarded-Host"} {
+		if c.GetHeader(h) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // handleDevLogin mints an admin session without OAuth. Development only: opt in
 // with `dev_login = true` in relay.toml (or RELAY_DEV_LOGIN=1) and call from the
 // relay host itself.
 func (s *Server) handleDevLogin(c *gin.Context) {
+	if hasProxyHeaders(c) {
+		jsonErr(c, http.StatusForbidden, "dev_login_proxied",
+			"dev login must reach the relay directly, not through a reverse proxy")
+		return
+	}
 	if !s.devLoginAvailable(c.ClientIP(), c.Request.RemoteAddr) {
 		jsonErr(c, http.StatusForbidden, "dev_login_disabled", "dev login is disabled or not a loopback client")
 		return

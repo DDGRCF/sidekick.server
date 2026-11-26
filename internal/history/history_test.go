@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,10 +57,63 @@ func createTestDevinDB(t *testing.T, dbPath string) {
 	}
 }
 
+func createTestAntigravityRoot(t *testing.T, root string) {
+	t.Helper()
+	convID := "agy-conv-1"
+	subConvID := "agy-sub-1"
+	for _, cid := range []string{convID, subConvID} {
+		dir := filepath.Join(root, "brain", cid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dbPath := filepath.Join(root, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	schema := `
+	PRAGMA journal_mode=WAL;
+	CREATE TABLE conversation_summaries (
+		conversation_id text PRIMARY KEY,
+		title text NOT NULL DEFAULT "",
+		preview text NOT NULL DEFAULT "",
+		step_count integer NOT NULL DEFAULT 0,
+		last_modified_time datetime NOT NULL,
+		workspace_uris text NOT NULL,
+		parent_conversation_id text NOT NULL DEFAULT ""
+	);
+	INSERT INTO conversation_summaries VALUES
+		('agy-conv-1', 'Inspect agy chat parser', 'Done!', 4, '2026-11-25 15:10:23.759842038+00:00', '["file:///home/r/Scripts/demo"]', ''),
+		('agy-sub-1', 'Subagent helper', 'Done', 1, '2026-11-25 15:10:24.000000000+00:00', '["file:///home/r/Scripts/demo"]', 'agy-conv-1');
+	`
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	mainLines := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-25T15:10:00Z","content":"<USER_REQUEST>\nHello agy\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime: now\n</ADDITIONAL_METADATA>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T15:10:05Z","model":"gemini-4-neon-high","thinking":"Check files","tool_calls":[{"name":"read_file","args":{"Path":"main.go"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T15:10:06Z","content":"package main"}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T15:10:10Z","model":"gemini-4-neon-high","content":"Done!"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(root, "brain", convID, ".system_generated", "logs", "transcript.jsonl"), []byte(mainLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subLine := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-25T15:10:01Z","content":"<USER_REQUEST>\nSub task\n</USER_REQUEST>"}` + "\n"
+	if err := os.WriteFile(filepath.Join(root, "brain", subConvID, ".system_generated", "logs", "transcript.jsonl"), []byte(subLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProvidersTable(t *testing.T) {
 	ctx := context.Background()
 	devinDB := filepath.Join(t.TempDir(), "sessions.db")
 	createTestDevinDB(t, devinDB)
+	agyRoot := t.TempDir()
+	createTestAntigravityRoot(t, agyRoot)
 
 	cases := []struct {
 		name      string
@@ -105,6 +159,15 @@ func TestProvidersTable(t *testing.T) {
 			wantCount: 4,
 			wantTitle: "Devin demo",
 			wantPrev:  "All done.",
+		},
+		{
+			name:      "antigravity",
+			parser:    AntigravityParser{},
+			root:      agyRoot,
+			convID:    "agy-conv-1",
+			wantCount: 4,
+			wantTitle: "Inspect agy chat parser",
+			wantPrev:  "Done!",
 		},
 	}
 
@@ -261,12 +324,13 @@ func TestDevinWatchMainChainSwitchReset(t *testing.T) {
 func TestRegistryAndAntigravity(t *testing.T) {
 	empty := t.TempDir()
 	reg := NewRegistry(map[string]ToolCfg{
-		"codex":  {Root: filepath.Join("testdata", "codex")},
-		"claude": {Root: filepath.Join(empty, "claude")},
-		"pi":     {Root: filepath.Join("testdata", "pi")},
-		"devin":  {Root: filepath.Join(empty, "devin.db")},
+		"codex":       {Root: filepath.Join("testdata", "codex")},
+		"claude":      {Root: filepath.Join(empty, "claude")},
+		"pi":          {Root: filepath.Join("testdata", "pi")},
+		"devin":       {Root: filepath.Join(empty, "devin.db")},
+		"antigravity": {Root: filepath.Join(empty, "agy")},
 	})
-	if !reg.SupportsStructured("codex") || reg.SupportsStructured("antigravity") {
+	if !reg.SupportsStructured("codex") || !reg.SupportsStructured("antigravity") || !reg.SupportsStructured("agy") {
 		t.Fatalf("unexpected structured support flags")
 	}
 	entries, _, err := reg.ListHistory(context.Background(), "", "", 50, "")
@@ -282,5 +346,28 @@ func TestRegistryAndAntigravity(t *testing.T) {
 	}
 	if msgs[0].Role != sidekickv1.Role_ROLE_USER {
 		t.Fatalf("unexpected first role: %v", msgs[0].Role)
+	}
+
+	agyRoot := t.TempDir()
+	createTestAntigravityRoot(t, agyRoot)
+	agyReg := NewRegistry(map[string]ToolCfg{
+		"codex":       {Root: filepath.Join(empty, "codex")},
+		"claude":      {Root: filepath.Join(empty, "claude")},
+		"pi":          {Root: filepath.Join(empty, "pi")},
+		"devin":       {Root: filepath.Join(empty, "devin.db")},
+		"antigravity": {Root: agyRoot},
+	})
+	agyMsgs, _, err := agyReg.GetMessages(context.Background(), "agy", "agy-conv-1", 0, 10)
+	if err != nil || len(agyMsgs) != 4 {
+		t.Fatalf("agy GetMessages = (%d, %v)", len(agyMsgs), err)
+	}
+	if agyMsgs[0].Parts[0].GetText().GetText() != "Hello agy" {
+		t.Fatalf("unexpected extracted user prompt: %q", agyMsgs[0].Parts[0].GetText().GetText())
+	}
+	if agyMsgs[1].Parts[0].GetThinking().GetText() != "Check files" {
+		t.Fatalf("expected thinking part in agy PLANNER_RESPONSE")
+	}
+	if agyMsgs[2].Parts[0].GetToolResult().GetOutput() != "package main" {
+		t.Fatalf("expected tool result part from GENERIC step")
 	}
 }

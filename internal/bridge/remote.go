@@ -186,6 +186,26 @@ func (h *RemoteHandler) HandleFrame(ctx context.Context, peerID string, f *sidek
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
 			Body: &sidekickv1.Frame_Media_{Media_: resp},
 		})
+	case *sidekickv1.Frame_UploadMedia:
+		req := body.UploadMedia
+		resp, err := h.Svc.UploadMedia(ctx, peerID, req)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_UploadMediaResp{UploadMediaResp: resp},
+		})
+	case *sidekickv1.Frame_HandoverSession:
+		req := body.HandoverSession
+		resp, err := h.Svc.HandoverSession(ctx, peerID, req)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_HandoverSessionResp{HandoverSessionResp: resp},
+		})
 
 	case *sidekickv1.Frame_ListFiles:
 		req := body.ListFiles

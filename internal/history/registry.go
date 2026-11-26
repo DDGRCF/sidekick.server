@@ -16,13 +16,14 @@ type Registry struct {
 	cfgs    map[string]ToolCfg
 }
 
-// NewRegistry builds a Registry with codex, claude, pi, and devin parsers.
+// NewRegistry builds a Registry with codex, claude, pi, devin, and antigravity parsers.
 func NewRegistry(cfgs map[string]ToolCfg) *Registry {
 	parsers := map[string]Parser{
-		"codex":  CodexParser{},
-		"claude": ClaudeParser{},
-		"pi":     PiParser{},
-		"devin":  DevinParser{},
+		"codex":       CodexParser{},
+		"claude":      ClaudeParser{},
+		"pi":          PiParser{},
+		"devin":       DevinParser{},
+		"antigravity": AntigravityParser{},
 	}
 	return &Registry{
 		parsers: parsers,
@@ -30,20 +31,28 @@ func NewRegistry(cfgs map[string]ToolCfg) *Registry {
 	}
 }
 
-// SupportsStructured returns true if tool has a structured history parser (false for antigravity).
+func normalizeHistoryTool(tool string) string {
+	if tool == "agy" {
+		return "antigravity"
+	}
+	return tool
+}
+
+// SupportsStructured returns true if tool has a structured history parser.
 func (r *Registry) SupportsStructured(tool string) bool {
-	_, ok := r.parsers[tool]
+	_, ok := r.parsers[normalizeHistoryTool(tool)]
 	return ok
 }
 
 // Parser returns the parser for tool if supported.
 func (r *Registry) Parser(tool string) (Parser, bool) {
-	p, ok := r.parsers[tool]
+	p, ok := r.parsers[normalizeHistoryTool(tool)]
 	return p, ok
 }
 
 // ListHistory aggregates and sorts history entries across matching providers with cursor pagination.
 func (r *Registry) ListHistory(ctx context.Context, tool, cwd string, limit uint32, pageToken string) ([]*sidekickv1.HistoryEntry, string, error) {
+	tool = normalizeHistoryTool(tool)
 	if limit == 0 {
 		limit = 50
 	}
@@ -98,6 +107,7 @@ func (r *Registry) ListHistory(ctx context.Context, tool, cwd string, limit uint
 
 // Find locates convID for tool across configured roots.
 func (r *Registry) Find(ctx context.Context, tool, convID string) (Handle, Parser, error) {
+	tool = normalizeHistoryTool(tool)
 	p, ok := r.parsers[tool]
 	if !ok {
 		return Handle{}, nil, fmt.Errorf("unsupported history tool %q", tool)

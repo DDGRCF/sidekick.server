@@ -366,10 +366,11 @@ func TestFullInProcessE2E(t *testing.T) {
 	svc.Tmux = sm
 	svc.Zellij = nil
 	svc.History = history.NewRegistry(map[string]history.ToolCfg{
-		"codex":  {Root: codexRoot},
-		"claude": {Root: filepath.Join(tmp, "empty-claude")},
-		"pi":     {Root: filepath.Join(tmp, "empty-pi")},
-		"devin":  {Root: filepath.Join(tmp, "empty-devin.db")},
+		"codex":       {Root: codexRoot},
+		"claude":      {Root: filepath.Join(tmp, "empty-claude")},
+		"pi":          {Root: filepath.Join(tmp, "empty-pi")},
+		"devin":       {Root: filepath.Join(tmp, "empty-devin.db")},
+		"antigravity": {Root: filepath.Join(tmp, "empty-antigravity")},
 	})
 
 	peers, _ := noise.LoadPeerStore(filepath.Join(tmp, "peers.json"))

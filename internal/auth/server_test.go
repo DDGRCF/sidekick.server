@@ -545,6 +545,20 @@ func TestDevLoginIsOptInAndLoopbackOnly(t *testing.T) {
 		t.Fatalf("spoofed X-Forwarded-For = %d, want 403", spoofRec.Code)
 	}
 
+	// 4b. Behind a reverse proxy every socket is loopback, so a proxied request
+	// must never be treated as a local one.
+	proxied := httptest.NewRequest(http.MethodPost, "/auth/dev/login", nil)
+	proxied.RemoteAddr = "127.0.0.1:51234"
+	proxied.Header.Set("X-Forwarded-For", "127.0.0.1")
+	proxiedRec := httptest.NewRecorder()
+	h.ServeHTTP(proxiedRec, proxied)
+	if proxiedRec.Code != http.StatusForbidden {
+		t.Fatalf("proxied dev login = %d, want 403", proxiedRec.Code)
+	}
+	if !strings.Contains(proxiedRec.Body.String(), "dev_login_proxied") {
+		t.Fatalf("proxied dev login should explain itself: %s", proxiedRec.Body.String())
+	}
+
 	// 5. /auth/relay advertises availability only when enabled.
 	info := doJSON(t, h, http.MethodGet, "/auth/relay", "", nil)
 	if !strings.Contains(info.Body.String(), `"dev_login":false`) {

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"image"
 	"image/color"
 	_ "image/gif" // Register GIF decoder for image.Decode / DecodeConfig.
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,22 +37,26 @@ const (
 )
 
 type mediaEntry struct {
-	data     []byte
-	mimeType string
-	filename string
-	sha256   []byte
-	width    uint32
-	height   uint32
-	thumb    []byte
+	kind      sidekickv1.MediaKind
+	data      []byte
+	filePath  string
+	sizeBytes uint64
+	mimeType  string
+	filename  string
+	sha256    []byte
+	width     uint32
+	height    uint32
+	thumb     []byte
 }
 
-// MediaStore resolves workspace-scoped images and serves chunked payloads over GetMedia.
+// MediaStore resolves workspace-scoped media and serves chunked payloads over GetMedia.
 type MediaStore struct {
 	workspaces []string
 
-	mu    sync.RWMutex
-	items map[string]mediaEntry
-	order []string
+	mu      sync.RWMutex
+	items   map[string]mediaEntry
+	order   []string
+	uploads map[string]*uploadSession
 }
 
 // NewMediaStore constructs a MediaStore bounded to allowlisted workspaces.
@@ -58,12 +64,13 @@ func NewMediaStore(workspaces []string) *MediaStore {
 	return &MediaStore{
 		workspaces: workspaces,
 		items:      make(map[string]mediaEntry),
+		uploads:    make(map[string]*uploadSession),
 	}
 }
 
 var (
 	mdImageRe   = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)`)
-	pathImageRe = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif))(?:\b|$)`)
+	pathMediaRe = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|opus|aac|flac))(?:\b|$)`)
 )
 
 // EnrichMessages clones msgs, downscales inline image thumbnails while caching full
@@ -115,39 +122,88 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 	}
 
 	for _, cand := range candidates {
-		resolved, ok := m.resolveWorkspaceImage(convCwd, cand)
+		resolved, sizeBytes, ok := m.resolveWorkspaceMedia(convCwd, cand)
 		if !ok {
 			continue
 		}
-		raw, err := os.ReadFile(resolved)
-		if err != nil || len(raw) == 0 || len(raw) > MaxInlineMediaBytes {
+		baseName := filepath.Base(resolved)
+		ext := strings.ToLower(filepath.Ext(baseName))
+		kind := kindFromMedia(sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED, "", baseName)
+		if kind == sidekickv1.MediaKind_MEDIA_KIND_IMAGE {
+			if sizeBytes > MaxInlineMediaBytes {
+				continue
+			}
+			raw, err := os.ReadFile(resolved)
+			if err != nil || len(raw) == 0 || len(raw) > MaxInlineMediaBytes {
+				continue
+			}
+			mime := detectImageMime(resolved, raw)
+			entry := m.registerBytes(raw, mime, baseName)
+			id := entryShaID(entry.sha256)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			cloned.Parts = append(cloned.Parts, &sidekickv1.Part{
+				Kind: &sidekickv1.Part_Media{Media: &sidekickv1.MediaPart{
+					MediaId:     id,
+					Kind:        sidekickv1.MediaKind_MEDIA_KIND_IMAGE,
+					MimeType:    entry.mimeType,
+					Filename:    entry.filename,
+					SizeBytes:   uint64(len(entry.data)),
+					Width:       entry.width,
+					Height:      entry.height,
+					Sha256Plain: entry.sha256,
+					Thumbnail:   entry.thumb,
+				}},
+			})
 			continue
 		}
-		mime := detectImageMime(resolved, raw)
-		entry := m.registerBytes(raw, mime, filepath.Base(resolved))
-		id := entryShaID(entry.sha256)
+
+		sum, err := hashFileSHA256(resolved)
+		if err != nil || len(sum) == 0 {
+			continue
+		}
+		id := entryShaID(sum)
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
+		mime := mimeTypeForMediaExt(ext)
+		entry := mediaEntry{
+			kind:      kind,
+			filePath:  resolved,
+			sizeBytes: sizeBytes,
+			mimeType:  mime,
+			filename:  baseName,
+			sha256:    sum,
+		}
+		m.mu.Lock()
+		if _, existed := m.items[id]; !existed {
+			m.order = append(m.order, id)
+		}
+		m.items[id] = entry
+		for len(m.order) > maxCachedMedia {
+			evict := m.order[0]
+			m.order = m.order[1:]
+			delete(m.items, evict)
+		}
+		m.mu.Unlock()
 		cloned.Parts = append(cloned.Parts, &sidekickv1.Part{
 			Kind: &sidekickv1.Part_Media{Media: &sidekickv1.MediaPart{
 				MediaId:     id,
-				Kind:        sidekickv1.MediaKind_MEDIA_KIND_IMAGE,
-				MimeType:    entry.mimeType,
-				Filename:    entry.filename,
-				SizeBytes:   uint64(len(entry.data)),
-				Width:       entry.width,
-				Height:      entry.height,
-				Sha256Plain: entry.sha256,
-				Thumbnail:   entry.thumb,
+				Kind:        kind,
+				MimeType:    mime,
+				Filename:    baseName,
+				SizeBytes:   sizeBytes,
+				Sha256Plain: sum,
 			}},
 		})
 	}
 	return cloned
 }
 
-// GetChunk returns a chunk of the cached media payload for GetMediaRequest.
+// GetChunk returns a chunk of the cached or disk-backed media payload for GetMediaRequest.
 func (m *MediaStore) GetChunk(mediaID string, offset uint64, limit uint32) (*sidekickv1.GetMediaResponse, error) {
 	if m == nil || mediaID == "" {
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "media_id required", nil)
@@ -159,7 +215,10 @@ func (m *MediaStore) GetChunk(mediaID string, offset uint64, limit uint32) (*sid
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "media not found", nil)
 	}
 
-	total := uint64(len(entry.data))
+	total := entry.sizeBytes
+	if total == 0 {
+		total = uint64(len(entry.data))
+	}
 	if offset > total {
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "offset exceeds media size", nil)
 	}
@@ -175,7 +234,21 @@ func (m *MediaStore) GetChunk(mediaID string, offset uint64, limit uint32) (*sid
 		end = total
 	}
 	chunk := make([]byte, end-offset)
-	copy(chunk, entry.data[offset:end])
+	if len(entry.data) > 0 {
+		copy(chunk, entry.data[offset:end])
+	} else if entry.filePath != "" && len(chunk) > 0 {
+		f, err := os.Open(entry.filePath)
+		if err != nil {
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "media file unavailable", err)
+		}
+		n, err := f.ReadAt(chunk, int64(offset))
+		_ = f.Close()
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, "read media chunk", err)
+		}
+		chunk = chunk[:n]
+		end = offset + uint64(n)
+	}
 	return &sidekickv1.GetMediaResponse{
 		MediaId:     mediaID,
 		MimeType:    entry.mimeType,
@@ -244,14 +317,14 @@ func entryShaID(sum []byte) string {
 	return hex.EncodeToString(sum)
 }
 
-func (m *MediaStore) resolveWorkspaceImage(convCwd, rawPath string) (string, bool) {
+func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uint64, bool) {
 	if rawPath == "" || strings.Contains(rawPath, "://") || strings.HasPrefix(rawPath, "data:") {
-		return "", false
+		return "", 0, false
 	}
 	clean := strings.Trim(rawPath, `"'<>`)
 	expanded, err := config.ExpandHome(clean)
 	if err != nil {
-		return "", false
+		return "", 0, false
 	}
 
 	var attempts []string
@@ -272,15 +345,15 @@ func (m *MediaStore) resolveWorkspaceImage(convCwd, rawPath string) (string, boo
 			continue
 		}
 		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxInlineMediaBytes {
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxStreamMediaBytes {
 			continue
 		}
 		if !isInsideAllowlistedWorkspace(m.workspaces, resolved) {
 			continue
 		}
-		return resolved, true
+		return resolved, uint64(info.Size()), true
 	}
-	return "", false
+	return "", 0, false
 }
 
 func isInsideAllowlistedWorkspace(workspaces []string, resolvedFile string) bool {
@@ -318,7 +391,7 @@ func extractImageCandidates(text string) []string {
 			out = append(out, sub[1])
 		}
 	}
-	for _, sub := range pathImageRe.FindAllStringSubmatch(text, -1) {
+	for _, sub := range pathMediaRe.FindAllStringSubmatch(text, -1) {
 		if len(sub) > 1 {
 			out = append(out, sub[1])
 		}
