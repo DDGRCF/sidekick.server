@@ -95,10 +95,18 @@ func (s *Service) HandoverSession(ctx context.Context, deviceID string, req *sid
 
 	sourceLabel := srcTool
 	if sourceLabel == "" {
-		sourceLabel = sourceSID
+		sourceLabel = "unknown"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Sidekick Handover: %s -> %s · %s]", sourceLabel, targetTool, resolvedCwd)
+	b.WriteString("[Sidekick Handover]\n")
+	fmt.Fprintf(&b, "source_agent: %s\n", sourceLabel)
+	fmt.Fprintf(&b, "source_session_id: %s\n", sourceSID)
+	if srcConvID != "" {
+		fmt.Fprintf(&b, "source_conversation_id: %s\n", srcConvID)
+	}
+	fmt.Fprintf(&b, "target_agent: %s\n", targetTool)
+	fmt.Fprintf(&b, "target_session_id: %s\n", targetSess.GetId())
+	fmt.Fprintf(&b, "workspace: %s", resolvedCwd)
 	if note != "" {
 		b.WriteString("\n\n## Handover Instructions\n")
 		b.WriteString(note)

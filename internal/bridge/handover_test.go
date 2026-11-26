@@ -127,11 +127,42 @@ func TestHandoverToExistingLiveSession(t *testing.T) {
 		t.Fatalf("expected 1 injected input on target session, got %d", len(injected))
 	}
 	got := injected[0]
-	if !strings.Contains(got, "请接手修复 Go 单测并提交验证报告") {
-		t.Fatalf("expected handover note in prompt, got %q", got)
+	for _, want := range []string{
+		"source_agent: claude",
+		"source_session_id: " + srcSID,
+		"target_agent: codex",
+		"target_session_id: " + dstSID,
+		"workspace: " + ws,
+		"请接手修复 Go 单测并提交验证报告",
+		"finished auth middleware",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in prompt, got %q", want, got)
+		}
 	}
-	if !strings.Contains(got, "finished auth middleware") || strings.Contains(got, "\x1b[32m") {
+	if strings.Contains(got, "\x1b[32m") {
 		t.Fatalf("expected ANSI-stripped context in prompt, got %q", got)
+	}
+
+	// Default mode (IncludeContext=false): only essential source/target metadata + user note, no recent context dump.
+	_, err = svc.HandoverSession(context.Background(), "phone-1", &sidekickv1.HandoverSessionRequest{
+		SourceSessionId: srcSID,
+		TargetTool:      "codex",
+		TargetSessionId: dstSID,
+		HandoverNote:    "仅交接必要信息给目标 Agent",
+		IncludeContext:  false,
+	})
+	if err != nil {
+		t.Fatalf("HandoverSession (no context) failed: %v", err)
+	}
+	minimal := hm.inputs[dstSID][1]
+	for _, want := range []string{"source_agent: claude", "source_session_id: " + srcSID, "仅交接必要信息给目标 Agent"} {
+		if !strings.Contains(minimal, want) {
+			t.Fatalf("expected %q in minimal handover prompt, got %q", want, minimal)
+		}
+	}
+	if strings.Contains(minimal, "finished auth middleware") || strings.Contains(minimal, "## Recent Context") {
+		t.Fatalf("did not expect recent context when IncludeContext=false, got %q", minimal)
 	}
 }
 
