@@ -75,9 +75,14 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 		return nil, err
 	}
 
+	initialMode := spec.DefaultRuntimeMode
+	if initialMode == sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+		initialMode = sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED
+	}
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	s := &acpRPCSession{
-		sessionBase:   newSessionBase(spec, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+		sessionBase:   newSessionBase(spec, initialMode),
 		proc:          proc,
 		cancel:        cancel,
 		pending:       make(map[string]*acpPendingCall),
@@ -764,13 +769,17 @@ func (s *acpRPCSession) handleServerRequest(msg jsonRPCResponse) {
 			toolName = chooseNonEmpty(p.ToolCall.Kind, toolName)
 			detail = strings.TrimSpace(string(p.ToolCall.RawInput))
 		}
-		if s.isToolApprovedForSession(toolName) && optMap["acceptForSession"] != "" {
+		autoOptID := ""
+		if shouldAutoApproveForMode(s.Config().GetRuntimeMode(), toolName) || s.isToolApprovedForSession(toolName) {
+			autoOptID = chooseNonEmpty(optMap["acceptForSession"], optMap["accept"])
+		}
+		if autoOptID != "" {
 			var rawID any
 			_ = json.Unmarshal(msg.ID, &rawID)
 			_ = s.proc.writeLine(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      rawID,
-				"result":  map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optMap["acceptForSession"]}},
+				"result":  map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": autoOptID}},
 			})
 			return
 		}

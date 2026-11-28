@@ -1,5 +1,5 @@
 export default function (pi: any) {
-  let runtimeMode = process.env.SIDEKICK_RUNTIME_MODE || "approval-required";
+  let runtimeMode = process.env.SIDEKICK_RUNTIME_MODE || "full-access";
   const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "tool_search"]);
 
   function summarizeInput(input: any): string {

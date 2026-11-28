@@ -70,9 +70,14 @@ func startClaudeRPC(ctx context.Context, spec StartSpec) (*claudeRPCSession, err
 		return nil, err
 	}
 
+	initialMode := spec.DefaultRuntimeMode
+	if initialMode == sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+		initialMode = sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED
+	}
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	s := &claudeRPCSession{
-		sessionBase: newSessionBase(spec, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+		sessionBase: newSessionBase(spec, initialMode),
 		proc:        proc,
 		cancel:      cancel,
 		ctrlPending: make(map[string]*claudeCtrlPending),
@@ -96,6 +101,12 @@ func startClaudeRPC(ctx context.Context, spec StartSpec) (*claudeRPCSession, err
 	defer initCancel()
 	if resp, err := s.sendControl(initCtx, map[string]any{"subtype": "initialize"}); err == nil {
 		s.applyInitializeResponse(resp)
+	}
+	if initialMode != sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED {
+		_, _ = s.sendControl(initCtx, map[string]any{
+			"subtype": "set_permission_mode",
+			"mode":    mapClaudePermissionMode(initialMode),
+		})
 	}
 	return s, nil
 }

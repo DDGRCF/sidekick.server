@@ -69,6 +69,8 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 		}
 	}
 	hist := history.NewRegistry(nil)
+	rtMgr := runtime.NewManager(stateDir, hist)
+	rtMgr.WithDefaultRuntimeModes(cfg.DefaultRuntimeMode, cfg.ToolRuntimeModes)
 	return &Service{
 		Cfg:      cfg,
 		Tmux:     mux.NewTmux(cfg.TmuxSocket),
@@ -76,7 +78,7 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 		Launcher: launch.New(cfg.NvimRepo, stateDir),
 		Audit:    audit.New(cfg.AuditLog),
 		History:  hist,
-		Runtime:  runtime.NewManager(stateDir, hist),
+		Runtime:  rtMgr,
 		Media:    NewMediaStore(cfg.Workspaces),
 		files:    newFileIndexCache(),
 		StateDir: stateDir,

@@ -52,21 +52,24 @@ type CommandFactory func(ctx context.Context, tool, cwd string, args []string, e
 
 // StartSpec captures normalized launch parameters for starting a runtime Session.
 type StartSpec struct {
-	SID          string
-	Tool         string
-	Cwd          string
-	InstanceID   string
-	ResumeConvID string
-	ResumePath   string
-	StateDir     string
-	CmdFactory   CommandFactory
+	SID                string
+	Tool               string
+	Cwd                string
+	InstanceID         string
+	ResumeConvID       string
+	ResumePath         string
+	StateDir           string
+	DefaultRuntimeMode sidekickv1.RuntimeMode
+	CmdFactory         CommandFactory
 }
 
 // Manager coordinates active native RPC agent sessions across all 5 tools.
 type Manager struct {
-	stateDir   string
-	history    *history.Registry
-	cmdFactory CommandFactory
+	stateDir           string
+	history            *history.Registry
+	cmdFactory         CommandFactory
+	defaultRuntimeMode string
+	toolRuntimeModes   map[string]string
 
 	mu       sync.RWMutex
 	sessions map[string]Session
@@ -88,6 +91,23 @@ func NewManager(stateDir string, hist *history.Registry) *Manager {
 // WithCommandFactory sets a custom command factory (intended for tests).
 func (m *Manager) WithCommandFactory(fn CommandFactory) {
 	m.cmdFactory = fn
+}
+
+// WithDefaultRuntimeModes configures global and per-tool fallback permission modes.
+func (m *Manager) WithDefaultRuntimeModes(defaultMode string, perTool map[string]string) {
+	if m == nil {
+		return
+	}
+	m.defaultRuntimeMode = defaultMode
+	if len(perTool) > 0 {
+		cp := make(map[string]string, len(perTool))
+		for k, v := range perTool {
+			cp[k] = v
+		}
+		m.toolRuntimeModes = cp
+	} else {
+		m.toolRuntimeModes = nil
+	}
 }
 
 // CanonicalTool normalizes aliases such as "agy" -> "antigravity".
@@ -149,14 +169,15 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	}
 
 	spec := StartSpec{
-		SID:          sessionID,
-		Tool:         canonical,
-		Cwd:          normCwd,
-		InstanceID:   instanceID,
-		ResumeConvID: strings.TrimSpace(resumeConvID),
-		ResumePath:   resumePath,
-		StateDir:     m.stateDir,
-		CmdFactory:   m.cmdFactory,
+		SID:                sessionID,
+		Tool:               canonical,
+		Cwd:                normCwd,
+		InstanceID:         instanceID,
+		ResumeConvID:       strings.TrimSpace(resumeConvID),
+		ResumePath:         resumePath,
+		StateDir:           m.stateDir,
+		DefaultRuntimeMode: resolveLocalDefaultRuntimeMode(canonical, normCwd, m.defaultRuntimeMode, m.toolRuntimeModes, ""),
+		CmdFactory:         m.cmdFactory,
 	}
 
 	var sess Session

@@ -23,18 +23,20 @@ const (
 
 // BridgeConfig configures the local sidekick-bridge daemon.
 type BridgeConfig struct {
-	RelayURL      string   `toml:"relay_url"`
-	Workspaces    []string `toml:"workspaces"`
-	Tools         []string `toml:"tools"`
-	StateDir      string   `toml:"state_dir"`
-	AuditLog      string   `toml:"audit_log"`
-	NvimRepo      string   `toml:"nvim_repo"`
-	TmuxSocket    string   `toml:"tmux_socket"`
-	ScreenIdleMs  int      `toml:"screen_idle_ms"`
-	MuxDumpLines  int      `toml:"mux_dump_lines"`
-	MaxInputBytes int      `toml:"max_input_bytes"`
-	LogLevel      string   `toml:"log_level"`
-	LogFormat     string   `toml:"log_format"`
+	RelayURL           string            `toml:"relay_url"`
+	Workspaces         []string          `toml:"workspaces"`
+	Tools              []string          `toml:"tools"`
+	StateDir           string            `toml:"state_dir"`
+	AuditLog           string            `toml:"audit_log"`
+	NvimRepo           string            `toml:"nvim_repo"`
+	TmuxSocket         string            `toml:"tmux_socket"`
+	ScreenIdleMs       int               `toml:"screen_idle_ms"`
+	MuxDumpLines       int               `toml:"mux_dump_lines"`
+	MaxInputBytes      int               `toml:"max_input_bytes"`
+	LogLevel           string            `toml:"log_level"`
+	LogFormat          string            `toml:"log_format"`
+	DefaultRuntimeMode string            `toml:"default_runtime_mode"`
+	ToolRuntimeModes   map[string]string `toml:"tool_runtime_modes"`
 }
 
 // RelayConfig configures the public sidekick-relay server.

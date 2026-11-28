@@ -2,8 +2,9 @@ VERSION ?= dev
 LDFLAGS := -X main.version=$(VERSION)
 BIN := bin
 NPM ?= npm
+RELAY_HOST ?= jdserver
 
-.PHONY: all admin-ui generate build test lint tidy clean
+.PHONY: all admin-ui generate build deploy-relay test lint tidy clean
 
 all: build
 
@@ -32,6 +33,14 @@ generate:
 build: admin-ui
 	go build -ldflags "$(LDFLAGS)" -o $(BIN)/sidekick-bridge ./cmd/sidekick-bridge
 	go build -ldflags "$(LDFLAGS)" -o $(BIN)/sidekick-relay ./cmd/sidekick-relay
+
+deploy-relay: admin-ui
+	mkdir -p /tmp/sidekick-deploy
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+	  -ldflags "-s -w -X main.version=$$(date +%Y%m%d)-$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" \
+	  -o /tmp/sidekick-deploy/sidekick-relay ./cmd/sidekick-relay
+	scp /tmp/sidekick-deploy/sidekick-relay $(RELAY_HOST):/usr/local/bin/.sidekick-relay.new
+	ssh $(RELAY_HOST) 'chmod 755 /usr/local/bin/.sidekick-relay.new && mv -f /usr/local/bin/.sidekick-relay.new /usr/local/bin/sidekick-relay && systemctl restart sidekick-relay && sleep 1 && systemctl is-active sidekick-relay'
 
 test:
 	go test -race ./...

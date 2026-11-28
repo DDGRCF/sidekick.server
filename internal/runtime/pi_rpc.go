@@ -137,8 +137,13 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 		args = append(args, "--session", spec.ResumeConvID)
 	}
 
+	initialMode := spec.DefaultRuntimeMode
+	if initialMode == sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+		initialMode = sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS
+	}
+
 	extraEnv := map[string]string{
-		"SIDEKICK_RUNTIME_MODE": runtimeModeToString(sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+		"SIDEKICK_RUNTIME_MODE": runtimeModeToString(initialMode),
 	}
 	proc, err := startStdioProc(ctx, spec, "pi", args, extraEnv)
 	if err != nil {
@@ -147,7 +152,7 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	s := &piRPCSession{
-		sessionBase:   newSessionBase(spec, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+		sessionBase:   newSessionBase(spec, initialMode),
 		proc:          proc,
 		cancel:        cancel,
 		pending:       make(map[string]*piPendingResp),

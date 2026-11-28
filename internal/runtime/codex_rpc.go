@@ -74,9 +74,14 @@ func startCodexRPC(ctx context.Context, spec StartSpec) (*codexRPCSession, error
 		return nil, err
 	}
 
+	initialMode := spec.DefaultRuntimeMode
+	if initialMode == sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+		initialMode = sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED
+	}
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	s := &codexRPCSession{
-		sessionBase:   newSessionBase(spec, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+		sessionBase:   newSessionBase(spec, initialMode),
 		proc:          proc,
 		cancel:        cancel,
 		pending:       make(map[string]*codexPendingCall),

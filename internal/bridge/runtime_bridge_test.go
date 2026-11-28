@@ -65,6 +65,7 @@ for line in sys.stdin:
 	cfg := config.DefaultBridgeConfig()
 	cfg.Workspaces = []string{ws}
 	cfg.Tools = []string{"pi"}
+	cfg.ToolRuntimeModes = map[string]string{"pi": "approval-required"}
 	cfg.StateDir = filepath.Join(tmp, "state")
 	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
 
