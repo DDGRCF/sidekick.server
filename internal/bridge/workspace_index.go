@@ -187,6 +187,9 @@ func DiscoverCommands(homeDir, tool, cwd string) []*sidekickv1.SlashCommand {
 	for _, c := range CoreBuiltinCommands(tool) {
 		add(c)
 	}
+	for _, c := range sidekickBuiltinPrompts() {
+		add(c)
+	}
 
 	// Project-local custom commands & skills first.
 	if cwd != "" {
@@ -253,7 +256,7 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 		return []*sidekickv1.SlashCommand{
 			b("compact", "压缩会话上下文（可选重点说明）", "[focus]"),
 			b("clear", "清空当前对话上下文", ""),
-			b("model", "切换当前对话模型", "<model>"),
+			b("model", "切换当前对话模型", ""),
 			b("context", "查看上下文窗口占用情况", ""),
 			b("diff", "查看当前工作区变更", ""),
 			b("review", "代码变更审查", "[target]"),
@@ -261,7 +264,7 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 	case "codex":
 		return []*sidekickv1.SlashCommand{
 			b("compact", "压缩会话上下文摘要", "[focus]"),
-			b("model", "切换模型或推理强度", "<model>"),
+			b("model", "切换模型或推理强度", ""),
 			b("diff", "查看工作区 Git diff", ""),
 			b("approvals", "调整审批与权限策略", ""),
 			b("status", "显示当前会话状态", ""),
@@ -269,14 +272,18 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 		}
 	case "pi":
 		return []*sidekickv1.SlashCommand{
+			b("model", "打开模型选择弹窗", ""),
+			b("thinking", "调整思考强度", ""),
+			b("settings", "打开 Pi 会话设置", ""),
+			b("theme", "切换界面主题", ""),
 			b("compact", "压缩上下文并保留关键状态", "[focus]"),
 			b("clear", "开启新会话 / 清空上下文", ""),
-			b("model", "切换可用模型", "<model>"),
 			b("tree", "浏览对话分支树", ""),
 			b("reload", "重载扩展与技能配置", ""),
 		}
 	case "devin", "antigravity", "agy":
 		return []*sidekickv1.SlashCommand{
+			b("model", "切换当前对话模型", ""),
 			b("compact", "压缩上下文摘要", "[focus]"),
 			b("clear", "清空当前会话上下文", ""),
 			b("status", "查看会话状态", ""),
@@ -289,6 +296,25 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 			b("status", "查看会话状态", ""),
 			b("help", "显示内置命令帮助", ""),
 		}
+	}
+}
+
+func sidekickBuiltinPrompts() []*sidekickv1.SlashCommand {
+	p := func(name, desc string) *sidekickv1.SlashCommand {
+		return &sidekickv1.SlashCommand{
+			Name:        name,
+			Description: desc,
+			Source:      sidekickv1.SlashCommandSource_SLASH_COMMAND_SOURCE_PLUGIN,
+		}
+	}
+	return []*sidekickv1.SlashCommand{
+		p("changes", "Sidekick: 审查当前工作区改动"),
+		p("diagnostics", "Sidekick: 修复当前文件诊断错误"),
+		p("review", "Sidekick: 代码审查当前目标"),
+		p("fix", "Sidekick: 修复选中或当前位置问题"),
+		p("explain", "Sidekick: 解释选中或当前代码"),
+		p("tests", "Sidekick: 为当前代码编写测试"),
+		p("optimize", "Sidekick: 优化选中或当前代码"),
 	}
 }
 

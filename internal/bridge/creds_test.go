@@ -95,3 +95,39 @@ func TestBridgeAuthClientLoginWhoamiLogout(t *testing.T) {
 		t.Fatalf("expected device.json removed, got %v", err)
 	}
 }
+
+func TestApproveDeviceLoginViaDev(t *testing.T) {
+	var approvedCode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/auth/dev/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "dev-acc-1",
+				"refresh_token": "dev-ref-1",
+				"expires_at_ms": time.Now().Add(time.Hour).UnixMilli(),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/auth/device/approve":
+			if got := r.Header.Get("Authorization"); got != "Bearer dev-acc-1" {
+				t.Fatalf("unexpected auth header: %q", got)
+			}
+			var body struct {
+				UserCode string `json:"user_code"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			approvedCode = body.UserCode
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewAuthClient(srv.URL, t.TempDir())
+	if err := client.ApproveDeviceLoginViaDev(context.Background(), "DEV12345"); err != nil {
+		t.Fatal(err)
+	}
+	if approvedCode != "DEV12345" {
+		t.Fatalf("approvedCode = %q, want DEV12345", approvedCode)
+	}
+}

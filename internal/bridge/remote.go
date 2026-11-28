@@ -10,7 +10,12 @@ import (
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/agentstream"
+	"github.com/DDGRCF/sidekick.server/internal/history"
 	"github.com/DDGRCF/sidekick.server/internal/mux"
+	"github.com/DDGRCF/sidekick.server/internal/runtime"
+	"github.com/DDGRCF/sidekick.server/internal/sid"
+	"github.com/DDGRCF/sidekick.server/internal/state"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -24,13 +29,15 @@ type subKey struct {
 
 type subEntry struct {
 	cancel context.CancelFunc
+	stream *liveStreamState
 }
 
 // RemoteHandler dispatches L3 protobuf Frames to Service and manages per-peer stream subscriptions.
 type RemoteHandler struct {
-	Svc   *Service
-	Agent string
-	Send  FrameSender
+	Svc     *Service
+	Agent   string
+	Send    FrameSender
+	Streams *agentstream.Registry
 
 	mu            sync.Mutex
 	subs          map[subKey]*subEntry
@@ -50,6 +57,7 @@ func NewRemoteHandler(svc *Service, agent string, send FrameSender) *RemoteHandl
 		Svc:           svc,
 		Agent:         agent,
 		Send:          send,
+		Streams:       agentstream.NewRegistry(),
 		subs:          make(map[subKey]*subEntry),
 		lastRemoteIn:  make(map[string]time.Time),
 		localTyping:   make(map[string]time.Time),
@@ -140,6 +148,9 @@ func (h *RemoteHandler) HandleFrame(ctx context.Context, peerID string, f *sidek
 			return
 		}
 		h.replyAck(ctx, peerID, f.Id)
+		if req.Submit && (h.Svc.Runtime == nil || h.Svc.Runtime.Get(req.SessionId) == nil) {
+			h.beginPromptStreaming(ctx, req.SessionId, req.Text)
+		}
 
 	case *sidekickv1.Frame_Keys:
 		req := body.Keys
@@ -228,6 +239,60 @@ func (h *RemoteHandler) HandleFrame(ctx context.Context, peerID string, f *sidek
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
 			Body: &sidekickv1.Frame_Commands{Commands: resp},
 		})
+
+	case *sidekickv1.Frame_GetSessionConfig:
+		cfg, err := h.Svc.GetSessionConfig(ctx, body.GetSessionConfig.GetSessionId())
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_SessionConfig_{SessionConfig_: cfg},
+		})
+
+	case *sidekickv1.Frame_SetSessionConfig:
+		cfg, err := h.Svc.SetSessionConfig(ctx, peerID, body.SetSessionConfig)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_SessionConfig_{SessionConfig_: cfg},
+		})
+
+	case *sidekickv1.Frame_RespondRuntimeRequest:
+		if err := h.Svc.RespondRuntimeRequest(ctx, peerID, body.RespondRuntimeRequest); err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.replyAck(ctx, peerID, f.Id)
+
+	case *sidekickv1.Frame_InterruptTurn:
+		if err := h.Svc.InterruptTurn(ctx, peerID, body.InterruptTurn.GetSessionId()); err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.replyAck(ctx, peerID, f.Id)
+
+	case *sidekickv1.Frame_GetWorkspaceContext:
+		wc, err := h.Svc.GetWorkspaceContext(ctx, body.GetWorkspaceContext)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_WorkspaceContext_{WorkspaceContext_: wc},
+		})
+
+	case *sidekickv1.Frame_OpenInNvim:
+		resp, err := h.Svc.OpenInNvim(ctx, peerID, body.OpenInNvim)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_OpenInNvimResp{OpenInNvimResp: resp},
+		})
 	}
 }
 
@@ -235,6 +300,46 @@ func (h *RemoteHandler) markRemoteInput(sid string) {
 	h.mu.Lock()
 	h.lastRemoteIn[sid] = time.Now()
 	h.mu.Unlock()
+}
+
+func (h *RemoteHandler) beginPromptStreaming(ctx context.Context, sid, text string) {
+	type pendingDraft struct {
+		peerID string
+		draft  *sidekickv1.StreamingDraft
+	}
+	var emits []pendingDraft
+	h.mu.Lock()
+	for k, entry := range h.subs {
+		if k.sessionID == sid && entry.stream != nil {
+			if emit, d := entry.stream.beginPrompt(text, ""); emit && d != nil {
+				emits = append(emits, pendingDraft{peerID: k.peerID, draft: d})
+			}
+		}
+	}
+	h.mu.Unlock()
+	for _, em := range emits {
+		h.sendDraftEvent(ctx, em.peerID, sid, em.draft)
+	}
+}
+
+func (h *RemoteHandler) sendDraftEvent(ctx context.Context, peerID, sid string, draft *sidekickv1.StreamingDraft) {
+	if draft == nil {
+		return
+	}
+	h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+		SessionId: sid,
+		Kind:      &sidekickv1.SessionEvent_Draft{Draft: draft},
+	})
+}
+
+func (h *RemoteHandler) sendDialogEvent(ctx context.Context, peerID, sid string, dialog *sidekickv1.InteractiveDialog) {
+	if dialog == nil {
+		return
+	}
+	h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+		SessionId: sid,
+		Kind:      &sidekickv1.SessionEvent_Dialog{Dialog: dialog},
+	})
 }
 
 func (h *RemoteHandler) reply(ctx context.Context, peerID string, replyTo uint64, f *sidekickv1.Frame) {
@@ -288,7 +393,7 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 		h.replyErr(ctx, peerID, replyTo, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "session_id required", nil))
 		return
 	}
-	sid := req.SessionId
+	sidStr := req.SessionId
 
 	wantScreen := false
 	wantMessages := false
@@ -301,22 +406,34 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 		}
 	}
 
-	h.unsubscribe(peerID, sid)
+	h.unsubscribe(peerID, sidStr)
 	subCtx, cancel := context.WithCancel(ctx)
+	parsedTool := ""
+	if parsed, ok := sid.Parse(sidStr); ok {
+		parsedTool = parsed.Tool
+	}
+	ls := &liveStreamState{wantDraft: wantMessages, tool: parsedTool}
 	h.mu.Lock()
-	h.subs[subKey{peerID: peerID, sessionID: sid}] = &subEntry{cancel: cancel}
+	h.subs[subKey{peerID: peerID, sessionID: sidStr}] = &subEntry{cancel: cancel, stream: ls}
 	h.mu.Unlock()
 
-	h.Svc.auditAction(peerID, "subscribe", sid, 0, "", true, "")
+	h.Svc.auditAction(peerID, "subscribe", sidStr, 0, "", true, "")
 	h.replyAck(ctx, peerID, replyTo)
 
-	if wantScreen {
-		go h.streamScreen(subCtx, peerID, sid)
+	if h.Svc.Runtime != nil {
+		if rtSess := h.Svc.Runtime.Get(sidStr); rtSess != nil {
+			go h.streamRPCSession(subCtx, peerID, sidStr, rtSess, req.AfterSeq)
+			return
+		}
+	}
+
+	if wantScreen || wantMessages {
+		go h.streamScreen(subCtx, peerID, sidStr, wantScreen, wantMessages, parsedTool)
 	}
 	if wantMessages {
-		go h.streamMessages(subCtx, peerID, sid, req.AfterSeq)
+		go h.streamMessages(subCtx, peerID, sidStr, req.AfterSeq, ls)
 	}
-	go h.watchSessionMetadata(subCtx, peerID, sid)
+	go h.watchSessionMetadata(subCtx, peerID, sidStr)
 }
 
 func fnv64(b []byte) uint64 {
@@ -325,15 +442,20 @@ func fnv64(b []byte) uint64 {
 	return hasher.Sum64()
 }
 
-func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string) {
+// streamScreen streams raw PTY/tmux ANSI snapshots for the Terminal tab (when emitScreen)
+// and detects secondary interactive TUI popups (e.g. /model, /thinking, permission menus)
+// as structured SessionEvent.Dialog events. It NEVER emits Chat Messages or StreamingDrafts.
+func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, emitScreen, detectDialogs bool, tool string) {
 	var revision uint64
 	var lastHash uint64
 	havePrev := false
+	var lastDialogOpen bool
+	var lastDialogDigest [32]byte
 
 	emitOnce := func() bool {
 		capRes, err := h.Svc.Capture(ctx, sid, h.Svc.Cfg.MuxDumpLines)
 		if err != nil {
-			if errors.Is(err, mux.ErrNotFound) {
+			if emitScreen && errors.Is(err, mux.ErrNotFound) {
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 					SessionId: sid,
 					Kind:      &sidekickv1.SessionEvent_Closed{Closed: &sidekickv1.SessionClosed{Reason: "session closed"}},
@@ -346,7 +468,21 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string) {
 		if havePrev && sum == lastHash {
 			return true
 		}
-		if havePrev {
+		if detectDialogs {
+			if dlg := DetectInteractiveDialog(tool, capRes.ANSI); dlg != nil && dlg.Open {
+				d := dialogProtoDigest(dlg)
+				if !lastDialogOpen || d != lastDialogDigest {
+					lastDialogOpen = true
+					lastDialogDigest = d
+					h.sendDialogEvent(ctx, peerID, sid, dlg)
+				}
+			} else if lastDialogOpen {
+				lastDialogOpen = false
+				lastDialogDigest = [32]byte{}
+				h.sendDialogEvent(ctx, peerID, sid, &sidekickv1.InteractiveDialog{Open: false})
+			}
+		}
+		if havePrev && emitScreen {
 			// Approximate local typing presence when screen changes without recent remote input.
 			h.mu.Lock()
 			lastRem := h.lastRemoteIn[sid]
@@ -370,18 +506,20 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string) {
 		}
 		havePrev = true
 		lastHash = sum
-		revision++
-		h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
-			SessionId: sid,
-			Kind: &sidekickv1.SessionEvent_Screen{Screen: &sidekickv1.Screen{
-				Revision:  revision,
-				Cols:      capRes.Cols,
-				Rows:      capRes.Rows,
-				Ansi:      capRes.ANSI,
-				CursorRow: capRes.CursorRow,
-				CursorCol: capRes.CursorCol,
-			}},
-		})
+		if emitScreen {
+			revision++
+			h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+				SessionId: sid,
+				Kind: &sidekickv1.SessionEvent_Screen{Screen: &sidekickv1.Screen{
+					Revision:  revision,
+					Cols:      capRes.Cols,
+					Rows:      capRes.Rows,
+					Ansi:      capRes.ANSI,
+					CursorRow: capRes.CursorRow,
+					CursorCol: capRes.CursorCol,
+				}},
+			})
+		}
 		return true
 	}
 
@@ -402,52 +540,164 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string) {
 	}
 }
 
-func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, afterSeq uint64) {
+func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, afterSeq uint64, ls *liveStreamState) {
 	if h.Svc.History == nil {
 		return
 	}
-	sessions, err := h.Svc.ListSessions(ctx)
-	if err != nil {
-		return
-	}
-	var tool, convID string
-	for _, s := range sessions {
-		if s.Id == sid {
-			tool = s.Tool
-			if s.Conversation != nil {
-				convID = s.Conversation.Id
+
+	subStartedMs := time.Now().UnixMilli()
+	var (
+		tool          string
+		convID        string
+		handle        history.Handle
+		parser        history.Parser
+		foundHandleOk bool
+	)
+
+	resolve := func() bool {
+		sessions, err := h.Svc.ListSessions(ctx)
+		if err != nil {
+			return false
+		}
+		var sessCwd string
+		var matchedSess *sidekickv1.Session
+		for _, s := range sessions {
+			if s.Id == sid {
+				matchedSess = s
+				tool = s.Tool
+				sessCwd = s.Cwd
+				if s.Conversation != nil && s.Conversation.Id != "" {
+					convID = s.Conversation.Id
+				}
+				break
 			}
-			break
+		}
+		if tool == "" || !h.Svc.History.SupportsStructured(tool) {
+			return false
+		}
+		if ls != nil {
+			ls.mu.Lock()
+			ls.tool = tool
+			ls.mu.Unlock()
+		}
+		if convID == "" && sessCwd != "" {
+			if entries, _, lerr := h.Svc.History.ListHistory(ctx, tool, sessCwd, 5, ""); lerr == nil && len(entries) > 0 {
+				cand := entries[0]
+				if cand.GetConversation() != nil && cand.GetUpdatedUnixMs() >= subStartedMs-15_000 {
+					convID = cand.GetConversation().GetId()
+					if matchedSess != nil {
+						matchedSess.Conversation = cand.GetConversation()
+						h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+							SessionId: sid,
+							Kind:      &sidekickv1.SessionEvent_Updated{Updated: matchedSess},
+						})
+					}
+				}
+			}
+		}
+		if convID == "" {
+			return false
+		}
+		hd, p, ferr := h.Svc.History.Find(ctx, tool, convID)
+		if ferr != nil {
+			return false
+		}
+		handle = hd
+		parser = p
+		return true
+	}
+
+	if !resolve() {
+		if tool != "" && !h.Svc.History.SupportsStructured(tool) {
+			return
+		}
+		attempts := 0
+		waitDur := 350 * time.Millisecond
+		timer := time.NewTimer(waitDur)
+		defer timer.Stop()
+		for !foundHandleOk {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				attempts++
+				if resolve() {
+					foundHandleOk = true
+					break
+				}
+				if tool != "" && !h.Svc.History.SupportsStructured(tool) {
+					return
+				}
+				// Back off polling so idle unbound sessions never spin CPU.
+				switch {
+				case attempts >= 20:
+					waitDur = 3 * time.Second
+				case attempts >= 5:
+					waitDur = 1500 * time.Millisecond
+				}
+				timer.Reset(waitDur)
+			}
 		}
 	}
-	if tool == "" || convID == "" || !h.Svc.History.SupportsStructured(tool) {
-		return
-	}
 
-	handle, parser, err := h.Svc.History.Find(ctx, tool, convID)
-	if err != nil {
-		return
-	}
-
-	// Send initial delta after afterSeq.
-	curSeq := afterSeq
-	msgs, _, err := parser.Messages(ctx, handle, afterSeq, 500)
-	if err == nil {
+	sentDigests := make(map[uint64][32]byte)
+	emitMsg := func(raw *sidekickv1.Message) {
+		msg := raw
 		if h.Svc.Media != nil {
-			msgs = h.Svc.Media.EnrichMessages(handle.Cwd, msgs)
+			if enriched := h.Svc.Media.EnrichMessages(handle.Cwd, []*sidekickv1.Message{msg}); len(enriched) == 1 {
+				msg = enriched[0]
+			}
 		}
-		for _, m := range msgs {
-			h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
-				SessionId: sid,
-				Kind:      &sidekickv1.SessionEvent_Message{Message: m},
-			})
-			if m.Seq > curSeq {
-				curSeq = m.Seq
+		d := messageProtoDigest(msg)
+		if prev, ok := sentDigests[msg.Seq]; ok && prev == d {
+			return
+		}
+		sentDigests[msg.Seq] = d
+		h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+			SessionId: sid,
+			Kind:      &sidekickv1.SessionEvent_Message{Message: msg},
+		})
+		if ls != nil {
+			if emit, draft := ls.onCommittedMessage(msg); emit && draft != nil {
+				h.sendDraftEvent(ctx, peerID, sid, draft)
 			}
 		}
 	}
 
-	ch, err := parser.Watch(ctx, handle)
+	// Seed already-known messages so committed tail won't duplicate in live draft,
+	// while sending any new items after afterSeq.
+	allMsgs, _, err := parser.Messages(ctx, handle, 0, 500)
+	if err == nil {
+		var lastAssistant *sidekickv1.Message
+		for _, m := range allMsgs {
+			if m.Seq <= afterSeq {
+				sentDigests[m.Seq] = messageProtoDigest(m)
+				if m.Role == sidekickv1.Role_ROLE_ASSISTANT {
+					lastAssistant = m
+				}
+			} else {
+				emitMsg(m)
+			}
+		}
+		if ls != nil && lastAssistant != nil && afterSeq > 0 {
+			ls.onCommittedMessage(lastAssistant)
+		}
+	}
+
+	// Resolve optional provider control path (e.g. Pi's SIDEKICK_PI_SESSION_FILE)
+	// so native per-agent adapters can tail sideband token streams alongside transcripts.
+	controlPath := h.resolveSessionControlPath(sid)
+
+	streams := h.Streams
+	if streams == nil {
+		streams = agentstream.NewRegistry()
+	}
+	ch, err := streams.Watch(ctx, tool, agentstream.WatchRequest{
+		Handle:      handle,
+		Parser:      parser,
+		StateDir:    h.Svc.StateDir,
+		ControlPath: controlPath,
+	})
 	if err != nil {
 		return
 	}
@@ -460,28 +710,41 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 				return
 			}
 			if ev.Reset {
-				curSeq = 0
+				clear(sentDigests)
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 					SessionId: sid,
 					Kind:      &sidekickv1.SessionEvent_Reset_{Reset_: true},
 				})
 				continue
 			}
-			if ev.Message != nil && ev.Message.Seq > curSeq {
-				curSeq = ev.Message.Seq
-				msg := ev.Message
-				if h.Svc.Media != nil {
-					if enriched := h.Svc.Media.EnrichMessages(handle.Cwd, []*sidekickv1.Message{msg}); len(enriched) == 1 {
-						msg = enriched[0]
-					}
+			if ev.Message != nil {
+				emitMsg(ev.Message)
+			}
+			if ev.Draft != nil && ls != nil {
+				if emit, draft := ls.onAgentDraft(ev.Draft); emit && draft != nil {
+					h.sendDraftEvent(ctx, peerID, sid, draft)
 				}
-				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
-					SessionId: sid,
-					Kind:      &sidekickv1.SessionEvent_Message{Message: msg},
-				})
 			}
 		}
 	}
+}
+
+func (h *RemoteHandler) resolveSessionControlPath(sid string) string {
+	if h.Svc == nil || h.Svc.StateDir == "" {
+		return ""
+	}
+	recs, err := state.List(h.Svc.StateDir)
+	if err != nil {
+		return ""
+	}
+	for _, r := range recs {
+		if r.Key == sid && r.Conversation != nil && r.Conversation.Data != nil {
+			if p, ok := r.Conversation.Data["control"].(string); ok && p != "" {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid string) {
@@ -520,6 +783,66 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 					})
 					break
 				}
+			}
+		}
+	}
+}
+
+func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string, rtSess runtime.Session, afterSeq uint64) {
+	ch := rtSess.Subscribe(ctx, afterSeq)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if ev.Reset {
+				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+					SessionId: sid,
+					Kind:      &sidekickv1.SessionEvent_Reset_{Reset_: true},
+				})
+			}
+			if ev.Config != nil {
+				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+					SessionId: sid,
+					Kind:      &sidekickv1.SessionEvent_ConfigUpdated{ConfigUpdated: ev.Config},
+				})
+			}
+			if ev.Updated != nil {
+				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+					SessionId: sid,
+					Kind:      &sidekickv1.SessionEvent_Updated{Updated: ev.Updated},
+				})
+			}
+			if ev.Message != nil {
+				msg := ev.Message
+				if h.Svc.Media != nil {
+					if enriched := h.Svc.Media.EnrichMessages(rtSess.Cwd(), []*sidekickv1.Message{msg}); len(enriched) == 1 {
+						msg = enriched[0]
+					}
+				}
+				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+					SessionId: sid,
+					Kind:      &sidekickv1.SessionEvent_Message{Message: msg},
+				})
+			}
+			if ev.Draft != nil {
+				h.sendDraftEvent(ctx, peerID, sid, ev.Draft)
+			}
+			if ev.Request != nil {
+				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+					SessionId: sid,
+					Kind:      &sidekickv1.SessionEvent_RuntimeRequest{RuntimeRequest: ev.Request},
+				})
+			}
+			if ev.Closed != nil {
+				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+					SessionId: sid,
+					Kind:      &sidekickv1.SessionEvent_Closed{Closed: ev.Closed},
+				})
+				return
 			}
 		}
 	}

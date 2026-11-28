@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -184,8 +183,6 @@ func convertPiNode(n piNode) *sidekickv1.Message {
 		role = sidekickv1.Role_ROLE_USER
 	case "assistant":
 		role = sidekickv1.Role_ROLE_ASSISTANT
-	case "system":
-		role = sidekickv1.Role_ROLE_SYSTEM
 	case "toolResult", "tool":
 		role = sidekickv1.Role_ROLE_TOOL
 	default:
@@ -193,6 +190,20 @@ func convertPiNode(n piNode) *sidekickv1.Message {
 	}
 
 	parts := parsePiParts(m.Content, role == sidekickv1.Role_ROLE_TOOL, m.ToolCallID, m.IsError)
+	if role == sidekickv1.Role_ROLE_USER {
+		cleaned := make([]*sidekickv1.Part, 0, len(parts))
+		for _, pt := range parts {
+			if tp := pt.GetText(); tp != nil {
+				c := CleanUserPrompt(tp.Text)
+				if c == "" {
+					continue
+				}
+				tp.Text = c
+			}
+			cleaned = append(cleaned, pt)
+		}
+		parts = cleaned
+	}
 	if len(parts) == 0 {
 		return nil
 	}
@@ -324,44 +335,157 @@ func parsePiParts(raw json.RawMessage, isToolResult bool, toolCallID string, isE
 	return parts
 }
 
-// List enumerates pi conversations under root.
-func (p PiParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
-	if _, err := os.Stat(root); os.IsNotExist(err) {
-		return nil, nil
+func readPiHeaderMeta(path string) (id, cwd string) {
+	lines, err := readHeaderLines(path, 32*1024, 6)
+	if err != nil {
+		return "", ""
 	}
-	var entries []*sidekickv1.HistoryEntry
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	for _, line := range lines {
+		var n piNode
+		if json.Unmarshal([]byte(line), &n) != nil {
+			continue
+		}
+		if n.Type == "session" {
+			return n.ID, n.Cwd
+		}
+	}
+	return "", ""
+}
+
+func parsePiSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, string, error) {
+	cacheKey := "pi\x00" + meta.path
+	if v, ok := historySummaryCache.Load(cacheKey); ok {
+		c := v.(cachedHistorySummary)
+		if c.size == meta.size && c.modNano == meta.modNano {
+			return c.entry, c.id, c.cwd, nil
+		}
+	}
+	var entry *sidekickv1.HistoryEntry
+	var id, cwd string
+	if meta.size <= fastSummaryFullParseLimit {
+		parsed, err := parsePiFile(meta.path)
 		if err != nil {
-			return nil
+			return nil, "", "", err
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		id, cwd = parsed.id, parsed.cwd
+		if parsed.id != "" {
+			entry = &sidekickv1.HistoryEntry{
+				Conversation: &sidekickv1.Conversation{
+					Id:        parsed.id,
+					Provider:  "pi",
+					Resumable: true,
+				},
+				Tool:          "pi",
+				Cwd:           parsed.cwd,
+				Title:         parsed.title,
+				CreatedUnixMs: parsed.createdMs,
+				UpdatedUnixMs: parsed.updatedMs,
+				MessageCount:  uint32(len(parsed.msgs)),
+				Preview:       lastPreview(parsed.msgs),
+			}
 		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
+	} else {
+		head, tail, err := readHeadAndTailLines(meta.path, meta.size, fastSummaryHeadBytes, fastSummaryTailBytes)
+		if err != nil {
+			return nil, "", "", err
 		}
-		parsed, perr := parsePiFile(path)
-		if perr != nil || parsed.id == "" {
-			return nil
+		var title string
+		var createdMs, updatedMs int64
+		var previewMsgs []*sidekickv1.Message
+		process := func(lines []string, captureTitle bool) {
+			for _, line := range lines {
+				var n piNode
+				if json.Unmarshal([]byte(line), &n) != nil {
+					continue
+				}
+				if ts := ParseTimestamp(n.Timestamp); ts > 0 {
+					if createdMs == 0 {
+						createdMs = ts
+					}
+					if ts > updatedMs {
+						updatedMs = ts
+					}
+				}
+				if n.Type == "session" {
+					if n.ID != "" {
+						id = n.ID
+					}
+					if n.Cwd != "" {
+						cwd = n.Cwd
+					}
+				} else if n.Type == "message" && n.Message != nil {
+					if msg := convertPiNode(n); msg != nil {
+						if captureTitle && title == "" && msg.Role == sidekickv1.Role_ROLE_USER {
+							for _, pt := range msg.Parts {
+								if tp := pt.GetText(); tp != nil && tp.Text != "" {
+									title = Preview(tp.Text)
+									break
+								}
+							}
+						}
+						previewMsgs = append(previewMsgs, msg)
+					}
+				}
+			}
 		}
-		entries = append(entries, &sidekickv1.HistoryEntry{
-			Conversation: &sidekickv1.Conversation{
-				Id:        parsed.id,
-				Provider:  p.Provider(),
-				Resumable: true,
-			},
-			Tool:          p.Provider(),
-			Cwd:           parsed.cwd,
-			Title:         parsed.title,
-			CreatedUnixMs: parsed.createdMs,
-			UpdatedUnixMs: parsed.updatedMs,
-			MessageCount:  uint32(len(parsed.msgs)),
-			Preview:       lastPreview(parsed.msgs),
-		})
-		return nil
+		process(head, true)
+		if len(tail) > 0 {
+			previewMsgs = nil
+			process(tail, false)
+		}
+		if updatedMs == 0 {
+			updatedMs = meta.modNano / 1e6
+		}
+		if createdMs == 0 {
+			createdMs = updatedMs
+		}
+		if id != "" {
+			estCount := uint32(meta.size / 2048)
+			if estCount == 0 {
+				estCount = 1
+			}
+			entry = &sidekickv1.HistoryEntry{
+				Conversation: &sidekickv1.Conversation{
+					Id:        id,
+					Provider:  "pi",
+					Resumable: true,
+				},
+				Tool:          "pi",
+				Cwd:           cwd,
+				Title:         title,
+				CreatedUnixMs: createdMs,
+				UpdatedUnixMs: updatedMs,
+				MessageCount:  estCount,
+				Preview:       lastPreview(previewMsgs),
+			}
+		}
+	}
+	historySummaryCache.Store(cacheKey, cachedHistorySummary{
+		size:    meta.size,
+		modNano: meta.modNano,
+		id:      id,
+		cwd:     cwd,
+		entry:   entry,
 	})
+	return entry, id, cwd, nil
+}
+
+// List enumerates recent pi conversations under root using cached head/tail summaries.
+func (p PiParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
+	files, err := collectRecentJSONLFiles(ctx, root, fastListMaxScanFiles)
 	if err != nil {
 		return nil, err
+	}
+	entries := make([]*sidekickv1.HistoryEntry, 0, len(files))
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		e, _, _, perr := parsePiSummary(f)
+		if perr != nil || e == nil {
+			continue
+		}
+		entries = append(entries, e)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].UpdatedUnixMs > entries[j].UpdatedUnixMs
@@ -369,27 +493,41 @@ func (p PiParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryE
 	return entries, nil
 }
 
-// Find locates the pi JSONL transcript for convID under root.
+// Find locates the pi JSONL transcript for convID under root via header-only lookup.
 func (p PiParser) Find(ctx context.Context, root, convID string) (Handle, error) {
-	var found Handle
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		parsed, perr := parsePiFile(path)
-		if perr == nil && parsed.id == convID {
-			found = Handle{Provider: p.Provider(), ConversationID: convID, Path: path, Cwd: parsed.cwd, Resumable: true}
-			return fs.SkipAll
-		}
-		return nil
-	})
-	if found.Path == "" {
-		return Handle{}, ErrNotFound
+	files, err := collectRecentJSONLFiles(ctx, root, 0)
+	if err != nil {
+		return Handle{}, err
 	}
-	return found, nil
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return Handle{}, ctx.Err()
+		}
+		if strings.Contains(f.name, convID) {
+			if id, cwd := readPiHeaderMeta(f.path); id == convID {
+				return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
+			}
+		}
+	}
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return Handle{}, ctx.Err()
+		}
+		cacheKey := "pi\x00" + f.path
+		if v, ok := historySummaryCache.Load(cacheKey); ok {
+			c := v.(cachedHistorySummary)
+			if c.id == convID {
+				return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: c.cwd, Resumable: true}, nil
+			}
+			if c.size == f.size && c.modNano == f.modNano && c.id != "" {
+				continue
+			}
+		}
+		if id, cwd := readPiHeaderMeta(f.path); id == convID {
+			return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
+		}
+	}
+	return Handle{}, ErrNotFound
 }
 
 // Messages returns normalized messages on the flattened main chain.
@@ -419,6 +557,10 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 		return nil, err
 	}
 	prevChain := initial.chainIDs
+	sentDigests := make(map[uint64][32]byte, len(initial.msgs))
+	for _, m := range initial.msgs {
+		sentDigests[m.Seq] = messageDigest(m)
+	}
 
 	go func() {
 		defer close(ch)
@@ -426,7 +568,7 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 			_ = watcher.Close()
 		}()
 		// Use a short ticker alongside fsnotify so branch changes/truncations are caught <200ms.
-		ticker := fsnotifyTicker(100)
+		ticker := fsnotifyTicker(80)
 		defer ticker.Stop()
 
 		check := func() {
@@ -458,19 +600,22 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 				}
 			}
 			if truncated || !prefixMatches {
-				prevChain = nil
+				clear(sentDigests)
 				select {
 				case ch <- Event{Reset: true}:
 				case <-ctx.Done():
 					return
 				}
 			}
-			start := len(prevChain)
-			for i := start; i < len(parsed.msgs); i++ {
-				select {
-				case ch <- Event{Message: parsed.msgs[i]}:
-				case <-ctx.Done():
-					return
+			for _, m := range parsed.msgs {
+				d := messageDigest(m)
+				if prev, ok := sentDigests[m.Seq]; !ok || prev != d {
+					select {
+					case ch <- Event{Message: m}:
+					case <-ctx.Done():
+						return
+					}
+					sentDigests[m.Seq] = d
 				}
 			}
 			prevChain = parsed.chainIDs

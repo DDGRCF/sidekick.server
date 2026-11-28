@@ -133,12 +133,17 @@ func TestHandoverToExistingLiveSession(t *testing.T) {
 		"target_agent: codex",
 		"target_session_id: " + dstSID,
 		"workspace: " + ws,
+		"reference_file: @" + filepath.Join(stateDir, "agent-references"),
 		"请接手修复 Go 单测并提交验证报告",
 		"finished auth middleware",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %q in prompt, got %q", want, got)
 		}
+	}
+	refs, _ := filepath.Glob(filepath.Join(stateDir, "agent-references", "*.md"))
+	if len(refs) == 0 {
+		t.Fatalf("expected agent-references/*.md file in %s", stateDir)
 	}
 	if strings.Contains(got, "\x1b[32m") {
 		t.Fatalf("expected ANSI-stripped context in prompt, got %q", got)

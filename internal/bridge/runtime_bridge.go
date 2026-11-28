@@ -1,0 +1,177 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/sid"
+	"github.com/DDGRCF/sidekick.server/internal/state"
+)
+
+func (s *Service) controlPathForSession(sessionID string) string {
+	if s == nil || s.StateDir == "" {
+		return ""
+	}
+	recs, err := state.List(s.StateDir)
+	if err != nil {
+		return ""
+	}
+	for _, r := range recs {
+		if r.Key == sessionID && r.Conversation != nil && r.Conversation.Data != nil {
+			if p, ok := r.Conversation.Data["control"].(string); ok && p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func siblingControlFile(controlPath, suffix string) string {
+	if strings.HasSuffix(controlPath, ".json") {
+		return strings.TrimSuffix(controlPath, ".json") + suffix
+	}
+	return controlPath + suffix
+}
+
+// GetSessionConfig returns the live model/thinking/runtime-mode config for sessionID.
+func (s *Service) GetSessionConfig(ctx context.Context, sessionID string) (*sidekickv1.SessionConfig, error) {
+	if s.Runtime != nil {
+		if rtSess := s.Runtime.Get(sessionID); rtSess != nil {
+			return rtSess.Config(), nil
+		}
+	}
+	// Legacy tmux/zellij fallback (e.g. Neovim-launched Pi reading sideband state snapshot).
+	_, ms, err := s.findSessionBackend(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &sidekickv1.SessionConfig{
+		SessionId:         sessionID,
+		SupportsInterrupt: true,
+	}
+	if ms.Tool == "pi" {
+		if ctrl := s.controlPathForSession(sessionID); ctrl != "" {
+			if raw, rErr := os.ReadFile(siblingControlFile(ctrl, ".state.json")); rErr == nil {
+				var snap struct {
+					Model           string `json:"model"`
+					ThinkingLevel   string `json:"thinkingLevel"`
+					AvailableModels []struct {
+						ID        string `json:"id"`
+						Provider  string `json:"provider"`
+						Name      string `json:"name"`
+						Reasoning bool   `json:"reasoning"`
+					} `json:"availableModels"`
+				}
+				if json.Unmarshal(raw, &snap) == nil {
+					cfg.Model = snap.Model
+					cfg.ThinkingLevel = snap.ThinkingLevel
+					cfg.AvailableThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh"}
+					for _, m := range snap.AvailableModels {
+						cfg.AvailableModels = append(cfg.AvailableModels, &sidekickv1.ModelOption{
+							Id:             m.ID,
+							Provider:       m.Provider,
+							Name:           m.Name,
+							Reasoning:      m.Reasoning,
+							ThinkingLevels: cfg.AvailableThinkingLevels,
+							Current:        m.ID == snap.Model,
+						})
+					}
+				}
+			}
+		}
+	}
+	return cfg, nil
+}
+
+// SetSessionConfig updates model, thinking level, or runtime mode on a running or idle session.
+func (s *Service) SetSessionConfig(ctx context.Context, deviceID string, req *sidekickv1.SetSessionConfigRequest) (*sidekickv1.SessionConfig, error) {
+	if req == nil || strings.TrimSpace(req.SessionId) == "" {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "session_id required", nil)
+	}
+	if s.Runtime != nil {
+		if rtSess := s.Runtime.Get(req.SessionId); rtSess != nil {
+			cfg, err := rtSess.SetConfig(ctx, req)
+			if err != nil {
+				s.auditAction(deviceID, "set_config", req.SessionId, 0, req.Model, false, err.Error())
+				return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+			}
+			s.auditAction(deviceID, "set_config", req.SessionId, 0, req.Model+":"+req.ThinkingLevel, true, "")
+			return cfg, nil
+		}
+	}
+
+	// Legacy tmux Pi fallback via sideband command file processed by pi-sidekick.ts.
+	parsed, ok := sid.Parse(req.SessionId)
+	if !ok {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "session not found", nil)
+	}
+	if parsed.Tool == "pi" {
+		if ctrl := s.controlPathForSession(req.SessionId); ctrl != "" {
+			cmdPath := siblingControlFile(ctrl, ".cmd.jsonl")
+			_ = os.MkdirAll(filepath.Dir(cmdPath), 0o755)
+			if f, err := os.OpenFile(cmdPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				if req.Model != "" {
+					b, _ := json.Marshal(map[string]any{
+						"type":          "set_model",
+						"model":         req.Model,
+						"thinkingLevel": req.ThinkingLevel,
+					})
+					_, _ = f.Write(append(b, '\n'))
+				} else if req.ThinkingLevel != "" {
+					b, _ := json.Marshal(map[string]any{
+						"type":  "set_thinking_level",
+						"level": req.ThinkingLevel,
+					})
+					_, _ = f.Write(append(b, '\n'))
+				}
+				_ = f.Close()
+				s.auditAction(deviceID, "set_config", req.SessionId, 0, req.Model+":"+req.ThinkingLevel, true, "")
+				return s.GetSessionConfig(ctx, req.SessionId)
+			}
+		}
+	}
+	return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "session does not support native config switching", nil)
+}
+
+// RespondRuntimeRequest delivers a user approval decision or structured answer to the live runtime.
+func (s *Service) RespondRuntimeRequest(ctx context.Context, deviceID string, req *sidekickv1.RespondRuntimeRequest) error {
+	if req == nil || strings.TrimSpace(req.SessionId) == "" || strings.TrimSpace(req.RequestId) == "" {
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "session_id and request_id required", nil)
+	}
+	if s.Runtime == nil {
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "runtime unavailable", nil)
+	}
+	rtSess := s.Runtime.Get(req.SessionId)
+	if rtSess == nil {
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "rpc session not found", nil)
+	}
+	if err := rtSess.RespondRequest(ctx, req); err != nil {
+		s.auditAction(deviceID, "respond_request", req.SessionId, 0, req.RequestId, false, err.Error())
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, err.Error(), err)
+	}
+	s.auditAction(deviceID, "respond_request", req.SessionId, 0, req.RequestId+":"+req.Decision, true, "")
+	return nil
+}
+
+// InterruptTurn aborts an in-flight agent turn natively (or sends Ctrl-C on legacy tmux).
+func (s *Service) InterruptTurn(ctx context.Context, deviceID, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "session_id required", nil)
+	}
+	if s.Runtime != nil {
+		if rtSess := s.Runtime.Get(sessionID); rtSess != nil {
+			if err := rtSess.Interrupt(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				s.auditAction(deviceID, "interrupt", sessionID, 0, "", false, err.Error())
+				return newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+			}
+			s.auditAction(deviceID, "interrupt", sessionID, 0, "", true, "")
+			return nil
+		}
+	}
+	return s.Keys(ctx, deviceID, sessionID, []sidekickv1.Key{sidekickv1.Key_KEY_CTRL_C})
+}

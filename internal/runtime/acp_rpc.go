@@ -1,0 +1,815 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+)
+
+type acpPendingCall struct {
+	ch chan jsonRPCResponse
+}
+
+type acpServerReq struct {
+	rpcID   json.RawMessage
+	method  string
+	options map[string]string // option label/id -> ACP optionId
+}
+
+type acpConfigOpt struct {
+	ID           string
+	Category     string
+	CurrentValue string
+	Options      []struct {
+		Value string
+		Name  string
+	}
+}
+
+type acpToolMeta struct {
+	name  string
+	input string
+}
+
+type acpRPCSession struct {
+	*sessionBase
+	proc   *stdioProc
+	cancel context.CancelFunc
+
+	rpcSeq  atomic.Int64
+	rpcMu   sync.Mutex
+	pending map[string]*acpPendingCall
+
+	sessionID string
+	optMu     sync.Mutex
+	configOps []acpConfigOpt
+
+	srvMu   sync.Mutex
+	srvReqs map[string]acpServerReq
+
+	streamMu      sync.Mutex
+	curThinking   strings.Builder
+	curText       strings.Builder
+	curStatus     string
+	toolCallSeq   map[string]uint64
+	toolResultSeq map[string]uint64
+	toolMeta      map[string]acpToolMeta
+	toolLastEmit  map[string]time.Time
+}
+
+func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
+	bin := "agy"
+	if spec.Tool == "devin" {
+		bin = "devin"
+	}
+	proc, err := startStdioProc(ctx, spec, bin, []string{"acp"}, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	s := &acpRPCSession{
+		sessionBase:   newSessionBase(spec, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+		proc:          proc,
+		cancel:        cancel,
+		pending:       make(map[string]*acpPendingCall),
+		srvReqs:       make(map[string]acpServerReq),
+		toolCallSeq:   make(map[string]uint64),
+		toolResultSeq: make(map[string]uint64),
+		toolMeta:      make(map[string]acpToolMeta),
+		toolLastEmit:  make(map[string]time.Time),
+	}
+	s.cfg.SupportsSteer = false
+	s.cfg.SupportsMidTurnConfig = true
+
+	go func() {
+		proc.readLines(runCtx, s.handleLine)
+		s.failPending()
+		s.markClosed(bin + " acp exited")
+	}()
+
+	initCtx, initCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer initCancel()
+
+	if _, err := s.call(initCtx, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
+			"terminal": false,
+		},
+		"clientInfo": map[string]any{"name": "sidekick", "version": "0.1.0"},
+	}); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("%s acp initialize: %w", bin, err)
+	}
+
+	if spec.ResumeConvID != "" {
+		if resp, err := s.call(initCtx, "session/load", map[string]any{
+			"sessionId":  spec.ResumeConvID,
+			"cwd":        spec.Cwd,
+			"mcpServers": []any{},
+		}); err == nil {
+			s.applySessionSetupResult(spec.ResumeConvID, resp.Result)
+			return s, nil
+		}
+	}
+
+	resp, err := s.call(initCtx, "session/new", map[string]any{
+		"cwd":        spec.Cwd,
+		"mcpServers": []any{},
+	})
+	if err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("%s acp session/new: %w", bin, err)
+	}
+	s.applySessionSetupResult("", resp.Result)
+	return s, nil
+}
+
+func (s *acpRPCSession) Close() error {
+	s.cancel()
+	err := s.proc.close()
+	s.markClosed("session stopped")
+	return err
+}
+
+func (s *acpRPCSession) call(ctx context.Context, method string, params any) (jsonRPCResponse, error) {
+	idNum := s.rpcSeq.Add(1)
+	idKey := strconv.FormatInt(idNum, 10)
+	waiter := &acpPendingCall{ch: make(chan jsonRPCResponse, 1)}
+	s.rpcMu.Lock()
+	s.pending[idKey] = waiter
+	s.rpcMu.Unlock()
+
+	if err := s.proc.writeLine(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      idNum,
+		"method":  method,
+		"params":  params,
+	}); err != nil {
+		s.rpcMu.Lock()
+		delete(s.pending, idKey)
+		s.rpcMu.Unlock()
+		return jsonRPCResponse{}, err
+	}
+
+	select {
+	case resp, ok := <-waiter.ch:
+		if !ok {
+			return jsonRPCResponse{}, errors.New("acp connection closed")
+		}
+		if resp.Error != nil {
+			return resp, fmt.Errorf("%s: %s", method, resp.Error.Message)
+		}
+		return resp, nil
+	case <-ctx.Done():
+		s.rpcMu.Lock()
+		delete(s.pending, idKey)
+		s.rpcMu.Unlock()
+		return jsonRPCResponse{}, ctx.Err()
+	}
+}
+
+func (s *acpRPCSession) failPending() {
+	s.rpcMu.Lock()
+	for k, w := range s.pending {
+		close(w.ch)
+		delete(s.pending, k)
+	}
+	s.rpcMu.Unlock()
+}
+
+func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawMessage) {
+	var parsed struct {
+		SessionID string `json:"sessionId"`
+		Models    *struct {
+			CurrentModelID  string `json:"currentModelId"`
+			AvailableModels []struct {
+				ModelID string `json:"modelId"`
+				ID      string `json:"id"`
+				Name    string `json:"name"`
+			} `json:"availableModels"`
+		} `json:"models"`
+		ConfigOptions []struct {
+			ID           string `json:"id"`
+			Category     string `json:"category"`
+			CurrentValue string `json:"currentValue"`
+			Options      []struct {
+				Value string `json:"value"`
+				Name  string `json:"name"`
+			} `json:"options"`
+		} `json:"configOptions"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	if sid := chooseNonEmpty(parsed.SessionID, fallbackID); sid != "" {
+		s.sessionID = sid
+		s.setConversationID(sid)
+	}
+
+	var stored []acpConfigOpt
+	var curModel, curThought string
+	var thoughtLevels []string
+	var models []*sidekickv1.ModelOption
+
+	for _, co := range parsed.ConfigOptions {
+		opt := acpConfigOpt{ID: co.ID, Category: strings.ToLower(co.Category), CurrentValue: co.CurrentValue}
+		for _, o := range co.Options {
+			opt.Options = append(opt.Options, struct {
+				Value string
+				Name  string
+			}{Value: o.Value, Name: o.Name})
+		}
+		stored = append(stored, opt)
+		switch opt.Category {
+		case "thought_level", "thinking":
+			curThought = co.CurrentValue
+			for _, o := range co.Options {
+				thoughtLevels = append(thoughtLevels, o.Value)
+			}
+		case "model":
+			curModel = co.CurrentValue
+			for _, o := range co.Options {
+				models = append(models, &sidekickv1.ModelOption{
+					Id:        o.Value,
+					Provider:  s.tool,
+					Name:      chooseNonEmpty(o.Name, o.Value),
+					Reasoning: true,
+					Current:   o.Value == co.CurrentValue,
+				})
+			}
+		}
+	}
+
+	if len(models) == 0 && parsed.Models != nil {
+		curModel = chooseNonEmpty(curModel, parsed.Models.CurrentModelID)
+		for _, m := range parsed.Models.AvailableModels {
+			id := chooseNonEmpty(m.ModelID, m.ID)
+			if id == "" {
+				continue
+			}
+			models = append(models, &sidekickv1.ModelOption{
+				Id:             id,
+				Provider:       s.tool,
+				Name:           chooseNonEmpty(m.Name, id),
+				Reasoning:      len(thoughtLevels) > 0,
+				ThinkingLevels: thoughtLevels,
+				Current:        id == curModel,
+			})
+		}
+	}
+
+	s.optMu.Lock()
+	if len(stored) > 0 {
+		s.configOps = stored
+	}
+	s.optMu.Unlock()
+
+	s.mu.Lock()
+	if curModel != "" {
+		s.cfg.Model = curModel
+	}
+	if curThought != "" {
+		s.cfg.ThinkingLevel = curThought
+	}
+	if len(thoughtLevels) > 0 {
+		s.cfg.AvailableThinkingLevels = thoughtLevels
+		for _, m := range models {
+			if len(m.ThinkingLevels) == 0 {
+				m.ThinkingLevels = thoughtLevels
+				m.Reasoning = true
+			}
+		}
+	}
+	if len(models) > 0 {
+		s.cfg.AvailableModels = models
+	}
+	s.emitConfigLocked()
+	s.mu.Unlock()
+}
+
+func (s *acpRPCSession) findConfigID(cats ...string) string {
+	s.optMu.Lock()
+	defer s.optMu.Unlock()
+	for _, c := range cats {
+		for _, opt := range s.configOps {
+			if opt.Category == c {
+				return opt.ID
+			}
+		}
+	}
+	return ""
+}
+
+func (s *acpRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSessionConfigRequest) (*sidekickv1.SessionConfig, error) {
+	if req == nil {
+		return s.Config(), nil
+	}
+	nextModel := strings.TrimSpace(req.Model)
+	nextThinking := strings.TrimSpace(req.ThinkingLevel)
+	nextMode := req.RuntimeMode
+
+	s.mu.Lock()
+	modelChanged := nextModel != "" && nextModel != s.cfg.Model
+	thinkingChanged := nextThinking != "" && nextThinking != s.cfg.ThinkingLevel
+	if nextModel != "" {
+		s.cfg.Model = nextModel
+		for _, opt := range s.cfg.AvailableModels {
+			opt.Current = opt.Id == nextModel
+		}
+	}
+	if nextThinking != "" {
+		s.cfg.ThinkingLevel = nextThinking
+	}
+	if nextMode != sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+		s.cfg.RuntimeMode = nextMode
+	}
+	s.emitConfigLocked()
+	s.mu.Unlock()
+
+	if modelChanged && s.sessionID != "" {
+		if cid := s.findConfigID("model"); cid != "" {
+			_, _ = s.call(ctx, "session/set_config_option", map[string]any{
+				"sessionId": s.sessionID,
+				"configId":  cid,
+				"value":     nextModel,
+			})
+		} else {
+			_, _ = s.call(ctx, "session/set_model", map[string]any{
+				"sessionId": s.sessionID,
+				"modelId":   nextModel,
+			})
+		}
+	}
+	if thinkingChanged && s.sessionID != "" {
+		if cid := s.findConfigID("thought_level", "thinking"); cid != "" {
+			_, _ = s.call(ctx, "session/set_config_option", map[string]any{
+				"sessionId": s.sessionID,
+				"configId":  cid,
+				"value":     nextThinking,
+			})
+		}
+	}
+	return s.Config(), nil
+}
+
+func (s *acpRPCSession) SendPrompt(_ context.Context, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
+		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
+	})
+	s.setRunning(true)
+	model := s.Config().GetModel()
+	s.streamMu.Lock()
+	s.curThinking.Reset()
+	s.curText.Reset()
+	s.curStatus = "思考中…"
+	s.streamMu.Unlock()
+	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+		Active: true,
+		Model:  model,
+		Status: "思考中…",
+	})
+
+	go func() {
+		_, _ = s.call(context.Background(), "session/prompt", map[string]any{
+			"sessionId": s.sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": trimmed}},
+		})
+		s.finalizePromptTurn()
+	}()
+	return nil
+}
+
+func (s *acpRPCSession) finalizePromptTurn() {
+	s.streamMu.Lock()
+	thinking := strings.TrimSpace(s.curThinking.String())
+	txt := strings.TrimSpace(s.curText.String())
+	s.curThinking.Reset()
+	s.curText.Reset()
+	s.curStatus = ""
+	s.streamMu.Unlock()
+
+	model := s.Config().GetModel()
+	var parts []*sidekickv1.Part
+	if thinking != "" {
+		parts = append(parts, &sidekickv1.Part{Kind: &sidekickv1.Part_Thinking{Thinking: &sidekickv1.ThinkingPart{Text: thinking}}})
+	}
+	if txt != "" {
+		parts = append(parts, &sidekickv1.Part{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}}})
+	}
+	if len(parts) > 0 {
+		s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", model, parts...)
+	}
+	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: model})
+	s.flushDraftNow()
+	s.setRunning(false)
+}
+
+func (s *acpRPCSession) Interrupt(ctx context.Context) error {
+	if s.sessionID == "" {
+		return nil
+	}
+	_, err := s.call(ctx, "session/cancel", map[string]any{"sessionId": s.sessionID})
+	return err
+}
+
+func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.RespondRuntimeRequest) error {
+	if req == nil || strings.TrimSpace(req.RequestId) == "" {
+		return errors.New("missing request_id")
+	}
+	s.srvMu.Lock()
+	sr, ok := s.srvReqs[req.RequestId]
+	delete(s.srvReqs, req.RequestId)
+	s.srvMu.Unlock()
+	if !ok {
+		return fmt.Errorf("request %s not found", req.RequestId)
+	}
+
+	var result any
+	if sr.method == "session/request_permission" {
+		if req.Cancelled || strings.EqualFold(req.Decision, "decline") || strings.EqualFold(req.Decision, "cancel") {
+			if oid, ok := sr.options["decline"]; ok {
+				result = map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": oid}}
+			} else {
+				result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+			}
+		} else {
+			oid := sr.options[req.Decision]
+			if oid == "" {
+				oid = sr.options["accept"]
+			}
+			if oid == "" {
+				for _, v := range sr.options {
+					oid = v
+					break
+				}
+			}
+			if oid != "" {
+				result = map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": oid}}
+			} else {
+				result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+			}
+		}
+	} else {
+		if req.Cancelled {
+			result = map[string]any{"action": "cancel"}
+		} else {
+			content := make(map[string]any)
+			for _, a := range req.Answers {
+				if strings.TrimSpace(a.CustomText) != "" {
+					content[a.QuestionId] = strings.TrimSpace(a.CustomText)
+				} else if len(a.SelectedValues) > 0 {
+					content[a.QuestionId] = a.SelectedValues[0]
+				}
+			}
+			result = map[string]any{"action": "accept", "content": content}
+		}
+	}
+
+	s.resolveRequest(req.RequestId)
+	var rawID any
+	_ = json.Unmarshal(sr.rpcID, &rawID)
+	return s.proc.writeLine(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      rawID,
+		"result":  result,
+	})
+}
+
+func (s *acpRPCSession) handleLine(raw []byte) {
+	var msg jsonRPCResponse
+	if json.Unmarshal(raw, &msg) != nil {
+		return
+	}
+	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
+	if hasID && msg.Method == "" {
+		idKey := strings.Trim(string(msg.ID), `"`)
+		s.rpcMu.Lock()
+		w, ok := s.pending[idKey]
+		if ok {
+			delete(s.pending, idKey)
+		}
+		s.rpcMu.Unlock()
+		if ok {
+			w.ch <- msg
+		}
+		return
+	}
+	if hasID && msg.Method != "" {
+		s.handleServerRequest(msg)
+		return
+	}
+	if msg.Method == "session/update" {
+		s.handleSessionUpdate(msg.Params)
+	}
+}
+
+func (s *acpRPCSession) upsertACPToolCall(callID, name, inputJSON string, status sidekickv1.ToolCallStatus) {
+	if callID == "" {
+		return
+	}
+	model := s.Config().GetModel()
+	s.streamMu.Lock()
+	seq := s.toolCallSeq[callID]
+	meta := s.toolMeta[callID]
+	if strings.TrimSpace(name) != "" {
+		meta.name = strings.TrimSpace(name)
+	}
+	if strings.TrimSpace(inputJSON) != "" && strings.TrimSpace(inputJSON) != "null" {
+		meta.input = strings.TrimSpace(inputJSON)
+	}
+	effName := chooseNonEmpty(meta.name, "tool")
+	effInput := chooseNonEmpty(meta.input, "{}")
+	s.toolMeta[callID] = meta
+	s.streamMu.Unlock()
+
+	part := &sidekickv1.Part{
+		Kind: &sidekickv1.Part_ToolCall{ToolCall: &sidekickv1.ToolCallPart{
+			CallId:    callID,
+			Name:      effName,
+			InputJson: effInput,
+			Status:    status,
+		}},
+	}
+	if seq > 0 {
+		s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part)
+		return
+	}
+	if msg := s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil {
+		s.streamMu.Lock()
+		s.toolCallSeq[callID] = msg.Seq
+		s.streamMu.Unlock()
+	}
+}
+
+func (s *acpRPCSession) upsertACPToolResult(callID, output string, isError bool) {
+	if callID == "" {
+		return
+	}
+	outStr := tailString(output, 16*1024)
+	s.streamMu.Lock()
+	seq := s.toolResultSeq[callID]
+	s.streamMu.Unlock()
+
+	part := &sidekickv1.Part{
+		Kind: &sidekickv1.Part_ToolResult{ToolResult: &sidekickv1.ToolResultPart{
+			CallId:  callID,
+			Output:  outStr,
+			IsError: isError,
+		}},
+	}
+	if seq > 0 {
+		s.updateMessage(seq, sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part)
+		return
+	}
+	if msg := s.appendMessage(sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part); msg != nil {
+		s.streamMu.Lock()
+		s.toolResultSeq[callID] = msg.Seq
+		s.streamMu.Unlock()
+	}
+}
+
+func extractACPOutputText(rawOut, rawContent json.RawMessage) string {
+	if s := strings.TrimSpace(string(rawOut)); s != "" && s != "null" {
+		var str string
+		if json.Unmarshal(rawOut, &str) == nil {
+			return str
+		}
+		return s
+	}
+	if len(rawContent) == 0 || string(rawContent) == "null" {
+		return ""
+	}
+	var single struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(rawContent, &single) == nil && single.Text != "" {
+		return single.Text
+	}
+	var items []struct {
+		Text    string `json:"text"`
+		Content *struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(rawContent, &items) == nil {
+		var parts []string
+		for _, it := range items {
+			if it.Text != "" {
+				parts = append(parts, it.Text)
+			} else if it.Content != nil && it.Content.Text != "" {
+				parts = append(parts, it.Content.Text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
+	var env struct {
+		Update struct {
+			SessionUpdate string          `json:"sessionUpdate"`
+			Content       json.RawMessage `json:"content"`
+			ToolCallID    string          `json:"toolCallId"`
+			Title         string          `json:"title"`
+			Kind          string          `json:"kind"`
+			Status        string          `json:"status"`
+			RawInput      json.RawMessage `json:"rawInput"`
+			RawOutput     json.RawMessage `json:"rawOutput"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &env) != nil {
+		return
+	}
+	u := env.Update
+	model := s.Config().GetModel()
+	switch u.SessionUpdate {
+	case "agent_thought_chunk":
+		txt := extractACPOutputText(nil, u.Content)
+		if txt != "" {
+			s.streamMu.Lock()
+			s.curThinking.WriteString(txt)
+			s.curStatus = "思考中…"
+			draft := &sidekickv1.StreamingDraft{
+				Active:   true,
+				Thinking: strings.TrimSpace(s.curThinking.String()),
+				Text:     s.curText.String(),
+				Status:   s.curStatus,
+				Model:    model,
+			}
+			s.streamMu.Unlock()
+			s.updateDraftCoalesced(draft)
+		}
+	case "agent_message_chunk":
+		txt := extractACPOutputText(nil, u.Content)
+		if txt != "" {
+			s.streamMu.Lock()
+			s.curText.WriteString(txt)
+			s.curStatus = "正在生成回复…"
+			draft := &sidekickv1.StreamingDraft{
+				Active:   true,
+				Thinking: strings.TrimSpace(s.curThinking.String()),
+				Text:     s.curText.String(),
+				Status:   s.curStatus,
+				Model:    model,
+			}
+			s.streamMu.Unlock()
+			s.updateDraftCoalesced(draft)
+		}
+	case "tool_call":
+		toolName := chooseNonEmpty(u.Title, chooseNonEmpty(u.Kind, "tool"))
+		inStr := strings.TrimSpace(string(u.RawInput))
+		if u.ToolCallID != "" {
+			s.upsertACPToolCall(u.ToolCallID, toolName, inStr, sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING)
+		}
+		s.streamMu.Lock()
+		s.curStatus = "正在执行 " + toolName + "…"
+		draft := &sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: strings.TrimSpace(s.curThinking.String()),
+			Text:     s.curText.String(),
+			Status:   s.curStatus,
+			Model:    model,
+		}
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(draft)
+	case "tool_call_update":
+		if u.ToolCallID != "" {
+			terminal := u.Status == "completed" || u.Status == "failed"
+			st := sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING
+			switch u.Status {
+			case "failed":
+				st = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_FAILED
+			case "completed":
+				st = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
+			}
+			toolName := chooseNonEmpty(u.Title, u.Kind)
+			inStr := strings.TrimSpace(string(u.RawInput))
+			s.upsertACPToolCall(u.ToolCallID, toolName, inStr, st)
+
+			outTxt := extractACPOutputText(u.RawOutput, u.Content)
+			if outTxt != "" {
+				shouldEmit := terminal
+				if !terminal {
+					s.streamMu.Lock()
+					if time.Since(s.toolLastEmit[u.ToolCallID]) >= 100*time.Millisecond {
+						s.toolLastEmit[u.ToolCallID] = time.Now()
+						shouldEmit = true
+					}
+					s.streamMu.Unlock()
+				} else {
+					s.streamMu.Lock()
+					delete(s.toolLastEmit, u.ToolCallID)
+					s.streamMu.Unlock()
+				}
+				if shouldEmit {
+					s.upsertACPToolResult(u.ToolCallID, outTxt, u.Status == "failed")
+				}
+			}
+		}
+	case "config_option_update":
+		s.applySessionSetupResult(s.sessionID, params)
+	}
+}
+
+func (s *acpRPCSession) handleServerRequest(msg jsonRPCResponse) {
+	reqID := s.nextID("acp-req")
+	if msg.Method == "session/request_permission" {
+		var p struct {
+			ToolCall *struct {
+				Title    string          `json:"title"`
+				Kind     string          `json:"kind"`
+				RawInput json.RawMessage `json:"rawInput"`
+			} `json:"toolCall"`
+			Options []struct {
+				OptionID string `json:"optionId"`
+				Name     string `json:"name"`
+				Kind     string `json:"kind"`
+			} `json:"options"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		optMap := make(map[string]string)
+		var uiOpts []*sidekickv1.RuntimeRequestOption
+		for _, o := range p.Options {
+			decID := "accept"
+			switch o.Kind {
+			case "allow_always":
+				decID = "acceptForSession"
+			case "reject_once", "reject_always":
+				decID = "decline"
+			}
+			optMap[decID] = o.OptionID
+			uiOpts = append(uiOpts, &sidekickv1.RuntimeRequestOption{
+				Id:    decID,
+				Label: chooseNonEmpty(o.Name, decID),
+			})
+		}
+		title := "请求工具权限"
+		toolName := "tool"
+		detail := ""
+		if p.ToolCall != nil {
+			title = chooseNonEmpty(p.ToolCall.Title, title)
+			toolName = chooseNonEmpty(p.ToolCall.Kind, toolName)
+			detail = strings.TrimSpace(string(p.ToolCall.RawInput))
+		}
+		if s.isToolApprovedForSession(toolName) && optMap["acceptForSession"] != "" {
+			var rawID any
+			_ = json.Unmarshal(msg.ID, &rawID)
+			_ = s.proc.writeLine(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rawID,
+				"result":  map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optMap["acceptForSession"]}},
+			})
+			return
+		}
+		s.srvMu.Lock()
+		s.srvReqs[reqID] = acpServerReq{rpcID: msg.ID, method: msg.Method, options: optMap}
+		s.srvMu.Unlock()
+		s.openRequest(&sidekickv1.RuntimeRequest{
+			RequestId:       reqID,
+			Kind:            sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_APPROVAL,
+			Title:           title,
+			Detail:          detail,
+			ToolName:        toolName,
+			ApprovalOptions: uiOpts,
+			Dismissible:     true,
+		})
+		return
+	}
+
+	if msg.Method == "elicitation/create" || msg.Method == "session/elicitation" {
+		var p struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		s.srvMu.Lock()
+		s.srvReqs[reqID] = acpServerReq{rpcID: msg.ID, method: msg.Method}
+		s.srvMu.Unlock()
+		s.openRequest(&sidekickv1.RuntimeRequest{
+			RequestId:   reqID,
+			Kind:        sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT,
+			Title:       "需要你的输入",
+			Dismissible: true,
+			Questions: []*sidekickv1.RuntimeQuestion{
+				{
+					Id:                "response",
+					Header:            "输入",
+					Question:          chooseNonEmpty(p.Message, "请补充信息"),
+					AllowCustomAnswer: true,
+				},
+			},
+		})
+	}
+}

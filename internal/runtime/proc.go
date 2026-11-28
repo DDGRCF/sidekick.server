@@ -1,0 +1,693 @@
+package runtime
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/state"
+	"google.golang.org/protobuf/proto"
+)
+
+type stdioProc struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	writeMu sync.Mutex
+	once    sync.Once
+	done    chan struct{}
+}
+
+func startStdioProc(ctx context.Context, spec StartSpec, bin string, args []string, extraEnv map[string]string) (*stdioProc, error) {
+	var (
+		cmd *exec.Cmd
+		err error
+	)
+	if spec.CmdFactory != nil {
+		cmd, err = spec.CmdFactory(ctx, spec.Tool, spec.Cwd, args, extraEnv)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Use context.Background for long-lived child lifecycle; Close() terminates its process group.
+		cmd = exec.Command(bin, args...)
+		cmd.Dir = spec.Cwd
+		if len(extraEnv) > 0 {
+			env := os.Environ()
+			for k, v := range extraEnv {
+				env = append(env, k+"="+v)
+			}
+			cmd.Env = env
+		}
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	} else {
+		cmd.SysProcAttr.Setpgid = true
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	// Discard stderr asynchronously via cmd.Stderr = io.Discard when unset so noisy MCP startup logs never stall stdio.
+	if cmd.Stderr == nil {
+		cmd.Stderr = io.Discard
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("start %s: %w", bin, err)
+	}
+
+	p := &stdioProc{
+		cmd:    cmd,
+		stdin:  stdin,
+		stdout: stdout,
+		done:   make(chan struct{}),
+	}
+	go func() {
+		_ = cmd.Wait()
+		close(p.done)
+	}()
+	return p, nil
+}
+
+func (p *stdioProc) writeLine(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.stdin == nil {
+		return errors.New("stdio closed")
+	}
+	_, err = p.stdin.Write(raw)
+	return err
+}
+
+func (p *stdioProc) readLines(ctx context.Context, onLine func([]byte)) {
+	r := bufio.NewReaderSize(p.stdout, 64*1024)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(string(line), "\r\n")
+			if strings.TrimSpace(trimmed) != "" {
+				onLine([]byte(trimmed))
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (p *stdioProc) close() error {
+	p.once.Do(func() {
+		if p.stdin != nil {
+			_ = p.stdin.Close()
+		}
+		if p.cmd != nil && p.cmd.Process != nil {
+			pid := p.cmd.Process.Pid
+			if pgid, err := syscall.Getpgid(pid); err == nil && pgid == pid {
+				_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			} else {
+				_ = p.cmd.Process.Signal(syscall.SIGTERM)
+			}
+			select {
+			case <-p.done:
+			case <-time.After(1 * time.Second):
+				if pgid, err := syscall.Getpgid(pid); err == nil && pgid == pid {
+					_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				} else {
+					_ = p.cmd.Process.Kill()
+				}
+				select {
+				case <-p.done:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+		}
+	})
+	return nil
+}
+
+type subscriber struct {
+	ch chan Event
+}
+
+type baseHolder interface {
+	basePtr() *sessionBase
+}
+
+func extractSessionBase(s Session) *sessionBase {
+	if h, ok := s.(baseHolder); ok {
+		return h.basePtr()
+	}
+	return nil
+}
+
+type sessionBase struct {
+	sid        string
+	tool       string
+	cwd        string
+	instanceID string
+	stateDir   string
+
+	mu             sync.Mutex
+	convID         string
+	title          string
+	lastActivityMs int64
+	closed         bool
+
+	cfg          *sidekickv1.SessionConfig
+	draft        *sidekickv1.StreamingDraft
+	messages     []*sidekickv1.Message
+	requests     map[string]*sidekickv1.RuntimeRequest
+	requestOrder []string
+	approvedKeys map[string]bool
+	subs         map[*subscriber]struct{}
+
+	draftFlushTimer *time.Timer
+	draftDirty      bool
+	reqSeq          atomic.Uint64
+}
+
+func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *sessionBase {
+	now := time.Now().UnixMilli()
+	if defaultMode == sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+		defaultMode = sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED
+	}
+	return &sessionBase{
+		sid:            spec.SID,
+		tool:           spec.Tool,
+		cwd:            spec.Cwd,
+		instanceID:     spec.InstanceID,
+		stateDir:       spec.StateDir,
+		convID:         spec.ResumeConvID,
+		title:          defaultTitle(spec.Tool, spec.Cwd),
+		lastActivityMs: now,
+		requests:       make(map[string]*sidekickv1.RuntimeRequest),
+		approvedKeys:   make(map[string]bool),
+		subs:           make(map[*subscriber]struct{}),
+		cfg: &sidekickv1.SessionConfig{
+			SessionId:   spec.SID,
+			RuntimeMode: defaultMode,
+			SupportedRuntimeModes: []sidekickv1.RuntimeMode{
+				sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED,
+				sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO_ACCEPT_EDITS,
+				sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO,
+				sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS,
+			},
+			SupportsInterrupt: true,
+		},
+	}
+}
+
+func (b *sessionBase) basePtr() *sessionBase { return b }
+func (b *sessionBase) ID() string            { return b.sid }
+func (b *sessionBase) Tool() string          { return b.tool }
+func (b *sessionBase) Cwd() string           { return b.cwd }
+
+func (b *sessionBase) ProtoSession() *sidekickv1.Session {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var conv *sidekickv1.Conversation
+	if b.convID != "" {
+		conv = &sidekickv1.Conversation{
+			Id:        b.convID,
+			Provider:  b.tool,
+			Resumable: true,
+		}
+	}
+	return &sidekickv1.Session{
+		Id:                 b.sid,
+		Tool:               b.tool,
+		Cwd:                b.cwd,
+		InstanceId:         b.instanceID,
+		Title:              b.title,
+		Conversation:       conv,
+		Backend:            sidekickv1.Backend_BACKEND_RPC,
+		Live:               !b.closed,
+		AttachedLocally:    false,
+		LastActivityUnixMs: b.lastActivityMs,
+	}
+}
+
+func (b *sessionBase) Config() *sidekickv1.SessionConfig {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cfg == nil {
+		return nil
+	}
+	return proto.Clone(b.cfg).(*sidekickv1.SessionConfig)
+}
+
+func (b *sessionBase) seedMessages(msgs []*sidekickv1.Message) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.messages) > 0 {
+		return
+	}
+	for _, m := range msgs {
+		cp := proto.Clone(m).(*sidekickv1.Message)
+		cp.Seq = uint64(len(b.messages) + 1)
+		b.messages = append(b.messages, cp)
+	}
+}
+
+func (b *sessionBase) Messages(afterSeq uint64, limit uint32) []*sidekickv1.Message {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if limit == 0 || limit > 500 {
+		limit = 500
+	}
+	var out []*sidekickv1.Message
+	for _, m := range b.messages {
+		if m.Seq > afterSeq {
+			out = append(out, proto.Clone(m).(*sidekickv1.Message))
+			if uint32(len(out)) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (b *sessionBase) PendingRequests() []*sidekickv1.RuntimeRequest {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*sidekickv1.RuntimeRequest, 0, len(b.requests))
+	for _, id := range b.requestOrder {
+		if req, ok := b.requests[id]; ok && !req.Resolved {
+			out = append(out, proto.Clone(req).(*sidekickv1.RuntimeRequest))
+		}
+	}
+	return out
+}
+
+func (b *sessionBase) Subscribe(ctx context.Context, afterSeq uint64) <-chan Event {
+	out := make(chan Event, 128)
+	sub := &subscriber{ch: out}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		close(out)
+		return out
+	}
+	b.subs[sub] = struct{}{}
+	// Snapshot backlog + current live state synchronously under lock.
+	var initial []Event
+	if b.cfg != nil {
+		initial = append(initial, Event{Config: proto.Clone(b.cfg).(*sidekickv1.SessionConfig)})
+	}
+	for _, m := range b.messages {
+		if m.Seq > afterSeq {
+			initial = append(initial, Event{Message: proto.Clone(m).(*sidekickv1.Message)})
+		}
+	}
+	if b.draft != nil && b.draft.Active {
+		initial = append(initial, Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+	}
+	for _, id := range b.requestOrder {
+		if req, ok := b.requests[id]; ok && !req.Resolved {
+			initial = append(initial, Event{Request: proto.Clone(req).(*sidekickv1.RuntimeRequest)})
+		}
+	}
+	b.mu.Unlock()
+
+	go func() {
+		defer func() {
+			b.mu.Lock()
+			delete(b.subs, sub)
+			b.mu.Unlock()
+		}()
+		for _, ev := range initial {
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+				return
+			}
+		}
+		<-ctx.Done()
+	}()
+	return out
+}
+
+func (b *sessionBase) emitLocked(ev Event) {
+	for sub := range b.subs {
+		select {
+		case sub.ch <- ev:
+		default:
+			// Drop oldest queued draft if subscriber is backed up, preserving messages/requests.
+			if ev.Draft == nil {
+				sub.ch <- ev
+			}
+		}
+	}
+}
+
+func (b *sessionBase) appendMessage(role sidekickv1.Role, id, model string, parts ...*sidekickv1.Part) *sidekickv1.Message {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(parts) == 0 {
+		return nil
+	}
+	b.lastActivityMs = time.Now().UnixMilli()
+	seq := uint64(len(b.messages) + 1)
+	if id == "" {
+		id = fmt.Sprintf("%s-%d", b.tool, seq)
+	}
+	msg := &sidekickv1.Message{
+		Seq:           seq,
+		Id:            id,
+		Role:          role,
+		Model:         model,
+		CreatedUnixMs: b.lastActivityMs,
+		Parts:         parts,
+	}
+	b.messages = append(b.messages, msg)
+	b.emitLocked(Event{Message: proto.Clone(msg).(*sidekickv1.Message)})
+	return msg
+}
+
+func (b *sessionBase) updateMessage(seq uint64, role sidekickv1.Role, id, model string, parts ...*sidekickv1.Part) *sidekickv1.Message {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if seq == 0 || int(seq) > len(b.messages) || len(parts) == 0 {
+		return nil
+	}
+	cur := b.messages[seq-1]
+	b.lastActivityMs = time.Now().UnixMilli()
+	if id != "" {
+		cur.Id = id
+	}
+	if model != "" {
+		cur.Model = model
+	}
+	if role != sidekickv1.Role_ROLE_UNSPECIFIED {
+		cur.Role = role
+	}
+	cur.Parts = parts
+	b.emitLocked(Event{Message: proto.Clone(cur).(*sidekickv1.Message)})
+	return cur
+}
+
+func tailString(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := s[len(s)-maxBytes:]
+	for len(cut) > 0 && !utf8.RuneStart(cut[0]) {
+		cut = cut[1:]
+	}
+	if idx := strings.IndexByte(cut, '\n'); idx >= 0 && idx+1 < len(cut) {
+		cut = cut[idx+1:]
+	}
+	return "…\n" + cut
+}
+
+func (b *sessionBase) emitConfigLocked() {
+	if b.cfg == nil {
+		return
+	}
+	b.emitLocked(Event{Config: proto.Clone(b.cfg).(*sidekickv1.SessionConfig)})
+}
+
+func (b *sessionBase) persistStateLocked() {
+	if b.stateDir == "" || b.sid == "" || b.tool == "" || b.cwd == "" {
+		return
+	}
+	var conv *state.Conversation
+	if b.convID != "" {
+		conv = &state.Conversation{
+			ID:        b.convID,
+			Provider:  b.tool,
+			Resumable: true,
+		}
+	}
+	_ = state.Save(b.stateDir, state.Record{
+		Key:          b.sid,
+		Tool:         b.tool,
+		Cwd:          b.cwd,
+		InstanceID:   b.instanceID,
+		Title:        b.title,
+		Conversation: conv,
+	})
+}
+
+func (b *sessionBase) PersistState() {
+	b.mu.Lock()
+	b.persistStateLocked()
+	b.mu.Unlock()
+}
+
+func (b *sessionBase) setConversationID(cid string) {
+	if strings.TrimSpace(cid) == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.convID == cid {
+		b.mu.Unlock()
+		return
+	}
+	b.convID = cid
+	b.persistStateLocked()
+	conv := &sidekickv1.Conversation{Id: cid, Provider: b.tool, Resumable: true}
+	sess := &sidekickv1.Session{
+		Id:                 b.sid,
+		Tool:               b.tool,
+		Cwd:                b.cwd,
+		InstanceId:         b.instanceID,
+		Title:              b.title,
+		Conversation:       conv,
+		Backend:            sidekickv1.Backend_BACKEND_RPC,
+		Live:               !b.closed,
+		LastActivityUnixMs: b.lastActivityMs,
+	}
+	b.emitLocked(Event{Updated: sess})
+	b.mu.Unlock()
+}
+
+func (b *sessionBase) setRunning(running bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastActivityMs = time.Now().UnixMilli()
+	if b.cfg == nil || b.cfg.IsRunning == running {
+		return
+	}
+	b.cfg.IsRunning = running
+	b.emitConfigLocked()
+}
+
+// updateDraftCoalesced merges streaming draft state and flushes every 40ms (or immediately when active flips).
+func (b *sessionBase) updateDraftCoalesced(draft *sidekickv1.StreamingDraft) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	prevActive := b.draft != nil && b.draft.Active
+	b.draft = proto.Clone(draft).(*sidekickv1.StreamingDraft)
+	b.lastActivityMs = time.Now().UnixMilli()
+
+	// Emit state transitions immediately (starting/clearing streaming).
+	if prevActive != b.draft.Active || (b.draft.Active && b.draft.Text == "" && b.draft.Thinking == "") {
+		if b.draftFlushTimer != nil {
+			b.draftFlushTimer.Stop()
+			b.draftFlushTimer = nil
+		}
+		b.draftDirty = false
+		b.emitLocked(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+		return
+	}
+
+	b.draftDirty = true
+	if b.draftFlushTimer == nil {
+		b.draftFlushTimer = time.AfterFunc(40*time.Millisecond, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.draftFlushTimer = nil
+			if b.closed || !b.draftDirty || b.draft == nil {
+				return
+			}
+			b.draftDirty = false
+			b.emitLocked(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+		})
+	}
+}
+
+func (b *sessionBase) flushDraftNow() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.draftFlushTimer != nil {
+		b.draftFlushTimer.Stop()
+		b.draftFlushTimer = nil
+	}
+	b.draftDirty = false
+	if b.draft != nil {
+		b.emitLocked(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+	}
+}
+
+func (b *sessionBase) openRequest(req *sidekickv1.RuntimeRequest) {
+	if req == nil || req.RequestId == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := proto.Clone(req).(*sidekickv1.RuntimeRequest)
+	cp.Resolved = false
+	if _, exists := b.requests[cp.RequestId]; !exists {
+		b.requestOrder = append(b.requestOrder, cp.RequestId)
+	}
+	b.requests[cp.RequestId] = cp
+	b.emitLocked(Event{Request: proto.Clone(cp).(*sidekickv1.RuntimeRequest)})
+}
+
+func (b *sessionBase) resolveRequest(reqID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	req, ok := b.requests[reqID]
+	if !ok {
+		req = &sidekickv1.RuntimeRequest{RequestId: reqID}
+	} else {
+		req = proto.Clone(req).(*sidekickv1.RuntimeRequest)
+	}
+	req.Resolved = true
+	delete(b.requests, reqID)
+	b.emitLocked(Event{Request: req})
+}
+
+func (b *sessionBase) approvalCacheKey(toolName string) string {
+	return strings.ToLower(strings.TrimSpace(toolName))
+}
+
+func (b *sessionBase) isToolApprovedForSession(toolName string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cfg != nil && b.cfg.RuntimeMode == sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS {
+		return true
+	}
+	return b.approvedKeys[b.approvalCacheKey(toolName)]
+}
+
+func (b *sessionBase) markToolApprovedForSession(toolName string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.approvedKeys[b.approvalCacheKey(toolName)] = true
+}
+
+func (b *sessionBase) markClosed(reason string) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	if b.draftFlushTimer != nil {
+		b.draftFlushTimer.Stop()
+		b.draftFlushTimer = nil
+	}
+	if b.cfg != nil {
+		b.cfg.IsRunning = false
+	}
+	for id, req := range b.requests {
+		cp := proto.Clone(req).(*sidekickv1.RuntimeRequest)
+		cp.Resolved = true
+		b.emitLocked(Event{Request: cp})
+		delete(b.requests, id)
+	}
+	b.emitLocked(Event{Closed: &sidekickv1.SessionClosed{Reason: reason}})
+	for sub := range b.subs {
+		close(sub.ch)
+		delete(b.subs, sub)
+	}
+	b.mu.Unlock()
+}
+
+func (b *sessionBase) nextID(prefix string) string {
+	return fmt.Sprintf("%s-%d", prefix, b.reqSeq.Add(1))
+}
+
+func shouldAutoApproveForMode(mode sidekickv1.RuntimeMode, toolName string) bool {
+	if mode == sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS {
+		return true
+	}
+	n := strings.ToLower(strings.TrimSpace(toolName))
+	switch n {
+	case "read", "read_file", "grep", "grep_search", "find", "find_by_name", "glob", "ls", "list_dir", "tool_search":
+		return true
+	case "edit", "edit_file", "write", "write_to_file", "write_file", "patch", "apply_patch", "multiedit":
+		return mode == sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO_ACCEPT_EDITS ||
+			mode == sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO
+	default:
+		return false
+	}
+}
+
+func defaultThinkingLevels() []string {
+	return []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+}
+
+func runtimeModeToString(m sidekickv1.RuntimeMode) string {
+	switch m {
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO_ACCEPT_EDITS:
+		return "auto-accept-edits"
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO:
+		return "auto"
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS:
+		return "full-access"
+	default:
+		return "approval-required"
+	}
+}
+
+func mapClaudePermissionMode(m sidekickv1.RuntimeMode) string {
+	switch m {
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO_ACCEPT_EDITS:
+		return "acceptEdits"
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO:
+		return "auto"
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS:
+		return "bypassPermissions"
+	default:
+		return "default"
+	}
+}
+
+func mapCodexApprovalPolicy(m sidekickv1.RuntimeMode) string {
+	switch m {
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS:
+		return "never"
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO, sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO_ACCEPT_EDITS:
+		return "on-request"
+	default:
+		return "untrusted"
+	}
+}

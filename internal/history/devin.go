@@ -262,7 +262,7 @@ func parseDevinChatMessage(n devinNode, model string) *sidekickv1.Message {
 	case "assistant":
 		role = sidekickv1.Role_ROLE_ASSISTANT
 	case "system":
-		role = sidekickv1.Role_ROLE_SYSTEM
+		return nil
 	case "tool":
 		role = sidekickv1.Role_ROLE_TOOL
 	default:
@@ -286,9 +286,15 @@ func parseDevinChatMessage(n devinNode, model string) *sidekickv1.Message {
 				}},
 			})
 		} else {
-			parts = append(parts, &sidekickv1.Part{
-				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: cm.Content}},
-			})
+			txt := cm.Content
+			if role == sidekickv1.Role_ROLE_USER {
+				txt = CleanUserPrompt(txt)
+			}
+			if txt != "" {
+				parts = append(parts, &sidekickv1.Part{
+					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}},
+				})
+			}
 		}
 	}
 	for _, tc := range cm.ToolCalls {
@@ -345,14 +351,16 @@ func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 		return nil, err
 	}
 	prevIDs := make([]string, len(msgs))
+	sentDigests := make(map[uint64][32]byte, len(msgs))
 	for i, m := range msgs {
 		prevIDs[i] = m.Id
+		sentDigests[m.Seq] = messageDigest(m)
 	}
 
 	ch := make(chan Event, 32)
 	go func() {
 		defer close(ch)
-		ticker := time.NewTicker(150 * time.Millisecond)
+		ticker := time.NewTicker(120 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
@@ -379,19 +387,22 @@ func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 					}
 				}
 				if !prefixMatches {
-					prevIDs = nil
+					clear(sentDigests)
 					select {
 					case ch <- Event{Reset: true}:
 					case <-ctx.Done():
 						return
 					}
 				}
-				start := len(prevIDs)
-				for i := start; i < len(curMsgs); i++ {
-					select {
-					case ch <- Event{Message: curMsgs[i]}:
-					case <-ctx.Done():
-						return
+				for _, m := range curMsgs {
+					d := messageDigest(m)
+					if prev, ok := sentDigests[m.Seq]; !ok || prev != d {
+						select {
+						case ch <- Event{Message: m}:
+						case <-ctx.Done():
+							return
+						}
+						sentDigests[m.Seq] = d
 					}
 				}
 				prevIDs = make([]string, len(curMsgs))

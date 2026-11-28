@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -9,7 +10,13 @@ import (
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/fsnotify/fsnotify"
+	"google.golang.org/protobuf/proto"
 )
+
+func messageDigest(m *sidekickv1.Message) [32]byte {
+	raw, _ := proto.MarshalOptions{Deterministic: true}.Marshal(m)
+	return sha256.Sum256(raw)
+}
 
 type fileSig struct {
 	size  int64
@@ -48,7 +55,11 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 		_ = watcher.Close()
 		return nil, err
 	}
-	lastSeq := uint64(len(initial))
+	sentDigests := make(map[uint64][32]byte, len(initial))
+	for _, m := range initial {
+		sentDigests[m.Seq] = messageDigest(m)
+	}
+	prevCount := len(initial)
 
 	go func() {
 		defer close(ch)
@@ -56,7 +67,7 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 			_ = watcher.Close()
 		}()
 
-		ticker := time.NewTicker(100 * time.Millisecond)
+		ticker := time.NewTicker(80 * time.Millisecond)
 		defer ticker.Stop()
 
 		check := func() {
@@ -79,8 +90,8 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 				}
 				return
 			}
-			if truncated || uint64(len(msgs)) < lastSeq {
-				lastSeq = 0
+			if truncated || len(msgs) < prevCount {
+				clear(sentDigests)
 				select {
 				case ch <- Event{Reset: true}:
 				case <-ctx.Done():
@@ -88,15 +99,17 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 				}
 			}
 			for _, m := range msgs {
-				if m.Seq > lastSeq {
+				d := messageDigest(m)
+				if prev, ok := sentDigests[m.Seq]; !ok || prev != d {
 					select {
 					case ch <- Event{Message: m}:
 					case <-ctx.Done():
 						return
 					}
-					lastSeq = m.Seq
+					sentDigests[m.Seq] = d
 				}
 			}
+			prevCount = len(msgs)
 		}
 
 		for {

@@ -215,6 +215,35 @@ func (a *AuthClient) StartDeviceLogin(ctx context.Context) (DeviceCodeResp, erro
 	return out, nil
 }
 
+// ApproveDeviceLoginViaDev approves a pending device user_code using the loopback-only
+// POST /auth/dev/login development endpoint on a local relay with dev_login = true.
+func (a *AuthClient) ApproveDeviceLoginViaDev(ctx context.Context, userCode string) error {
+	code, body, err := a.doJSON(ctx, http.MethodPost, "/auth/dev/login", "", map[string]string{})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("dev/login failed (%d): %s", code, string(body))
+	}
+	var tok Credentials
+	if err := json.Unmarshal(body, &tok); err != nil {
+		return err
+	}
+	if tok.AccessToken == "" {
+		return fmt.Errorf("dev/login returned empty access_token")
+	}
+	acode, abody, err := a.doJSON(ctx, http.MethodPost, "/auth/device/approve", tok.AccessToken, map[string]string{
+		"user_code": userCode,
+	})
+	if err != nil {
+		return err
+	}
+	if acode != http.StatusOK {
+		return fmt.Errorf("device/approve failed (%d): %s", acode, string(abody))
+	}
+	return nil
+}
+
 // PollAndRegisterDevice polls /auth/device/token until approved, registers the bridge device,
 // and persists identity.key, device.json, and credentials.json with mode 0600.
 func (a *AuthClient) PollAndRegisterDevice(ctx context.Context, dc DeviceCodeResp, deviceName, wsRelayURL string) (DeviceRecord, Credentials, error) {

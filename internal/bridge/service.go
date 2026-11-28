@@ -17,6 +17,7 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/history"
 	"github.com/DDGRCF/sidekick.server/internal/launch"
 	"github.com/DDGRCF/sidekick.server/internal/mux"
+	"github.com/DDGRCF/sidekick.server/internal/runtime"
 	"github.com/DDGRCF/sidekick.server/internal/sid"
 	"github.com/DDGRCF/sidekick.server/internal/state"
 )
@@ -43,15 +44,18 @@ func newErr(code sidekickv1.ErrorCode, msg string, err error) error {
 
 // Service implements all local and remote bridge operations.
 type Service struct {
-	Cfg      config.BridgeConfig
-	Tmux     mux.Backend
-	Zellij   mux.Backend
-	Launcher *launch.Launcher
-	Audit    *audit.Logger
-	History  *history.Registry
-	Media    *MediaStore
-	files    *fileIndexCache
-	StateDir string
+	Cfg         config.BridgeConfig
+	Tmux        mux.Backend
+	Zellij      mux.Backend
+	Launcher    *launch.Launcher
+	Audit       *audit.Logger
+	History     *history.Registry
+	Runtime     *runtime.Manager
+	Media       *MediaStore
+	files       *fileIndexCache
+	StateDir    string
+	probeNvimFn func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
+	openNvimFn  func(ctx context.Context, srv string, payload nvimOpenPayload) error
 }
 
 // NewService constructs a bridge Service from cfg.
@@ -64,17 +68,26 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 			return nil, err
 		}
 	}
+	hist := history.NewRegistry(nil)
 	return &Service{
 		Cfg:      cfg,
 		Tmux:     mux.NewTmux(cfg.TmuxSocket),
 		Zellij:   mux.NewZellij(),
 		Launcher: launch.New(cfg.NvimRepo, stateDir),
 		Audit:    audit.New(cfg.AuditLog),
-		History:  history.NewRegistry(nil),
+		History:  hist,
+		Runtime:  runtime.NewManager(stateDir, hist),
 		Media:    NewMediaStore(cfg.Workspaces),
 		files:    newFileIndexCache(),
 		StateDir: stateDir,
 	}, nil
+}
+
+// Close terminates managed native RPC runtime child processes.
+func (s *Service) Close() {
+	if s != nil && s.Runtime != nil {
+		s.Runtime.CloseAll()
+	}
 }
 
 func (s *Service) backends() []mux.Backend {
@@ -116,7 +129,7 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 	}
 	return &sidekickv1.Hello{
 		Agent:        agent,
-		Capabilities: []string{"terminal", "history", "media", "files", "commands"},
+		Capabilities: []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references"},
 		Tools:        tools,
 		Workspaces:   workspaces,
 	}
@@ -132,6 +145,14 @@ func (s *Service) ListSessions(ctx context.Context) ([]*sidekickv1.Session, erro
 
 	var out []*sidekickv1.Session
 	seen := make(map[string]bool)
+	if s.Runtime != nil {
+		for _, rs := range s.Runtime.List() {
+			if rs != nil && !seen[rs.Id] {
+				seen[rs.Id] = true
+				out = append(out, rs)
+			}
+		}
+	}
 	for _, b := range s.backends() {
 		sessions, err := b.List(ctx)
 		if err != nil {
@@ -219,6 +240,15 @@ func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		s.auditAction(deviceID, "start", "", 0, cwd, false, err.Error())
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, err.Error(), err)
 	}
+	if s.Runtime != nil && s.Runtime.Supports(tool) {
+		rtSess, rErr := s.Runtime.Start(ctx, tool, resolvedCwd, resumeConvID, instanceID)
+		if rErr != nil {
+			s.auditAction(deviceID, "start", "", 0, tool, false, rErr.Error())
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE, "native rpc runtime failed", rErr)
+		}
+		s.auditAction(deviceID, "start", rtSess.ID(), 0, tool+":"+resolvedCwd, true, "")
+		return rtSess.ProtoSession(), nil
+	}
 	if s.Tmux == nil {
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tmux backend unavailable", mux.ErrUnsupported)
 	}
@@ -285,6 +315,30 @@ func (s *Service) Input(ctx context.Context, deviceID, sessionID, text string, s
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, "max_input_bytes exceeded")
 		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "input exceeds max_input_bytes", nil)
 	}
+	// Normalize bare slash commands with accidental trailing spaces (e.g. "/model " -> "/model")
+	// when submitting, so TUIs like Pi open their interactive dialog instead of triggering
+	// inline argument autocomplete that swallows Enter.
+	if submit {
+		if trimmed := strings.TrimSpace(text); strings.HasPrefix(trimmed, "/") && !strings.ContainsAny(trimmed, " \t\r\n") {
+			text = trimmed
+		}
+	}
+	if s.Runtime != nil {
+		if rtSess := s.Runtime.Get(sessionID); rtSess != nil {
+			if !s.Cfg.ValidateTool(rtSess.Tool()) {
+				s.auditAction(deviceID, "input", sessionID, len(text), text, false, "tool not allowed")
+				return newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+			}
+			if submit {
+				if err := rtSess.SendPrompt(ctx, text); err != nil {
+					s.auditAction(deviceID, "input", sessionID, len(text), text, false, err.Error())
+					return newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+				}
+			}
+			s.auditAction(deviceID, "input", sessionID, len(text), text, true, "")
+			return nil
+		}
+	}
 	b, ms, err := s.findSessionBackend(ctx, sessionID)
 	if err != nil {
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, err.Error())
@@ -323,8 +377,16 @@ func (s *Service) Keys(ctx context.Context, deviceID, sessionID string, keys []s
 	return nil
 }
 
-// StopSession terminates the mux session.
+// StopSession terminates the RPC runtime or mux session.
 func (s *Service) StopSession(ctx context.Context, deviceID, sessionID string) error {
+	if s.Runtime != nil && s.Runtime.Get(sessionID) != nil {
+		if err := s.Runtime.Stop(ctx, sessionID); err != nil {
+			s.auditAction(deviceID, "stop", sessionID, 0, "", false, err.Error())
+			return newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+		}
+		s.auditAction(deviceID, "stop", sessionID, 0, "", true, "")
+		return nil
+	}
 	b, _, err := s.findSessionBackend(ctx, sessionID)
 	if err != nil {
 		s.auditAction(deviceID, "stop", sessionID, 0, "", false, err.Error())
@@ -366,10 +428,23 @@ func (s *Service) ListHistory(ctx context.Context, tool, cwd string, limit uint3
 
 // GetMessages returns normalized messages for tool/convID after afterSeq.
 func (s *Service) GetMessages(ctx context.Context, tool, convID string, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	if !s.Cfg.ValidateTool(tool) {
+		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+	}
+	if s.Runtime != nil {
+		if rtSess := s.Runtime.FindByConversation(tool, convID); rtSess != nil {
+			if memMsgs := rtSess.Messages(afterSeq, limit); len(memMsgs) > 0 {
+				if s.Media != nil {
+					memMsgs = s.Media.EnrichMessages(rtSess.Cwd(), memMsgs)
+				}
+				return memMsgs, false, nil
+			}
+		}
+	}
 	if s.History == nil {
 		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "history registry unavailable", nil)
 	}
-	if !s.Cfg.ValidateTool(tool) || !s.History.SupportsStructured(tool) {
+	if !s.History.SupportsStructured(tool) {
 		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tool does not support structured history", nil)
 	}
 	msgs, more, err := s.History.GetMessages(ctx, tool, convID, afterSeq, limit)

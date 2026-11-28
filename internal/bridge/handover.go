@@ -2,12 +2,17 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/sid"
 	"github.com/DDGRCF/sidekick.server/internal/state"
 )
 
@@ -97,6 +102,8 @@ func (s *Service) HandoverSession(ctx context.Context, deviceID string, req *sid
 	if sourceLabel == "" {
 		sourceLabel = "unknown"
 	}
+	refPath := s.writeAgentReference(ctx, sourceSID, sourceLabel, srcConvID, resolvedCwd)
+
 	var b strings.Builder
 	b.WriteString("[Sidekick Handover]\n")
 	fmt.Fprintf(&b, "source_agent: %s\n", sourceLabel)
@@ -107,6 +114,9 @@ func (s *Service) HandoverSession(ctx context.Context, deviceID string, req *sid
 	fmt.Fprintf(&b, "target_agent: %s\n", targetTool)
 	fmt.Fprintf(&b, "target_session_id: %s\n", targetSess.GetId())
 	fmt.Fprintf(&b, "workspace: %s", resolvedCwd)
+	if refPath != "" {
+		fmt.Fprintf(&b, "\nreference_file: @%s", refPath)
+	}
 	if note != "" {
 		b.WriteString("\n\n## Handover Instructions\n")
 		b.WriteString(note)
@@ -127,6 +137,65 @@ func (s *Service) HandoverSession(ctx context.Context, deviceID string, req *sid
 		TargetSession:    targetSess,
 		HandedOverPrompt: prompt,
 	}, nil
+}
+
+var refIDSafeRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func (s *Service) writeAgentReference(ctx context.Context, sourceSID, srcTool, srcConvID, cwd string) string {
+	if strings.TrimSpace(s.StateDir) == "" || strings.TrimSpace(sourceSID) == "" {
+		return ""
+	}
+	refID := ""
+	if parsed, ok := sid.Parse(sourceSID); ok && refIDSafeRe.MatchString(parsed.InstanceID) {
+		refID = parsed.InstanceID
+	}
+	if refID == "" {
+		sum := sha256.Sum256([]byte(srcTool + "\x1f" + sourceSID))
+		refID = hex.EncodeToString(sum[:8])
+	}
+
+	dir := filepath.Join(s.StateDir, "agent-references")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return ""
+	}
+	refPath := filepath.Join(dir, refID+".md")
+
+	sessionIdentity := srcConvID
+	if sessionIdentity == "" {
+		sessionIdentity = sourceSID
+	}
+	lines := []string{
+		"# Sidekick Running Agent Reference",
+		"",
+		"This file identifies a running agent. It intentionally contains no conversation content.",
+		"",
+		fmt.Sprintf("- Agent: `%s`", srcTool),
+		fmt.Sprintf("- Provider: `%s`", srcTool),
+		fmt.Sprintf("- Session: `%s`", sessionIdentity),
+		fmt.Sprintf("- Sidekick session: `%s`", sourceSID),
+		fmt.Sprintf("- Instance: `%s`", refID),
+		fmt.Sprintf("- Working directory: `%s`", cwd),
+	}
+	if srcConvID != "" {
+		lines = append(lines, fmt.Sprintf("- Native conversation: `%s:%s`", srcTool, srcConvID))
+		if s.History != nil {
+			if hd, _, err := s.History.Find(ctx, srcTool, srcConvID); err == nil && hd.Path != "" {
+				lines = append(lines, fmt.Sprintf("- Provider conversation data: `%s`", hd.Path))
+			}
+		}
+	}
+	lines = append(lines,
+		"",
+		"Query the running agent only when its information is needed:",
+		"",
+		"```sh",
+		fmt.Sprintf("sidekick-bridge ctl capture %q", sourceSID),
+		"```",
+	)
+	if err := os.WriteFile(refPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		return ""
+	}
+	return refPath
 }
 
 func (s *Service) resolveHandoverSource(ctx context.Context, sourceSID, fallbackCwd string) (tool, convID, cwd string, sessions []*sidekickv1.Session) {

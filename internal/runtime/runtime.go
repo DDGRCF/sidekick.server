@@ -1,0 +1,292 @@
+// Package runtime manages native structured RPC agent processes (pi --mode rpc,
+// codex app-server, claude stream-json control, antigravity/devin ACP) as a
+// first-class alternative to PTY/tmux screen scraping.
+package runtime
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/history"
+	"github.com/DDGRCF/sidekick.server/internal/sid"
+)
+
+// Event is one structured update emitted by a native RPC agent Session.
+type Event struct {
+	Message *sidekickv1.Message
+	Draft   *sidekickv1.StreamingDraft
+	Config  *sidekickv1.SessionConfig
+	Request *sidekickv1.RuntimeRequest
+	Updated *sidekickv1.Session
+	Closed  *sidekickv1.SessionClosed
+	Reset   bool
+}
+
+// Session represents one running native RPC agent process bound to a workspace.
+type Session interface {
+	ID() string
+	Tool() string
+	Cwd() string
+	ProtoSession() *sidekickv1.Session
+	Config() *sidekickv1.SessionConfig
+	SetConfig(ctx context.Context, req *sidekickv1.SetSessionConfigRequest) (*sidekickv1.SessionConfig, error)
+	SendPrompt(ctx context.Context, text string) error
+	Interrupt(ctx context.Context) error
+	RespondRequest(ctx context.Context, req *sidekickv1.RespondRuntimeRequest) error
+	Messages(afterSeq uint64, limit uint32) []*sidekickv1.Message
+	PendingRequests() []*sidekickv1.RuntimeRequest
+	Subscribe(ctx context.Context, afterSeq uint64) <-chan Event
+	Close() error
+}
+
+// CommandFactory overrides process creation in tests.
+type CommandFactory func(ctx context.Context, tool, cwd string, args []string, extraEnv map[string]string) (*exec.Cmd, error)
+
+// StartSpec captures normalized launch parameters for starting a runtime Session.
+type StartSpec struct {
+	SID          string
+	Tool         string
+	Cwd          string
+	InstanceID   string
+	ResumeConvID string
+	ResumePath   string
+	StateDir     string
+	CmdFactory   CommandFactory
+}
+
+// Manager coordinates active native RPC agent sessions across all 5 tools.
+type Manager struct {
+	stateDir   string
+	history    *history.Registry
+	cmdFactory CommandFactory
+
+	mu       sync.RWMutex
+	sessions map[string]Session
+}
+
+// NewManager creates a Manager using stateDir for ephemeral helper assets (such
+// as the materialized Pi extension file) and optional history lookup for exact resume.
+func NewManager(stateDir string, hist *history.Registry) *Manager {
+	if hist == nil {
+		hist = history.NewRegistry(nil)
+	}
+	return &Manager{
+		stateDir: stateDir,
+		history:  hist,
+		sessions: make(map[string]Session),
+	}
+}
+
+// WithCommandFactory sets a custom command factory (intended for tests).
+func (m *Manager) WithCommandFactory(fn CommandFactory) {
+	m.cmdFactory = fn
+}
+
+// CanonicalTool normalizes aliases such as "agy" -> "antigravity".
+func CanonicalTool(tool string) string {
+	t := strings.ToLower(strings.TrimSpace(tool))
+	if t == "agy" {
+		return "antigravity"
+	}
+	return t
+}
+
+// Supports reports whether tool has a native RPC runtime driver.
+func (m *Manager) Supports(tool string) bool {
+	if m == nil {
+		return false
+	}
+	switch CanonicalTool(tool) {
+	case "pi", "codex", "claude", "antigravity", "devin":
+		return true
+	default:
+		return false
+	}
+}
+
+func randomInstanceID() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "00000001"
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// Start launches a new native RPC session for tool in cwd, optionally resuming resumeConvID.
+func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID string) (Session, error) {
+	canonical := CanonicalTool(tool)
+	if !m.Supports(canonical) {
+		return nil, fmt.Errorf("runtime: unsupported tool %q", tool)
+	}
+	normCwd, err := sid.NormalizeCwd(cwd)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: normalize cwd: %w", err)
+	}
+	if strings.TrimSpace(instanceID) == "" {
+		instanceID = randomInstanceID()
+	}
+	sessionID, err := sid.SID(canonical, normCwd, instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: compute sid: %w", err)
+	}
+
+	var resumePath string
+	if strings.TrimSpace(resumeConvID) != "" && m.history != nil {
+		if h, _, findErr := m.history.Find(ctx, canonical, resumeConvID); findErr == nil {
+			resumePath = h.Path
+			if normCwd == "" && h.Cwd != "" {
+				normCwd = h.Cwd
+			}
+		}
+	}
+
+	spec := StartSpec{
+		SID:          sessionID,
+		Tool:         canonical,
+		Cwd:          normCwd,
+		InstanceID:   instanceID,
+		ResumeConvID: strings.TrimSpace(resumeConvID),
+		ResumePath:   resumePath,
+		StateDir:     m.stateDir,
+		CmdFactory:   m.cmdFactory,
+	}
+
+	var sess Session
+	switch canonical {
+	case "pi":
+		sess, err = startPiRPC(ctx, spec)
+	case "codex":
+		sess, err = startCodexRPC(ctx, spec)
+	case "claude":
+		sess, err = startClaudeRPC(ctx, spec)
+	case "antigravity", "devin":
+		sess, err = startACPRPC(ctx, spec)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Preload resumed transcript messages into session memory when resuming from disk.
+	if spec.ResumeConvID != "" && m.history != nil {
+		if base := extractSessionBase(sess); base != nil {
+			if existing, _, gErr := m.history.GetMessages(ctx, canonical, spec.ResumeConvID, 0, 500); gErr == nil && len(existing) > 0 {
+				base.seedMessages(existing)
+			}
+		}
+	}
+	if base := extractSessionBase(sess); base != nil {
+		base.PersistState()
+	}
+
+	m.mu.Lock()
+	if prev, ok := m.sessions[sessionID]; ok {
+		_ = prev.Close()
+	}
+	m.sessions[sessionID] = sess
+	m.mu.Unlock()
+	return sess, nil
+}
+
+// Get returns the active runtime session for sessionID, or nil if none.
+func (m *Manager) Get(sessionID string) Session {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.sessions[sessionID]
+}
+
+// FindByConversation returns a live runtime session matching tool + convID (or sid == convID).
+func (m *Manager) FindByConversation(tool, convID string) Session {
+	if m == nil || strings.TrimSpace(convID) == "" {
+		return nil
+	}
+	canon := CanonicalTool(tool)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, s := range m.sessions {
+		if canon != "" && s.Tool() != canon {
+			continue
+		}
+		if s.ID() == convID {
+			return s
+		}
+		if ps := s.ProtoSession(); ps != nil && ps.Conversation != nil && ps.Conversation.Id == convID {
+			return s
+		}
+	}
+	return nil
+}
+
+// List returns proto Session descriptors for all active RPC sessions.
+func (m *Manager) List() []*sidekickv1.Session {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	list := make([]Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.RUnlock()
+
+	out := make([]*sidekickv1.Session, 0, len(list))
+	for _, s := range list {
+		out = append(out, s.ProtoSession())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LastActivityUnixMs > out[j].LastActivityUnixMs
+	})
+	return out
+}
+
+// Stop terminates sessionID and removes it from the registry.
+func (m *Manager) Stop(_ context.Context, sessionID string) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	sess, ok := m.sessions[sessionID]
+	if ok {
+		delete(m.sessions, sessionID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return sess.Close()
+}
+
+// CloseAll terminates every active runtime session.
+func (m *Manager) CloseAll() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	all := make([]Session, 0, len(m.sessions))
+	for id, s := range m.sessions {
+		all = append(all, s)
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+	for _, s := range all {
+		_ = s.Close()
+	}
+}
+
+func defaultTitle(tool, cwd string) string {
+	base := filepath.Base(cwd)
+	if base == "" || base == "." {
+		return tool
+	}
+	return tool + " · " + base
+}

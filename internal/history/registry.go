@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"sync"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 )
@@ -60,24 +61,46 @@ func (r *Registry) ListHistory(ctx context.Context, tool, cwd string, limit uint
 		limit = 200
 	}
 
-	var all []*sidekickv1.HistoryEntry
+	type providerTask struct {
+		name string
+		p    Parser
+		cfg  ToolCfg
+	}
+	tasks := make([]providerTask, 0, len(r.parsers))
 	for name, p := range r.parsers {
 		if tool != "" && name != tool {
 			continue
 		}
-		cfg := r.cfgs[name]
-		for _, root := range p.Roots(cfg) {
-			entries, err := p.List(ctx, root)
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if cwd != "" && e.Cwd != cwd {
+		tasks = append(tasks, providerTask{name: name, p: p, cfg: r.cfgs[name]})
+	}
+
+	results := make([][]*sidekickv1.HistoryEntry, len(tasks))
+	var wg sync.WaitGroup
+	for idx, tk := range tasks {
+		wg.Add(1)
+		go func(i int, t providerTask) {
+			defer wg.Done()
+			var local []*sidekickv1.HistoryEntry
+			for _, root := range t.p.Roots(t.cfg) {
+				entries, err := t.p.List(ctx, root)
+				if err != nil {
 					continue
 				}
-				all = append(all, e)
+				for _, e := range entries {
+					if cwd != "" && e.Cwd != cwd {
+						continue
+					}
+					local = append(local, e)
+				}
 			}
-		}
+			results[i] = local
+		}(idx, tk)
+	}
+	wg.Wait()
+
+	var all []*sidekickv1.HistoryEntry
+	for _, list := range results {
+		all = append(all, list...)
 	}
 
 	sort.Slice(all, func(i, j int) bool {

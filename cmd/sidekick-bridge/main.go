@@ -110,6 +110,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer svc.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -275,6 +276,7 @@ func runLogin(args []string) error {
 	cfgPath := fs.String("config", "", "path to config.toml")
 	relayFlag := fs.String("relay", "", "relay URL override")
 	nameFlag := fs.String("name", "", "device name override")
+	devFlag := fs.Bool("dev", false, "auto-approve device code via local loopback dev_login")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -299,7 +301,14 @@ func runLogin(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Open in browser: %s\nUser code: %s\n", dc.VerificationURI, dc.UserCode)
+	if *devFlag {
+		if err := client.ApproveDeviceLoginViaDev(ctx, dc.UserCode); err != nil {
+			return err
+		}
+		fmt.Printf("Dev-approved device code %s via %s\n", dc.UserCode, relayURL)
+	} else {
+		fmt.Printf("Open in browser: %s\nUser code: %s\n", dc.VerificationURI, dc.UserCode)
+	}
 	dev, _, err := client.PollAndRegisterDevice(ctx, dc, *nameFlag, bridge.RelayWSURL(relayURL))
 	if err != nil {
 		return err
@@ -349,6 +358,11 @@ func runWhoami() error {
 func runEnroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
 	sockPath := fs.String("socket", config.DefaultBridgeSocketPath(), "unix socket path")
+	defaultPNG := ""
+	if home, herr := os.UserHomeDir(); herr == nil {
+		defaultPNG = filepath.Join(home, ".local", "state", "sidekick-bridge", "enroll-qr.png")
+	}
+	pngPath := fs.String("png", defaultPNG, "optional output path for scannable PNG QR image")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -394,6 +408,11 @@ func runEnroll(args []string) error {
 	})
 	if ascii, qerr := bridge.RenderASCIIQR(string(qrPayload)); qerr == nil {
 		fmt.Print(ascii)
+	}
+	if *pngPath != "" {
+		if perr := bridge.WriteQRPNG(*pngPath, string(qrPayload)); perr == nil {
+			fmt.Printf("QR PNG: %s\n", *pngPath)
+		}
 	}
 	fmt.Printf("QR payload: %s\nManual 6-digit code: %s\nWaiting for phone approval...\n", string(qrPayload), enr.UserCode)
 

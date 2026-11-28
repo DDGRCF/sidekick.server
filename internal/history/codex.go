@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -157,6 +156,9 @@ func parseCodexResponseItem(payload json.RawMessage, ts int64, model string) *si
 	switch base.Type {
 	case "message":
 		role := mapCodexRole(base.Role)
+		if role == sidekickv1.Role_ROLE_SYSTEM || role == sidekickv1.Role_ROLE_UNSPECIFIED {
+			return nil
+		}
 		var parts []*sidekickv1.Part
 		var blocks []struct {
 			Type     string `json:"type"`
@@ -166,8 +168,15 @@ func parseCodexResponseItem(payload json.RawMessage, ts int64, model string) *si
 		if err := json.Unmarshal(base.Content, &blocks); err == nil {
 			for _, b := range blocks {
 				if b.Text != "" {
+					txt := b.Text
+					if role == sidekickv1.Role_ROLE_USER {
+						txt = CleanUserPrompt(txt)
+						if txt == "" {
+							continue
+						}
+					}
 					parts = append(parts, &sidekickv1.Part{
-						Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: b.Text}},
+						Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}},
 					})
 				}
 				if b.ImageURL != "" {
@@ -179,9 +188,15 @@ func parseCodexResponseItem(payload json.RawMessage, ts int64, model string) *si
 		} else {
 			var str string
 			if err := json.Unmarshal(base.Content, &str); err == nil && str != "" {
-				parts = append(parts, &sidekickv1.Part{
-					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: str}},
-				})
+				txt := str
+				if role == sidekickv1.Role_ROLE_USER {
+					txt = CleanUserPrompt(txt)
+				}
+				if txt != "" {
+					parts = append(parts, &sidekickv1.Part{
+						Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}},
+					})
+				}
 			}
 		}
 		if len(parts) == 0 {
@@ -280,44 +295,191 @@ func mapCodexToolStatus(status string) sidekickv1.ToolCallStatus {
 	}
 }
 
-// List enumerates all codex conversations under root.
-func (p CodexParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
-	if _, err := os.Stat(root); os.IsNotExist(err) {
-		return nil, nil
+func parseCodexSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, string, error) {
+	cacheKey := "codex\x00" + meta.path
+	if v, ok := historySummaryCache.Load(cacheKey); ok {
+		c := v.(cachedHistorySummary)
+		if c.size == meta.size && c.modNano == meta.modNano {
+			return c.entry, c.id, c.cwd, nil
+		}
 	}
-	var entries []*sidekickv1.HistoryEntry
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+
+	var entry *sidekickv1.HistoryEntry
+	var id, cwd string
+	if meta.size <= fastSummaryFullParseLimit {
+		parsed, err := parseCodexFile(meta.path)
 		if err != nil {
-			return nil
+			return nil, "", "", err
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		id, cwd = parsed.id, parsed.cwd
+		if parsed.id != "" {
+			entry = &sidekickv1.HistoryEntry{
+				Conversation: &sidekickv1.Conversation{
+					Id:        parsed.id,
+					Provider:  "codex",
+					Resumable: true,
+				},
+				Tool:          "codex",
+				Cwd:           parsed.cwd,
+				Title:         parsed.title,
+				CreatedUnixMs: parsed.createdMs,
+				UpdatedUnixMs: parsed.updatedMs,
+				MessageCount:  uint32(len(parsed.msgs)),
+				Preview:       lastPreview(parsed.msgs),
+			}
 		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
+	} else {
+		head, tail, err := readHeadAndTailLines(meta.path, meta.size, fastSummaryHeadBytes, fastSummaryTailBytes)
+		if err != nil {
+			return nil, "", "", err
 		}
-		parsed, perr := parseCodexFile(path)
-		if perr != nil || parsed.id == "" {
-			return nil
+		var createdMs, updatedMs int64
+		var title string
+		var previewMsgs []*sidekickv1.Message
+		process := func(lines []string, captureTitle bool) {
+			for _, line := range lines {
+				var raw codexLine
+				if json.Unmarshal([]byte(line), &raw) != nil {
+					continue
+				}
+				ts := ParseTimestamp(raw.Timestamp)
+				if ts > 0 {
+					if createdMs == 0 {
+						createdMs = ts
+					}
+					if ts > updatedMs {
+						updatedMs = ts
+					}
+				}
+				switch raw.Type {
+				case "session_meta":
+					var m struct {
+						ID        string `json:"id"`
+						SessionID string `json:"session_id"`
+						Cwd       string `json:"cwd"`
+						Timestamp string `json:"timestamp"`
+					}
+					if json.Unmarshal(raw.Payload, &m) == nil {
+						if m.ID != "" {
+							id = m.ID
+						} else if m.SessionID != "" {
+							id = m.SessionID
+						}
+						if m.Cwd != "" {
+							cwd = m.Cwd
+						}
+						if mts := ParseTimestamp(m.Timestamp); mts > 0 {
+							createdMs = mts
+						}
+					}
+				case "response_item":
+					msg := parseCodexResponseItem(raw.Payload, ts, "")
+					if msg != nil {
+						if captureTitle && title == "" && msg.Role == sidekickv1.Role_ROLE_USER {
+							for _, part := range msg.Parts {
+								if tp := part.GetText(); tp != nil && strings.TrimSpace(tp.Text) != "" {
+									title = Preview(tp.Text)
+									break
+								}
+							}
+						}
+						previewMsgs = append(previewMsgs, msg)
+					}
+				}
+			}
 		}
-		entries = append(entries, &sidekickv1.HistoryEntry{
-			Conversation: &sidekickv1.Conversation{
-				Id:        parsed.id,
-				Provider:  p.Provider(),
-				Resumable: true,
-			},
-			Tool:          p.Provider(),
-			Cwd:           parsed.cwd,
-			Title:         parsed.title,
-			CreatedUnixMs: parsed.createdMs,
-			UpdatedUnixMs: parsed.updatedMs,
-			MessageCount:  uint32(len(parsed.msgs)),
-			Preview:       lastPreview(parsed.msgs),
-		})
-		return nil
+		process(head, true)
+		if len(tail) > 0 {
+			previewMsgs = nil
+			process(tail, false)
+		}
+		if updatedMs == 0 {
+			updatedMs = meta.modNano / 1e6
+		}
+		if createdMs == 0 {
+			createdMs = updatedMs
+		}
+		if id != "" {
+			estCount := uint32(meta.size / 2048)
+			if estCount < uint32(len(previewMsgs)) {
+				estCount = uint32(len(previewMsgs))
+			}
+			if estCount == 0 {
+				estCount = 1
+			}
+			entry = &sidekickv1.HistoryEntry{
+				Conversation: &sidekickv1.Conversation{
+					Id:        id,
+					Provider:  "codex",
+					Resumable: true,
+				},
+				Tool:          "codex",
+				Cwd:           cwd,
+				Title:         title,
+				CreatedUnixMs: createdMs,
+				UpdatedUnixMs: updatedMs,
+				MessageCount:  estCount,
+				Preview:       lastPreview(previewMsgs),
+			}
+		}
+	}
+
+	historySummaryCache.Store(cacheKey, cachedHistorySummary{
+		size:    meta.size,
+		modNano: meta.modNano,
+		id:      id,
+		cwd:     cwd,
+		entry:   entry,
 	})
+	return entry, id, cwd, nil
+}
+
+func readCodexHeaderMeta(path string) (id, cwd string) {
+	lines, err := readHeaderLines(path, 32*1024, 10)
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range lines {
+		var raw codexLine
+		if json.Unmarshal([]byte(line), &raw) != nil || raw.Type != "session_meta" {
+			continue
+		}
+		var m struct {
+			ID        string `json:"id"`
+			SessionID string `json:"session_id"`
+			Cwd       string `json:"cwd"`
+		}
+		if json.Unmarshal(raw.Payload, &m) == nil {
+			if m.ID != "" {
+				id = m.ID
+			} else if m.SessionID != "" {
+				id = m.SessionID
+			}
+			cwd = m.Cwd
+			if id != "" {
+				return id, cwd
+			}
+		}
+	}
+	return id, cwd
+}
+
+// List enumerates recent codex conversations under root using cached head/tail summaries.
+func (p CodexParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
+	files, err := collectRecentJSONLFiles(ctx, root, fastListMaxScanFiles)
 	if err != nil {
 		return nil, err
+	}
+	entries := make([]*sidekickv1.HistoryEntry, 0, len(files))
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		e, _, _, perr := parseCodexSummary(f)
+		if perr != nil || e == nil {
+			continue
+		}
+		entries = append(entries, e)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].UpdatedUnixMs > entries[j].UpdatedUnixMs
@@ -325,36 +487,44 @@ func (p CodexParser) List(ctx context.Context, root string) ([]*sidekickv1.Histo
 	return entries, nil
 }
 
-// Find locates the transcript file for convID under root.
+// Find locates the transcript file for convID under root using fast filename + header checks.
 func (p CodexParser) Find(ctx context.Context, root, convID string) (Handle, error) {
-	var found Handle
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if !strings.Contains(d.Name(), convID) {
-			// Check first line too in case filename differs.
-			parsed, perr := parseCodexFile(path)
-			if perr == nil && parsed.id == convID {
-				found = Handle{Provider: p.Provider(), ConversationID: convID, Path: path, Cwd: parsed.cwd, Resumable: true}
-				return fs.SkipAll
-			}
-			return nil
-		}
-		parsed, perr := parseCodexFile(path)
-		if perr == nil && parsed.id == convID {
-			found = Handle{Provider: p.Provider(), ConversationID: convID, Path: path, Cwd: parsed.cwd, Resumable: true}
-			return fs.SkipAll
-		}
-		return nil
-	})
-	if found.Path == "" {
-		return Handle{}, ErrNotFound
+	files, err := collectRecentJSONLFiles(ctx, root, 0)
+	if err != nil {
+		return Handle{}, err
 	}
-	return found, nil
+	// Pass 1: fast path matching filename substring.
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return Handle{}, ctx.Err()
+		}
+		if !strings.Contains(f.name, convID) {
+			continue
+		}
+		if id, cwd := readCodexHeaderMeta(f.path); id == convID {
+			return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
+		}
+	}
+	// Pass 2: check cached / header-only metadata without parsing full transcripts.
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return Handle{}, ctx.Err()
+		}
+		cacheKey := "codex\x00" + f.path
+		if v, ok := historySummaryCache.Load(cacheKey); ok {
+			c := v.(cachedHistorySummary)
+			if c.id == convID {
+				return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: c.cwd, Resumable: true}, nil
+			}
+			if c.size == f.size && c.modNano == f.modNano && c.id != "" {
+				continue
+			}
+		}
+		if id, cwd := readCodexHeaderMeta(f.path); id == convID {
+			return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
+		}
+	}
+	return Handle{}, ErrNotFound
 }
 
 // Messages returns normalized messages on the main chain after afterSeq.

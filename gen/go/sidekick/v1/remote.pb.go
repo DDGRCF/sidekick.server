@@ -139,6 +139,7 @@ const (
 	Backend_BACKEND_UNSPECIFIED Backend = 0
 	Backend_BACKEND_TMUX        Backend = 1
 	Backend_BACKEND_ZELLIJ      Backend = 2
+	Backend_BACKEND_RPC         Backend = 3
 )
 
 // Enum value maps for Backend.
@@ -147,11 +148,13 @@ var (
 		0: "BACKEND_UNSPECIFIED",
 		1: "BACKEND_TMUX",
 		2: "BACKEND_ZELLIJ",
+		3: "BACKEND_RPC",
 	}
 	Backend_value = map[string]int32{
 		"BACKEND_UNSPECIFIED": 0,
 		"BACKEND_TMUX":        1,
 		"BACKEND_ZELLIJ":      2,
+		"BACKEND_RPC":         3,
 	}
 )
 
@@ -579,6 +582,110 @@ func (SlashCommandSource) EnumDescriptor() ([]byte, []int) {
 	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{9}
 }
 
+type RuntimeMode int32
+
+const (
+	RuntimeMode_RUNTIME_MODE_UNSPECIFIED       RuntimeMode = 0
+	RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED RuntimeMode = 1
+	RuntimeMode_RUNTIME_MODE_AUTO_ACCEPT_EDITS RuntimeMode = 2
+	RuntimeMode_RUNTIME_MODE_AUTO              RuntimeMode = 3
+	RuntimeMode_RUNTIME_MODE_FULL_ACCESS       RuntimeMode = 4
+)
+
+// Enum value maps for RuntimeMode.
+var (
+	RuntimeMode_name = map[int32]string{
+		0: "RUNTIME_MODE_UNSPECIFIED",
+		1: "RUNTIME_MODE_APPROVAL_REQUIRED",
+		2: "RUNTIME_MODE_AUTO_ACCEPT_EDITS",
+		3: "RUNTIME_MODE_AUTO",
+		4: "RUNTIME_MODE_FULL_ACCESS",
+	}
+	RuntimeMode_value = map[string]int32{
+		"RUNTIME_MODE_UNSPECIFIED":       0,
+		"RUNTIME_MODE_APPROVAL_REQUIRED": 1,
+		"RUNTIME_MODE_AUTO_ACCEPT_EDITS": 2,
+		"RUNTIME_MODE_AUTO":              3,
+		"RUNTIME_MODE_FULL_ACCESS":       4,
+	}
+)
+
+func (x RuntimeMode) Enum() *RuntimeMode {
+	p := new(RuntimeMode)
+	*p = x
+	return p
+}
+
+func (x RuntimeMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RuntimeMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_sidekick_v1_remote_proto_enumTypes[10].Descriptor()
+}
+
+func (RuntimeMode) Type() protoreflect.EnumType {
+	return &file_sidekick_v1_remote_proto_enumTypes[10]
+}
+
+func (x RuntimeMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RuntimeMode.Descriptor instead.
+func (RuntimeMode) EnumDescriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{10}
+}
+
+type RuntimeRequestKind int32
+
+const (
+	RuntimeRequestKind_RUNTIME_REQUEST_KIND_UNSPECIFIED RuntimeRequestKind = 0
+	RuntimeRequestKind_RUNTIME_REQUEST_KIND_APPROVAL    RuntimeRequestKind = 1
+	RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT  RuntimeRequestKind = 2
+)
+
+// Enum value maps for RuntimeRequestKind.
+var (
+	RuntimeRequestKind_name = map[int32]string{
+		0: "RUNTIME_REQUEST_KIND_UNSPECIFIED",
+		1: "RUNTIME_REQUEST_KIND_APPROVAL",
+		2: "RUNTIME_REQUEST_KIND_USER_INPUT",
+	}
+	RuntimeRequestKind_value = map[string]int32{
+		"RUNTIME_REQUEST_KIND_UNSPECIFIED": 0,
+		"RUNTIME_REQUEST_KIND_APPROVAL":    1,
+		"RUNTIME_REQUEST_KIND_USER_INPUT":  2,
+	}
+)
+
+func (x RuntimeRequestKind) Enum() *RuntimeRequestKind {
+	p := new(RuntimeRequestKind)
+	*p = x
+	return p
+}
+
+func (x RuntimeRequestKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RuntimeRequestKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_sidekick_v1_remote_proto_enumTypes[11].Descriptor()
+}
+
+func (RuntimeRequestKind) Type() protoreflect.EnumType {
+	return &file_sidekick_v1_remote_proto_enumTypes[11]
+}
+
+func (x RuntimeRequestKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RuntimeRequestKind.Descriptor instead.
+func (RuntimeRequestKind) EnumDescriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{11}
+}
+
 type Frame struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Version ProtocolVersion        `protobuf:"varint,1,opt,name=version,proto3,enum=sidekick.v1.ProtocolVersion" json:"version,omitempty"`
@@ -616,6 +723,15 @@ type Frame struct {
 	//	*Frame_UploadMediaResp
 	//	*Frame_HandoverSession
 	//	*Frame_HandoverSessionResp
+	//	*Frame_GetSessionConfig
+	//	*Frame_SessionConfig_
+	//	*Frame_SetSessionConfig
+	//	*Frame_RespondRuntimeRequest
+	//	*Frame_InterruptTurn
+	//	*Frame_GetWorkspaceContext
+	//	*Frame_WorkspaceContext_
+	//	*Frame_OpenInNvim
+	//	*Frame_OpenInNvimResp
 	Body          isFrame_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -931,6 +1047,87 @@ func (x *Frame) GetHandoverSessionResp() *HandoverSessionResponse {
 	return nil
 }
 
+func (x *Frame) GetGetSessionConfig() *GetSessionConfigRequest {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_GetSessionConfig); ok {
+			return x.GetSessionConfig
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetSessionConfig_() *SessionConfig {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_SessionConfig_); ok {
+			return x.SessionConfig_
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetSetSessionConfig() *SetSessionConfigRequest {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_SetSessionConfig); ok {
+			return x.SetSessionConfig
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetRespondRuntimeRequest() *RespondRuntimeRequest {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_RespondRuntimeRequest); ok {
+			return x.RespondRuntimeRequest
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetInterruptTurn() *InterruptTurnRequest {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_InterruptTurn); ok {
+			return x.InterruptTurn
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetGetWorkspaceContext() *GetWorkspaceContextRequest {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_GetWorkspaceContext); ok {
+			return x.GetWorkspaceContext
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetWorkspaceContext_() *WorkspaceContext {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_WorkspaceContext_); ok {
+			return x.WorkspaceContext_
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetOpenInNvim() *OpenInNvimRequest {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_OpenInNvim); ok {
+			return x.OpenInNvim
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetOpenInNvimResp() *OpenInNvimResponse {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_OpenInNvimResp); ok {
+			return x.OpenInNvimResp
+		}
+	}
+	return nil
+}
+
 type isFrame_Body interface {
 	isFrame_Body()
 }
@@ -1047,6 +1244,42 @@ type Frame_HandoverSessionResp struct {
 	HandoverSessionResp *HandoverSessionResponse `protobuf:"bytes,60,opt,name=handover_session_resp,json=handoverSessionResp,proto3,oneof"`
 }
 
+type Frame_GetSessionConfig struct {
+	GetSessionConfig *GetSessionConfigRequest `protobuf:"bytes,61,opt,name=get_session_config,json=getSessionConfig,proto3,oneof"`
+}
+
+type Frame_SessionConfig_ struct {
+	SessionConfig_ *SessionConfig `protobuf:"bytes,62,opt,name=session_config,json=sessionConfig,proto3,oneof"`
+}
+
+type Frame_SetSessionConfig struct {
+	SetSessionConfig *SetSessionConfigRequest `protobuf:"bytes,63,opt,name=set_session_config,json=setSessionConfig,proto3,oneof"`
+}
+
+type Frame_RespondRuntimeRequest struct {
+	RespondRuntimeRequest *RespondRuntimeRequest `protobuf:"bytes,64,opt,name=respond_runtime_request,json=respondRuntimeRequest,proto3,oneof"`
+}
+
+type Frame_InterruptTurn struct {
+	InterruptTurn *InterruptTurnRequest `protobuf:"bytes,65,opt,name=interrupt_turn,json=interruptTurn,proto3,oneof"`
+}
+
+type Frame_GetWorkspaceContext struct {
+	GetWorkspaceContext *GetWorkspaceContextRequest `protobuf:"bytes,66,opt,name=get_workspace_context,json=getWorkspaceContext,proto3,oneof"`
+}
+
+type Frame_WorkspaceContext_ struct {
+	WorkspaceContext_ *WorkspaceContext `protobuf:"bytes,67,opt,name=workspace_context,json=workspaceContext,proto3,oneof"`
+}
+
+type Frame_OpenInNvim struct {
+	OpenInNvim *OpenInNvimRequest `protobuf:"bytes,68,opt,name=open_in_nvim,json=openInNvim,proto3,oneof"`
+}
+
+type Frame_OpenInNvimResp struct {
+	OpenInNvimResp *OpenInNvimResponse `protobuf:"bytes,69,opt,name=open_in_nvim_resp,json=openInNvimResp,proto3,oneof"`
+}
+
 func (*Frame_Hello) isFrame_Body() {}
 
 func (*Frame_Error) isFrame_Body() {}
@@ -1102,6 +1335,24 @@ func (*Frame_UploadMediaResp) isFrame_Body() {}
 func (*Frame_HandoverSession) isFrame_Body() {}
 
 func (*Frame_HandoverSessionResp) isFrame_Body() {}
+
+func (*Frame_GetSessionConfig) isFrame_Body() {}
+
+func (*Frame_SessionConfig_) isFrame_Body() {}
+
+func (*Frame_SetSessionConfig) isFrame_Body() {}
+
+func (*Frame_RespondRuntimeRequest) isFrame_Body() {}
+
+func (*Frame_InterruptTurn) isFrame_Body() {}
+
+func (*Frame_GetWorkspaceContext) isFrame_Body() {}
+
+func (*Frame_WorkspaceContext_) isFrame_Body() {}
+
+func (*Frame_OpenInNvim) isFrame_Body() {}
+
+func (*Frame_OpenInNvimResp) isFrame_Body() {}
 
 // Sent by both sides right after the encrypted channel is established.
 type Hello struct {
@@ -3284,6 +3535,266 @@ func (x *SessionClosed) GetReason() string {
 	return ""
 }
 
+type StreamingDraft struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// True while the agent is actively streaming output before the final structured turn commits.
+	Active bool `protobuf:"varint,1,opt,name=active,proto3" json:"active,omitempty"`
+	// Clean incremental response text/Markdown extracted for live Chat display.
+	Text string `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
+	// Optional model/tool identifier for the active speaker.
+	Model string `protobuf:"bytes,3,opt,name=model,proto3" json:"model,omitempty"`
+	// Live incremental reasoning/thinking text while the model is thinking.
+	Thinking string `protobuf:"bytes,4,opt,name=thinking,proto3" json:"thinking,omitempty"`
+	// Short human-readable activity label (e.g. "思考中…", "正在运行工具 bash…").
+	Status        string `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamingDraft) Reset() {
+	*x = StreamingDraft{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamingDraft) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamingDraft) ProtoMessage() {}
+
+func (x *StreamingDraft) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamingDraft.ProtoReflect.Descriptor instead.
+func (*StreamingDraft) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *StreamingDraft) GetActive() bool {
+	if x != nil {
+		return x.Active
+	}
+	return false
+}
+
+func (x *StreamingDraft) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *StreamingDraft) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *StreamingDraft) GetThinking() string {
+	if x != nil {
+		return x.Thinking
+	}
+	return ""
+}
+
+func (x *StreamingDraft) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+type InteractiveDialogOption struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Label         string                 `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
+	Description   string                 `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
+	Selected      bool                   `protobuf:"varint,3,opt,name=selected,proto3" json:"selected,omitempty"`
+	Current       bool                   `protobuf:"varint,4,opt,name=current,proto3" json:"current,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InteractiveDialogOption) Reset() {
+	*x = InteractiveDialogOption{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InteractiveDialogOption) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InteractiveDialogOption) ProtoMessage() {}
+
+func (x *InteractiveDialogOption) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InteractiveDialogOption.ProtoReflect.Descriptor instead.
+func (*InteractiveDialogOption) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *InteractiveDialogOption) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *InteractiveDialogOption) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *InteractiveDialogOption) GetSelected() bool {
+	if x != nil {
+		return x.Selected
+	}
+	return false
+}
+
+func (x *InteractiveDialogOption) GetCurrent() bool {
+	if x != nil {
+		return x.Current
+	}
+	return false
+}
+
+// InteractiveDialog describes a secondary TUI popup/selector (e.g. /model, /thinking,
+// permission confirmation, or interactive picker) rendered natively in Chat.
+type InteractiveDialog struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Open  bool                   `protobuf:"varint,1,opt,name=open,proto3" json:"open,omitempty"`
+	// "model", "thinking", "select", "confirm", "permission", "input", "menu"
+	Kind          string                     `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	Title         string                     `protobuf:"bytes,3,opt,name=title,proto3" json:"title,omitempty"`
+	Subtitle      string                     `protobuf:"bytes,4,opt,name=subtitle,proto3" json:"subtitle,omitempty"`
+	Query         string                     `protobuf:"bytes,5,opt,name=query,proto3" json:"query,omitempty"`
+	Options       []*InteractiveDialogOption `protobuf:"bytes,6,rep,name=options,proto3" json:"options,omitempty"`
+	SelectedIndex int32                      `protobuf:"varint,7,opt,name=selected_index,json=selectedIndex,proto3" json:"selected_index,omitempty"`
+	Hint          string                     `protobuf:"bytes,8,opt,name=hint,proto3" json:"hint,omitempty"`
+	Searchable    bool                       `protobuf:"varint,9,opt,name=searchable,proto3" json:"searchable,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InteractiveDialog) Reset() {
+	*x = InteractiveDialog{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InteractiveDialog) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InteractiveDialog) ProtoMessage() {}
+
+func (x *InteractiveDialog) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InteractiveDialog.ProtoReflect.Descriptor instead.
+func (*InteractiveDialog) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *InteractiveDialog) GetOpen() bool {
+	if x != nil {
+		return x.Open
+	}
+	return false
+}
+
+func (x *InteractiveDialog) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *InteractiveDialog) GetTitle() string {
+	if x != nil {
+		return x.Title
+	}
+	return ""
+}
+
+func (x *InteractiveDialog) GetSubtitle() string {
+	if x != nil {
+		return x.Subtitle
+	}
+	return ""
+}
+
+func (x *InteractiveDialog) GetQuery() string {
+	if x != nil {
+		return x.Query
+	}
+	return ""
+}
+
+func (x *InteractiveDialog) GetOptions() []*InteractiveDialogOption {
+	if x != nil {
+		return x.Options
+	}
+	return nil
+}
+
+func (x *InteractiveDialog) GetSelectedIndex() int32 {
+	if x != nil {
+		return x.SelectedIndex
+	}
+	return 0
+}
+
+func (x *InteractiveDialog) GetHint() string {
+	if x != nil {
+		return x.Hint
+	}
+	return ""
+}
+
+func (x *InteractiveDialog) GetSearchable() bool {
+	if x != nil {
+		return x.Searchable
+	}
+	return false
+}
+
 type SessionEvent struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -3294,6 +3805,10 @@ type SessionEvent struct {
 	//	*SessionEvent_Updated
 	//	*SessionEvent_Closed
 	//	*SessionEvent_Reset_
+	//	*SessionEvent_Draft
+	//	*SessionEvent_Dialog
+	//	*SessionEvent_ConfigUpdated
+	//	*SessionEvent_RuntimeRequest
 	Kind          isSessionEvent_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3301,7 +3816,7 @@ type SessionEvent struct {
 
 func (x *SessionEvent) Reset() {
 	*x = SessionEvent{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[32]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3313,7 +3828,7 @@ func (x *SessionEvent) String() string {
 func (*SessionEvent) ProtoMessage() {}
 
 func (x *SessionEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[32]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3326,7 +3841,7 @@ func (x *SessionEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionEvent.ProtoReflect.Descriptor instead.
 func (*SessionEvent) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{32}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *SessionEvent) GetSessionId() string {
@@ -3388,6 +3903,42 @@ func (x *SessionEvent) GetReset_() bool {
 	return false
 }
 
+func (x *SessionEvent) GetDraft() *StreamingDraft {
+	if x != nil {
+		if x, ok := x.Kind.(*SessionEvent_Draft); ok {
+			return x.Draft
+		}
+	}
+	return nil
+}
+
+func (x *SessionEvent) GetDialog() *InteractiveDialog {
+	if x != nil {
+		if x, ok := x.Kind.(*SessionEvent_Dialog); ok {
+			return x.Dialog
+		}
+	}
+	return nil
+}
+
+func (x *SessionEvent) GetConfigUpdated() *SessionConfig {
+	if x != nil {
+		if x, ok := x.Kind.(*SessionEvent_ConfigUpdated); ok {
+			return x.ConfigUpdated
+		}
+	}
+	return nil
+}
+
+func (x *SessionEvent) GetRuntimeRequest() *RuntimeRequest {
+	if x != nil {
+		if x, ok := x.Kind.(*SessionEvent_RuntimeRequest); ok {
+			return x.RuntimeRequest
+		}
+	}
+	return nil
+}
+
 type isSessionEvent_Kind interface {
 	isSessionEvent_Kind()
 }
@@ -3414,6 +3965,26 @@ type SessionEvent_Reset_ struct {
 	Reset_ bool `protobuf:"varint,14,opt,name=reset,proto3,oneof"`
 }
 
+type SessionEvent_Draft struct {
+	// Live incremental assistant draft before the final structured Message commits.
+	Draft *StreamingDraft `protobuf:"bytes,15,opt,name=draft,proto3,oneof"`
+}
+
+type SessionEvent_Dialog struct {
+	// Live secondary interactive dialog (/model, /thinking, permission prompt, etc.).
+	Dialog *InteractiveDialog `protobuf:"bytes,16,opt,name=dialog,proto3,oneof"`
+}
+
+type SessionEvent_ConfigUpdated struct {
+	// Updated native RPC session config (model, thinking level, runtime mode, running state).
+	ConfigUpdated *SessionConfig `protobuf:"bytes,17,opt,name=config_updated,json=configUpdated,proto3,oneof"`
+}
+
+type SessionEvent_RuntimeRequest struct {
+	// Blocking interactive request (tool approval or structured user input) from native RPC runtime.
+	RuntimeRequest *RuntimeRequest `protobuf:"bytes,18,opt,name=runtime_request,json=runtimeRequest,proto3,oneof"`
+}
+
 func (*SessionEvent_Message) isSessionEvent_Kind() {}
 
 func (*SessionEvent_Screen) isSessionEvent_Kind() {}
@@ -3423,6 +3994,14 @@ func (*SessionEvent_Updated) isSessionEvent_Kind() {}
 func (*SessionEvent_Closed) isSessionEvent_Kind() {}
 
 func (*SessionEvent_Reset_) isSessionEvent_Kind() {}
+
+func (*SessionEvent_Draft) isSessionEvent_Kind() {}
+
+func (*SessionEvent_Dialog) isSessionEvent_Kind() {}
+
+func (*SessionEvent_ConfigUpdated) isSessionEvent_Kind() {}
+
+func (*SessionEvent_RuntimeRequest) isSessionEvent_Kind() {}
 
 type InputRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
@@ -3437,7 +4016,7 @@ type InputRequest struct {
 
 func (x *InputRequest) Reset() {
 	*x = InputRequest{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[33]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3449,7 +4028,7 @@ func (x *InputRequest) String() string {
 func (*InputRequest) ProtoMessage() {}
 
 func (x *InputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[33]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3462,7 +4041,7 @@ func (x *InputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InputRequest.ProtoReflect.Descriptor instead.
 func (*InputRequest) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{33}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *InputRequest) GetSessionId() string {
@@ -3496,7 +4075,7 @@ type KeysRequest struct {
 
 func (x *KeysRequest) Reset() {
 	*x = KeysRequest{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[34]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3508,7 +4087,7 @@ func (x *KeysRequest) String() string {
 func (*KeysRequest) ProtoMessage() {}
 
 func (x *KeysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[34]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3521,7 +4100,7 @@ func (x *KeysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeysRequest.ProtoReflect.Descriptor instead.
 func (*KeysRequest) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{34}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *KeysRequest) GetSessionId() string {
@@ -3551,7 +4130,7 @@ type StartSessionRequest struct {
 
 func (x *StartSessionRequest) Reset() {
 	*x = StartSessionRequest{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[35]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3563,7 +4142,7 @@ func (x *StartSessionRequest) String() string {
 func (*StartSessionRequest) ProtoMessage() {}
 
 func (x *StartSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[35]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3576,7 +4155,7 @@ func (x *StartSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSessionRequest.ProtoReflect.Descriptor instead.
 func (*StartSessionRequest) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{35}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *StartSessionRequest) GetTool() string {
@@ -3609,7 +4188,7 @@ type StartSessionResponse struct {
 
 func (x *StartSessionResponse) Reset() {
 	*x = StartSessionResponse{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[36]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3621,7 +4200,7 @@ func (x *StartSessionResponse) String() string {
 func (*StartSessionResponse) ProtoMessage() {}
 
 func (x *StartSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[36]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3634,7 +4213,7 @@ func (x *StartSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSessionResponse.ProtoReflect.Descriptor instead.
 func (*StartSessionResponse) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{36}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *StartSessionResponse) GetSession() *Session {
@@ -3653,7 +4232,7 @@ type StopSessionRequest struct {
 
 func (x *StopSessionRequest) Reset() {
 	*x = StopSessionRequest{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[37]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3665,7 +4244,7 @@ func (x *StopSessionRequest) String() string {
 func (*StopSessionRequest) ProtoMessage() {}
 
 func (x *StopSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[37]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3678,7 +4257,7 @@ func (x *StopSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopSessionRequest.ProtoReflect.Descriptor instead.
 func (*StopSessionRequest) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{37}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *StopSessionRequest) GetSessionId() string {
@@ -3700,7 +4279,7 @@ type Presence struct {
 
 func (x *Presence) Reset() {
 	*x = Presence{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[38]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3712,7 +4291,7 @@ func (x *Presence) String() string {
 func (*Presence) ProtoMessage() {}
 
 func (x *Presence) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[38]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3725,7 +4304,7 @@ func (x *Presence) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Presence.ProtoReflect.Descriptor instead.
 func (*Presence) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{38}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *Presence) GetSessionId() string {
@@ -3762,7 +4341,7 @@ type ListFilesRequest struct {
 
 func (x *ListFilesRequest) Reset() {
 	*x = ListFilesRequest{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[39]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3774,7 +4353,7 @@ func (x *ListFilesRequest) String() string {
 func (*ListFilesRequest) ProtoMessage() {}
 
 func (x *ListFilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[39]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3787,7 +4366,7 @@ func (x *ListFilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFilesRequest.ProtoReflect.Descriptor instead.
 func (*ListFilesRequest) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{39}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ListFilesRequest) GetSessionId() string {
@@ -3829,7 +4408,7 @@ type FileEntry struct {
 
 func (x *FileEntry) Reset() {
 	*x = FileEntry{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[40]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3841,7 +4420,7 @@ func (x *FileEntry) String() string {
 func (*FileEntry) ProtoMessage() {}
 
 func (x *FileEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[40]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3854,7 +4433,7 @@ func (x *FileEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileEntry.ProtoReflect.Descriptor instead.
 func (*FileEntry) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{40}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *FileEntry) GetRelPath() string {
@@ -3889,7 +4468,7 @@ type ListFilesResponse struct {
 
 func (x *ListFilesResponse) Reset() {
 	*x = ListFilesResponse{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[41]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3901,7 +4480,7 @@ func (x *ListFilesResponse) String() string {
 func (*ListFilesResponse) ProtoMessage() {}
 
 func (x *ListFilesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[41]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3914,7 +4493,7 @@ func (x *ListFilesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFilesResponse.ProtoReflect.Descriptor instead.
 func (*ListFilesResponse) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{41}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ListFilesResponse) GetRootCwd() string {
@@ -3950,7 +4529,7 @@ type SlashCommand struct {
 
 func (x *SlashCommand) Reset() {
 	*x = SlashCommand{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[42]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3962,7 +4541,7 @@ func (x *SlashCommand) String() string {
 func (*SlashCommand) ProtoMessage() {}
 
 func (x *SlashCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[42]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3975,7 +4554,7 @@ func (x *SlashCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SlashCommand.ProtoReflect.Descriptor instead.
 func (*SlashCommand) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{42}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *SlashCommand) GetName() string {
@@ -4017,7 +4596,7 @@ type ListCommandsRequest struct {
 
 func (x *ListCommandsRequest) Reset() {
 	*x = ListCommandsRequest{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[43]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4029,7 +4608,7 @@ func (x *ListCommandsRequest) String() string {
 func (*ListCommandsRequest) ProtoMessage() {}
 
 func (x *ListCommandsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[43]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4042,7 +4621,7 @@ func (x *ListCommandsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCommandsRequest.ProtoReflect.Descriptor instead.
 func (*ListCommandsRequest) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{43}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ListCommandsRequest) GetSessionId() string {
@@ -4075,7 +4654,7 @@ type ListCommandsResponse struct {
 
 func (x *ListCommandsResponse) Reset() {
 	*x = ListCommandsResponse{}
-	mi := &file_sidekick_v1_remote_proto_msgTypes[44]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4087,7 +4666,7 @@ func (x *ListCommandsResponse) String() string {
 func (*ListCommandsResponse) ProtoMessage() {}
 
 func (x *ListCommandsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sidekick_v1_remote_proto_msgTypes[44]
+	mi := &file_sidekick_v1_remote_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4100,7 +4679,7 @@ func (x *ListCommandsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCommandsResponse.ProtoReflect.Descriptor instead.
 func (*ListCommandsResponse) Descriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{44}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *ListCommandsResponse) GetCommands() []*SlashCommand {
@@ -4110,11 +4689,1251 @@ func (x *ListCommandsResponse) GetCommands() []*SlashCommand {
 	return nil
 }
 
+type ModelOption struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Id             string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Provider       string                 `protobuf:"bytes,2,opt,name=provider,proto3" json:"provider,omitempty"`
+	Name           string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	Reasoning      bool                   `protobuf:"varint,4,opt,name=reasoning,proto3" json:"reasoning,omitempty"`
+	ThinkingLevels []string               `protobuf:"bytes,5,rep,name=thinking_levels,json=thinkingLevels,proto3" json:"thinking_levels,omitempty"`
+	Current        bool                   `protobuf:"varint,6,opt,name=current,proto3" json:"current,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ModelOption) Reset() {
+	*x = ModelOption{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ModelOption) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ModelOption) ProtoMessage() {}
+
+func (x *ModelOption) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ModelOption.ProtoReflect.Descriptor instead.
+func (*ModelOption) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *ModelOption) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ModelOption) GetProvider() string {
+	if x != nil {
+		return x.Provider
+	}
+	return ""
+}
+
+func (x *ModelOption) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ModelOption) GetReasoning() bool {
+	if x != nil {
+		return x.Reasoning
+	}
+	return false
+}
+
+func (x *ModelOption) GetThinkingLevels() []string {
+	if x != nil {
+		return x.ThinkingLevels
+	}
+	return nil
+}
+
+func (x *ModelOption) GetCurrent() bool {
+	if x != nil {
+		return x.Current
+	}
+	return false
+}
+
+type SessionConfig struct {
+	state                   protoimpl.MessageState `protogen:"open.v1"`
+	SessionId               string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Model                   string                 `protobuf:"bytes,2,opt,name=model,proto3" json:"model,omitempty"`
+	ThinkingLevel           string                 `protobuf:"bytes,3,opt,name=thinking_level,json=thinkingLevel,proto3" json:"thinking_level,omitempty"`
+	RuntimeMode             RuntimeMode            `protobuf:"varint,4,opt,name=runtime_mode,json=runtimeMode,proto3,enum=sidekick.v1.RuntimeMode" json:"runtime_mode,omitempty"`
+	AvailableModels         []*ModelOption         `protobuf:"bytes,5,rep,name=available_models,json=availableModels,proto3" json:"available_models,omitempty"`
+	AvailableThinkingLevels []string               `protobuf:"bytes,6,rep,name=available_thinking_levels,json=availableThinkingLevels,proto3" json:"available_thinking_levels,omitempty"`
+	SupportedRuntimeModes   []RuntimeMode          `protobuf:"varint,7,rep,packed,name=supported_runtime_modes,json=supportedRuntimeModes,proto3,enum=sidekick.v1.RuntimeMode" json:"supported_runtime_modes,omitempty"`
+	SupportsMidTurnConfig   bool                   `protobuf:"varint,8,opt,name=supports_mid_turn_config,json=supportsMidTurnConfig,proto3" json:"supports_mid_turn_config,omitempty"`
+	SupportsSteer           bool                   `protobuf:"varint,9,opt,name=supports_steer,json=supportsSteer,proto3" json:"supports_steer,omitempty"`
+	SupportsInterrupt       bool                   `protobuf:"varint,10,opt,name=supports_interrupt,json=supportsInterrupt,proto3" json:"supports_interrupt,omitempty"`
+	IsRunning               bool                   `protobuf:"varint,11,opt,name=is_running,json=isRunning,proto3" json:"is_running,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
+}
+
+func (x *SessionConfig) Reset() {
+	*x = SessionConfig{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionConfig) ProtoMessage() {}
+
+func (x *SessionConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionConfig.ProtoReflect.Descriptor instead.
+func (*SessionConfig) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *SessionConfig) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *SessionConfig) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *SessionConfig) GetThinkingLevel() string {
+	if x != nil {
+		return x.ThinkingLevel
+	}
+	return ""
+}
+
+func (x *SessionConfig) GetRuntimeMode() RuntimeMode {
+	if x != nil {
+		return x.RuntimeMode
+	}
+	return RuntimeMode_RUNTIME_MODE_UNSPECIFIED
+}
+
+func (x *SessionConfig) GetAvailableModels() []*ModelOption {
+	if x != nil {
+		return x.AvailableModels
+	}
+	return nil
+}
+
+func (x *SessionConfig) GetAvailableThinkingLevels() []string {
+	if x != nil {
+		return x.AvailableThinkingLevels
+	}
+	return nil
+}
+
+func (x *SessionConfig) GetSupportedRuntimeModes() []RuntimeMode {
+	if x != nil {
+		return x.SupportedRuntimeModes
+	}
+	return nil
+}
+
+func (x *SessionConfig) GetSupportsMidTurnConfig() bool {
+	if x != nil {
+		return x.SupportsMidTurnConfig
+	}
+	return false
+}
+
+func (x *SessionConfig) GetSupportsSteer() bool {
+	if x != nil {
+		return x.SupportsSteer
+	}
+	return false
+}
+
+func (x *SessionConfig) GetSupportsInterrupt() bool {
+	if x != nil {
+		return x.SupportsInterrupt
+	}
+	return false
+}
+
+func (x *SessionConfig) GetIsRunning() bool {
+	if x != nil {
+		return x.IsRunning
+	}
+	return false
+}
+
+type GetSessionConfigRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetSessionConfigRequest) Reset() {
+	*x = GetSessionConfigRequest{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSessionConfigRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSessionConfigRequest) ProtoMessage() {}
+
+func (x *GetSessionConfigRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSessionConfigRequest.ProtoReflect.Descriptor instead.
+func (*GetSessionConfigRequest) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *GetSessionConfigRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+type SetSessionConfigRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Model         string                 `protobuf:"bytes,2,opt,name=model,proto3" json:"model,omitempty"`
+	ThinkingLevel string                 `protobuf:"bytes,3,opt,name=thinking_level,json=thinkingLevel,proto3" json:"thinking_level,omitempty"`
+	RuntimeMode   RuntimeMode            `protobuf:"varint,4,opt,name=runtime_mode,json=runtimeMode,proto3,enum=sidekick.v1.RuntimeMode" json:"runtime_mode,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetSessionConfigRequest) Reset() {
+	*x = SetSessionConfigRequest{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[51]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetSessionConfigRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetSessionConfigRequest) ProtoMessage() {}
+
+func (x *SetSessionConfigRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[51]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetSessionConfigRequest.ProtoReflect.Descriptor instead.
+func (*SetSessionConfigRequest) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *SetSessionConfigRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *SetSessionConfigRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *SetSessionConfigRequest) GetThinkingLevel() string {
+	if x != nil {
+		return x.ThinkingLevel
+	}
+	return ""
+}
+
+func (x *SetSessionConfigRequest) GetRuntimeMode() RuntimeMode {
+	if x != nil {
+		return x.RuntimeMode
+	}
+	return RuntimeMode_RUNTIME_MODE_UNSPECIFIED
+}
+
+type RuntimeRequestOption struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Label         string                 `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
+	Description   string                 `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
+	Preview       string                 `protobuf:"bytes,4,opt,name=preview,proto3" json:"preview,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RuntimeRequestOption) Reset() {
+	*x = RuntimeRequestOption{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimeRequestOption) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimeRequestOption) ProtoMessage() {}
+
+func (x *RuntimeRequestOption) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimeRequestOption.ProtoReflect.Descriptor instead.
+func (*RuntimeRequestOption) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *RuntimeRequestOption) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *RuntimeRequestOption) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *RuntimeRequestOption) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *RuntimeRequestOption) GetPreview() string {
+	if x != nil {
+		return x.Preview
+	}
+	return ""
+}
+
+type RuntimeQuestion struct {
+	state             protoimpl.MessageState  `protogen:"open.v1"`
+	Id                string                  `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Header            string                  `protobuf:"bytes,2,opt,name=header,proto3" json:"header,omitempty"`
+	Question          string                  `protobuf:"bytes,3,opt,name=question,proto3" json:"question,omitempty"`
+	Options           []*RuntimeRequestOption `protobuf:"bytes,4,rep,name=options,proto3" json:"options,omitempty"`
+	MultiSelect       bool                    `protobuf:"varint,5,opt,name=multi_select,json=multiSelect,proto3" json:"multi_select,omitempty"`
+	AllowCustomAnswer bool                    `protobuf:"varint,6,opt,name=allow_custom_answer,json=allowCustomAnswer,proto3" json:"allow_custom_answer,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *RuntimeQuestion) Reset() {
+	*x = RuntimeQuestion{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[53]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimeQuestion) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimeQuestion) ProtoMessage() {}
+
+func (x *RuntimeQuestion) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[53]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimeQuestion.ProtoReflect.Descriptor instead.
+func (*RuntimeQuestion) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{53}
+}
+
+func (x *RuntimeQuestion) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *RuntimeQuestion) GetHeader() string {
+	if x != nil {
+		return x.Header
+	}
+	return ""
+}
+
+func (x *RuntimeQuestion) GetQuestion() string {
+	if x != nil {
+		return x.Question
+	}
+	return ""
+}
+
+func (x *RuntimeQuestion) GetOptions() []*RuntimeRequestOption {
+	if x != nil {
+		return x.Options
+	}
+	return nil
+}
+
+func (x *RuntimeQuestion) GetMultiSelect() bool {
+	if x != nil {
+		return x.MultiSelect
+	}
+	return false
+}
+
+func (x *RuntimeQuestion) GetAllowCustomAnswer() bool {
+	if x != nil {
+		return x.AllowCustomAnswer
+	}
+	return false
+}
+
+type RuntimeRequest struct {
+	state           protoimpl.MessageState  `protogen:"open.v1"`
+	RequestId       string                  `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Kind            RuntimeRequestKind      `protobuf:"varint,2,opt,name=kind,proto3,enum=sidekick.v1.RuntimeRequestKind" json:"kind,omitempty"`
+	Resolved        bool                    `protobuf:"varint,3,opt,name=resolved,proto3" json:"resolved,omitempty"`
+	Title           string                  `protobuf:"bytes,4,opt,name=title,proto3" json:"title,omitempty"`
+	Detail          string                  `protobuf:"bytes,5,opt,name=detail,proto3" json:"detail,omitempty"`
+	ToolName        string                  `protobuf:"bytes,6,opt,name=tool_name,json=toolName,proto3" json:"tool_name,omitempty"`
+	ApprovalOptions []*RuntimeRequestOption `protobuf:"bytes,7,rep,name=approval_options,json=approvalOptions,proto3" json:"approval_options,omitempty"`
+	Questions       []*RuntimeQuestion      `protobuf:"bytes,8,rep,name=questions,proto3" json:"questions,omitempty"`
+	Dismissible     bool                    `protobuf:"varint,9,opt,name=dismissible,proto3" json:"dismissible,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *RuntimeRequest) Reset() {
+	*x = RuntimeRequest{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[54]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimeRequest) ProtoMessage() {}
+
+func (x *RuntimeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[54]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimeRequest.ProtoReflect.Descriptor instead.
+func (*RuntimeRequest) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{54}
+}
+
+func (x *RuntimeRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *RuntimeRequest) GetKind() RuntimeRequestKind {
+	if x != nil {
+		return x.Kind
+	}
+	return RuntimeRequestKind_RUNTIME_REQUEST_KIND_UNSPECIFIED
+}
+
+func (x *RuntimeRequest) GetResolved() bool {
+	if x != nil {
+		return x.Resolved
+	}
+	return false
+}
+
+func (x *RuntimeRequest) GetTitle() string {
+	if x != nil {
+		return x.Title
+	}
+	return ""
+}
+
+func (x *RuntimeRequest) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+func (x *RuntimeRequest) GetToolName() string {
+	if x != nil {
+		return x.ToolName
+	}
+	return ""
+}
+
+func (x *RuntimeRequest) GetApprovalOptions() []*RuntimeRequestOption {
+	if x != nil {
+		return x.ApprovalOptions
+	}
+	return nil
+}
+
+func (x *RuntimeRequest) GetQuestions() []*RuntimeQuestion {
+	if x != nil {
+		return x.Questions
+	}
+	return nil
+}
+
+func (x *RuntimeRequest) GetDismissible() bool {
+	if x != nil {
+		return x.Dismissible
+	}
+	return false
+}
+
+type RuntimeAnswer struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	QuestionId     string                 `protobuf:"bytes,1,opt,name=question_id,json=questionId,proto3" json:"question_id,omitempty"`
+	SelectedValues []string               `protobuf:"bytes,2,rep,name=selected_values,json=selectedValues,proto3" json:"selected_values,omitempty"`
+	CustomText     string                 `protobuf:"bytes,3,opt,name=custom_text,json=customText,proto3" json:"custom_text,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *RuntimeAnswer) Reset() {
+	*x = RuntimeAnswer{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[55]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimeAnswer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimeAnswer) ProtoMessage() {}
+
+func (x *RuntimeAnswer) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[55]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimeAnswer.ProtoReflect.Descriptor instead.
+func (*RuntimeAnswer) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{55}
+}
+
+func (x *RuntimeAnswer) GetQuestionId() string {
+	if x != nil {
+		return x.QuestionId
+	}
+	return ""
+}
+
+func (x *RuntimeAnswer) GetSelectedValues() []string {
+	if x != nil {
+		return x.SelectedValues
+	}
+	return nil
+}
+
+func (x *RuntimeAnswer) GetCustomText() string {
+	if x != nil {
+		return x.CustomText
+	}
+	return ""
+}
+
+type RespondRuntimeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId     string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Decision      string                 `protobuf:"bytes,3,opt,name=decision,proto3" json:"decision,omitempty"`
+	Feedback      string                 `protobuf:"bytes,4,opt,name=feedback,proto3" json:"feedback,omitempty"`
+	Answers       []*RuntimeAnswer       `protobuf:"bytes,5,rep,name=answers,proto3" json:"answers,omitempty"`
+	Cancelled     bool                   `protobuf:"varint,6,opt,name=cancelled,proto3" json:"cancelled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RespondRuntimeRequest) Reset() {
+	*x = RespondRuntimeRequest{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[56]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RespondRuntimeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RespondRuntimeRequest) ProtoMessage() {}
+
+func (x *RespondRuntimeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[56]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RespondRuntimeRequest.ProtoReflect.Descriptor instead.
+func (*RespondRuntimeRequest) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{56}
+}
+
+func (x *RespondRuntimeRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *RespondRuntimeRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *RespondRuntimeRequest) GetDecision() string {
+	if x != nil {
+		return x.Decision
+	}
+	return ""
+}
+
+func (x *RespondRuntimeRequest) GetFeedback() string {
+	if x != nil {
+		return x.Feedback
+	}
+	return ""
+}
+
+func (x *RespondRuntimeRequest) GetAnswers() []*RuntimeAnswer {
+	if x != nil {
+		return x.Answers
+	}
+	return nil
+}
+
+func (x *RespondRuntimeRequest) GetCancelled() bool {
+	if x != nil {
+		return x.Cancelled
+	}
+	return false
+}
+
+type InterruptTurnRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InterruptTurnRequest) Reset() {
+	*x = InterruptTurnRequest{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[57]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InterruptTurnRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InterruptTurnRequest) ProtoMessage() {}
+
+func (x *InterruptTurnRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[57]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InterruptTurnRequest.ProtoReflect.Descriptor instead.
+func (*InterruptTurnRequest) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{57}
+}
+
+func (x *InterruptTurnRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+type ChangedFile struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Status        string                 `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"` // "M", "A", "D", "R", "??"
+	Added         int32                  `protobuf:"varint,3,opt,name=added,proto3" json:"added,omitempty"`
+	Removed       int32                  `protobuf:"varint,4,opt,name=removed,proto3" json:"removed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChangedFile) Reset() {
+	*x = ChangedFile{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[58]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChangedFile) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChangedFile) ProtoMessage() {}
+
+func (x *ChangedFile) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[58]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChangedFile.ProtoReflect.Descriptor instead.
+func (*ChangedFile) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{58}
+}
+
+func (x *ChangedFile) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ChangedFile) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *ChangedFile) GetAdded() int32 {
+	if x != nil {
+		return x.Added
+	}
+	return 0
+}
+
+func (x *ChangedFile) GetRemoved() int32 {
+	if x != nil {
+		return x.Removed
+	}
+	return 0
+}
+
+type DiagnosticItem struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	File          string                 `protobuf:"bytes,1,opt,name=file,proto3" json:"file,omitempty"`
+	Line          uint32                 `protobuf:"varint,2,opt,name=line,proto3" json:"line,omitempty"`
+	Col           uint32                 `protobuf:"varint,3,opt,name=col,proto3" json:"col,omitempty"`
+	Severity      string                 `protobuf:"bytes,4,opt,name=severity,proto3" json:"severity,omitempty"` // "error", "warn", "info", "hint"
+	Message       string                 `protobuf:"bytes,5,opt,name=message,proto3" json:"message,omitempty"`
+	Source        string                 `protobuf:"bytes,6,opt,name=source,proto3" json:"source,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DiagnosticItem) Reset() {
+	*x = DiagnosticItem{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[59]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DiagnosticItem) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DiagnosticItem) ProtoMessage() {}
+
+func (x *DiagnosticItem) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[59]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DiagnosticItem.ProtoReflect.Descriptor instead.
+func (*DiagnosticItem) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{59}
+}
+
+func (x *DiagnosticItem) GetFile() string {
+	if x != nil {
+		return x.File
+	}
+	return ""
+}
+
+func (x *DiagnosticItem) GetLine() uint32 {
+	if x != nil {
+		return x.Line
+	}
+	return 0
+}
+
+func (x *DiagnosticItem) GetCol() uint32 {
+	if x != nil {
+		return x.Col
+	}
+	return 0
+}
+
+func (x *DiagnosticItem) GetSeverity() string {
+	if x != nil {
+		return x.Severity
+	}
+	return ""
+}
+
+func (x *DiagnosticItem) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *DiagnosticItem) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+type GetWorkspaceContextRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Cwd           string                 `protobuf:"bytes,2,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	IncludeDiff   bool                   `protobuf:"varint,3,opt,name=include_diff,json=includeDiff,proto3" json:"include_diff,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetWorkspaceContextRequest) Reset() {
+	*x = GetWorkspaceContextRequest{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[60]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetWorkspaceContextRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetWorkspaceContextRequest) ProtoMessage() {}
+
+func (x *GetWorkspaceContextRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[60]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetWorkspaceContextRequest.ProtoReflect.Descriptor instead.
+func (*GetWorkspaceContextRequest) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{60}
+}
+
+func (x *GetWorkspaceContextRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *GetWorkspaceContextRequest) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *GetWorkspaceContextRequest) GetIncludeDiff() bool {
+	if x != nil {
+		return x.IncludeDiff
+	}
+	return false
+}
+
+type WorkspaceContext struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cwd           string                 `protobuf:"bytes,1,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	GitBranch     string                 `protobuf:"bytes,2,opt,name=git_branch,json=gitBranch,proto3" json:"git_branch,omitempty"`
+	ChangedFiles  []*ChangedFile         `protobuf:"bytes,3,rep,name=changed_files,json=changedFiles,proto3" json:"changed_files,omitempty"`
+	GitDiff       string                 `protobuf:"bytes,4,opt,name=git_diff,json=gitDiff,proto3" json:"git_diff,omitempty"`
+	NvimConnected bool                   `protobuf:"varint,5,opt,name=nvim_connected,json=nvimConnected,proto3" json:"nvim_connected,omitempty"`
+	NvimServer    string                 `protobuf:"bytes,6,opt,name=nvim_server,json=nvimServer,proto3" json:"nvim_server,omitempty"`
+	NvimFile      string                 `protobuf:"bytes,7,opt,name=nvim_file,json=nvimFile,proto3" json:"nvim_file,omitempty"`
+	NvimLine      uint32                 `protobuf:"varint,8,opt,name=nvim_line,json=nvimLine,proto3" json:"nvim_line,omitempty"`
+	Diagnostics   []*DiagnosticItem      `protobuf:"bytes,9,rep,name=diagnostics,proto3" json:"diagnostics,omitempty"`
+	OpenBuffers   []string               `protobuf:"bytes,10,rep,name=open_buffers,json=openBuffers,proto3" json:"open_buffers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkspaceContext) Reset() {
+	*x = WorkspaceContext{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[61]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkspaceContext) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkspaceContext) ProtoMessage() {}
+
+func (x *WorkspaceContext) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[61]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkspaceContext.ProtoReflect.Descriptor instead.
+func (*WorkspaceContext) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{61}
+}
+
+func (x *WorkspaceContext) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *WorkspaceContext) GetGitBranch() string {
+	if x != nil {
+		return x.GitBranch
+	}
+	return ""
+}
+
+func (x *WorkspaceContext) GetChangedFiles() []*ChangedFile {
+	if x != nil {
+		return x.ChangedFiles
+	}
+	return nil
+}
+
+func (x *WorkspaceContext) GetGitDiff() string {
+	if x != nil {
+		return x.GitDiff
+	}
+	return ""
+}
+
+func (x *WorkspaceContext) GetNvimConnected() bool {
+	if x != nil {
+		return x.NvimConnected
+	}
+	return false
+}
+
+func (x *WorkspaceContext) GetNvimServer() string {
+	if x != nil {
+		return x.NvimServer
+	}
+	return ""
+}
+
+func (x *WorkspaceContext) GetNvimFile() string {
+	if x != nil {
+		return x.NvimFile
+	}
+	return ""
+}
+
+func (x *WorkspaceContext) GetNvimLine() uint32 {
+	if x != nil {
+		return x.NvimLine
+	}
+	return 0
+}
+
+func (x *WorkspaceContext) GetDiagnostics() []*DiagnosticItem {
+	if x != nil {
+		return x.Diagnostics
+	}
+	return nil
+}
+
+func (x *WorkspaceContext) GetOpenBuffers() []string {
+	if x != nil {
+		return x.OpenBuffers
+	}
+	return nil
+}
+
+type OpenInNvimRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SessionId      string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Tool           string                 `protobuf:"bytes,2,opt,name=tool,proto3" json:"tool,omitempty"`
+	Cwd            string                 `protobuf:"bytes,3,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	ConversationId string                 `protobuf:"bytes,4,opt,name=conversation_id,json=conversationId,proto3" json:"conversation_id,omitempty"`
+	StopRemoteRpc  bool                   `protobuf:"varint,5,opt,name=stop_remote_rpc,json=stopRemoteRpc,proto3" json:"stop_remote_rpc,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *OpenInNvimRequest) Reset() {
+	*x = OpenInNvimRequest{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[62]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenInNvimRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenInNvimRequest) ProtoMessage() {}
+
+func (x *OpenInNvimRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[62]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenInNvimRequest.ProtoReflect.Descriptor instead.
+func (*OpenInNvimRequest) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{62}
+}
+
+func (x *OpenInNvimRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *OpenInNvimRequest) GetTool() string {
+	if x != nil {
+		return x.Tool
+	}
+	return ""
+}
+
+func (x *OpenInNvimRequest) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *OpenInNvimRequest) GetConversationId() string {
+	if x != nil {
+		return x.ConversationId
+	}
+	return ""
+}
+
+func (x *OpenInNvimRequest) GetStopRemoteRpc() bool {
+	if x != nil {
+		return x.StopRemoteRpc
+	}
+	return false
+}
+
+type OpenInNvimResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Opened        bool                   `protobuf:"varint,1,opt,name=opened,proto3" json:"opened,omitempty"`
+	NvimServer    string                 `protobuf:"bytes,2,opt,name=nvim_server,json=nvimServer,proto3" json:"nvim_server,omitempty"`
+	ResumeCommand string                 `protobuf:"bytes,3,opt,name=resume_command,json=resumeCommand,proto3" json:"resume_command,omitempty"`
+	Message       string                 `protobuf:"bytes,4,opt,name=message,proto3" json:"message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OpenInNvimResponse) Reset() {
+	*x = OpenInNvimResponse{}
+	mi := &file_sidekick_v1_remote_proto_msgTypes[63]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenInNvimResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenInNvimResponse) ProtoMessage() {}
+
+func (x *OpenInNvimResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sidekick_v1_remote_proto_msgTypes[63]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenInNvimResponse.ProtoReflect.Descriptor instead.
+func (*OpenInNvimResponse) Descriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{63}
+}
+
+func (x *OpenInNvimResponse) GetOpened() bool {
+	if x != nil {
+		return x.Opened
+	}
+	return false
+}
+
+func (x *OpenInNvimResponse) GetNvimServer() string {
+	if x != nil {
+		return x.NvimServer
+	}
+	return ""
+}
+
+func (x *OpenInNvimResponse) GetResumeCommand() string {
+	if x != nil {
+		return x.ResumeCommand
+	}
+	return ""
+}
+
+func (x *OpenInNvimResponse) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
 var File_sidekick_v1_remote_proto protoreflect.FileDescriptor
 
 const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\n" +
-	"\x18sidekick/v1/remote.proto\x12\vsidekick.v1\"\xea\x0e\n" +
+	"\x18sidekick/v1/remote.proto\x12\vsidekick.v1\"\xc4\x14\n" +
 	"\x05Frame\x126\n" +
 	"\aversion\x18\x01 \x01(\x0e2\x1c.sidekick.v1.ProtocolVersionR\aversion\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\x04R\x02id\x12\x19\n" +
@@ -4148,7 +5967,17 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\fupload_media\x189 \x01(\v2\x1f.sidekick.v1.UploadMediaRequestH\x00R\vuploadMedia\x12N\n" +
 	"\x11upload_media_resp\x18: \x01(\v2 .sidekick.v1.UploadMediaResponseH\x00R\x0fuploadMediaResp\x12P\n" +
 	"\x10handover_session\x18; \x01(\v2#.sidekick.v1.HandoverSessionRequestH\x00R\x0fhandoverSession\x12Z\n" +
-	"\x15handover_session_resp\x18< \x01(\v2$.sidekick.v1.HandoverSessionResponseH\x00R\x13handoverSessionRespB\x06\n" +
+	"\x15handover_session_resp\x18< \x01(\v2$.sidekick.v1.HandoverSessionResponseH\x00R\x13handoverSessionResp\x12T\n" +
+	"\x12get_session_config\x18= \x01(\v2$.sidekick.v1.GetSessionConfigRequestH\x00R\x10getSessionConfig\x12C\n" +
+	"\x0esession_config\x18> \x01(\v2\x1a.sidekick.v1.SessionConfigH\x00R\rsessionConfig\x12T\n" +
+	"\x12set_session_config\x18? \x01(\v2$.sidekick.v1.SetSessionConfigRequestH\x00R\x10setSessionConfig\x12\\\n" +
+	"\x17respond_runtime_request\x18@ \x01(\v2\".sidekick.v1.RespondRuntimeRequestH\x00R\x15respondRuntimeRequest\x12J\n" +
+	"\x0einterrupt_turn\x18A \x01(\v2!.sidekick.v1.InterruptTurnRequestH\x00R\rinterruptTurn\x12]\n" +
+	"\x15get_workspace_context\x18B \x01(\v2'.sidekick.v1.GetWorkspaceContextRequestH\x00R\x13getWorkspaceContext\x12L\n" +
+	"\x11workspace_context\x18C \x01(\v2\x1d.sidekick.v1.WorkspaceContextH\x00R\x10workspaceContext\x12B\n" +
+	"\fopen_in_nvim\x18D \x01(\v2\x1e.sidekick.v1.OpenInNvimRequestH\x00R\n" +
+	"openInNvim\x12L\n" +
+	"\x11open_in_nvim_resp\x18E \x01(\v2\x1f.sidekick.v1.OpenInNvimResponseH\x00R\x0eopenInNvimRespB\x06\n" +
 	"\x04body\"\xa6\x01\n" +
 	"\x05Hello\x12\x14\n" +
 	"\x05agent\x18\x01 \x01(\tR\x05agent\x12\"\n" +
@@ -4325,7 +6154,30 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\n" +
 	"cursor_col\x18\x06 \x01(\rR\tcursorCol\"'\n" +
 	"\rSessionClosed\x12\x16\n" +
-	"\x06reason\x18\x01 \x01(\tR\x06reason\"\x96\x02\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"\x86\x01\n" +
+	"\x0eStreamingDraft\x12\x16\n" +
+	"\x06active\x18\x01 \x01(\bR\x06active\x12\x12\n" +
+	"\x04text\x18\x02 \x01(\tR\x04text\x12\x14\n" +
+	"\x05model\x18\x03 \x01(\tR\x05model\x12\x1a\n" +
+	"\bthinking\x18\x04 \x01(\tR\bthinking\x12\x16\n" +
+	"\x06status\x18\x05 \x01(\tR\x06status\"\x87\x01\n" +
+	"\x17InteractiveDialogOption\x12\x14\n" +
+	"\x05label\x18\x01 \x01(\tR\x05label\x12 \n" +
+	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x1a\n" +
+	"\bselected\x18\x03 \x01(\bR\bselected\x12\x18\n" +
+	"\acurrent\x18\x04 \x01(\bR\acurrent\"\x9e\x02\n" +
+	"\x11InteractiveDialog\x12\x12\n" +
+	"\x04open\x18\x01 \x01(\bR\x04open\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x14\n" +
+	"\x05title\x18\x03 \x01(\tR\x05title\x12\x1a\n" +
+	"\bsubtitle\x18\x04 \x01(\tR\bsubtitle\x12\x14\n" +
+	"\x05query\x18\x05 \x01(\tR\x05query\x12>\n" +
+	"\aoptions\x18\x06 \x03(\v2$.sidekick.v1.InteractiveDialogOptionR\aoptions\x12%\n" +
+	"\x0eselected_index\x18\a \x01(\x05R\rselectedIndex\x12\x12\n" +
+	"\x04hint\x18\b \x01(\tR\x04hint\x12\x1e\n" +
+	"\n" +
+	"searchable\x18\t \x01(\bR\n" +
+	"searchable\"\x92\x04\n" +
 	"\fSessionEvent\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x120\n" +
@@ -4334,7 +6186,11 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x06screen\x18\v \x01(\v2\x13.sidekick.v1.ScreenH\x00R\x06screen\x120\n" +
 	"\aupdated\x18\f \x01(\v2\x14.sidekick.v1.SessionH\x00R\aupdated\x124\n" +
 	"\x06closed\x18\r \x01(\v2\x1a.sidekick.v1.SessionClosedH\x00R\x06closed\x12\x16\n" +
-	"\x05reset\x18\x0e \x01(\bH\x00R\x05resetB\x06\n" +
+	"\x05reset\x18\x0e \x01(\bH\x00R\x05reset\x123\n" +
+	"\x05draft\x18\x0f \x01(\v2\x1b.sidekick.v1.StreamingDraftH\x00R\x05draft\x128\n" +
+	"\x06dialog\x18\x10 \x01(\v2\x1e.sidekick.v1.InteractiveDialogH\x00R\x06dialog\x12C\n" +
+	"\x0econfig_updated\x18\x11 \x01(\v2\x1a.sidekick.v1.SessionConfigH\x00R\rconfigUpdated\x12F\n" +
+	"\x0fruntime_request\x18\x12 \x01(\v2\x1b.sidekick.v1.RuntimeRequestH\x00R\x0eruntimeRequestB\x06\n" +
 	"\x04kind\"Y\n" +
 	"\fInputRequest\x12\x1d\n" +
 	"\n" +
@@ -4385,7 +6241,123 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x04tool\x18\x02 \x01(\tR\x04tool\x12\x10\n" +
 	"\x03cwd\x18\x03 \x01(\tR\x03cwd\"M\n" +
 	"\x14ListCommandsResponse\x125\n" +
-	"\bcommands\x18\x01 \x03(\v2\x19.sidekick.v1.SlashCommandR\bcommands*K\n" +
+	"\bcommands\x18\x01 \x03(\v2\x19.sidekick.v1.SlashCommandR\bcommands\"\xae\x01\n" +
+	"\vModelOption\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
+	"\bprovider\x18\x02 \x01(\tR\bprovider\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1c\n" +
+	"\treasoning\x18\x04 \x01(\bR\treasoning\x12'\n" +
+	"\x0fthinking_levels\x18\x05 \x03(\tR\x0ethinkingLevels\x12\x18\n" +
+	"\acurrent\x18\x06 \x01(\bR\acurrent\"\xa9\x04\n" +
+	"\rSessionConfig\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
+	"\x05model\x18\x02 \x01(\tR\x05model\x12%\n" +
+	"\x0ethinking_level\x18\x03 \x01(\tR\rthinkingLevel\x12;\n" +
+	"\fruntime_mode\x18\x04 \x01(\x0e2\x18.sidekick.v1.RuntimeModeR\vruntimeMode\x12C\n" +
+	"\x10available_models\x18\x05 \x03(\v2\x18.sidekick.v1.ModelOptionR\x0favailableModels\x12:\n" +
+	"\x19available_thinking_levels\x18\x06 \x03(\tR\x17availableThinkingLevels\x12P\n" +
+	"\x17supported_runtime_modes\x18\a \x03(\x0e2\x18.sidekick.v1.RuntimeModeR\x15supportedRuntimeModes\x127\n" +
+	"\x18supports_mid_turn_config\x18\b \x01(\bR\x15supportsMidTurnConfig\x12%\n" +
+	"\x0esupports_steer\x18\t \x01(\bR\rsupportsSteer\x12-\n" +
+	"\x12supports_interrupt\x18\n" +
+	" \x01(\bR\x11supportsInterrupt\x12\x1d\n" +
+	"\n" +
+	"is_running\x18\v \x01(\bR\tisRunning\"8\n" +
+	"\x17GetSessionConfigRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\xb2\x01\n" +
+	"\x17SetSessionConfigRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
+	"\x05model\x18\x02 \x01(\tR\x05model\x12%\n" +
+	"\x0ethinking_level\x18\x03 \x01(\tR\rthinkingLevel\x12;\n" +
+	"\fruntime_mode\x18\x04 \x01(\x0e2\x18.sidekick.v1.RuntimeModeR\vruntimeMode\"x\n" +
+	"\x14RuntimeRequestOption\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05label\x18\x02 \x01(\tR\x05label\x12 \n" +
+	"\vdescription\x18\x03 \x01(\tR\vdescription\x12\x18\n" +
+	"\apreview\x18\x04 \x01(\tR\apreview\"\xe5\x01\n" +
+	"\x0fRuntimeQuestion\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
+	"\x06header\x18\x02 \x01(\tR\x06header\x12\x1a\n" +
+	"\bquestion\x18\x03 \x01(\tR\bquestion\x12;\n" +
+	"\aoptions\x18\x04 \x03(\v2!.sidekick.v1.RuntimeRequestOptionR\aoptions\x12!\n" +
+	"\fmulti_select\x18\x05 \x01(\bR\vmultiSelect\x12.\n" +
+	"\x13allow_custom_answer\x18\x06 \x01(\bR\x11allowCustomAnswer\"\xf7\x02\n" +
+	"\x0eRuntimeRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x123\n" +
+	"\x04kind\x18\x02 \x01(\x0e2\x1f.sidekick.v1.RuntimeRequestKindR\x04kind\x12\x1a\n" +
+	"\bresolved\x18\x03 \x01(\bR\bresolved\x12\x14\n" +
+	"\x05title\x18\x04 \x01(\tR\x05title\x12\x16\n" +
+	"\x06detail\x18\x05 \x01(\tR\x06detail\x12\x1b\n" +
+	"\ttool_name\x18\x06 \x01(\tR\btoolName\x12L\n" +
+	"\x10approval_options\x18\a \x03(\v2!.sidekick.v1.RuntimeRequestOptionR\x0fapprovalOptions\x12:\n" +
+	"\tquestions\x18\b \x03(\v2\x1c.sidekick.v1.RuntimeQuestionR\tquestions\x12 \n" +
+	"\vdismissible\x18\t \x01(\bR\vdismissible\"z\n" +
+	"\rRuntimeAnswer\x12\x1f\n" +
+	"\vquestion_id\x18\x01 \x01(\tR\n" +
+	"questionId\x12'\n" +
+	"\x0fselected_values\x18\x02 \x03(\tR\x0eselectedValues\x12\x1f\n" +
+	"\vcustom_text\x18\x03 \x01(\tR\n" +
+	"customText\"\xe1\x01\n" +
+	"\x15RespondRuntimeRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12\x1a\n" +
+	"\bdecision\x18\x03 \x01(\tR\bdecision\x12\x1a\n" +
+	"\bfeedback\x18\x04 \x01(\tR\bfeedback\x124\n" +
+	"\aanswers\x18\x05 \x03(\v2\x1a.sidekick.v1.RuntimeAnswerR\aanswers\x12\x1c\n" +
+	"\tcancelled\x18\x06 \x01(\bR\tcancelled\"5\n" +
+	"\x14InterruptTurnRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"i\n" +
+	"\vChangedFile\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
+	"\x06status\x18\x02 \x01(\tR\x06status\x12\x14\n" +
+	"\x05added\x18\x03 \x01(\x05R\x05added\x12\x18\n" +
+	"\aremoved\x18\x04 \x01(\x05R\aremoved\"\x98\x01\n" +
+	"\x0eDiagnosticItem\x12\x12\n" +
+	"\x04file\x18\x01 \x01(\tR\x04file\x12\x12\n" +
+	"\x04line\x18\x02 \x01(\rR\x04line\x12\x10\n" +
+	"\x03col\x18\x03 \x01(\rR\x03col\x12\x1a\n" +
+	"\bseverity\x18\x04 \x01(\tR\bseverity\x12\x18\n" +
+	"\amessage\x18\x05 \x01(\tR\amessage\x12\x16\n" +
+	"\x06source\x18\x06 \x01(\tR\x06source\"p\n" +
+	"\x1aGetWorkspaceContextRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x10\n" +
+	"\x03cwd\x18\x02 \x01(\tR\x03cwd\x12!\n" +
+	"\finclude_diff\x18\x03 \x01(\bR\vincludeDiff\"\x81\x03\n" +
+	"\x10WorkspaceContext\x12\x10\n" +
+	"\x03cwd\x18\x01 \x01(\tR\x03cwd\x12\x1d\n" +
+	"\n" +
+	"git_branch\x18\x02 \x01(\tR\tgitBranch\x12=\n" +
+	"\rchanged_files\x18\x03 \x03(\v2\x18.sidekick.v1.ChangedFileR\fchangedFiles\x12\x19\n" +
+	"\bgit_diff\x18\x04 \x01(\tR\agitDiff\x12%\n" +
+	"\x0envim_connected\x18\x05 \x01(\bR\rnvimConnected\x12\x1f\n" +
+	"\vnvim_server\x18\x06 \x01(\tR\n" +
+	"nvimServer\x12\x1b\n" +
+	"\tnvim_file\x18\a \x01(\tR\bnvimFile\x12\x1b\n" +
+	"\tnvim_line\x18\b \x01(\rR\bnvimLine\x12=\n" +
+	"\vdiagnostics\x18\t \x03(\v2\x1b.sidekick.v1.DiagnosticItemR\vdiagnostics\x12!\n" +
+	"\fopen_buffers\x18\n" +
+	" \x03(\tR\vopenBuffers\"\xa9\x01\n" +
+	"\x11OpenInNvimRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
+	"\x04tool\x18\x02 \x01(\tR\x04tool\x12\x10\n" +
+	"\x03cwd\x18\x03 \x01(\tR\x03cwd\x12'\n" +
+	"\x0fconversation_id\x18\x04 \x01(\tR\x0econversationId\x12&\n" +
+	"\x0fstop_remote_rpc\x18\x05 \x01(\bR\rstopRemoteRpc\"\x8e\x01\n" +
+	"\x12OpenInNvimResponse\x12\x16\n" +
+	"\x06opened\x18\x01 \x01(\bR\x06opened\x12\x1f\n" +
+	"\vnvim_server\x18\x02 \x01(\tR\n" +
+	"nvimServer\x12%\n" +
+	"\x0eresume_command\x18\x03 \x01(\tR\rresumeCommand\x12\x18\n" +
+	"\amessage\x18\x04 \x01(\tR\amessage*K\n" +
 	"\x0fProtocolVersion\x12 \n" +
 	"\x1cPROTOCOL_VERSION_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12PROTOCOL_VERSION_1\x10\x01*\xcd\x01\n" +
@@ -4396,11 +6368,12 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x14ERROR_CODE_FORBIDDEN\x10\x03\x12\x1a\n" +
 	"\x16ERROR_CODE_UNAVAILABLE\x10\x04\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSUPPORTED\x10\x05\x12\x17\n" +
-	"\x13ERROR_CODE_INTERNAL\x10\x06*H\n" +
+	"\x13ERROR_CODE_INTERNAL\x10\x06*Y\n" +
 	"\aBackend\x12\x17\n" +
 	"\x13BACKEND_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fBACKEND_TMUX\x10\x01\x12\x12\n" +
-	"\x0eBACKEND_ZELLIJ\x10\x02*_\n" +
+	"\x0eBACKEND_ZELLIJ\x10\x02\x12\x0f\n" +
+	"\vBACKEND_RPC\x10\x03*_\n" +
 	"\x04Role\x12\x14\n" +
 	"\x10ROLE_UNSPECIFIED\x10\x00\x12\r\n" +
 	"\tROLE_USER\x10\x01\x12\x12\n" +
@@ -4450,7 +6423,17 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x1aSLASH_COMMAND_SOURCE_SKILL\x10\x02\x12 \n" +
 	"\x1cSLASH_COMMAND_SOURCE_PROJECT\x10\x03\x12\x1d\n" +
 	"\x19SLASH_COMMAND_SOURCE_USER\x10\x04\x12\x1f\n" +
-	"\x1bSLASH_COMMAND_SOURCE_PLUGIN\x10\x05Ba\n" +
+	"\x1bSLASH_COMMAND_SOURCE_PLUGIN\x10\x05*\xa8\x01\n" +
+	"\vRuntimeMode\x12\x1c\n" +
+	"\x18RUNTIME_MODE_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eRUNTIME_MODE_APPROVAL_REQUIRED\x10\x01\x12\"\n" +
+	"\x1eRUNTIME_MODE_AUTO_ACCEPT_EDITS\x10\x02\x12\x15\n" +
+	"\x11RUNTIME_MODE_AUTO\x10\x03\x12\x1c\n" +
+	"\x18RUNTIME_MODE_FULL_ACCESS\x10\x04*\x82\x01\n" +
+	"\x12RuntimeRequestKind\x12$\n" +
+	" RUNTIME_REQUEST_KIND_UNSPECIFIED\x10\x00\x12!\n" +
+	"\x1dRUNTIME_REQUEST_KIND_APPROVAL\x10\x01\x12#\n" +
+	"\x1fRUNTIME_REQUEST_KIND_USER_INPUT\x10\x02Ba\n" +
 	"\x1cdev.ddgrcf.sidekick.proto.v1P\x01Z?github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1;sidekickv1b\x06proto3"
 
 var (
@@ -4465,131 +6448,177 @@ func file_sidekick_v1_remote_proto_rawDescGZIP() []byte {
 	return file_sidekick_v1_remote_proto_rawDescData
 }
 
-var file_sidekick_v1_remote_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_sidekick_v1_remote_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
+var file_sidekick_v1_remote_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
+var file_sidekick_v1_remote_proto_msgTypes = make([]protoimpl.MessageInfo, 64)
 var file_sidekick_v1_remote_proto_goTypes = []any{
-	(ProtocolVersion)(0),            // 0: sidekick.v1.ProtocolVersion
-	(ErrorCode)(0),                  // 1: sidekick.v1.ErrorCode
-	(Backend)(0),                    // 2: sidekick.v1.Backend
-	(Role)(0),                       // 3: sidekick.v1.Role
-	(ToolCallStatus)(0),             // 4: sidekick.v1.ToolCallStatus
-	(MediaKind)(0),                  // 5: sidekick.v1.MediaKind
-	(Stream)(0),                     // 6: sidekick.v1.Stream
-	(Key)(0),                        // 7: sidekick.v1.Key
-	(PresenceSource)(0),             // 8: sidekick.v1.PresenceSource
-	(SlashCommandSource)(0),         // 9: sidekick.v1.SlashCommandSource
-	(*Frame)(nil),                   // 10: sidekick.v1.Frame
-	(*Hello)(nil),                   // 11: sidekick.v1.Hello
-	(*ToolInfo)(nil),                // 12: sidekick.v1.ToolInfo
-	(*Workspace)(nil),               // 13: sidekick.v1.Workspace
-	(*Error)(nil),                   // 14: sidekick.v1.Error
-	(*Ack)(nil),                     // 15: sidekick.v1.Ack
-	(*Conversation)(nil),            // 16: sidekick.v1.Conversation
-	(*Session)(nil),                 // 17: sidekick.v1.Session
-	(*ListSessionsRequest)(nil),     // 18: sidekick.v1.ListSessionsRequest
-	(*ListSessionsResponse)(nil),    // 19: sidekick.v1.ListSessionsResponse
-	(*HistoryEntry)(nil),            // 20: sidekick.v1.HistoryEntry
-	(*ListHistoryRequest)(nil),      // 21: sidekick.v1.ListHistoryRequest
-	(*ListHistoryResponse)(nil),     // 22: sidekick.v1.ListHistoryResponse
-	(*TextPart)(nil),                // 23: sidekick.v1.TextPart
-	(*ThinkingPart)(nil),            // 24: sidekick.v1.ThinkingPart
-	(*ToolCallPart)(nil),            // 25: sidekick.v1.ToolCallPart
-	(*ToolResultPart)(nil),          // 26: sidekick.v1.ToolResultPart
-	(*MediaPart)(nil),               // 27: sidekick.v1.MediaPart
-	(*Part)(nil),                    // 28: sidekick.v1.Part
-	(*GetMediaRequest)(nil),         // 29: sidekick.v1.GetMediaRequest
-	(*GetMediaResponse)(nil),        // 30: sidekick.v1.GetMediaResponse
-	(*UploadMediaRequest)(nil),      // 31: sidekick.v1.UploadMediaRequest
-	(*UploadMediaResponse)(nil),     // 32: sidekick.v1.UploadMediaResponse
-	(*HandoverSessionRequest)(nil),  // 33: sidekick.v1.HandoverSessionRequest
-	(*HandoverSessionResponse)(nil), // 34: sidekick.v1.HandoverSessionResponse
-	(*Message)(nil),                 // 35: sidekick.v1.Message
-	(*GetMessagesRequest)(nil),      // 36: sidekick.v1.GetMessagesRequest
-	(*GetMessagesResponse)(nil),     // 37: sidekick.v1.GetMessagesResponse
-	(*SubscribeRequest)(nil),        // 38: sidekick.v1.SubscribeRequest
-	(*UnsubscribeRequest)(nil),      // 39: sidekick.v1.UnsubscribeRequest
-	(*Screen)(nil),                  // 40: sidekick.v1.Screen
-	(*SessionClosed)(nil),           // 41: sidekick.v1.SessionClosed
-	(*SessionEvent)(nil),            // 42: sidekick.v1.SessionEvent
-	(*InputRequest)(nil),            // 43: sidekick.v1.InputRequest
-	(*KeysRequest)(nil),             // 44: sidekick.v1.KeysRequest
-	(*StartSessionRequest)(nil),     // 45: sidekick.v1.StartSessionRequest
-	(*StartSessionResponse)(nil),    // 46: sidekick.v1.StartSessionResponse
-	(*StopSessionRequest)(nil),      // 47: sidekick.v1.StopSessionRequest
-	(*Presence)(nil),                // 48: sidekick.v1.Presence
-	(*ListFilesRequest)(nil),        // 49: sidekick.v1.ListFilesRequest
-	(*FileEntry)(nil),               // 50: sidekick.v1.FileEntry
-	(*ListFilesResponse)(nil),       // 51: sidekick.v1.ListFilesResponse
-	(*SlashCommand)(nil),            // 52: sidekick.v1.SlashCommand
-	(*ListCommandsRequest)(nil),     // 53: sidekick.v1.ListCommandsRequest
-	(*ListCommandsResponse)(nil),    // 54: sidekick.v1.ListCommandsResponse
+	(ProtocolVersion)(0),               // 0: sidekick.v1.ProtocolVersion
+	(ErrorCode)(0),                     // 1: sidekick.v1.ErrorCode
+	(Backend)(0),                       // 2: sidekick.v1.Backend
+	(Role)(0),                          // 3: sidekick.v1.Role
+	(ToolCallStatus)(0),                // 4: sidekick.v1.ToolCallStatus
+	(MediaKind)(0),                     // 5: sidekick.v1.MediaKind
+	(Stream)(0),                        // 6: sidekick.v1.Stream
+	(Key)(0),                           // 7: sidekick.v1.Key
+	(PresenceSource)(0),                // 8: sidekick.v1.PresenceSource
+	(SlashCommandSource)(0),            // 9: sidekick.v1.SlashCommandSource
+	(RuntimeMode)(0),                   // 10: sidekick.v1.RuntimeMode
+	(RuntimeRequestKind)(0),            // 11: sidekick.v1.RuntimeRequestKind
+	(*Frame)(nil),                      // 12: sidekick.v1.Frame
+	(*Hello)(nil),                      // 13: sidekick.v1.Hello
+	(*ToolInfo)(nil),                   // 14: sidekick.v1.ToolInfo
+	(*Workspace)(nil),                  // 15: sidekick.v1.Workspace
+	(*Error)(nil),                      // 16: sidekick.v1.Error
+	(*Ack)(nil),                        // 17: sidekick.v1.Ack
+	(*Conversation)(nil),               // 18: sidekick.v1.Conversation
+	(*Session)(nil),                    // 19: sidekick.v1.Session
+	(*ListSessionsRequest)(nil),        // 20: sidekick.v1.ListSessionsRequest
+	(*ListSessionsResponse)(nil),       // 21: sidekick.v1.ListSessionsResponse
+	(*HistoryEntry)(nil),               // 22: sidekick.v1.HistoryEntry
+	(*ListHistoryRequest)(nil),         // 23: sidekick.v1.ListHistoryRequest
+	(*ListHistoryResponse)(nil),        // 24: sidekick.v1.ListHistoryResponse
+	(*TextPart)(nil),                   // 25: sidekick.v1.TextPart
+	(*ThinkingPart)(nil),               // 26: sidekick.v1.ThinkingPart
+	(*ToolCallPart)(nil),               // 27: sidekick.v1.ToolCallPart
+	(*ToolResultPart)(nil),             // 28: sidekick.v1.ToolResultPart
+	(*MediaPart)(nil),                  // 29: sidekick.v1.MediaPart
+	(*Part)(nil),                       // 30: sidekick.v1.Part
+	(*GetMediaRequest)(nil),            // 31: sidekick.v1.GetMediaRequest
+	(*GetMediaResponse)(nil),           // 32: sidekick.v1.GetMediaResponse
+	(*UploadMediaRequest)(nil),         // 33: sidekick.v1.UploadMediaRequest
+	(*UploadMediaResponse)(nil),        // 34: sidekick.v1.UploadMediaResponse
+	(*HandoverSessionRequest)(nil),     // 35: sidekick.v1.HandoverSessionRequest
+	(*HandoverSessionResponse)(nil),    // 36: sidekick.v1.HandoverSessionResponse
+	(*Message)(nil),                    // 37: sidekick.v1.Message
+	(*GetMessagesRequest)(nil),         // 38: sidekick.v1.GetMessagesRequest
+	(*GetMessagesResponse)(nil),        // 39: sidekick.v1.GetMessagesResponse
+	(*SubscribeRequest)(nil),           // 40: sidekick.v1.SubscribeRequest
+	(*UnsubscribeRequest)(nil),         // 41: sidekick.v1.UnsubscribeRequest
+	(*Screen)(nil),                     // 42: sidekick.v1.Screen
+	(*SessionClosed)(nil),              // 43: sidekick.v1.SessionClosed
+	(*StreamingDraft)(nil),             // 44: sidekick.v1.StreamingDraft
+	(*InteractiveDialogOption)(nil),    // 45: sidekick.v1.InteractiveDialogOption
+	(*InteractiveDialog)(nil),          // 46: sidekick.v1.InteractiveDialog
+	(*SessionEvent)(nil),               // 47: sidekick.v1.SessionEvent
+	(*InputRequest)(nil),               // 48: sidekick.v1.InputRequest
+	(*KeysRequest)(nil),                // 49: sidekick.v1.KeysRequest
+	(*StartSessionRequest)(nil),        // 50: sidekick.v1.StartSessionRequest
+	(*StartSessionResponse)(nil),       // 51: sidekick.v1.StartSessionResponse
+	(*StopSessionRequest)(nil),         // 52: sidekick.v1.StopSessionRequest
+	(*Presence)(nil),                   // 53: sidekick.v1.Presence
+	(*ListFilesRequest)(nil),           // 54: sidekick.v1.ListFilesRequest
+	(*FileEntry)(nil),                  // 55: sidekick.v1.FileEntry
+	(*ListFilesResponse)(nil),          // 56: sidekick.v1.ListFilesResponse
+	(*SlashCommand)(nil),               // 57: sidekick.v1.SlashCommand
+	(*ListCommandsRequest)(nil),        // 58: sidekick.v1.ListCommandsRequest
+	(*ListCommandsResponse)(nil),       // 59: sidekick.v1.ListCommandsResponse
+	(*ModelOption)(nil),                // 60: sidekick.v1.ModelOption
+	(*SessionConfig)(nil),              // 61: sidekick.v1.SessionConfig
+	(*GetSessionConfigRequest)(nil),    // 62: sidekick.v1.GetSessionConfigRequest
+	(*SetSessionConfigRequest)(nil),    // 63: sidekick.v1.SetSessionConfigRequest
+	(*RuntimeRequestOption)(nil),       // 64: sidekick.v1.RuntimeRequestOption
+	(*RuntimeQuestion)(nil),            // 65: sidekick.v1.RuntimeQuestion
+	(*RuntimeRequest)(nil),             // 66: sidekick.v1.RuntimeRequest
+	(*RuntimeAnswer)(nil),              // 67: sidekick.v1.RuntimeAnswer
+	(*RespondRuntimeRequest)(nil),      // 68: sidekick.v1.RespondRuntimeRequest
+	(*InterruptTurnRequest)(nil),       // 69: sidekick.v1.InterruptTurnRequest
+	(*ChangedFile)(nil),                // 70: sidekick.v1.ChangedFile
+	(*DiagnosticItem)(nil),             // 71: sidekick.v1.DiagnosticItem
+	(*GetWorkspaceContextRequest)(nil), // 72: sidekick.v1.GetWorkspaceContextRequest
+	(*WorkspaceContext)(nil),           // 73: sidekick.v1.WorkspaceContext
+	(*OpenInNvimRequest)(nil),          // 74: sidekick.v1.OpenInNvimRequest
+	(*OpenInNvimResponse)(nil),         // 75: sidekick.v1.OpenInNvimResponse
 }
 var file_sidekick_v1_remote_proto_depIdxs = []int32{
 	0,  // 0: sidekick.v1.Frame.version:type_name -> sidekick.v1.ProtocolVersion
-	11, // 1: sidekick.v1.Frame.hello:type_name -> sidekick.v1.Hello
-	14, // 2: sidekick.v1.Frame.error:type_name -> sidekick.v1.Error
-	15, // 3: sidekick.v1.Frame.ack:type_name -> sidekick.v1.Ack
-	18, // 4: sidekick.v1.Frame.list_sessions:type_name -> sidekick.v1.ListSessionsRequest
-	19, // 5: sidekick.v1.Frame.sessions:type_name -> sidekick.v1.ListSessionsResponse
-	21, // 6: sidekick.v1.Frame.list_history:type_name -> sidekick.v1.ListHistoryRequest
-	22, // 7: sidekick.v1.Frame.history:type_name -> sidekick.v1.ListHistoryResponse
-	36, // 8: sidekick.v1.Frame.get_messages:type_name -> sidekick.v1.GetMessagesRequest
-	37, // 9: sidekick.v1.Frame.messages:type_name -> sidekick.v1.GetMessagesResponse
-	38, // 10: sidekick.v1.Frame.subscribe:type_name -> sidekick.v1.SubscribeRequest
-	39, // 11: sidekick.v1.Frame.unsubscribe:type_name -> sidekick.v1.UnsubscribeRequest
-	42, // 12: sidekick.v1.Frame.event:type_name -> sidekick.v1.SessionEvent
-	43, // 13: sidekick.v1.Frame.input:type_name -> sidekick.v1.InputRequest
-	44, // 14: sidekick.v1.Frame.keys:type_name -> sidekick.v1.KeysRequest
-	45, // 15: sidekick.v1.Frame.start_session:type_name -> sidekick.v1.StartSessionRequest
-	46, // 16: sidekick.v1.Frame.session_started:type_name -> sidekick.v1.StartSessionResponse
-	47, // 17: sidekick.v1.Frame.stop_session:type_name -> sidekick.v1.StopSessionRequest
-	48, // 18: sidekick.v1.Frame.presence:type_name -> sidekick.v1.Presence
-	29, // 19: sidekick.v1.Frame.get_media:type_name -> sidekick.v1.GetMediaRequest
-	30, // 20: sidekick.v1.Frame.media:type_name -> sidekick.v1.GetMediaResponse
-	49, // 21: sidekick.v1.Frame.list_files:type_name -> sidekick.v1.ListFilesRequest
-	51, // 22: sidekick.v1.Frame.files:type_name -> sidekick.v1.ListFilesResponse
-	53, // 23: sidekick.v1.Frame.list_commands:type_name -> sidekick.v1.ListCommandsRequest
-	54, // 24: sidekick.v1.Frame.commands:type_name -> sidekick.v1.ListCommandsResponse
-	31, // 25: sidekick.v1.Frame.upload_media:type_name -> sidekick.v1.UploadMediaRequest
-	32, // 26: sidekick.v1.Frame.upload_media_resp:type_name -> sidekick.v1.UploadMediaResponse
-	33, // 27: sidekick.v1.Frame.handover_session:type_name -> sidekick.v1.HandoverSessionRequest
-	34, // 28: sidekick.v1.Frame.handover_session_resp:type_name -> sidekick.v1.HandoverSessionResponse
-	12, // 29: sidekick.v1.Hello.tools:type_name -> sidekick.v1.ToolInfo
-	13, // 30: sidekick.v1.Hello.workspaces:type_name -> sidekick.v1.Workspace
-	1,  // 31: sidekick.v1.Error.code:type_name -> sidekick.v1.ErrorCode
-	16, // 32: sidekick.v1.Session.conversation:type_name -> sidekick.v1.Conversation
-	2,  // 33: sidekick.v1.Session.backend:type_name -> sidekick.v1.Backend
-	17, // 34: sidekick.v1.ListSessionsResponse.sessions:type_name -> sidekick.v1.Session
-	16, // 35: sidekick.v1.HistoryEntry.conversation:type_name -> sidekick.v1.Conversation
-	20, // 36: sidekick.v1.ListHistoryResponse.entries:type_name -> sidekick.v1.HistoryEntry
-	4,  // 37: sidekick.v1.ToolCallPart.status:type_name -> sidekick.v1.ToolCallStatus
-	5,  // 38: sidekick.v1.MediaPart.kind:type_name -> sidekick.v1.MediaKind
-	23, // 39: sidekick.v1.Part.text:type_name -> sidekick.v1.TextPart
-	24, // 40: sidekick.v1.Part.thinking:type_name -> sidekick.v1.ThinkingPart
-	25, // 41: sidekick.v1.Part.tool_call:type_name -> sidekick.v1.ToolCallPart
-	26, // 42: sidekick.v1.Part.tool_result:type_name -> sidekick.v1.ToolResultPart
-	27, // 43: sidekick.v1.Part.media:type_name -> sidekick.v1.MediaPart
-	5,  // 44: sidekick.v1.UploadMediaRequest.kind:type_name -> sidekick.v1.MediaKind
-	17, // 45: sidekick.v1.HandoverSessionResponse.target_session:type_name -> sidekick.v1.Session
-	3,  // 46: sidekick.v1.Message.role:type_name -> sidekick.v1.Role
-	28, // 47: sidekick.v1.Message.parts:type_name -> sidekick.v1.Part
-	35, // 48: sidekick.v1.GetMessagesResponse.messages:type_name -> sidekick.v1.Message
-	6,  // 49: sidekick.v1.SubscribeRequest.streams:type_name -> sidekick.v1.Stream
-	35, // 50: sidekick.v1.SessionEvent.message:type_name -> sidekick.v1.Message
-	40, // 51: sidekick.v1.SessionEvent.screen:type_name -> sidekick.v1.Screen
-	17, // 52: sidekick.v1.SessionEvent.updated:type_name -> sidekick.v1.Session
-	41, // 53: sidekick.v1.SessionEvent.closed:type_name -> sidekick.v1.SessionClosed
-	7,  // 54: sidekick.v1.KeysRequest.keys:type_name -> sidekick.v1.Key
-	17, // 55: sidekick.v1.StartSessionResponse.session:type_name -> sidekick.v1.Session
-	8,  // 56: sidekick.v1.Presence.source:type_name -> sidekick.v1.PresenceSource
-	50, // 57: sidekick.v1.ListFilesResponse.files:type_name -> sidekick.v1.FileEntry
-	9,  // 58: sidekick.v1.SlashCommand.source:type_name -> sidekick.v1.SlashCommandSource
-	52, // 59: sidekick.v1.ListCommandsResponse.commands:type_name -> sidekick.v1.SlashCommand
-	60, // [60:60] is the sub-list for method output_type
-	60, // [60:60] is the sub-list for method input_type
-	60, // [60:60] is the sub-list for extension type_name
-	60, // [60:60] is the sub-list for extension extendee
-	0,  // [0:60] is the sub-list for field type_name
+	13, // 1: sidekick.v1.Frame.hello:type_name -> sidekick.v1.Hello
+	16, // 2: sidekick.v1.Frame.error:type_name -> sidekick.v1.Error
+	17, // 3: sidekick.v1.Frame.ack:type_name -> sidekick.v1.Ack
+	20, // 4: sidekick.v1.Frame.list_sessions:type_name -> sidekick.v1.ListSessionsRequest
+	21, // 5: sidekick.v1.Frame.sessions:type_name -> sidekick.v1.ListSessionsResponse
+	23, // 6: sidekick.v1.Frame.list_history:type_name -> sidekick.v1.ListHistoryRequest
+	24, // 7: sidekick.v1.Frame.history:type_name -> sidekick.v1.ListHistoryResponse
+	38, // 8: sidekick.v1.Frame.get_messages:type_name -> sidekick.v1.GetMessagesRequest
+	39, // 9: sidekick.v1.Frame.messages:type_name -> sidekick.v1.GetMessagesResponse
+	40, // 10: sidekick.v1.Frame.subscribe:type_name -> sidekick.v1.SubscribeRequest
+	41, // 11: sidekick.v1.Frame.unsubscribe:type_name -> sidekick.v1.UnsubscribeRequest
+	47, // 12: sidekick.v1.Frame.event:type_name -> sidekick.v1.SessionEvent
+	48, // 13: sidekick.v1.Frame.input:type_name -> sidekick.v1.InputRequest
+	49, // 14: sidekick.v1.Frame.keys:type_name -> sidekick.v1.KeysRequest
+	50, // 15: sidekick.v1.Frame.start_session:type_name -> sidekick.v1.StartSessionRequest
+	51, // 16: sidekick.v1.Frame.session_started:type_name -> sidekick.v1.StartSessionResponse
+	52, // 17: sidekick.v1.Frame.stop_session:type_name -> sidekick.v1.StopSessionRequest
+	53, // 18: sidekick.v1.Frame.presence:type_name -> sidekick.v1.Presence
+	31, // 19: sidekick.v1.Frame.get_media:type_name -> sidekick.v1.GetMediaRequest
+	32, // 20: sidekick.v1.Frame.media:type_name -> sidekick.v1.GetMediaResponse
+	54, // 21: sidekick.v1.Frame.list_files:type_name -> sidekick.v1.ListFilesRequest
+	56, // 22: sidekick.v1.Frame.files:type_name -> sidekick.v1.ListFilesResponse
+	58, // 23: sidekick.v1.Frame.list_commands:type_name -> sidekick.v1.ListCommandsRequest
+	59, // 24: sidekick.v1.Frame.commands:type_name -> sidekick.v1.ListCommandsResponse
+	33, // 25: sidekick.v1.Frame.upload_media:type_name -> sidekick.v1.UploadMediaRequest
+	34, // 26: sidekick.v1.Frame.upload_media_resp:type_name -> sidekick.v1.UploadMediaResponse
+	35, // 27: sidekick.v1.Frame.handover_session:type_name -> sidekick.v1.HandoverSessionRequest
+	36, // 28: sidekick.v1.Frame.handover_session_resp:type_name -> sidekick.v1.HandoverSessionResponse
+	62, // 29: sidekick.v1.Frame.get_session_config:type_name -> sidekick.v1.GetSessionConfigRequest
+	61, // 30: sidekick.v1.Frame.session_config:type_name -> sidekick.v1.SessionConfig
+	63, // 31: sidekick.v1.Frame.set_session_config:type_name -> sidekick.v1.SetSessionConfigRequest
+	68, // 32: sidekick.v1.Frame.respond_runtime_request:type_name -> sidekick.v1.RespondRuntimeRequest
+	69, // 33: sidekick.v1.Frame.interrupt_turn:type_name -> sidekick.v1.InterruptTurnRequest
+	72, // 34: sidekick.v1.Frame.get_workspace_context:type_name -> sidekick.v1.GetWorkspaceContextRequest
+	73, // 35: sidekick.v1.Frame.workspace_context:type_name -> sidekick.v1.WorkspaceContext
+	74, // 36: sidekick.v1.Frame.open_in_nvim:type_name -> sidekick.v1.OpenInNvimRequest
+	75, // 37: sidekick.v1.Frame.open_in_nvim_resp:type_name -> sidekick.v1.OpenInNvimResponse
+	14, // 38: sidekick.v1.Hello.tools:type_name -> sidekick.v1.ToolInfo
+	15, // 39: sidekick.v1.Hello.workspaces:type_name -> sidekick.v1.Workspace
+	1,  // 40: sidekick.v1.Error.code:type_name -> sidekick.v1.ErrorCode
+	18, // 41: sidekick.v1.Session.conversation:type_name -> sidekick.v1.Conversation
+	2,  // 42: sidekick.v1.Session.backend:type_name -> sidekick.v1.Backend
+	19, // 43: sidekick.v1.ListSessionsResponse.sessions:type_name -> sidekick.v1.Session
+	18, // 44: sidekick.v1.HistoryEntry.conversation:type_name -> sidekick.v1.Conversation
+	22, // 45: sidekick.v1.ListHistoryResponse.entries:type_name -> sidekick.v1.HistoryEntry
+	4,  // 46: sidekick.v1.ToolCallPart.status:type_name -> sidekick.v1.ToolCallStatus
+	5,  // 47: sidekick.v1.MediaPart.kind:type_name -> sidekick.v1.MediaKind
+	25, // 48: sidekick.v1.Part.text:type_name -> sidekick.v1.TextPart
+	26, // 49: sidekick.v1.Part.thinking:type_name -> sidekick.v1.ThinkingPart
+	27, // 50: sidekick.v1.Part.tool_call:type_name -> sidekick.v1.ToolCallPart
+	28, // 51: sidekick.v1.Part.tool_result:type_name -> sidekick.v1.ToolResultPart
+	29, // 52: sidekick.v1.Part.media:type_name -> sidekick.v1.MediaPart
+	5,  // 53: sidekick.v1.UploadMediaRequest.kind:type_name -> sidekick.v1.MediaKind
+	19, // 54: sidekick.v1.HandoverSessionResponse.target_session:type_name -> sidekick.v1.Session
+	3,  // 55: sidekick.v1.Message.role:type_name -> sidekick.v1.Role
+	30, // 56: sidekick.v1.Message.parts:type_name -> sidekick.v1.Part
+	37, // 57: sidekick.v1.GetMessagesResponse.messages:type_name -> sidekick.v1.Message
+	6,  // 58: sidekick.v1.SubscribeRequest.streams:type_name -> sidekick.v1.Stream
+	45, // 59: sidekick.v1.InteractiveDialog.options:type_name -> sidekick.v1.InteractiveDialogOption
+	37, // 60: sidekick.v1.SessionEvent.message:type_name -> sidekick.v1.Message
+	42, // 61: sidekick.v1.SessionEvent.screen:type_name -> sidekick.v1.Screen
+	19, // 62: sidekick.v1.SessionEvent.updated:type_name -> sidekick.v1.Session
+	43, // 63: sidekick.v1.SessionEvent.closed:type_name -> sidekick.v1.SessionClosed
+	44, // 64: sidekick.v1.SessionEvent.draft:type_name -> sidekick.v1.StreamingDraft
+	46, // 65: sidekick.v1.SessionEvent.dialog:type_name -> sidekick.v1.InteractiveDialog
+	61, // 66: sidekick.v1.SessionEvent.config_updated:type_name -> sidekick.v1.SessionConfig
+	66, // 67: sidekick.v1.SessionEvent.runtime_request:type_name -> sidekick.v1.RuntimeRequest
+	7,  // 68: sidekick.v1.KeysRequest.keys:type_name -> sidekick.v1.Key
+	19, // 69: sidekick.v1.StartSessionResponse.session:type_name -> sidekick.v1.Session
+	8,  // 70: sidekick.v1.Presence.source:type_name -> sidekick.v1.PresenceSource
+	55, // 71: sidekick.v1.ListFilesResponse.files:type_name -> sidekick.v1.FileEntry
+	9,  // 72: sidekick.v1.SlashCommand.source:type_name -> sidekick.v1.SlashCommandSource
+	57, // 73: sidekick.v1.ListCommandsResponse.commands:type_name -> sidekick.v1.SlashCommand
+	10, // 74: sidekick.v1.SessionConfig.runtime_mode:type_name -> sidekick.v1.RuntimeMode
+	60, // 75: sidekick.v1.SessionConfig.available_models:type_name -> sidekick.v1.ModelOption
+	10, // 76: sidekick.v1.SessionConfig.supported_runtime_modes:type_name -> sidekick.v1.RuntimeMode
+	10, // 77: sidekick.v1.SetSessionConfigRequest.runtime_mode:type_name -> sidekick.v1.RuntimeMode
+	64, // 78: sidekick.v1.RuntimeQuestion.options:type_name -> sidekick.v1.RuntimeRequestOption
+	11, // 79: sidekick.v1.RuntimeRequest.kind:type_name -> sidekick.v1.RuntimeRequestKind
+	64, // 80: sidekick.v1.RuntimeRequest.approval_options:type_name -> sidekick.v1.RuntimeRequestOption
+	65, // 81: sidekick.v1.RuntimeRequest.questions:type_name -> sidekick.v1.RuntimeQuestion
+	67, // 82: sidekick.v1.RespondRuntimeRequest.answers:type_name -> sidekick.v1.RuntimeAnswer
+	70, // 83: sidekick.v1.WorkspaceContext.changed_files:type_name -> sidekick.v1.ChangedFile
+	71, // 84: sidekick.v1.WorkspaceContext.diagnostics:type_name -> sidekick.v1.DiagnosticItem
+	85, // [85:85] is the sub-list for method output_type
+	85, // [85:85] is the sub-list for method input_type
+	85, // [85:85] is the sub-list for extension type_name
+	85, // [85:85] is the sub-list for extension extendee
+	0,  // [0:85] is the sub-list for field type_name
 }
 
 func init() { file_sidekick_v1_remote_proto_init() }
@@ -4626,6 +6655,15 @@ func file_sidekick_v1_remote_proto_init() {
 		(*Frame_UploadMediaResp)(nil),
 		(*Frame_HandoverSession)(nil),
 		(*Frame_HandoverSessionResp)(nil),
+		(*Frame_GetSessionConfig)(nil),
+		(*Frame_SessionConfig_)(nil),
+		(*Frame_SetSessionConfig)(nil),
+		(*Frame_RespondRuntimeRequest)(nil),
+		(*Frame_InterruptTurn)(nil),
+		(*Frame_GetWorkspaceContext)(nil),
+		(*Frame_WorkspaceContext_)(nil),
+		(*Frame_OpenInNvim)(nil),
+		(*Frame_OpenInNvimResp)(nil),
 	}
 	file_sidekick_v1_remote_proto_msgTypes[18].OneofWrappers = []any{
 		(*Part_Text)(nil),
@@ -4634,20 +6672,24 @@ func file_sidekick_v1_remote_proto_init() {
 		(*Part_ToolResult)(nil),
 		(*Part_Media)(nil),
 	}
-	file_sidekick_v1_remote_proto_msgTypes[32].OneofWrappers = []any{
+	file_sidekick_v1_remote_proto_msgTypes[35].OneofWrappers = []any{
 		(*SessionEvent_Message)(nil),
 		(*SessionEvent_Screen)(nil),
 		(*SessionEvent_Updated)(nil),
 		(*SessionEvent_Closed)(nil),
 		(*SessionEvent_Reset_)(nil),
+		(*SessionEvent_Draft)(nil),
+		(*SessionEvent_Dialog)(nil),
+		(*SessionEvent_ConfigUpdated)(nil),
+		(*SessionEvent_RuntimeRequest)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sidekick_v1_remote_proto_rawDesc), len(file_sidekick_v1_remote_proto_rawDesc)),
-			NumEnums:      10,
-			NumMessages:   45,
+			NumEnums:      12,
+			NumMessages:   64,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

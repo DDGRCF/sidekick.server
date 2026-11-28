@@ -16,7 +16,7 @@ import (
 
 // Default bridge configuration limits and intervals.
 const (
-	DefaultScreenIdleMs  = 300
+	DefaultScreenIdleMs  = 120
 	DefaultMuxDumpLines  = 2000
 	DefaultMaxInputBytes = 65536
 )

@@ -299,3 +299,186 @@ func TestE2EFilesCommandsMediaUploadAndHandoverOverNoiseWSS(t *testing.T) {
 		t.Fatalf("expected ack on StopSession, got %+v", stopResp)
 	}
 }
+
+func TestE2EChatStreamingDraftOverNoiseWSS(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	priv, _ := auth.LoadOrCreateEd25519Key(filepath.Join(t.TempDir(), "jwt.pem"))
+	authSrv := auth.NewServer(config.DefaultRelayConfig(), st, priv)
+	hub := relayhub.New(st)
+	authSrv.WSHandler = hub.ServeGin
+	authSrv.IsDeviceOnline = hub.IsOnline
+	ts := httptest.NewServer(authSrv.Router())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	user, _ := st.UpsertGitHubUser(ctx, uuid.NewString(), 3, "stream", "Stream", "")
+	tmp := t.TempDir()
+	bridgeCfgDir := filepath.Join(tmp, "bridge-cfg")
+	bridgeKey, _ := bridge.LoadOrCreateIdentity(filepath.Join(bridgeCfgDir, "identity.key"))
+	phoneKey, _ := bridge.LoadOrCreateIdentity(filepath.Join(tmp, "phone.key"))
+
+	bDev, _ := st.CreateDevice(ctx, store.Device{
+		ID: uuid.NewString(), UserID: user.ID, Kind: "bridge", Name: "devbox", Pubkey: bridgeKey.PubkeyBase64(),
+	})
+	pDev, _ := st.CreateDevice(ctx, store.Device{
+		ID: uuid.NewString(), UserID: user.ID, Kind: "phone", Name: "phone", Pubkey: phoneKey.PubkeyBase64(),
+	})
+	bTok, _, _ := auth.IssueAccessToken(priv, user.ID, bDev.ID, time.Hour)
+	pTok, _, _ := auth.IssueAccessToken(priv, user.ID, pDev.ID, time.Hour)
+
+	wsDir := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(wsDir, 0o755)
+	stateDir := filepath.Join(tmp, "state")
+	_ = os.MkdirAll(filepath.Join(stateDir, "pi"), 0o755)
+	piRoot := filepath.Join(tmp, "pi-sessions")
+	_ = os.MkdirAll(piRoot, 0o755)
+
+	convID := "pi-e2e-conv-1"
+	piSessFile := filepath.Join(piRoot, "2026-11-27_"+convID+".jsonl")
+	_ = os.WriteFile(piSessFile, []byte(`{"type":"session","version":3,"id":"`+convID+`","timestamp":"2026-11-27T00:00:00Z","cwd":"`+wsDir+`"}`+"\n"), 0o600)
+	controlPath := filepath.Join(stateDir, "pi", convID+".json")
+	eventsPath := filepath.Join(stateDir, "pi", convID+".events.jsonl")
+
+	srcSID, _ := sid.SID("pi", wsDir, "cccc3333")
+	stateRaw, _ := json.Marshal(map[string]any{
+		"tool":        "pi",
+		"cwd":         wsDir,
+		"instance_id": "cccc3333",
+		"conversation": map[string]any{
+			"id":        convID,
+			"provider":  "pi",
+			"resumable": true,
+			"data":      map[string]any{"control": controlPath},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(stateDir, srcSID+".json"), stateRaw, 0o600)
+
+	bCfg := config.DefaultBridgeConfig()
+	bCfg.Workspaces = []string{wsDir}
+	bCfg.Tools = []string{"pi"}
+	bCfg.StateDir = stateDir
+	bCfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+	bCfg.ScreenIdleMs = 40
+	svc, err := bridge.NewService(bCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm := &multiSessionMux{
+		sessions: map[string]mux.Session{
+			srcSID: {ID: srcSID, Tool: "pi", Backend: sidekickv1.Backend_BACKEND_TMUX},
+		},
+		// Deliberately fill the tmux pane with noisy TUI chrome to prove ZERO terminal
+		// characters ever leak into Chat StreamingDraft or Message events.
+		screens: map[string]string{srcSID: "----working-----\n── ⠋ Working... ────────\n╭── TUI BOX ──╮\n~/Scripts • high"},
+		inputs:  make(map[string][]string),
+	}
+	svc.Tmux = mm
+	svc.Zellij = nil
+	svc.History = history.NewRegistry(map[string]history.ToolCfg{
+		"pi": {Root: piRoot},
+	})
+
+	peers, _ := noise.LoadPeerStore(filepath.Join(tmp, "peers.json"))
+	dhKey, _ := noise.DHKeyFromPrivate(bridgeKey.Private)
+	rc := relayclient.New(
+		wsURL, bDev.ID, bridgeCfgDir, dhKey, peers, audit.New(bCfg.AuditLog), nil,
+		bridge.Credentials{AccessToken: bTok}, nil,
+	)
+	rc.InitialBackoff = 20 * time.Millisecond
+	rh := bridge.NewRemoteHandler(svc, "sidekick-bridge/e2e-stream", rc.SendFrame)
+	rc.OnFrame = rh.HandleFrame
+	rc.OnPeerOffline = rh.DropPeer
+	psk, _ := noise.GeneratePSK()
+	rc.SetEnrollPSK(psk, time.Minute)
+	go func() { _ = rc.Run(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !hub.IsOnline(bDev.ID) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	phone := &fakePhone{
+		id:        pDev.ID,
+		token:     pTok,
+		wsBaseURL: wsURL,
+		staticKey: phoneKey,
+		bridgeID:  bDev.ID,
+	}
+	phone.connectXXpsk3(t, psk)
+	defer phone.close()
+
+	phone.sendFrame(t, &sidekickv1.Frame{Id: 1, Body: &sidekickv1.Frame_Subscribe{
+		Subscribe: &sidekickv1.SubscribeRequest{
+			SessionId: srcSID,
+			Streams:   []sidekickv1.Stream{sidekickv1.Stream_STREAM_SCREEN, sidekickv1.Stream_STREAM_MESSAGES},
+		},
+	}})
+	_ = phone.waitFrame(t, func(f *sidekickv1.Frame) bool { return f.ReplyTo == 1 && f.GetAck() != nil })
+
+	// Sending prompt emits a calm empty active StreamingDraft (no terminal text).
+	phone.sendFrame(t, &sidekickv1.Frame{Id: 2, Body: &sidekickv1.Frame_Input{
+		Input: &sidekickv1.InputRequest{SessionId: srcSID, Text: "Explain streaming", Submit: true},
+	}})
+	_ = phone.waitFrame(t, func(f *sidekickv1.Frame) bool { return f.ReplyTo == 2 && f.GetAck() != nil })
+	initialDraft := phone.waitFrame(t, func(f *sidekickv1.Frame) bool {
+		d := f.GetEvent().GetDraft()
+		return d != nil && d.Active
+	})
+	if initialDraft.GetEvent().GetDraft().GetText() != "" {
+		t.Fatalf("expected empty calm initial draft, got %q", initialDraft.GetEvent().GetDraft().GetText())
+	}
+
+	// Mutate tmux screen with more TUI noise, then emit native Pi sideband token deltas.
+	mm.mu.Lock()
+	mm.screens[srcSID] = "----working-----\n── ⠙ Working... ────────\nTUI_LEAK_GUARD\n~/Scripts • high"
+	mm.mu.Unlock()
+
+	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ef.WriteString(`{"type":"message_start","role":"assistant","model":"deepseek/deepseek-v4.1-flash"}` + "\n")
+	_, _ = ef.WriteString(`{"type":"text_delta","contentIndex":0,"delta":"Streaming tokens ","model":"deepseek/deepseek-v4.1-flash"}` + "\n")
+	_, _ = ef.WriteString(`{"type":"text_delta","contentIndex":0,"delta":"live into Chat","model":"deepseek/deepseek-v4.1-flash"}` + "\n")
+	_ = ef.Close()
+
+	draftEv := phone.waitFrame(t, func(f *sidekickv1.Frame) bool {
+		d := f.GetEvent().GetDraft()
+		if d != nil && (strings.Contains(d.Text, "working") || strings.Contains(d.Text, "TUI_LEAK_GUARD")) {
+			t.Errorf("terminal chrome leaked into Chat StreamingDraft: %q", d.Text)
+		}
+		return d != nil && d.Active && d.Text == "Streaming tokens live into Chat"
+	})
+	if draftEv.GetEvent().GetDraft().GetModel() != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("unexpected draft model: %+v", draftEv.GetEvent().GetDraft())
+	}
+
+	// Simulate user opening /model secondary popup in Pi -> Bridge must push structured InteractiveDialog over Noise WSS.
+	mm.mu.Lock()
+	mm.screens[srcSID] = "────────────────────────────────────────────────────────\n" +
+		"Only showing models from configured providers. Use /login to add providers.\n\n" +
+		">\n\n" +
+		"→ ✓ deepseek/deepseek-v4.1-flash [commandcode] · default\n" +
+		"    claude-sonnet-4 [anthropic]\n\n" +
+		"  Enter to select · Ctrl+S to set as default · Esc to cancel\n" +
+		"────────────────────────────────────────────────────────\n"
+	mm.mu.Unlock()
+
+	dlgEv := phone.waitFrame(t, func(f *sidekickv1.Frame) bool {
+		dlg := f.GetEvent().GetDialog()
+		return dlg != nil && dlg.Open && dlg.Kind == "model" && len(dlg.Options) == 2
+	})
+	if dlgEv.GetEvent().GetDialog().GetTitle() != "选择模型" {
+		t.Fatalf("unexpected dialog event: %+v", dlgEv.GetEvent().GetDialog())
+	}
+}

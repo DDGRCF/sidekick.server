@@ -114,10 +114,10 @@ func parseAntigravityWorkspaceURI(rawJSON string) string {
 
 func extractAntigravityUserPrompt(content string) string {
 	if m := agyUserRequestRe.FindStringSubmatch(content); len(m) == 2 {
-		return strings.TrimSpace(m[1])
+		return CleanUserPrompt(m[1])
 	}
 	cleaned := agyMetaTagsRe.ReplaceAllString(content, "")
-	return strings.TrimSpace(cleaned)
+	return CleanUserPrompt(cleaned)
 }
 
 func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title string, createdMs int64, updatedMs int64, err error) {
@@ -242,18 +242,8 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 			})
 
 		case raw.Type == "CHECKPOINT":
-			if txt := strings.TrimSpace(raw.Content); txt != "" {
-				seq++
-				msgs = append(msgs, &sidekickv1.Message{
-					Seq:  seq,
-					Id:   msgID,
-					Role: sidekickv1.Role_ROLE_SYSTEM,
-					Parts: []*sidekickv1.Part{{
-						Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}},
-					}},
-					CreatedUnixMs: ts,
-				})
-			}
+			// Internal Antigravity checkpoint records are non-conversational metadata; omit from Chat.
+			continue
 		}
 	}
 	if err := scanner.Err(); err != nil {

@@ -324,6 +324,29 @@ func (t *Tmux) Keys(ctx context.Context, id string, keys []sidekickv1.Key) error
 	if err != nil {
 		return err
 	}
+	// When sending navigation keys followed by Enter (e.g. Down, Down, Enter in a
+	// TUI dialog), pause briefly before Enter so the TUI processes cursor movement first.
+	if len(keys) > 1 && keys[len(keys)-1] == sidekickv1.Key_KEY_ENTER {
+		navArgs := append([]string{"send-keys", "-t", paneID}, mapped[:len(mapped)-1]...)
+		if _, stderr, err := t.run(ctx, nil, navArgs...); err != nil {
+			if isMissingSessionErr(stderr) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("tmux send-keys: %w: %s", err, strings.TrimSpace(string(stderr)))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(30 * time.Millisecond):
+		}
+		if _, stderr, err := t.run(ctx, nil, "send-keys", "-t", paneID, "Enter"); err != nil {
+			if isMissingSessionErr(stderr) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("tmux send-keys: %w: %s", err, strings.TrimSpace(string(stderr)))
+		}
+		return nil
+	}
 	args := append([]string{"send-keys", "-t", paneID}, mapped...)
 	if _, stderr, err := t.run(ctx, nil, args...); err != nil {
 		if isMissingSessionErr(stderr) {

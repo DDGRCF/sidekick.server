@@ -1,0 +1,184 @@
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/config"
+)
+
+func TestHelperBridgeAgentProcess(_ *testing.T) {
+	if os.Getenv("GO_WANT_BRIDGE_AGENT") != "1" {
+		return
+	}
+	script := os.Getenv("SIDEKICK_BRIDGE_SCRIPT")
+	cmd := exec.Command("python3", "-u", "-c", script)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestRemoteHandlerRPCRoundTripAndReconnectReplay(t *testing.T) {
+	piScript := `
+import json, sys
+cur_model = {"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek V4.1", "provider": "commandcode", "reasoning": True}
+cur_thinking = "high"
+for line in sys.stdin:
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "get_available_thinking_levels":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"levels":["off","low","medium","high","max"]}}), flush=True)
+    elif t == "get_available_models":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"models":[cur_model]}}), flush=True)
+    elif t == "get_state":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"model":cur_model,"thinkingLevel":cur_thinking,"isStreaming":False,"sessionId":"pi-br-1"}}), flush=True)
+    elif t == "set_thinking_level":
+        cur_thinking = msg["level"]
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{}}), flush=True)
+    elif t == "prompt":
+        txt = msg.get("message", "")
+        if txt.startswith("/sidekick-mode"):
+            continue
+        print(json.dumps({"type":"agent_start"}), flush=True)
+        print(json.dumps({"type":"extension_ui_request","id":"req-bridge-1","method":"confirm","title":"允许执行 bash？","message":"pwd"}), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        assert resp["id"] == "req-bridge-1"
+        reply = "已执行(" + cur_thinking + "):" + str(resp.get("confirmed"))
+        print(json.dumps({"type":"message_end","message":{"id":"m-br-1","role":"assistant","model":cur_model["id"],"content":[{"type":"text","text":reply}]}}), flush=True)
+        print(json.dumps({"type":"agent_settled"}), flush=True)
+`
+
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(ws, 0o755)
+	cfg := config.DefaultBridgeConfig()
+	cfg.Workspaces = []string{ws}
+	cfg.Tools = []string{"pi"}
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	exe, _ := os.Executable()
+	svc.Runtime.WithCommandFactory(func(ctx context.Context, tool, cwd string, _ []string, extraEnv map[string]string) (*exec.Cmd, error) {
+		if tool != "pi" {
+			return nil, fmt.Errorf("unexpected tool %s", tool)
+		}
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestHelperBridgeAgentProcess$")
+		cmd.Dir = cwd
+		env := append(os.Environ(), "GO_WANT_BRIDGE_AGENT=1", "SIDEKICK_BRIDGE_SCRIPT="+piScript)
+		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+		return cmd, nil
+	})
+
+	var mu sync.Mutex
+	sent := make(chan *sidekickv1.Frame, 64)
+	rh := NewRemoteHandler(svc, "bridge-test", func(_ context.Context, _ string, f *sidekickv1.Frame) error {
+		mu.Lock()
+		defer mu.Unlock()
+		sent <- f
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id: 1,
+		Body: &sidekickv1.Frame_StartSession{
+			StartSession: &sidekickv1.StartSessionRequest{Tool: "pi", Cwd: ws},
+		},
+	})
+	var sid string
+	waitFrame := func(pred func(*sidekickv1.Frame) bool) *sidekickv1.Frame {
+		timer := time.NewTimer(4 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case f := <-sent:
+				if pred(f) {
+					return f
+				}
+			case <-timer.C:
+				t.Fatal("timed out waiting for bridge frame")
+			}
+		}
+	}
+	startResp := waitFrame(func(f *sidekickv1.Frame) bool { return f.ReplyTo == 1 })
+	sess := startResp.GetSessionStarted().GetSession()
+	if sess == nil || sess.Backend != sidekickv1.Backend_BACKEND_RPC {
+		t.Fatalf("expected BACKEND_RPC session, got %+v", sess)
+	}
+	sid = sess.Id
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id:   2,
+		Body: &sidekickv1.Frame_Subscribe{Subscribe: &sidekickv1.SubscribeRequest{SessionId: sid, Streams: []sidekickv1.Stream{sidekickv1.Stream_STREAM_MESSAGES}}},
+	})
+	waitFrame(func(f *sidekickv1.Frame) bool { return f.ReplyTo == 2 })
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id: 3,
+		Body: &sidekickv1.Frame_SetSessionConfig{SetSessionConfig: &sidekickv1.SetSessionConfigRequest{
+			SessionId:     sid,
+			ThinkingLevel: "max",
+		}},
+	})
+	cfgResp := waitFrame(func(f *sidekickv1.Frame) bool { return f.ReplyTo == 3 })
+	if cfgResp.GetSessionConfig_().GetThinkingLevel() != "max" {
+		t.Fatalf("expected thinking=max, got %+v", cfgResp.GetSessionConfig_())
+	}
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id:   4,
+		Body: &sidekickv1.Frame_Input{Input: &sidekickv1.InputRequest{SessionId: sid, Text: "检查 pwd", Submit: true}},
+	})
+	reqEv := waitFrame(func(f *sidekickv1.Frame) bool {
+		return f.GetEvent().GetRuntimeRequest() != nil && !f.GetEvent().GetRuntimeRequest().Resolved
+	})
+
+	rh.DropPeer("phone-1")
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id:   5,
+		Body: &sidekickv1.Frame_Subscribe{Subscribe: &sidekickv1.SubscribeRequest{SessionId: sid, AfterSeq: 1}},
+	})
+	replayEv := waitFrame(func(f *sidekickv1.Frame) bool {
+		return f.GetEvent().GetRuntimeRequest() != nil && f.GetEvent().GetRuntimeRequest().RequestId == reqEv.GetEvent().GetRuntimeRequest().RequestId && !f.GetEvent().GetRuntimeRequest().Resolved
+	})
+	if replayEv.GetEvent().GetRuntimeRequest().RequestId == "" {
+		t.Fatal("expected replayed pending request")
+	}
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id: 6,
+		Body: &sidekickv1.Frame_RespondRuntimeRequest{RespondRuntimeRequest: &sidekickv1.RespondRuntimeRequest{
+			SessionId: sid,
+			RequestId: reqEv.GetEvent().GetRuntimeRequest().RequestId,
+			Decision:  "accept",
+		}},
+	})
+	msgEv := waitFrame(func(f *sidekickv1.Frame) bool {
+		return f.GetEvent().GetMessage() != nil && f.GetEvent().GetMessage().Id == "m-br-1"
+	})
+	if msgEv.GetEvent().GetMessage().Parts[0].GetText().GetText() != "已执行(max):True" {
+		t.Fatalf("unexpected RPC answer: %+v", msgEv.GetEvent().GetMessage())
+	}
+}

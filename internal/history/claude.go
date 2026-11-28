@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,10 +36,12 @@ type claudeLine struct {
 	Timestamp   string `json:"timestamp"`
 	Summary     string `json:"summary"`
 	IsSidechain bool   `json:"isSidechain"`
+	IsMeta      bool   `json:"isMeta"`
 	Message     *struct {
-		Role    string          `json:"role"`
-		Model   string          `json:"model"`
-		Content json.RawMessage `json:"content"`
+		Role       string          `json:"role"`
+		Model      string          `json:"model"`
+		StopReason string          `json:"stop_reason"`
+		Content    json.RawMessage `json:"content"`
 	} `json:"message"`
 }
 
@@ -101,16 +102,44 @@ func parseClaudeFile(path string) (claudeParsed, error) {
 				res.title = raw.Summary
 			}
 		case "user", "assistant":
-			if raw.Message == nil {
-				continue
-			}
-			parts := parseClaudeParts(raw.Message.Content)
-			if len(parts) == 0 {
+			if raw.Message == nil || raw.IsMeta || raw.IsSidechain {
 				continue
 			}
 			role := sidekickv1.Role_ROLE_USER
 			if raw.Type == "assistant" || raw.Message.Role == "assistant" {
 				role = sidekickv1.Role_ROLE_ASSISTANT
+			}
+			parts := parseClaudeParts(raw.Message.Content)
+			if role == sidekickv1.Role_ROLE_USER {
+				// Claude Code stores tool_result blocks inside role="user" records.
+				// Classify tool_result-only records as ROLE_TOOL so multi-step assistant
+				// turns stay merged in Chat and every ToolCall pairs with its ToolResult.
+				hasToolResult := false
+				hasNonTool := false
+				cleaned := make([]*sidekickv1.Part, 0, len(parts))
+				for _, pt := range parts {
+					if pt.GetToolResult() != nil {
+						hasToolResult = true
+						cleaned = append(cleaned, pt)
+						continue
+					}
+					if tp := pt.GetText(); tp != nil {
+						c := CleanUserPrompt(tp.Text)
+						if c == "" {
+							continue
+						}
+						tp.Text = c
+					}
+					hasNonTool = true
+					cleaned = append(cleaned, pt)
+				}
+				parts = cleaned
+				if hasToolResult && !hasNonTool {
+					role = sidekickv1.Role_ROLE_TOOL
+				}
+			}
+			if len(parts) == 0 {
+				continue
 			}
 			seq++
 			res.msgs = append(res.msgs, &sidekickv1.Message{
@@ -260,44 +289,181 @@ func flattenClaudeToolResult(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// List enumerates all claude conversations under root.
-func (p ClaudeParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
-	if _, err := os.Stat(root); os.IsNotExist(err) {
-		return nil, nil
+func parseClaudeSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, string, error) {
+	cacheKey := "claude\x00" + meta.path
+	if v, ok := historySummaryCache.Load(cacheKey); ok {
+		c := v.(cachedHistorySummary)
+		if c.size == meta.size && c.modNano == meta.modNano {
+			return c.entry, c.id, c.cwd, nil
+		}
 	}
-	var entries []*sidekickv1.HistoryEntry
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	var entry *sidekickv1.HistoryEntry
+	var id, cwd string
+	if meta.size <= fastSummaryFullParseLimit {
+		parsed, err := parseClaudeFile(meta.path)
 		if err != nil {
-			return nil
+			return nil, "", "", err
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		id, cwd = parsed.id, parsed.cwd
+		if parsed.id != "" && len(parsed.msgs) > 0 {
+			entry = &sidekickv1.HistoryEntry{
+				Conversation: &sidekickv1.Conversation{
+					Id:        parsed.id,
+					Provider:  "claude",
+					Resumable: true,
+				},
+				Tool:          "claude",
+				Cwd:           parsed.cwd,
+				Title:         parsed.title,
+				CreatedUnixMs: parsed.createdMs,
+				UpdatedUnixMs: parsed.updatedMs,
+				MessageCount:  uint32(len(parsed.msgs)),
+				Preview:       lastPreview(parsed.msgs),
+			}
 		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
+	} else {
+		head, tail, err := readHeadAndTailLines(meta.path, meta.size, fastSummaryHeadBytes, fastSummaryTailBytes)
+		if err != nil {
+			return nil, "", "", err
 		}
-		parsed, perr := parseClaudeFile(path)
-		if perr != nil || parsed.id == "" || len(parsed.msgs) == 0 {
-			return nil
+		var title string
+		var createdMs, updatedMs int64
+		var previewMsgs []*sidekickv1.Message
+		process := func(lines []string) {
+			for _, line := range lines {
+				var raw claudeLine
+				if json.Unmarshal([]byte(line), &raw) != nil {
+					continue
+				}
+				if id == "" {
+					if raw.SessionID != "" {
+						id = raw.SessionID
+					} else if raw.SessionID2 != "" {
+						id = raw.SessionID2
+					}
+				}
+				if cwd == "" && raw.Cwd != "" {
+					cwd = raw.Cwd
+				}
+				if ts := ParseTimestamp(raw.Timestamp); ts > 0 {
+					if createdMs == 0 {
+						createdMs = ts
+					}
+					if ts > updatedMs {
+						updatedMs = ts
+					}
+				}
+				if raw.Type == "summary" && raw.Summary != "" {
+					title = raw.Summary
+				} else if (raw.Type == "user" || raw.Type == "assistant") && raw.Message != nil {
+					role := sidekickv1.Role_ROLE_USER
+					if raw.Type == "assistant" || raw.Message.Role == "assistant" {
+						role = sidekickv1.Role_ROLE_ASSISTANT
+					}
+					parts := parseClaudeParts(raw.Message.Content)
+					if role == sidekickv1.Role_ROLE_USER {
+						cleaned := make([]*sidekickv1.Part, 0, len(parts))
+						for _, pt := range parts {
+							if tp := pt.GetText(); tp != nil {
+								c := CleanUserPrompt(tp.Text)
+								if c == "" {
+									continue
+								}
+								tp.Text = c
+							}
+							cleaned = append(cleaned, pt)
+						}
+						parts = cleaned
+					}
+					if len(parts) > 0 {
+						if title == "" && role == sidekickv1.Role_ROLE_USER {
+							for _, pt := range parts {
+								if tp := pt.GetText(); tp != nil && tp.Text != "" {
+									title = Preview(tp.Text)
+									break
+								}
+							}
+						}
+						previewMsgs = append(previewMsgs, &sidekickv1.Message{Role: role, Parts: parts})
+					}
+				}
+			}
 		}
-		entries = append(entries, &sidekickv1.HistoryEntry{
-			Conversation: &sidekickv1.Conversation{
-				Id:        parsed.id,
-				Provider:  p.Provider(),
-				Resumable: true,
-			},
-			Tool:          p.Provider(),
-			Cwd:           parsed.cwd,
-			Title:         parsed.title,
-			CreatedUnixMs: parsed.createdMs,
-			UpdatedUnixMs: parsed.updatedMs,
-			MessageCount:  uint32(len(parsed.msgs)),
-			Preview:       lastPreview(parsed.msgs),
-		})
-		return nil
+		process(head)
+		if len(tail) > 0 {
+			previewMsgs = nil
+			process(tail)
+		}
+		if id == "" {
+			id = strings.TrimSuffix(meta.name, ".jsonl")
+		}
+		if updatedMs == 0 {
+			updatedMs = meta.modNano / 1e6
+		}
+		if createdMs == 0 {
+			createdMs = updatedMs
+		}
+		if id != "" {
+			estCount := uint32(meta.size / 2048)
+			if estCount == 0 {
+				estCount = 1
+			}
+			entry = &sidekickv1.HistoryEntry{
+				Conversation: &sidekickv1.Conversation{
+					Id:        id,
+					Provider:  "claude",
+					Resumable: true,
+				},
+				Tool:          "claude",
+				Cwd:           cwd,
+				Title:         title,
+				CreatedUnixMs: createdMs,
+				UpdatedUnixMs: updatedMs,
+				MessageCount:  estCount,
+				Preview:       lastPreview(previewMsgs),
+			}
+		}
+	}
+	historySummaryCache.Store(cacheKey, cachedHistorySummary{
+		size:    meta.size,
+		modNano: meta.modNano,
+		id:      id,
+		cwd:     cwd,
+		entry:   entry,
 	})
+	return entry, id, cwd, nil
+}
+
+func readClaudeHeaderCwd(path string) string {
+	lines, err := readHeaderLines(path, 32*1024, 12)
+	if err != nil {
+		return ""
+	}
+	for _, line := range lines {
+		var raw claudeLine
+		if json.Unmarshal([]byte(line), &raw) == nil && raw.Cwd != "" {
+			return raw.Cwd
+		}
+	}
+	return ""
+}
+
+// List enumerates recent claude conversations under root using cached head/tail summaries.
+func (p ClaudeParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
+	files, err := collectRecentJSONLFiles(ctx, root, fastListMaxScanFiles)
 	if err != nil {
 		return nil, err
+	}
+	entries := make([]*sidekickv1.HistoryEntry, 0, len(files))
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		e, _, _, perr := parseClaudeSummary(f)
+		if perr != nil || e == nil {
+			continue
+		}
+		entries = append(entries, e)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].UpdatedUnixMs > entries[j].UpdatedUnixMs
@@ -307,27 +473,25 @@ func (p ClaudeParser) List(ctx context.Context, root string) ([]*sidekickv1.Hist
 
 // Find locates the claude JSONL file for convID under root.
 func (p ClaudeParser) Find(ctx context.Context, root, convID string) (Handle, error) {
-	var found Handle
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if strings.TrimSuffix(d.Name(), ".jsonl") == convID {
-			parsed, perr := parseClaudeFile(path)
-			if perr == nil {
-				found = Handle{Provider: p.Provider(), ConversationID: convID, Path: path, Cwd: parsed.cwd, Resumable: true}
-				return fs.SkipAll
-			}
-		}
-		return nil
-	})
-	if found.Path == "" {
-		return Handle{}, ErrNotFound
+	files, err := collectRecentJSONLFiles(ctx, root, 0)
+	if err != nil {
+		return Handle{}, err
 	}
-	return found, nil
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return Handle{}, ctx.Err()
+		}
+		if strings.TrimSuffix(f.name, ".jsonl") == convID {
+			return Handle{
+				Provider:       p.Provider(),
+				ConversationID: convID,
+				Path:           f.path,
+				Cwd:            readClaudeHeaderCwd(f.path),
+				Resumable:      true,
+			}, nil
+		}
+	}
+	return Handle{}, ErrNotFound
 }
 
 // Messages returns normalized messages after afterSeq.
