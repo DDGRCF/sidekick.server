@@ -44,6 +44,7 @@ func TestGetWorkspaceContextAndOpenInNvim(t *testing.T) {
 	_ = exec.Command("git", "-C", ws, "add", "hello.txt").Run()
 	_ = exec.Command("git", "-C", ws, "commit", "-m", "init").Run()
 	_ = os.WriteFile(f, []byte("one\ntwo\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, "new_file.lua"), []byte("local M = {}\nreturn 42\n"), 0o600)
 
 	fakeSock := filepath.Join(t.TempDir(), "nvim.123.0")
 	_ = os.WriteFile(fakeSock, nil, 0o600)
@@ -92,10 +93,24 @@ func TestGetWorkspaceContextAndOpenInNvim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wc.GitBranch != "feat-test" || len(wc.ChangedFiles) != 1 || wc.ChangedFiles[0].Added != 1 {
+	if wc.GitBranch != "feat-test" || len(wc.ChangedFiles) != 2 {
 		t.Fatalf("unexpected git workspace context: %+v", wc)
 	}
-	if !wc.NvimConnected || wc.NvimFile != "hello.txt" || len(wc.Diagnostics) != 1 || !strings.Contains(wc.GitDiff, "+two") {
+	var sawTracked, sawUntracked bool
+	for _, cf := range wc.ChangedFiles {
+		if cf.Path == "hello.txt" && cf.Added == 1 {
+			sawTracked = true
+		}
+		if cf.Path == "new_file.lua" && cf.Status == "??" && cf.Added == 2 {
+			sawUntracked = true
+		}
+	}
+	if !sawTracked || !sawUntracked {
+		t.Fatalf("expected tracked + untracked file stats, got %+v", wc.ChangedFiles)
+	}
+	if !wc.NvimConnected || wc.NvimFile != "hello.txt" || len(wc.Diagnostics) != 1 ||
+		!strings.Contains(wc.GitDiff, "+two") || !strings.Contains(wc.GitDiff, "diff --git a/new_file.lua b/new_file.lua") ||
+		!strings.Contains(wc.GitDiff, "+return 42") {
 		t.Fatalf("unexpected nvim/diff context: %+v", wc)
 	}
 

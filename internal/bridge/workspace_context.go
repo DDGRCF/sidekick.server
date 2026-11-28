@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -17,7 +19,10 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/state"
 )
 
-const maxWorkspaceDiffBytes = 64 * 1024
+const (
+	maxWorkspaceDiffBytes    = 192 * 1024
+	maxUntrackedPreviewBytes = 12 * 1024
+)
 
 type nvimSnapshotPayload struct {
 	Server      string   `json:"server"`
@@ -116,6 +121,57 @@ func runGitCommand(ctx context.Context, cwd string, args ...string) ([]byte, err
 	return cmd.Output()
 }
 
+func synthesizeUntrackedDiff(cwd, relPath string, maxBytes int) (int32, string) {
+	base := filepath.Clean(cwd)
+	abs := filepath.Clean(filepath.Join(base, relPath))
+	if abs == base || !strings.HasPrefix(abs, base+string(filepath.Separator)) {
+		return 0, ""
+	}
+	info, err := os.Lstat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, ""
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return 0, ""
+	}
+	defer func() { _ = f.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil || len(raw) == 0 {
+		return 0, ""
+	}
+	truncated := len(raw) > maxBytes
+	if truncated {
+		raw = raw[:maxBytes]
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return 0, ""
+	}
+
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	normalized = strings.TrimSuffix(normalized, "\n")
+	if normalized == "" {
+		return 0, ""
+	}
+	lines := strings.Split(normalized, "\n")
+	added := int32(len(lines))
+	slashPath := filepath.ToSlash(relPath)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n",
+		slashPath, slashPath, slashPath, len(lines))
+	for _, ln := range lines {
+		sb.WriteByte('+')
+		sb.WriteString(ln)
+		sb.WriteByte('\n')
+	}
+	if truncated {
+		sb.WriteString("+... (truncated preview)\n")
+	}
+	return added, strings.TrimSuffix(sb.String(), "\n")
+}
+
 func collectGitWorkspace(ctx context.Context, cwd string, includeDiff bool) (branch string, files []*sidekickv1.ChangedFile, diffStr string) {
 	statusOut, err := runGitCommand(ctx, cwd, "status", "--porcelain=v1", "--branch", "-z")
 	if err != nil {
@@ -129,10 +185,17 @@ func collectGitWorkspace(ctx context.Context, cwd string, includeDiff bool) (bra
 	if staged, err := runGitCommand(ctx, cwd, "diff", "--cached", "--numstat"); err == nil {
 		parseGitNumstat(staged, numstat)
 	}
+	var untrackedDiffs []string
 	for _, f := range files {
 		if st, ok := numstat[f.Path]; ok {
 			f.Added = st[0]
 			f.Removed = st[1]
+		} else if f.Status == "??" {
+			added, block := synthesizeUntrackedDiff(cwd, f.Path, maxUntrackedPreviewBytes)
+			f.Added = added
+			if includeDiff && block != "" {
+				untrackedDiffs = append(untrackedDiffs, block)
+			}
 		}
 	}
 	if includeDiff {
@@ -145,6 +208,15 @@ func collectGitWorkspace(ctx context.Context, cwd string, includeDiff bool) (bra
 				db.WriteString("\n")
 			}
 			db.Write(staged)
+		}
+		for _, ud := range untrackedDiffs {
+			if db.Len() >= maxWorkspaceDiffBytes {
+				break
+			}
+			if db.Len() > 0 {
+				db.WriteString("\n")
+			}
+			db.WriteString(ud)
 		}
 		diffStr = truncateUTF8(strings.TrimSpace(db.String()), maxWorkspaceDiffBytes)
 	}
