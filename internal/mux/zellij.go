@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/sid"
@@ -14,8 +16,9 @@ import (
 
 var ansiCSIRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
-// Zellij implements read-only inspection and stop for Zellij sessions.
-// Remote creation and input are unsupported in v1 (see remote-sync-server.md §3.3).
+// Zellij implements inspection, input injection, and stop for Zellij sessions.
+// Remote creation remains unsupported (see remote-sync-server.md §3.3); input
+// targets the session's focused pane because zellij exposes no pane addressing.
 type Zellij struct {
 	Binary string
 }
@@ -117,14 +120,103 @@ func (z *Zellij) Capture(ctx context.Context, id string, _ int) (ScreenCapture, 
 	return ScreenCapture{ANSI: out}, nil
 }
 
-// Input returns ErrUnsupported for zellij in v1.
-func (z *Zellij) Input(_ context.Context, _, _ string, _, _ bool) error {
-	return ErrUnsupported
+// Input types text into the session's focused pane via `zellij action
+// write-chars` and optionally submits Enter. Unlike tmux there is no
+// paste-buffer primitive, so the text is typed character by character; the
+// trailing Enter is sent as a separate `write` invocation after a brief pause
+// so TUIs commit the typed line before evaluating it. Note zellij targets the
+// *focused* pane — sidekick mux sessions are single-agent, so this is correct
+// in practice, but input can land in the wrong pane if the user manually
+// focused another one inside the same zellij session.
+func (z *Zellij) Input(ctx context.Context, id, text string, submit, _ bool) error {
+	if text != "" {
+		if _, stderr, err := z.run(ctx, "-s", id, "action", "write-chars", text); err != nil {
+			if isZellijMissingSession(stderr) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("zellij write-chars: %w: %s", err, strings.TrimSpace(string(stderr)))
+		} else if isZellijMissingSession(stderr) {
+			// zellij reports unknown sessions on stderr but exits zero.
+			return ErrNotFound
+		}
+	}
+	if submit {
+		if text != "" {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		if err := z.writeBytes(ctx, id, 13); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Keys returns ErrUnsupported for zellij in v1.
-func (z *Zellij) Keys(_ context.Context, _ string, _ []sidekickv1.Key) error {
-	return ErrUnsupported
+func isZellijMissingSession(stderr []byte) bool {
+	s := strings.ToLower(string(stderr))
+	return strings.Contains(s, "not found") || strings.Contains(s, "no session")
+}
+
+func (z *Zellij) writeBytes(ctx context.Context, id string, bs ...byte) error {
+	args := []string{"-s", id, "action", "write"}
+	for _, b := range bs {
+		args = append(args, strconv.Itoa(int(b)))
+	}
+	_, stderr, err := z.run(ctx, args...)
+	if err != nil {
+		if isZellijMissingSession(stderr) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("zellij write: %w: %s", err, strings.TrimSpace(string(stderr)))
+	}
+	if isZellijMissingSession(stderr) {
+		// zellij reports unknown sessions on stderr but exits zero.
+		return ErrNotFound
+	}
+	return nil
+}
+
+// zellijKeyBytes maps special keys to the raw byte sequences a terminal would
+// send for them.
+var zellijKeyBytes = map[sidekickv1.Key][]byte{
+	sidekickv1.Key_KEY_ENTER:     {13},
+	sidekickv1.Key_KEY_ESCAPE:    {27},
+	sidekickv1.Key_KEY_TAB:       {9},
+	sidekickv1.Key_KEY_SHIFT_TAB: {27, 91, 90},
+	sidekickv1.Key_KEY_BACKSPACE: {127},
+	sidekickv1.Key_KEY_UP:        {27, 91, 65},
+	sidekickv1.Key_KEY_DOWN:      {27, 91, 66},
+	sidekickv1.Key_KEY_RIGHT:     {27, 91, 67},
+	sidekickv1.Key_KEY_LEFT:      {27, 91, 68},
+	sidekickv1.Key_KEY_CTRL_C:    {3},
+	sidekickv1.Key_KEY_CTRL_D:    {4},
+}
+
+// Keys sends allowlisted special keys to the session's focused pane. Keys are
+// written one invocation at a time with a short pause between them, mirroring
+// the tmux backend's navigation-then-Enter pacing so TUIs can process cursor
+// movement before evaluating Enter.
+func (z *Zellij) Keys(ctx context.Context, id string, keys []sidekickv1.Key) error {
+	for i, k := range keys {
+		bs, ok := zellijKeyBytes[k]
+		if !ok {
+			return fmt.Errorf("%w: %v", ErrInvalidKey, k)
+		}
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(30 * time.Millisecond):
+			}
+		}
+		if err := z.writeBytes(ctx, id, bs...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Stop kills the zellij session.
