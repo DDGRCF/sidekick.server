@@ -317,8 +317,10 @@ func ownerScore(sess *sidekickv1.Session) int {
 		score += 1 << 30
 	}
 	// Recency breaks remaining ties; clamp into the low bits so it can never
-	// outweigh the structural signals above.
-	act := sess.GetLastActivityUnixMs() / 1000
+	// outweigh the structural signals above. Epoch seconds need ~31 bits today,
+	// so scale to 4-second granularity — that fits in 29 bits until the 22nd
+	// century while preserving ordering for any realistic tie.
+	act := sess.GetLastActivityUnixMs() / 1000 / 4
 	if act > 0 && act < 1<<29 {
 		score += int(act)
 	}

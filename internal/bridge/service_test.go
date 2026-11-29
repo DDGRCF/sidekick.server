@@ -288,3 +288,18 @@ func TestResolveInputTargetReroutesToOwner(t *testing.T) {
 		t.Fatalf("owner input must not reroute: %q", got)
 	}
 }
+
+func TestOwnerScoreRecencyParticipates(t *testing.T) {
+	nowMs := time.Now().UnixMilli()
+	recent := &sidekickv1.Session{LastActivityUnixMs: nowMs}
+	stale := &sidekickv1.Session{LastActivityUnixMs: nowMs - 60_000}
+	if ownerScore(recent) <= ownerScore(stale) {
+		t.Fatalf("recency must break ties: recent=%d stale=%d", ownerScore(recent), ownerScore(stale))
+	}
+	// structural signals dominate recency regardless of timing
+	attached := &sidekickv1.Session{AttachedLocally: true, LastActivityUnixMs: 1}
+	freshPlain := &sidekickv1.Session{LastActivityUnixMs: nowMs}
+	if ownerScore(attached) <= ownerScore(freshPlain) {
+		t.Fatal("attached-locally must outweigh recency")
+	}
+}
