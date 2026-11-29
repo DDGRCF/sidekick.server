@@ -28,6 +28,10 @@ type DeviceRecord struct {
 	Pubkey     string `json:"pubkey"`
 }
 
+// ErrAuthFatal marks credential failures that no retry can fix (refresh
+// token replayed, revoked, or device revoked) — re-login is required.
+var ErrAuthFatal = errors.New("fatal auth error")
+
 // Credentials is persisted at ~/.config/sidekick-bridge/credentials.json (0600).
 type Credentials struct {
 	AccessToken  string `json:"access_token"`
@@ -343,6 +347,11 @@ func (a *AuthClient) Refresh(ctx context.Context, creds Credentials) (Credential
 		return Credentials{}, err
 	}
 	if code != http.StatusOK {
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			// Refresh-token replay or revocation is unrecoverable without a new
+			// login; callers must back off hard instead of hammering rotations.
+			return Credentials{}, fmt.Errorf("%w: refresh failed (%d): %s", ErrAuthFatal, code, string(body))
+		}
 		return Credentials{}, fmt.Errorf("refresh failed (%d): %s", code, string(body))
 	}
 	var next Credentials

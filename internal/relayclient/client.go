@@ -56,6 +56,14 @@ type Client struct {
 	// can interleave chunks — or even single-chunk frames — out of nonce order,
 	// which corrupts the ordered AEAD stream and forces a reconnect. Handshake
 	// replies take the same mutex so they cannot overtake transport frames.
+	// refreshMu single-flights credential rotation. Refresh tokens are
+	// single-use: two concurrent rotations would consume the same token twice,
+	// and the replay would make the server revoke the whole family.
+	refreshMu sync.Mutex
+	// authDeadUntil suppresses refresh attempts while credentials are known
+	// dead (replay/revoked): retries cannot help and would spam the audit log.
+	authDeadUntil time.Time
+
 	writeMu sync.Mutex
 	// writeConnFn overrides the low-level websocket write in tests.
 	writeConnFn func(ctx context.Context, conn *websocket.Conn, peerID string, payload []byte) error
@@ -107,6 +115,7 @@ func (c *Client) ClearEnrollPSK() {
 
 // Run maintains the WSS connection with exponential backoff until ctx cancels.
 func (c *Client) Run(ctx context.Context) error {
+	go c.proactiveRefresh(ctx)
 	backoff := c.InitialBackoff
 	if backoff <= 0 {
 		backoff = time.Second
@@ -146,6 +155,87 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
+// refreshTokens rotates the stored credentials exactly once even under
+// concurrent callers, and persists them through Auth.Refresh. Fatal failures
+// (replay/revoked) latch a cooldown so the reconnect loop backs off instead of
+// hammering the relay with dead tokens — every replay re-triggers the server's
+// family-revocation audit path.
+func (c *Client) refreshTokens(ctx context.Context) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if time.Now().Before(c.authDeadUntil) {
+		return bridge.ErrAuthFatal
+	}
+	c.mu.Lock()
+	cur := c.creds
+	c.mu.Unlock()
+	// Other bridge CLI processes (login/enroll/ctl) share credentials.json and
+	// rotate independently; our in-memory copy can be stale. Disk is written
+	// before any rotated token is used, so a differing on-disk refresh token is
+	// always NEWER than memory — adopt it instead of replaying our consumed one
+	// (which would nuke the whole family server-side).
+	if disk, derr := bridge.LoadCredentials(c.ConfigDir); derr == nil &&
+		disk.RefreshToken != "" && disk.RefreshToken != cur.RefreshToken &&
+		disk.ExpiresAtMs >= cur.ExpiresAtMs {
+		cur = disk
+		c.mu.Lock()
+		c.creds = disk
+		c.mu.Unlock()
+		// If the adopted access token is still comfortably valid there is
+		// nothing to rotate — the other process already did the work.
+		if time.Now().UnixMilli() < disk.ExpiresAtMs-60*1000 {
+			return nil
+		}
+	}
+	next, err := c.Auth.Refresh(ctx, cur)
+	if err != nil {
+		if errors.Is(err, bridge.ErrAuthFatal) {
+			c.authDeadUntil = time.Now().Add(10 * time.Minute)
+			slog.Error("credentials dead (refresh token replayed or revoked); re-login required — backing off 10m", "err", err)
+		}
+		return err
+	}
+	c.authDeadUntil = time.Time{}
+	c.mu.Lock()
+	c.creds = next
+	c.mu.Unlock()
+	return nil
+}
+
+// proactiveRefresh keeps rotating credentials on a timer independent of the
+// websocket lifecycle. Access tokens live minutes while connections live
+// days, and the persisted refresh token is the ONLY thing that survives a
+// restart — if a reactive (on-401) rotation is ever lost (crash between
+// rotation and write, or a process killed before persistence), the next boot
+// replays a consumed token and the server revokes the whole family, bricking
+// the device until manual re-login. Rotating every few minutes bounds how
+// stale the on-disk token can ever be.
+func (c *Client) proactiveRefresh(ctx context.Context) {
+	if c.Auth == nil {
+		return
+	}
+	tick := time.NewTicker(5 * time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			c.mu.Lock()
+			exp := c.creds.ExpiresAtMs
+			c.mu.Unlock()
+			// Refresh when the access token is expired or within 2 minutes of
+			// expiry; skip when the current one still has plenty of life.
+			if exp > 0 && time.Now().UnixMilli() < exp-2*60*1000 {
+				continue
+			}
+			if err := c.refreshTokens(ctx); err != nil && !errors.Is(err, bridge.ErrAuthFatal) {
+				slog.Warn("proactive token refresh failed", "err", err)
+			}
+		}
+	}
+}
+
 func (c *Client) connectOnce(ctx context.Context) error {
 	c.mu.Lock()
 	tok := c.creds.AccessToken
@@ -157,15 +247,12 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	})
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized && c.Auth != nil {
-			c.mu.Lock()
-			curCreds := c.creds
-			c.mu.Unlock()
-			if next, rerr := c.Auth.Refresh(ctx, curCreds); rerr == nil {
+			if rerr := c.refreshTokens(ctx); rerr == nil {
 				c.mu.Lock()
-				c.creds = next
+				tok = c.creds.AccessToken
 				c.mu.Unlock()
 				conn, _, err = websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-					HTTPHeader: http.Header{"Authorization": []string{"Bearer " + next.AccessToken}},
+					HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok}},
 				})
 			}
 		}
