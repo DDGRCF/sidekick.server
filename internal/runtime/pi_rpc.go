@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -23,11 +26,11 @@ type piPendingResp struct {
 }
 
 type piModelRecord struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Provider         string            `json:"provider"`
-	Reasoning        bool              `json:"reasoning"`
-	ThinkingLevelMap map[string]string `json:"thinkingLevelMap"`
+	ID               string             `json:"id"`
+	Name             string             `json:"name"`
+	Provider         string             `json:"provider"`
+	Reasoning        bool               `json:"reasoning"`
+	ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
 }
 
 type piRPCEnvelope struct {
@@ -43,6 +46,7 @@ type piRPCEnvelope struct {
 	Title       string   `json:"title"`
 	MessageText string   `json:"message_text"` // internal fallback
 	RawMessage  any      `json:"message"`
+	NotifyType  string   `json:"notifyType"`
 	Options     []string `json:"options"`
 	Placeholder string   `json:"placeholder"`
 	Prefill     string   `json:"prefill"`
@@ -73,9 +77,10 @@ type piRPCSession struct {
 	rpcMu   sync.Mutex
 	pending map[string]*piPendingResp
 
-	modelsMu   sync.Mutex
-	models     []piModelRecord
-	baseLevels []string
+	modelsMu     sync.Mutex
+	models       []piModelRecord
+	baseLevels   []string
+	activeLevels []string
 
 	// Staged config when changed while agent is actively executing a turn.
 	stagedMu       sync.Mutex
@@ -84,9 +89,14 @@ type piRPCSession struct {
 	stagedMode     sidekickv1.RuntimeMode
 
 	// Pending interactive extension UI requests waiting for RespondRequest.
-	uiMu     sync.Mutex
-	uiMethod map[string]string
-	uiTool   map[string]string
+	uiMu          sync.Mutex
+	uiMethod      map[string]string
+	uiTool        map[string]string
+	uiMultiSelect map[string]bool
+
+	inAgentTurn atomic.Bool
+	slashMu     sync.Mutex
+	slashTimer  *time.Timer
 
 	// Live accumulation for active step.
 	streamMu      sync.Mutex
@@ -156,9 +166,10 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 		proc:          proc,
 		cancel:        cancel,
 		pending:       make(map[string]*piPendingResp),
-		baseLevels:    []string{"off", "minimal", "low", "medium", "high"},
+		baseLevels:    defaultThinkingLevels(),
 		uiMethod:      make(map[string]string),
 		uiTool:        make(map[string]string),
+		uiMultiSelect: make(map[string]bool),
 		toolCallSeq:   make(map[string]uint64),
 		toolResultSeq: make(map[string]uint64),
 		toolMeta:      make(map[string]piToolMeta),
@@ -169,6 +180,7 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 
 	go func() {
 		proc.readLines(runCtx, s.handleLine)
+		s.cancelIdleSettle()
 		s.failPendingRPCs()
 		s.markClosed("pi rpc exited")
 	}()
@@ -181,6 +193,7 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 }
 
 func (s *piRPCSession) Close() error {
+	s.cancelIdleSettle()
 	s.cancel()
 	err := s.proc.close()
 	s.markClosed("session stopped")
@@ -236,7 +249,7 @@ func (s *piRPCSession) refreshDiscovery(ctx context.Context) error {
 		}
 		if json.Unmarshal(levelsEnv.Data, &ld) == nil && len(ld.Levels) > 0 {
 			s.modelsMu.Lock()
-			s.baseLevels = ld.Levels
+			s.activeLevels = append([]string(nil), ld.Levels...)
 			s.modelsMu.Unlock()
 		}
 	}
@@ -281,6 +294,7 @@ func (s *piRPCSession) applyPiStateData(raw json.RawMessage) {
 	s.modelsMu.Lock()
 	modelsCopy := append([]piModelRecord(nil), s.models...)
 	baseLevels := append([]string(nil), s.baseLevels...)
+	activeLevels := append([]string(nil), s.activeLevels...)
 	s.modelsMu.Unlock()
 
 	curSlug := ""
@@ -297,8 +311,8 @@ func (s *piRPCSession) applyPiStateData(raw json.RawMessage) {
 			continue
 		}
 		seen[slug] = true
-		lvls := computePiModelLevels(baseLevels, m)
 		isCur := (st.Model != nil && m.ID == st.Model.ID && m.Provider == st.Model.Provider) || slug == curSlug
+		lvls := computePiModelLevels(baseLevels, m, isCur, activeLevels)
 		if isCur {
 			activeModelLevels = lvls
 		}
@@ -316,7 +330,7 @@ func (s *piRPCSession) applyPiStateData(raw json.RawMessage) {
 		})
 	}
 	if len(activeModelLevels) == 0 && st.Model != nil {
-		activeModelLevels = computePiModelLevels(baseLevels, *st.Model)
+		activeModelLevels = computePiModelLevels(baseLevels, *st.Model, true, activeLevels)
 	}
 
 	s.mu.Lock()
@@ -345,26 +359,31 @@ func piModelSlug(provider, id string) string {
 	return provider + "/" + id
 }
 
-func computePiModelLevels(base []string, m piModelRecord) []string {
+func computePiModelLevels(base []string, m piModelRecord, isCurrent bool, activeLevels []string) []string {
 	if !m.Reasoning {
 		return []string{"off"}
 	}
-	out := make([]string, 0, len(base)+2)
+	if isCurrent && len(activeLevels) > 0 {
+		return append([]string(nil), activeLevels...)
+	}
+	out := make([]string, 0, len(base))
 	seen := make(map[string]bool)
 	for _, l := range base {
-		if l != "" && !seen[l] {
-			out = append(out, l)
-			seen[l] = true
+		if l == "" || seen[l] {
+			continue
 		}
-	}
-	for _, extra := range []string{"xhigh", "max"} {
-		if _, ok := m.ThinkingLevelMap[extra]; ok && !seen[extra] {
-			out = append(out, extra)
-			seen[extra] = true
+		mapped, defined := m.ThinkingLevelMap[l]
+		if defined && mapped == nil {
+			continue
 		}
+		if (l == "xhigh" || l == "max") && !defined {
+			continue
+		}
+		out = append(out, l)
+		seen[l] = true
 	}
 	if len(out) == 0 {
-		return defaultThinkingLevels()[:5]
+		return []string{"off"}
 	}
 	return out
 }
@@ -412,6 +431,9 @@ func (s *piRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSession
 				s.cfg.AvailableThinkingLevels = append([]string(nil), opt.ThinkingLevels...)
 			}
 		}
+		if nextThinking == "" {
+			s.cfg.ThinkingLevel = clampThinkingLevel(s.cfg.ThinkingLevel, s.cfg.AvailableThinkingLevels)
+		}
 	}
 	if nextThinking != "" {
 		s.cfg.ThinkingLevel = nextThinking
@@ -419,6 +441,7 @@ func (s *piRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSession
 	if nextMode != sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
 		s.cfg.RuntimeMode = nextMode
 	}
+	clampedThinking := s.cfg.ThinkingLevel
 	s.emitConfigLocked()
 	s.mu.Unlock()
 
@@ -431,8 +454,8 @@ func (s *piRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSession
 		if thinkingChanged || modelChanged {
 			if nextThinking != "" {
 				s.stagedThinking = nextThinking
-			} else if s.stagedThinking == "" {
-				s.stagedThinking = curThinking
+			} else {
+				s.stagedThinking = clampedThinking
 			}
 		}
 		if modeChanged {
@@ -442,7 +465,7 @@ func (s *piRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSession
 		return s.Config(), nil
 	}
 
-	if err := s.applyConfigLive(ctx, modelChanged, nextModel, thinkingChanged || modelChanged, chooseNonEmpty(nextThinking, curThinking), modeChanged, nextMode); err != nil {
+	if err := s.applyConfigLive(ctx, modelChanged, nextModel, thinkingChanged || modelChanged, chooseNonEmpty(nextThinking, clampedThinking), modeChanged, nextMode); err != nil {
 		return s.Config(), err
 	}
 	return s.Config(), nil
@@ -466,6 +489,19 @@ func (s *piRPCSession) applyConfigLive(ctx context.Context, applyModel bool, mod
 				return err
 			}
 		}
+		if levelsEnv, err := s.callRPC(ctx, map[string]any{"type": "get_available_thinking_levels"}); err == nil {
+			var ld struct {
+				Levels []string `json:"levels"`
+			}
+			if json.Unmarshal(levelsEnv.Data, &ld) == nil && len(ld.Levels) > 0 {
+				s.modelsMu.Lock()
+				s.activeLevels = append([]string(nil), ld.Levels...)
+				s.modelsMu.Unlock()
+				if thinking != "" {
+					thinking = clampThinkingLevel(thinking, ld.Levels)
+				}
+			}
+		}
 	}
 	if applyThinking && thinking != "" {
 		if _, err := s.callRPC(ctx, map[string]any{
@@ -473,6 +509,11 @@ func (s *piRPCSession) applyConfigLive(ctx context.Context, applyModel bool, mod
 			"level": thinking,
 		}); err != nil {
 			return err
+		}
+	}
+	if applyModel && model != "" {
+		if stateEnv, err := s.callRPC(ctx, map[string]any{"type": "get_state"}); err == nil {
+			s.applyPiStateData(stateEnv.Data)
 		}
 	}
 	if applyMode && mode != sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
@@ -484,6 +525,49 @@ func (s *piRPCSession) applyConfigLive(ctx context.Context, applyModel bool, mod
 		})
 	}
 	return nil
+}
+
+func (s *piRPCSession) cancelIdleSettle() {
+	s.slashMu.Lock()
+	if s.slashTimer != nil {
+		s.slashTimer.Stop()
+		s.slashTimer = nil
+	}
+	s.slashMu.Unlock()
+}
+
+func (s *piRPCSession) scheduleIdleSettle(delay time.Duration) {
+	s.slashMu.Lock()
+	if s.slashTimer != nil {
+		s.slashTimer.Stop()
+	}
+	var t *time.Timer
+	t = time.AfterFunc(delay, func() {
+		s.slashMu.Lock()
+		active := s.slashTimer == t
+		if active {
+			s.slashTimer = nil
+		}
+		s.slashMu.Unlock()
+		if !active || s.inAgentTurn.Load() || s.hasOpenRequests() {
+			return
+		}
+		s.settleIdleTurn()
+	})
+	s.slashTimer = t
+	s.slashMu.Unlock()
+}
+
+func (s *piRPCSession) settleIdleTurn() {
+	s.streamMu.Lock()
+	s.curThinking.Reset()
+	s.curText.Reset()
+	s.curStatus = ""
+	m := s.curModel
+	s.streamMu.Unlock()
+	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: m})
+	s.flushDraftNow()
+	s.setRunning(false)
 }
 
 func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
@@ -501,8 +585,46 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 		_ = s.applyConfigLive(ctx, sm != "", sm, st != "" || sm != "", st, smode != sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED, smode)
 	}
 
+	model := ""
+	if cfg := s.Config(); cfg != nil {
+		model = cfg.Model
+	}
+
+	if trimmed == "/btw" || strings.HasPrefix(trimmed, "/btw ") {
+		s.cancelIdleSettle()
+		s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
+		})
+		s.setRunning(true)
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active: true,
+			Model:  model,
+			Status: "旁白思考中…",
+		})
+		q := strings.TrimSpace(strings.TrimPrefix(trimmed, "/btw"))
+		msg := "/sidekick-btw"
+		if q != "" {
+			msg = "/sidekick-btw " + q
+		}
+		return s.proc.writeLine(map[string]any{
+			"type":              "prompt",
+			"message":           msg,
+			"streamingBehavior": "steer",
+		})
+	}
+
 	if trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ") {
+		s.cancelIdleSettle()
 		instructions := strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact"))
+		s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
+		})
+		s.setRunning(true)
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active: true,
+			Model:  model,
+			Status: "正在压缩上下文…",
+		})
 		cmd := map[string]any{"type": "compact"}
 		if instructions != "" {
 			cmd["customInstructions"] = instructions
@@ -513,24 +635,43 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
 		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
 	})
-	s.setRunning(true)
-	model := ""
-	if cfg := s.Config(); cfg != nil {
-		model = cfg.Model
+	if s.inAgentTurn.Load() {
+		s.streamMu.Lock()
+		s.curStatus = "已插队引导…"
+		draft := &sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: strings.TrimSpace(s.curThinking.String()),
+			Text:     s.curText.String(),
+			Status:   s.curStatus,
+			Model:    chooseNonEmpty(s.curModel, model),
+		}
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(draft)
+		s.flushDraftNow()
+	} else {
+		s.setRunning(true)
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active: true,
+			Model:  model,
+			Status: "思考中…",
+		})
 	}
-	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
-		Active: true,
-		Model:  model,
-		Status: "思考中…",
-	})
-	return s.proc.writeLine(map[string]any{
+	if err := s.proc.writeLine(map[string]any{
 		"type":              "prompt",
 		"message":           trimmed,
 		"streamingBehavior": "steer",
-	})
+	}); err != nil {
+		return err
+	}
+	if strings.HasPrefix(trimmed, "/") && !s.inAgentTurn.Load() {
+		// Non-LLM Pi extension commands do not emit agent_start/agent_end; settle automatically if idle.
+		s.scheduleIdleSettle(1500 * time.Millisecond)
+	}
+	return nil
 }
 
 func (s *piRPCSession) Interrupt(_ context.Context) error {
+	s.cancelIdleSettle()
 	_ = s.proc.writeLine(map[string]any{"type": "clear_queue"})
 	return s.proc.writeLine(map[string]any{"type": "abort"})
 }
@@ -542,17 +683,23 @@ func (s *piRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respond
 	s.uiMu.Lock()
 	method := s.uiMethod[req.RequestId]
 	toolName := s.uiTool[req.RequestId]
+	isMulti := s.uiMultiSelect[req.RequestId]
 	delete(s.uiMethod, req.RequestId)
 	delete(s.uiTool, req.RequestId)
+	delete(s.uiMultiSelect, req.RequestId)
 	s.uiMu.Unlock()
 
 	if req.Cancelled {
 		s.resolveRequest(req.RequestId)
-		return s.proc.writeLine(map[string]any{
+		err := s.proc.writeLine(map[string]any{
 			"type":      "extension_ui_response",
 			"id":        req.RequestId,
 			"cancelled": true,
 		})
+		if !s.inAgentTurn.Load() {
+			s.scheduleIdleSettle(800 * time.Millisecond)
+		}
+		return err
 	}
 
 	switch method {
@@ -563,27 +710,53 @@ func (s *piRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respond
 			s.markToolApprovedForSession(toolName)
 		}
 		s.resolveRequest(req.RequestId)
-		return s.proc.writeLine(map[string]any{
+		err := s.proc.writeLine(map[string]any{
 			"type":      "extension_ui_response",
 			"id":        req.RequestId,
 			"confirmed": confirmed,
 		})
+		if !s.inAgentTurn.Load() {
+			s.scheduleIdleSettle(800 * time.Millisecond)
+		}
+		return err
 	default:
-		val := strings.TrimSpace(req.Feedback)
-		if val == "" && len(req.Answers) > 0 {
+		var val string
+		if isMulti && len(req.Answers) > 0 {
 			a := req.Answers[0]
-			if strings.TrimSpace(a.CustomText) != "" {
-				val = strings.TrimSpace(a.CustomText)
-			} else if len(a.SelectedValues) > 0 {
-				val = strings.Join(a.SelectedValues, ", ")
+			sel := strings.Join(a.SelectedValues, ",")
+			custom := strings.TrimSpace(a.CustomText)
+			if custom == "" {
+				custom = strings.TrimSpace(req.Feedback)
+			}
+			switch {
+			case sel != "" && custom != "":
+				val = sel + "; " + custom
+			case sel != "":
+				val = sel
+			case custom != "":
+				val = "; " + custom
+			}
+		} else {
+			val = strings.TrimSpace(req.Feedback)
+			if val == "" && len(req.Answers) > 0 {
+				a := req.Answers[0]
+				if strings.TrimSpace(a.CustomText) != "" {
+					val = strings.TrimSpace(a.CustomText)
+				} else if len(a.SelectedValues) > 0 {
+					val = strings.Join(a.SelectedValues, ", ")
+				}
 			}
 		}
 		s.resolveRequest(req.RequestId)
-		return s.proc.writeLine(map[string]any{
+		err := s.proc.writeLine(map[string]any{
 			"type":  "extension_ui_response",
 			"id":    req.RequestId,
 			"value": val,
 		})
+		if !s.inAgentTurn.Load() {
+			s.scheduleIdleSettle(800 * time.Millisecond)
+		}
+		return err
 	}
 }
 
@@ -593,21 +766,50 @@ func (s *piRPCSession) handleLine(raw []byte) {
 		return
 	}
 
-	if env.Type == "response" && env.ID != "" {
-		s.rpcMu.Lock()
-		w, ok := s.pending[env.ID]
-		if ok {
-			delete(s.pending, env.ID)
+	if env.Type == "response" {
+		if env.ID != "" {
+			s.rpcMu.Lock()
+			w, ok := s.pending[env.ID]
+			if ok {
+				delete(s.pending, env.ID)
+			}
+			s.rpcMu.Unlock()
+			if ok {
+				w.ch <- env
+			}
+			return
 		}
-		s.rpcMu.Unlock()
-		if ok {
-			w.ch <- env
+		if env.Command == "compact" {
+			s.cancelIdleSettle()
+			s.settleIdleTurn()
+			if !env.Success && env.Error != "" {
+				s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[上下文压缩失败] " + env.Error}},
+				})
+			} else {
+				s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "上下文已完成压缩，关键状态已保留。"}},
+				})
+			}
+			return
+		}
+		if !env.Success && env.Error != "" {
+			s.cancelIdleSettle()
+			if !s.inAgentTurn.Load() {
+				s.settleIdleTurn()
+			}
+			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[Pi 错误] " + env.Error}},
+			})
+			return
 		}
 		return
 	}
 
 	switch env.Type {
 	case "agent_start":
+		s.inAgentTurn.Store(true)
+		s.cancelIdleSettle()
 		s.setRunning(true)
 		s.streamMu.Lock()
 		s.curThinking.Reset()
@@ -714,15 +916,9 @@ func (s *piRPCSession) handleLine(raw []byte) {
 		s.handleExtensionUIRequest(env)
 
 	case "agent_settled", "agent_end":
-		s.streamMu.Lock()
-		s.curThinking.Reset()
-		s.curText.Reset()
-		s.curStatus = ""
-		m := s.curModel
-		s.streamMu.Unlock()
-		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: m})
-		s.flushDraftNow()
-		s.setRunning(false)
+		s.inAgentTurn.Store(false)
+		s.cancelIdleSettle()
+		s.settleIdleTurn()
 	}
 }
 
@@ -1029,14 +1225,23 @@ func extractPiToolResultText(raw json.RawMessage) string {
 	return strings.TrimSpace(string(raw))
 }
 
+var (
+	rePiNumberedOption = regexp.MustCompile(`^(\d+)\.\s+(.+)$`)
+	rePiPreviewHeader  = regexp.MustCompile(`^---\s+(?:(\d+)\.\s+)?(.+?)\s+preview\s+---$`)
+)
+
 func (s *piRPCSession) handleExtensionUIRequest(env piRPCEnvelope) {
+	msgText, _ := env.RawMessage.(string)
 	switch env.Method {
-	case "notify", "setStatus", "setWidget", "setTitle", "set_editor_text":
+	case "notify":
+		s.handlePiNotify(msgText, env.NotifyType)
+		return
+	case "setStatus", "setWidget", "setTitle", "set_editor_text":
 		return
 	}
 
-	msgText, _ := env.RawMessage.(string)
 	if env.Method == "confirm" {
+		s.cancelIdleSettle()
 		toolName := extractToolFromConfirmTitle(env.Title)
 		if toolName != "" && s.isToolApprovedForSession(toolName) {
 			_ = s.proc.writeLine(map[string]any{
@@ -1049,6 +1254,7 @@ func (s *piRPCSession) handleExtensionUIRequest(env piRPCEnvelope) {
 		s.uiMu.Lock()
 		s.uiMethod[env.ID] = "confirm"
 		s.uiTool[env.ID] = toolName
+		s.uiMultiSelect[env.ID] = false
 		s.uiMu.Unlock()
 
 		s.openRequest(&sidekickv1.RuntimeRequest{
@@ -1067,39 +1273,313 @@ func (s *piRPCSession) handleExtensionUIRequest(env piRPCEnvelope) {
 		return
 	}
 
-	if env.Method == "select" || env.Method == "input" || env.Method == "editor" {
-		s.uiMu.Lock()
-		s.uiMethod[env.ID] = env.Method
-		s.uiMu.Unlock()
+	isKnownInput := env.Method == "select" || env.Method == "input" || env.Method == "editor"
+	if !isKnownInput {
+		// Unrenderable third-party custom UI dialog: degrade into selectable/input question when possible,
+		// or auto-cancel immediately so extension awaits never deadlock in RPC mode.
+		if env.ID == "" {
+			return
+		}
+		if len(env.Options) == 0 && strings.TrimSpace(env.Title) == "" && strings.TrimSpace(msgText) == "" {
+			_ = s.proc.writeLine(map[string]any{
+				"type":      "extension_ui_response",
+				"id":        env.ID,
+				"cancelled": true,
+			})
+			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{
+					Text: fmt.Sprintf("[Pi 提示] 扩展请求了暂不支持的远程弹窗 (%s)，已自动取消以避免阻塞。", chooseNonEmpty(env.Method, "custom")),
+				}},
+			})
+			return
+		}
+	}
 
-		var opts []*sidekickv1.RuntimeRequestOption
-		for _, o := range env.Options {
-			opts = append(opts, &sidekickv1.RuntimeRequestOption{
-				Id:    o,
-				Label: o,
+	s.cancelIdleSettle()
+	var (
+		question *sidekickv1.RuntimeQuestion
+		reqTitle string
+		isMulti  bool
+	)
+	if env.Method == "select" || (len(env.Options) > 0 && env.Method != "input" && env.Method != "editor") {
+		question, reqTitle = parsePiSelectQuestion(env.ID, env.Title, msgText, env.Options)
+	} else {
+		question, reqTitle, isMulti = parsePiInputQuestion(env.ID, env.Title, msgText, env.Prefill, env.Placeholder)
+	}
+
+	s.uiMu.Lock()
+	s.uiMethod[env.ID] = env.Method
+	s.uiMultiSelect[env.ID] = isMulti
+	s.uiMu.Unlock()
+
+	s.openRequest(&sidekickv1.RuntimeRequest{
+		RequestId:   env.ID,
+		Kind:        sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT,
+		Title:       reqTitle,
+		Dismissible: true,
+		Questions:   []*sidekickv1.RuntimeQuestion{question},
+	})
+}
+
+func (s *piRPCSession) handlePiNotify(rawMsg, notifyType string) {
+	text := strings.TrimSpace(rawMsg)
+	if text == "" {
+		return
+	}
+	if strings.HasPrefix(text, "__sidekick_btw__:") {
+		s.cancelIdleSettle()
+		payload := strings.TrimPrefix(text, "__sidekick_btw__:")
+		var parsed struct {
+			Question string `json:"question"`
+			Answer   string `json:"answer"`
+		}
+		formatted := payload
+		if json.Unmarshal([]byte(payload), &parsed) == nil && strings.TrimSpace(parsed.Answer) != "" {
+			if strings.TrimSpace(parsed.Question) != "" {
+				formatted = fmt.Sprintf("> **[旁白 /btw]** %s\n\n%s", strings.TrimSpace(parsed.Question), strings.TrimSpace(parsed.Answer))
+			} else {
+				formatted = fmt.Sprintf("**[旁白 /btw]**\n\n%s", strings.TrimSpace(parsed.Answer))
+			}
+		}
+		s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: formatted}},
+		})
+		if !s.inAgentTurn.Load() {
+			s.settleIdleTurn()
+		}
+		return
+	}
+	if strings.HasPrefix(text, "__sidekick_btw_err__:") {
+		s.cancelIdleSettle()
+		errMsg := strings.TrimSpace(strings.TrimPrefix(text, "__sidekick_btw_err__:"))
+		s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[旁白 /btw] " + errMsg}},
+		})
+		if !s.inAgentTurn.Load() {
+			s.settleIdleTurn()
+		}
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(notifyType)) {
+	case "error":
+		s.cancelIdleSettle()
+		s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[Pi 错误] " + text}},
+		})
+		if !s.inAgentTurn.Load() {
+			s.settleIdleTurn()
+		}
+	case "warning":
+		s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[Pi 提示] " + text}},
+		})
+	default:
+		if !s.inAgentTurn.Load() {
+			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[Pi] " + text}},
 			})
 		}
-		questionText := chooseNonEmpty(env.Title, chooseNonEmpty(msgText, "请输入回答"))
-		if env.Prefill != "" {
-			questionText = questionText + "\n" + env.Prefill
+	}
+}
+
+func splitPiHeaderAndBody(rawTitle, fallbackMsg string) (header, body string) {
+	body = strings.TrimSpace(chooseNonEmpty(rawTitle, fallbackMsg))
+	if strings.HasPrefix(body, "[") {
+		if end := strings.IndexByte(body, ']'); end > 1 && end < 48 {
+			h := strings.TrimSpace(body[1:end])
+			rest := strings.TrimSpace(body[end+1:])
+			if h != "" && rest != "" {
+				return h, rest
+			}
 		}
-		s.openRequest(&sidekickv1.RuntimeRequest{
-			RequestId:   env.ID,
-			Kind:        sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT,
-			Title:       chooseNonEmpty(env.Title, "等待你的选择"),
-			Dismissible: true,
-			Questions: []*sidekickv1.RuntimeQuestion{
-				{
-					Id:                env.ID,
-					Header:            "选择",
-					Question:          questionText,
-					Options:           opts,
-					MultiSelect:       false,
-					AllowCustomAnswer: env.Method != "select" || len(opts) == 0,
-				},
-			},
+	}
+	return "", body
+}
+
+func extractPiPreviews(body string) (string, map[string]string, map[string]string) {
+	byNum := make(map[string]string)
+	byLabel := make(map[string]string)
+	lines := strings.Split(body, "\n")
+	var mainLines []string
+	var curNum, curLabel string
+	var curPreview []string
+	flushPreview := func() {
+		if curLabel == "" && curNum == "" {
+			return
+		}
+		txt := strings.TrimSpace(strings.Join(curPreview, "\n"))
+		if txt != "" {
+			if curNum != "" {
+				byNum[curNum] = txt
+			}
+			if curLabel != "" {
+				byLabel[curLabel] = txt
+			}
+		}
+		curNum = ""
+		curLabel = ""
+		curPreview = nil
+	}
+	inPreview := false
+	for _, line := range lines {
+		if m := rePiPreviewHeader.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			flushPreview()
+			inPreview = true
+			curNum = m[1]
+			curLabel = strings.TrimSpace(m[2])
+			continue
+		}
+		if inPreview {
+			curPreview = append(curPreview, line)
+		} else {
+			mainLines = append(mainLines, line)
+		}
+	}
+	flushPreview()
+	return strings.TrimSpace(strings.Join(mainLines, "\n")), byNum, byLabel
+}
+
+func splitPiOptionLabelDesc(rest string) (string, string) {
+	for _, sep := range []string{" — ", " – "} {
+		if idx := strings.Index(rest, sep); idx > 0 {
+			return strings.TrimSpace(rest[:idx]), strings.TrimSpace(rest[idx+len(sep):])
+		}
+	}
+	return strings.TrimSpace(rest), ""
+}
+
+func isPiCustomPlaceholderOption(label string) bool {
+	lower := strings.ToLower(strings.TrimSpace(label))
+	return lower == "type something." ||
+		lower == "type something" ||
+		strings.HasPrefix(lower, "type your own") ||
+		strings.HasPrefix(lower, "other (type") ||
+		lower == "自定义回答" ||
+		lower == "输入其他内容"
+}
+
+func parsePiSelectQuestion(id, title, msgText string, options []string) (*sidekickv1.RuntimeQuestion, string) {
+	header, body := splitPiHeaderAndBody(title, msgText)
+	cleanQuestion, byNum, byLabel := extractPiPreviews(body)
+	cleanQuestion = chooseNonEmpty(cleanQuestion, "请选择一项")
+	if header == "" {
+		header = "选择"
+	}
+
+	var opts []*sidekickv1.RuntimeRequestOption
+	allowCustom := len(options) == 0
+	for _, rawOpt := range options {
+		num := ""
+		rest := strings.TrimSpace(rawOpt)
+		if m := rePiNumberedOption.FindStringSubmatch(rest); m != nil {
+			num = m[1]
+			rest = strings.TrimSpace(m[2])
+		}
+		label, desc := splitPiOptionLabelDesc(rest)
+		if isPiCustomPlaceholderOption(label) {
+			allowCustom = true
+			continue
+		}
+		preview := ""
+		if num != "" {
+			preview = byNum[num]
+		}
+		if preview == "" {
+			preview = byLabel[label]
+		}
+		opts = append(opts, &sidekickv1.RuntimeRequestOption{
+			Id:          rawOpt,
+			Label:       label,
+			Description: desc,
+			Preview:     preview,
 		})
 	}
+	if len(opts) == 0 {
+		allowCustom = true
+	}
+
+	q := &sidekickv1.RuntimeQuestion{
+		Id:                id,
+		Header:            header,
+		Question:          cleanQuestion,
+		Options:           opts,
+		MultiSelect:       false,
+		AllowCustomAnswer: allowCustom,
+	}
+	return q, chooseNonEmpty(cleanQuestion, "等待你的选择")
+}
+
+func parsePiInputQuestion(id, title, msgText, prefill, placeholder string) (*sidekickv1.RuntimeQuestion, string, bool) {
+	header, body := splitPiHeaderAndBody(title, msgText)
+	cleanBody, byNum, byLabel := extractPiPreviews(body)
+	lowerBody := strings.ToLower(cleanBody)
+	looksMulti := strings.Contains(placeholder, "1,3") ||
+		strings.Contains(lowerBody, "comma-separated") ||
+		strings.Contains(lowerBody, "; custom answer")
+
+	lines := strings.Split(cleanBody, "\n")
+	var questionLines []string
+	var opts []*sidekickv1.RuntimeRequestOption
+	seenOptions := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if m := rePiNumberedOption.FindStringSubmatch(trimmed); m != nil && looksMulti {
+			seenOptions = true
+			num := m[1]
+			label, desc := splitPiOptionLabelDesc(m[2])
+			if _, err := strconv.Atoi(num); err == nil && label != "" {
+				preview := byNum[num]
+				if preview == "" {
+					preview = byLabel[label]
+				}
+				opts = append(opts, &sidekickv1.RuntimeRequestOption{
+					Id:          num,
+					Label:       label,
+					Description: desc,
+					Preview:     preview,
+				})
+				continue
+			}
+		}
+		if seenOptions && trimmed != "" {
+			l := strings.ToLower(trimmed)
+			if strings.Contains(l, "comma-separated") || strings.Contains(l, "enter one or more") || strings.Contains(l, "leave empty") || strings.Contains(l, "submit empty") {
+				continue
+			}
+		}
+		if !seenOptions || trimmed == "" {
+			questionLines = append(questionLines, line)
+		} else {
+			questionLines = append(questionLines, line)
+		}
+	}
+
+	isMulti := looksMulti && len(opts) > 0
+	qText := strings.TrimSpace(strings.Join(questionLines, "\n"))
+	qText = chooseNonEmpty(qText, "请输入回答")
+	if !isMulti && prefill != "" {
+		qText = qText + "\n" + prefill
+	}
+	if header == "" {
+		if isMulti {
+			header = "多选"
+		} else {
+			header = "输入"
+		}
+	}
+	q := &sidekickv1.RuntimeQuestion{
+		Id:                id,
+		Header:            header,
+		Question:          qText,
+		Options:           opts,
+		MultiSelect:       isMulti,
+		AllowCustomAnswer: true,
+	}
+	reqTitle := "等待你的回答"
+	if isMulti {
+		reqTitle = "等待你的选择"
+	}
+	return q, reqTitle, isMulti
 }
 
 func extractToolFromConfirmTitle(title string) string {

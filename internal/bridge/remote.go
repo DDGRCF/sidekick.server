@@ -580,7 +580,19 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 			ls.tool = tool
 			ls.mu.Unlock()
 		}
-		if convID == "" && sessCwd != "" {
+		// Recency-based guessing is only a fallback for mux/PTY sessions, whose
+		// conversation id can only be learned from history files. RPC sessions get an
+		// authoritative conversation id from the agent itself during session setup —
+		// guessing here would bind the stream to whatever conversation in this cwd was
+		// most recently active (e.g. a separate local CLI session), cross-wiring the
+		// phone view into a foreign conversation.
+		// The guessing window is also capped: since resolve() retries while the
+		// stream is open, an unbounded lower-bounded check would let arbitrary later
+		// activity in this cwd bind the stream hours or days after subscription.
+		// After the deadline the correct binding can still arrive via sidekick state
+		// records (written by the local nvim instance), just not via recency guesses.
+		guessOpen := time.Now().UnixMilli() < subStartedMs+15*60_000
+		if convID == "" && sessCwd != "" && guessOpen && matchedSess.GetBackend() != sidekickv1.Backend_BACKEND_RPC {
 			if entries, _, lerr := h.Svc.History.ListHistory(ctx, tool, sessCwd, 5, ""); lerr == nil && len(entries) > 0 {
 				cand := entries[0]
 				if cand.GetConversation() != nil && cand.GetUpdatedUnixMs() >= subStartedMs-15_000 {

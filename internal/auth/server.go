@@ -53,11 +53,21 @@ type Server struct {
 
 // NewServer constructs an auth Server using cfg and st.
 func NewServer(cfg config.RelayConfig, st *store.Store, priv ed25519.PrivateKey) *Server {
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   4 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 6 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
 	return &Server{
 		Cfg:          cfg,
 		Store:        st,
 		PrivKey:      priv,
-		HTTPClient:   &http.Client{Timeout: 10 * time.Second},
+		HTTPClient:   &http.Client{Timeout: 8 * time.Second, Transport: tr},
 		GitHubWebURL: "https://github.com",
 		GitHubAPIURL: "https://api.github.com",
 		Limiter:      NewRateLimiter(120, 40),
@@ -289,15 +299,15 @@ func (s *Server) allowedRedirectURI(uri string) bool {
 	if uri == pub+"/auth/github/callback" {
 		return true
 	}
-	// The browser-based admin console receives its one-time code by redirect.
-	return strings.HasPrefix(uri, pub+adminui.BasePath+"/")
+	// The browser-based admin console and device-approve page receive their one-time code by redirect.
+	return uri == pub+"/auth/device/approve" || strings.HasPrefix(uri, pub+adminui.BasePath+"/")
 }
 
-// isBrowserRedirect reports whether uri is an admin-console page that expects a
+// isBrowserRedirect reports whether uri is a browser page that expects a
 // login code in its query string rather than a JSON token response.
 func (s *Server) isBrowserRedirect(uri string) bool {
 	pub := strings.TrimRight(s.Cfg.PublicURL, "/")
-	return pub != "" && strings.HasPrefix(uri, pub+adminui.BasePath+"/")
+	return pub != "" && (uri == pub+"/auth/device/approve" || strings.HasPrefix(uri, pub+adminui.BasePath+"/"))
 }
 
 func (s *Server) handleGitHubStart(c *gin.Context) {
@@ -345,6 +355,7 @@ func (s *Server) handleGitHubCallback(c *gin.Context) {
 
 	ghUser, err := s.exchangeGitHubCode(ctx, code)
 	if err != nil {
+		slog.Warn("github oauth exchange failed", "err", err)
 		jsonErr(c, http.StatusBadGateway, "oauth_failed", "github oauth exchange failed")
 		return
 	}
@@ -397,21 +408,52 @@ type ghUserResp struct {
 	AvatarURL string `json:"avatar_url"`
 }
 
+func (s *Server) doGitHubRequest(ctx context.Context, buildReq func(context.Context) (*http.Request, error)) (*http.Response, error) {
+	const maxAttempts = 4
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		req, err := buildReq(ctx)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := s.HTTPClient.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
 func (s *Server) exchangeGitHubCode(ctx context.Context, code string) (ghUserResp, error) {
 	form := url.Values{}
 	form.Set("client_id", s.Cfg.GHClientID)
 	form.Set("client_secret", s.Cfg.GHClientSecret)
 	form.Set("code", code)
+	encodedForm := form.Encode()
 
 	tokenURL := strings.TrimRight(s.GitHubWebURL, "/") + "/login/oauth/access_token"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return ghUserResp{}, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := s.HTTPClient.Do(req)
+	resp, err := s.doGitHubRequest(ctx, func(reqCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, tokenURL, strings.NewReader(encodedForm))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return req, nil
+	})
 	if err != nil {
 		return ghUserResp{}, err
 	}
@@ -430,14 +472,16 @@ func (s *Server) exchangeGitHubCode(ctx context.Context, code string) (ghUserRes
 		return ghUserResp{}, fmt.Errorf("missing access_token: %s", tok.Error)
 	}
 
-	userReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.GitHubAPIURL, "/")+"/user", nil)
-	if err != nil {
-		return ghUserResp{}, err
-	}
-	userReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-	userReq.Header.Set("Accept", "application/json")
-
-	uresp, err := s.HTTPClient.Do(userReq)
+	userURL := strings.TrimRight(s.GitHubAPIURL, "/") + "/user"
+	uresp, err := s.doGitHubRequest(ctx, func(reqCtx context.Context) (*http.Request, error) {
+		userReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, userURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		userReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+		userReq.Header.Set("Accept", "application/json")
+		return userReq, nil
+	})
 	if err != nil {
 		return ghUserResp{}, err
 	}
@@ -641,10 +685,309 @@ func (s *Server) handleDevLogin(c *gin.Context) {
 	s.issueTokenPair(c, user.ID, "")
 }
 
+const deviceApproveHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sidekick 设备授权</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px;
+      background: #0C0E12; color: #E6EDF3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      width: 100%; max-width: 420px; background: #13161D;
+      border: 1px solid #252A36; border-radius: 16px; padding: 24px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #8B949E; margin-bottom: 18px; }
+    .mark {
+      width: 10px; height: 10px; border-radius: 2px; transform: rotate(45deg);
+      background: #34D399;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+    p.sub { margin: 0 0 20px; font-size: 13px; line-height: 1.5; color: #8B949E; }
+    .status {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 12px; border-radius: 10px; background: #0D1117; border: 1px solid #252A36;
+      font-size: 12px; color: #8B949E; margin-bottom: 16px;
+    }
+    .status strong { color: #34D399; font-weight: 500; }
+    .status button {
+      background: none; border: none; color: #8B949E; cursor: pointer; font-size: 12px; padding: 2px 6px;
+    }
+    .status button:hover { color: #E6EDF3; }
+    label { display: block; font-size: 12px; color: #8B949E; margin-bottom: 6px; }
+    input {
+      width: 100%; height: 48px; padding: 0 14px; border-radius: 10px;
+      background: #0D1117; border: 1px solid #252A36; color: #E6EDF3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px;
+      letter-spacing: 0.14em; text-transform: uppercase; outline: none;
+    }
+    input:focus { border-color: #34D399; }
+    .field { margin-bottom: 16px; }
+    .btn {
+      width: 100%; height: 46px; border: none; border-radius: 10px; cursor: pointer;
+      background: #34D399; color: #042218; font-size: 14px; font-weight: 600;
+    }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .msg {
+      margin-top: 14px; padding: 12px; border-radius: 10px; font-size: 13px; line-height: 1.5; display: none;
+    }
+    .msg.ok { display: block; background: #0E2920; border: 1px solid #047857; color: #A7F3D0; }
+    .msg.err { display: block; background: #3D151B; border: 1px solid #7F1D1D; color: #FECACA; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><span class="mark"></span><span>sidekick relay · device approval</span></div>
+    <h1>批准工作站设备</h1>
+    <p class="sub">输入终端 <code>sidekick-bridge login</code> 显示的 8 位授权码，绑定当前电脑到你的 GitHub 账号。</p>
+
+    <div class="status">
+      <span id="auth-text">尚未登录 GitHub</span>
+      <button id="logout-btn" type="button" class="hidden">退出登录</button>
+    </div>
+
+    <form id="approve-form">
+      <div class="field">
+        <label for="user-code">设备授权码 (User Code)</label>
+        <input id="user-code" name="user_code" autocomplete="off" spellcheck="false" placeholder="6W9S4QJM" maxlength="16" required />
+      </div>
+
+      <div id="totp-section" class="field hidden">
+        <label for="totp-code">两步验证 (TOTP / 恢复码)</label>
+        <input id="totp-code" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" maxlength="16" />
+      </div>
+
+      <button id="submit-btn" class="btn" type="submit">使用 GitHub 登录并批准</button>
+    </form>
+
+    <div id="msg" class="msg"></div>
+  </main>
+
+  <script>
+    (function () {
+      const TOKEN_KEY = "sidekick_device_access_token";
+      const CODE_KEY = "sidekick_device_user_code";
+
+      const userCodeEl = document.getElementById("user-code");
+      const totpSectionEl = document.getElementById("totp-section");
+      const totpCodeEl = document.getElementById("totp-code");
+      const authTextEl = document.getElementById("auth-text");
+      const logoutBtn = document.getElementById("logout-btn");
+      const submitBtn = document.getElementById("submit-btn");
+      const msgEl = document.getElementById("msg");
+      const formEl = document.getElementById("approve-form");
+
+      let mfaTicket = "";
+      let busy = false;
+
+      function showMsg(kind, text) {
+        msgEl.className = "msg " + kind;
+        msgEl.textContent = text;
+      }
+
+      function clearMsg() {
+        msgEl.className = "msg";
+        msgEl.textContent = "";
+      }
+
+      function getToken() {
+        return sessionStorage.getItem(TOKEN_KEY) || "";
+      }
+
+      function refreshUI() {
+        const hasToken = !!getToken();
+        if (mfaTicket) {
+          authTextEl.textContent = "GitHub 已授权，等待两步验证";
+          logoutBtn.classList.add("hidden");
+          totpSectionEl.classList.remove("hidden");
+          submitBtn.textContent = busy ? "验证中..." : "验证并批准设备";
+        } else if (hasToken) {
+          authTextEl.innerHTML = "<strong>已登录 GitHub</strong>";
+          logoutBtn.classList.remove("hidden");
+          totpSectionEl.classList.add("hidden");
+          submitBtn.textContent = busy ? "正在批准..." : "批准该设备";
+        } else {
+          authTextEl.textContent = "尚未登录 GitHub";
+          logoutBtn.classList.add("hidden");
+          totpSectionEl.classList.add("hidden");
+          submitBtn.textContent = busy ? "正在处理..." : "使用 GitHub 登录并批准";
+        }
+        submitBtn.disabled = busy;
+      }
+
+      async function approveWithToken(token) {
+        const code = userCodeEl.value.trim().toUpperCase();
+        if (!code) {
+          showMsg("err", "请先填写设备授权码。");
+          return;
+        }
+        busy = true;
+        clearMsg();
+        refreshUI();
+        try {
+          const resp = await fetch("/auth/device/approve", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer " + token,
+            },
+            body: JSON.stringify({ user_code: code }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok) {
+            sessionStorage.removeItem(CODE_KEY);
+            showMsg("ok", "工作站已批准（授权码 " + code + "）。你可以关闭此页面回到终端继续。");
+            return;
+          }
+          if (resp.status === 401) {
+            sessionStorage.removeItem(TOKEN_KEY);
+            showMsg("err", "登录凭证已过期，请点击下方按钮重新登录 GitHub。");
+            return;
+          }
+          const errCode = data && data.error && data.error.code;
+          if (errCode === "not_found") {
+            showMsg("err", "授权码不存在，请核对终端显示的 8 位字符。");
+          } else if (errCode === "expired") {
+            showMsg("err", "授权码已过期，请在终端重新发起 login。");
+          } else if (errCode === "already_used") {
+            showMsg("err", "该授权码已经批准过了，可直接回到终端查看结果。");
+          } else {
+            showMsg("err", (data && data.error && data.error.message) || ("批准失败 (" + resp.status + ")"));
+          }
+        } catch (err) {
+          showMsg("err", "网络请求失败：" + err);
+        } finally {
+          busy = false;
+          refreshUI();
+        }
+      }
+
+      async function handleOAuthCode(code) {
+        busy = true;
+        clearMsg();
+        refreshUI();
+        try {
+          const resp = await fetch("/auth/token/exchange", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: code }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.status === 202 && data.mfa_ticket) {
+            mfaTicket = data.mfa_ticket;
+            totpCodeEl.focus();
+            return;
+          }
+          if (resp.ok && data.access_token) {
+            sessionStorage.setItem(TOKEN_KEY, data.access_token);
+            if (userCodeEl.value.trim()) {
+              await approveWithToken(data.access_token);
+              return;
+            }
+          } else {
+            showMsg("err", (data && data.error && data.error.message) || "GitHub 登录换取令牌失败。");
+          }
+        } catch (err) {
+          showMsg("err", "交换令牌失败：" + err);
+        } finally {
+          busy = false;
+          refreshUI();
+        }
+      }
+
+      userCodeEl.addEventListener("input", () => {
+        userCodeEl.value = userCodeEl.value.toUpperCase();
+        sessionStorage.setItem(CODE_KEY, userCodeEl.value);
+      });
+
+      logoutBtn.addEventListener("click", () => {
+        sessionStorage.removeItem(TOKEN_KEY);
+        mfaTicket = "";
+        clearMsg();
+        refreshUI();
+      });
+
+      formEl.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (busy) return;
+        const rawUserCode = userCodeEl.value.trim().toUpperCase();
+        if (!rawUserCode) {
+          showMsg("err", "请先输入终端显示的设备授权码。");
+          userCodeEl.focus();
+          return;
+        }
+        sessionStorage.setItem(CODE_KEY, rawUserCode);
+
+        if (mfaTicket) {
+          const totp = totpCodeEl.value.trim();
+          if (!totp) {
+            showMsg("err", "请输入 TOTP 验证码或恢复码。");
+            totpCodeEl.focus();
+            return;
+          }
+          busy = true;
+          clearMsg();
+          refreshUI();
+          try {
+            const resp = await fetch("/auth/totp/verify", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mfa_ticket: mfaTicket, code: totp }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (resp.ok && data.access_token) {
+              mfaTicket = "";
+              sessionStorage.setItem(TOKEN_KEY, data.access_token);
+              await approveWithToken(data.access_token);
+              return;
+            }
+            showMsg("err", (data && data.error && data.error.message) || "TOTP 验证失败。");
+          } catch (err) {
+            showMsg("err", "TOTP 请求失败：" + err);
+          } finally {
+            busy = false;
+            refreshUI();
+          }
+          return;
+        }
+
+        const token = getToken();
+        if (token) {
+          await approveWithToken(token);
+          return;
+        }
+
+        const redirectURI = location.origin + "/auth/device/approve";
+        location.assign("/auth/github/start?redirect_uri=" + encodeURIComponent(redirectURI));
+      });
+
+      const params = new URLSearchParams(location.search);
+      const qUserCode = params.get("user_code");
+      const savedUserCode = sessionStorage.getItem(CODE_KEY) || "";
+      userCodeEl.value = (qUserCode || savedUserCode).trim().toUpperCase();
+
+      const authCode = params.get("code");
+      if (authCode) {
+        history.replaceState(null, "", location.pathname);
+        handleOAuthCode(authCode);
+      } else {
+        refreshUI();
+      }
+    })();
+  </script>
+</body>
+</html>`
+
 func (s *Server) handleDeviceApprovePage(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{
-		"message": "POST /auth/device/approve with Authorization Bearer token and {\"user_code\":\"...\"}",
-	})
+	c.Header("Cache-Control", "no-store")
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(deviceApproveHTML))
 }
 
 func (s *Server) handleDeviceApprove(c *gin.Context) {

@@ -58,6 +58,7 @@ type StartSpec struct {
 	InstanceID         string
 	ResumeConvID       string
 	ResumePath         string
+	InitialMessages    []*sidekickv1.Message
 	StateDir           string
 	DefaultRuntimeMode sidekickv1.RuntimeMode
 	CmdFactory         CommandFactory
@@ -140,6 +141,32 @@ func randomInstanceID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func loadAllHistoryMessages(ctx context.Context, p history.Parser, h history.Handle) ([]*sidekickv1.Message, error) {
+	var out []*sidekickv1.Message
+	var after uint64
+	for {
+		page, more, err := p.Messages(ctx, h, after, 500)
+		if err != nil {
+			return nil, err
+		}
+		progressed := false
+		for _, msg := range page {
+			if msg == nil || msg.Seq <= after {
+				continue
+			}
+			out = append(out, msg)
+			after = msg.Seq
+			progressed = true
+		}
+		if !more {
+			return out, nil
+		}
+		if !progressed {
+			return nil, fmt.Errorf("history pagination made no progress after seq %d", after)
+		}
+	}
+}
+
 // Start launches a new native RPC session for tool in cwd, optionally resuming resumeConvID.
 func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID string) (Session, error) {
 	canonical := CanonicalTool(tool)
@@ -159,11 +186,15 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	}
 
 	var resumePath string
+	var initialMessages []*sidekickv1.Message
 	if strings.TrimSpace(resumeConvID) != "" && m.history != nil {
-		if h, _, findErr := m.history.Find(ctx, canonical, resumeConvID); findErr == nil {
+		if h, p, findErr := m.history.Find(ctx, canonical, resumeConvID); findErr == nil {
 			resumePath = h.Path
 			if normCwd == "" && h.Cwd != "" {
 				normCwd = h.Cwd
+			}
+			if msgs, loadErr := loadAllHistoryMessages(ctx, p, h); loadErr == nil {
+				initialMessages = msgs
 			}
 		}
 	}
@@ -175,6 +206,7 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 		InstanceID:         instanceID,
 		ResumeConvID:       strings.TrimSpace(resumeConvID),
 		ResumePath:         resumePath,
+		InitialMessages:    initialMessages,
 		StateDir:           m.stateDir,
 		DefaultRuntimeMode: resolveLocalDefaultRuntimeMode(canonical, normCwd, m.defaultRuntimeMode, m.toolRuntimeModes, ""),
 		CmdFactory:         m.cmdFactory,
@@ -195,14 +227,6 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 		return nil, err
 	}
 
-	// Preload resumed transcript messages into session memory when resuming from disk.
-	if spec.ResumeConvID != "" && m.history != nil {
-		if base := extractSessionBase(sess); base != nil {
-			if existing, _, gErr := m.history.GetMessages(ctx, canonical, spec.ResumeConvID, 0, 500); gErr == nil && len(existing) > 0 {
-				base.seedMessages(existing)
-			}
-		}
-	}
 	if base := extractSessionBase(sess); base != nil {
 		base.PersistState()
 	}

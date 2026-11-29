@@ -272,10 +272,10 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 		}
 	case "pi":
 		return []*sidekickv1.SlashCommand{
+			b("btw", "旁白追问（不写入主对话上下文）", "<question>"),
 			b("model", "打开模型选择弹窗", ""),
 			b("thinking", "调整思考强度", ""),
 			b("settings", "打开 Pi 会话设置", ""),
-			b("theme", "切换界面主题", ""),
 			b("compact", "压缩上下文并保留关键状态", "[focus]"),
 			b("clear", "开启新会话 / 清空上下文", ""),
 			b("tree", "浏览对话分支树", ""),

@@ -24,6 +24,9 @@ const (
 	CloseCodeRevoked websocket.StatusCode = 4401
 	// CloseCodeForbiddenRoute is sent when routing to an unauthorized/invalid peer.
 	CloseCodeForbiddenRoute websocket.StatusCode = 4404
+	// CloseCodeBackpressure is sent when a consumer is too slow and the relay
+	// must close the connection rather than drop ordered Noise ciphertext.
+	CloseCodeBackpressure websocket.StatusCode = 4429
 )
 
 // L1Handshake is the client->relay initial JSON frame on /ws/device.
@@ -73,12 +76,12 @@ type Hub struct {
 	conns map[string]*peerConn
 }
 
-// New constructs a Hub with 30s ping / 10s pong defaults.
+// New constructs a Hub with 20s ping / 25s pong defaults for mobile tolerance.
 func New(st *store.Store) *Hub {
 	return &Hub{
 		Store:        st,
-		PingInterval: 30 * time.Second,
-		PongTimeout:  10 * time.Second,
+		PingInterval: 20 * time.Second,
+		PongTimeout:  25 * time.Second,
 		conns:        make(map[string]*peerConn),
 	}
 }
@@ -187,12 +190,19 @@ func (h *Hub) ServeGin(c *gin.Context) {
 
 	defer func() {
 		h.mu.Lock()
+		removed := false
 		if cur, ok := h.conns[dev.ID]; ok && cur == pc {
 			delete(h.conns, dev.ID)
+			removed = true
 		}
 		h.mu.Unlock()
 		_ = wsConn.CloseNow()
-		h.broadcastStatus(dev.UserID, dev.ID, dev.Kind, false)
+		// Only broadcast offline when this connection was still the registered one.
+		// A stale connection replaced by a newer socket must not race ahead and
+		// falsely report the device offline after it already reconnected.
+		if removed {
+			h.broadcastStatus(dev.UserID, dev.ID, dev.Kind, false)
+		}
 		slog.Info("device disconnected",
 			"device", dev.ID,
 			"kind", dev.Kind,
@@ -265,18 +275,26 @@ func (pc *peerConn) send(m outMsg) {
 	select {
 	case pc.sendCh <- m:
 	default:
-		// Slow consumer; drop oldest or close.
+		// Never drop frames silently: Noise transport ciphertext is an ordered
+		// AEAD stream, so losing even one frame permanently desynchronizes both
+		// ends (receiver nonce no longer matches sender nonce). A consumer that
+		// is 256 frames behind is effectively dead anyway; close the connection
+		// so both peers reconnect and re-handshake fresh Noise keys instead of
+		// streaming undecryptable ciphertext into a zombie session.
+		slog.Warn("closing slow consumer connection", "device", pc.deviceID, "kind", pc.kind)
+		_ = pc.conn.Close(CloseCodeBackpressure, "slow consumer")
+		pc.cancel()
 	}
 }
 
 func (h *Hub) writeLoop(ctx context.Context, pc *peerConn) {
 	pingInterval := h.PingInterval
 	if pingInterval <= 0 {
-		pingInterval = 30 * time.Second
+		pingInterval = 20 * time.Second
 	}
 	pongTimeout := h.PongTimeout
 	if pongTimeout <= 0 {
-		pongTimeout = 10 * time.Second
+		pongTimeout = 25 * time.Second
 	}
 	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
@@ -298,7 +316,7 @@ func (h *Hub) writeLoop(ctx context.Context, pc *peerConn) {
 			err := pc.conn.Ping(pctx)
 			cancel()
 			if err != nil {
-				_ = pc.conn.Close(websocket.StatusGoingAway, "ping timeout")
+				_ = pc.conn.CloseNow()
 				pc.cancel()
 				return
 			}

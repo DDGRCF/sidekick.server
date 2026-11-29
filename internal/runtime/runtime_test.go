@@ -2,14 +2,19 @@ package runtime
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/history"
+	_ "modernc.org/sqlite"
 )
 
 // Helper subprocess entrypoint executed when GO_WANT_HELPER_PROCESS=1.
@@ -81,7 +86,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     t = msg.get("type")
     if t == "get_available_thinking_levels":
-        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"levels":["off","low","medium","high","xhigh"]}}), flush=True)
+        levels = ["off","low","medium","high"] + (["xhigh"] if "gpt-5.6-luna" in cur_model["id"] else [])
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"levels":levels}}), flush=True)
     elif t == "get_available_models":
         print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"models":[cur_model, {"id":"gpt-5.6-luna","name":"GPT-5.6 Luna","provider":"openai-codex","reasoning":True,"thinkingLevelMap":{"xhigh":"xhigh"}}]}}), flush=True)
     elif t == "get_state":
@@ -131,6 +137,26 @@ for line in sys.stdin:
 	cfg := sess.Config()
 	if cfg == nil || len(cfg.AvailableModels) != 2 || cfg.ThinkingLevel != "high" {
 		t.Fatalf("unexpected initial Pi config: %+v", cfg)
+	}
+	containsLevel := func(levels []string, want string) bool {
+		for _, lvl := range levels {
+			if lvl == want {
+				return true
+			}
+		}
+		return false
+	}
+	if containsLevel(cfg.AvailableThinkingLevels, "xhigh") {
+		t.Fatalf("initial high-only Pi model leaked xhigh: %+v", cfg.AvailableThinkingLevels)
+	}
+	var luna *sidekickv1.ModelOption
+	for _, opt := range cfg.AvailableModels {
+		if opt.Id == "openai-codex/gpt-5.6-luna" {
+			luna = opt
+		}
+	}
+	if luna == nil || !containsLevel(luna.ThinkingLevels, "xhigh") {
+		t.Fatalf("xhigh-capable Pi model did not advertise xhigh: %+v", luna)
 	}
 
 	// Switch model + thinking while idle (mid-typing without sending input).
@@ -384,5 +410,746 @@ for line in sys.stdin:
 			}
 			return false
 		})
+	}
+}
+
+func TestPiModelLevelsDoNotLeakXHighAndClampThinkingLevel(t *testing.T) {
+	activeXHigh := []string{"off", "minimal", "low", "medium", "high", "xhigh"}
+	xhighValue := "xhigh"
+	highOnlyModel := piModelRecord{
+		ID:        "deepseek-v4",
+		Provider:  "commandcode",
+		Reasoning: true,
+	}
+	xhighModel := piModelRecord{
+		ID:               "gpt-5.6-luna",
+		Provider:         "openai-codex",
+		Reasoning:        true,
+		ThinkingLevelMap: map[string]*string{"xhigh": &xhighValue},
+	}
+	hasLevel := func(levels []string, want string) bool {
+		for _, lvl := range levels {
+			if lvl == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	gotHighOnly := computePiModelLevels(defaultThinkingLevels(), highOnlyModel, false, activeXHigh)
+	for _, lvl := range gotHighOnly {
+		if lvl == "xhigh" || lvl == "max" {
+			t.Fatalf("high-only model unexpectedly leaked %q: %v", lvl, gotHighOnly)
+		}
+	}
+	gotXHigh := computePiModelLevels(defaultThinkingLevels(), xhighModel, false, activeXHigh)
+	if gotXHigh[len(gotXHigh)-1] != "xhigh" {
+		t.Fatalf("expected xhigh model to include xhigh, got %v", gotXHigh)
+	}
+	var decodedMasked piModelRecord
+	if err := json.Unmarshal([]byte(`{"id":"masked-levels","provider":"openai","reasoning":true,"thinkingLevelMap":{"medium":null,"xhigh":null,"max":"max"}}`), &decodedMasked); err != nil {
+		t.Fatal(err)
+	}
+	if decodedMasked.ThinkingLevelMap["medium"] != nil || decodedMasked.ThinkingLevelMap["xhigh"] != nil || decodedMasked.ThinkingLevelMap["max"] == nil {
+		t.Fatalf("thinkingLevelMap JSON null decoding lost: %+v", decodedMasked.ThinkingLevelMap)
+	}
+	gotMasked := computePiModelLevels(defaultThinkingLevels(), decodedMasked, false, activeXHigh)
+	if hasLevel(gotMasked, "medium") || hasLevel(gotMasked, "xhigh") || !hasLevel(gotMasked, "max") {
+		t.Fatalf("thinkingLevelMap null/defined entries not honored: %v", gotMasked)
+	}
+
+	if got := clampThinkingLevel("xhigh", []string{"off", "low", "medium", "high"}); got != "high" {
+		t.Fatalf("clampThinkingLevel down = %q, want high", got)
+	}
+	if got := clampThinkingLevel("medium", []string{"off", "high"}); got != "high" {
+		t.Fatalf("clampThinkingLevel up = %q, want high", got)
+	}
+}
+
+func TestPiRPCSupportsRpivQuestionsBtwAndUnknownUiFallback(t *testing.T) {
+	piScript := `
+import json, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "get_available_thinking_levels":
+        print(json.dumps({"type":"response","id":msg["id"],"command":t,"success":True,"data":{"levels":["off","low","medium","high","xhigh"]}}), flush=True)
+    elif t == "get_state":
+        print(json.dumps({"type":"response","id":msg["id"],"command":t,"success":True,"data":{"model":{"provider":"openai","id":"gpt-5","reasoning":True},"thinkingLevel":"medium","isStreaming":False}}), flush=True)
+    elif t == "get_available_models":
+        print(json.dumps({"type":"response","id":msg["id"],"command":t,"success":True,"data":{"models":[{"id":"gpt-5","name":"GPT-5","provider":"openai","reasoning":True}]}}), flush=True)
+    elif t == "prompt":
+        prompt_text = msg.get("message", "")
+        if prompt_text.startswith("/sidekick-btw "):
+            q = prompt_text[len("/sidekick-btw "):]
+            print(json.dumps({"type":"extension_ui_request","id":"n1","method":"notify","message":"__sidekick_btw__:" + json.dumps({"question": q, "answer": "这是旁白答案"}), "notifyType":"info"}), flush=True)
+        else:
+            print(json.dumps({"type":"agent_start"}), flush=True)
+            # 1. Unknown third-party custom widget/dialog with empty body -> must auto-cancel without deadlock
+            print(json.dumps({"type":"extension_ui_request","id":"unk-1","method":"custom_modal"}), flush=True)
+            unk = json.loads(sys.stdin.readline())
+            assert unk["type"] == "extension_ui_response" and unk["id"] == "unk-1" and unk["cancelled"] is True
+            # 2. rpiv-ask-user-question single select with header, preview & "Type something."
+            print(json.dumps({
+                "type":"extension_ui_request",
+                "id":"sel-1",
+                "method":"select",
+                "title":"[Scope] 选择目标模块？\n\n--- 1. Server preview ---\ngo runtime\n\n--- 2. Android preview ---\ncompose ui",
+                "options":["1. Server — Go 后端","2. Android — 移动端","3. Type something."]
+            }), flush=True)
+            sel_ans = json.loads(sys.stdin.readline())
+            assert sel_ans["id"] == "sel-1" and sel_ans["value"] == "1. Server — Go 后端"
+            # 3. rpiv-ask-user-question multi-select input
+            print(json.dumps({
+                "type":"extension_ui_request",
+                "id":"multi-1",
+                "method":"input",
+                "title":"[Checks] 要执行哪些检查？\n\n1. Go test — 竞态测试\n2. Lint — 静态检查\n\nEnter comma-separated numbers (e.g. \"1,3\"). Add \"; custom answer\" if needed.",
+                "placeholder":"1,3; custom answer"
+            }), flush=True)
+            multi_ans = json.loads(sys.stdin.readline())
+            assert multi_ans["id"] == "multi-1" and multi_ans["value"] == "1,2; fast"
+            print(json.dumps({"type":"agent_end"}), flush=True)
+`
+
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{
+		"pi": piScript,
+	}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ps, err := mgr.Start(ctx, "pi", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := ps.Subscribe(ctx, 0)
+
+	// /btw must rewrite to /sidekick-btw and settle to idle upon __sidekick_btw__ notify.
+	if err := ps.SendPrompt(ctx, "/btw 架构怎么分层"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Message != nil && e.Message.Role == sidekickv1.Role_ROLE_ASSISTANT &&
+			len(e.Message.Parts) > 0 && strings.Contains(e.Message.Parts[0].GetText().GetText(), "这是旁白答案")
+	})
+	waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Config != nil && !e.Config.IsRunning
+	})
+
+	// Run questionnaire + unknown dialog flow.
+	if err := ps.SendPrompt(ctx, "ask questions"); err != nil {
+		t.Fatal(err)
+	}
+	selReq := waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Request != nil && !e.Request.Resolved && e.Request.RequestId == "sel-1"
+	})
+	q1 := selReq.Request.Questions[0]
+	if q1.Header != "Scope" || !q1.AllowCustomAnswer || len(q1.Options) != 2 {
+		t.Fatalf("unexpected parsed rpiv select question: %+v", q1)
+	}
+	if q1.Options[0].Label != "Server" || q1.Options[0].Description != "Go 后端" || q1.Options[0].Preview != "go runtime" {
+		t.Fatalf("unexpected option[0] metadata: %+v", q1.Options[0])
+	}
+	if err := ps.RespondRequest(ctx, &sidekickv1.RespondRuntimeRequest{
+		SessionId: ps.ID(),
+		RequestId: "sel-1",
+		Answers:   []*sidekickv1.RuntimeAnswer{{QuestionId: q1.Id, SelectedValues: []string{q1.Options[0].Id}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	multiReq := waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Request != nil && !e.Request.Resolved && e.Request.RequestId == "multi-1"
+	})
+	q2 := multiReq.Request.Questions[0]
+	if q2.Header != "Checks" || !q2.MultiSelect || !q2.AllowCustomAnswer || len(q2.Options) != 2 {
+		t.Fatalf("unexpected parsed rpiv multi-select question: %+v", q2)
+	}
+	if err := ps.RespondRequest(ctx, &sidekickv1.RespondRuntimeRequest{
+		SessionId: ps.ID(),
+		RequestId: "multi-1",
+		Answers:   []*sidekickv1.RuntimeAnswer{{QuestionId: q2.Id, SelectedValues: []string{"1", "2"}, CustomText: "fast"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Config != nil && !e.Config.IsRunning
+	})
+}
+
+func TestUserInputFeedbackFallbackAcrossRuntimes(t *testing.T) {
+	codexScript := `
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"userAgent":"codex-test"}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"data":[{"id":"gpt-5.4","model":"gpt-5.4","displayName":"GPT-5.4","isDefault":True}]}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"thread":{"id":"th-fb"},"model":"gpt-5.4","reasoningEffort":"medium"}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"turn":{"id":"tu-fb"}}}), flush=True)
+        print(json.dumps({"method":"turn/started","params":{"turn":{"id":"tu-fb"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":55,"method":"item/tool/requestUserInput","params":{"questions":[{"id":"q-fb","header":"确认","question":"请输入","isOther":True,"options":[]}]}}), flush=True)
+        ans = json.loads(sys.stdin.readline())
+        assert ans["id"] == 55 and ans["result"]["answers"]["q-fb"]["answers"] == ["composer fallback"]
+        print(json.dumps({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"tu-fb","status":"completed"}}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{
+		"codex": codexScript,
+	}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	cs, err := mgr.Start(ctx, "codex", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := cs.Subscribe(ctx, 0)
+	_ = cs.SendPrompt(ctx, "trigger question")
+	reqEv := waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Request != nil && !e.Request.Resolved && e.Request.Kind == sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT
+	})
+	if err := cs.RespondRequest(ctx, &sidekickv1.RespondRuntimeRequest{
+		SessionId: cs.ID(),
+		RequestId: reqEv.Request.RequestId,
+		Feedback:  "composer fallback",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Config != nil && !e.Config.IsRunning
+	})
+}
+
+func TestMidTurnSteerPreservesDraftInPiAndQueuesInACP(t *testing.T) {
+	piScript := `
+import json, sys, time
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "get_available_thinking_levels":
+        print(json.dumps({"type":"response","id":msg["id"],"command":t,"success":True,"data":{"levels":["off","low","medium","high"]}}), flush=True)
+    elif t == "get_state":
+        print(json.dumps({"type":"response","id":msg["id"],"command":t,"success":True,"data":{"model":{"provider":"openai","id":"gpt-5","reasoning":True},"thinkingLevel":"medium","isStreaming":False}}), flush=True)
+    elif t == "get_available_models":
+        print(json.dumps({"type":"response","id":msg["id"],"command":t,"success":True,"data":{"models":[{"id":"gpt-5","name":"GPT-5","provider":"openai","reasoning":True}]}}), flush=True)
+    elif t == "prompt":
+        txt = msg.get("message", "")
+        if txt == "first":
+            print(json.dumps({"type":"agent_start"}), flush=True)
+            print(json.dumps({"type":"message_start","message":{"role":"assistant","model":"gpt-5"}}), flush=True)
+            print(json.dumps({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial stream"}}), flush=True)
+        elif txt == "steer now":
+            assert msg.get("streamingBehavior") == "steer"
+            time.sleep(0.06)
+            print(json.dumps({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":" + steered"}}), flush=True)
+            print(json.dumps({"type":"message_end","message":{"id":"m-steer","role":"assistant","model":"gpt-5","stopReason":"stop","content":[{"type":"text","text":"partial stream + steered"}]}}), flush=True)
+            print(json.dumps({"type":"agent_end"}), flush=True)
+`
+	acpScript := `
+import json, sys, threading
+
+active_prompt_id = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-steer-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        if txt == "slow turn":
+            active_prompt_id = msg["id"]
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"working..."}}}}), flush=True)
+        else:
+            # Native steer: mid-turn prompt is injected into the running turn and
+            # the turn then ends, completing BOTH prompt RPCs (devin acp behavior).
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"steered: " + txt}}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+            if active_prompt_id is not None:
+                print(json.dumps({"jsonrpc":"2.0","id":active_prompt_id,"result":{"stopReason":"end_turn"}}), flush=True)
+                active_prompt_id = None
+    elif m == "session/cancel":
+        if active_prompt_id is not None:
+            print(json.dumps({"jsonrpc":"2.0","id":active_prompt_id,"result":{"stopReason":"cancelled"}}), flush=True)
+            active_prompt_id = None
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{
+		"pi":          piScript,
+		"antigravity": acpScript,
+	}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Pi preserves streamed draft text when steering mid-turn.
+	ps, err := mgr.Start(ctx, "pi", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pCh := ps.Subscribe(ctx, 0)
+	if err := ps.SendPrompt(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, pCh, 4*time.Second, func(e Event) bool {
+		return e.Draft != nil && e.Draft.Active && strings.Contains(e.Draft.Text, "partial stream")
+	})
+	if err := ps.SendPrompt(ctx, "steer now"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, pCh, 4*time.Second, func(e Event) bool {
+		return e.Draft != nil && e.Draft.Active && e.Draft.Status == "已插队引导…" && strings.Contains(e.Draft.Text, "partial stream")
+	})
+	waitRuntimeEvent(t, pCh, 4*time.Second, func(e Event) bool {
+		return e.Config != nil && !e.Config.IsRunning
+	})
+
+	// 2. ACP advertises SupportsSteer; a mid-turn prompt is injected into the running turn (native steer, no cancel).
+	as, err := mgr.Start(ctx, "agy", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !as.Config().SupportsSteer {
+		t.Fatalf("expected acp SupportsSteer=true")
+	}
+	aCh := as.Subscribe(ctx, 0)
+	if err := as.SendPrompt(ctx, "slow turn"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, aCh, 4*time.Second, func(e Event) bool {
+		return e.Draft != nil && e.Draft.Active && strings.Contains(e.Draft.Text, "working...")
+	})
+	if err := as.SendPrompt(ctx, "pivot"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, aCh, 4*time.Second, func(e Event) bool {
+		return e.Message != nil && e.Message.Role == sidekickv1.Role_ROLE_ASSISTANT &&
+			len(e.Message.Parts) > 0 && strings.Contains(e.Message.Parts[0].GetText().GetText(), "steered: pivot")
+	})
+}
+
+func TestACPLoadReplayCapturedWhenHistoryUnavailable(t *testing.T) {
+	acpScript := `
+import json, sys, os
+
+def upd(u):
+    print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":u}}), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/load":
+        assert msg["params"]["sessionId"] == "conv-load-1"
+        upd({"sessionUpdate":"user_message_chunk","_meta":{"cognition.ai/clientMessageId":"u1"},"content":{"type":"text","text":"hello "}})
+        upd({"sessionUpdate":"user_message_chunk","_meta":{"cognition.ai/clientMessageId":"u1"},"content":{"type":"text","text":"world"}})
+        upd({"sessionUpdate":"agent_thought_chunk","messageId":"a1","content":{"type":"text","text":"think"}})
+        upd({"sessionUpdate":"agent_message_chunk","messageId":"a1","content":{"type":"text","text":"answer "}})
+        upd({"sessionUpdate":"tool_call","toolCallId":"tc-replay","title":"Read file","kind":"read","rawInput":{"path":"a.txt"}})
+        upd({"sessionUpdate":"tool_call_update","toolCallId":"tc-replay","status":"completed","rawOutput":"file contents"})
+        upd({"sessionUpdate":"agent_message_chunk","messageId":"a1","content":{"type":"text","text":"done"}})
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"conv-load-1","models":{"currentModelId":"devin-test","availableModels":[]}}}), flush=True)
+    elif m == "session/new":
+        open(os.path.join(os.getcwd(), "new-called"), "w").write("yes")
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"unexpected-new"}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	hist := history.NewRegistry(map[string]history.ToolCfg{
+		"devin": {Root: filepath.Join(tmp, "missing-devin.db")},
+	})
+	mgr := NewManager(filepath.Join(tmp, "state"), hist)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"devin": acpScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := mgr.Start(ctx, "devin", ws, "conv-load-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := sess.Messages(0, 50)
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 replayed committed messages, got %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Role != sidekickv1.Role_ROLE_USER || msgs[0].Parts[0].GetText().GetText() != "hello world" {
+		t.Fatalf("unexpected replayed user message: %+v", msgs[0])
+	}
+	if msgs[1].Role != sidekickv1.Role_ROLE_ASSISTANT || len(msgs[1].Parts) != 2 ||
+		msgs[1].Parts[0].GetThinking().GetText() != "think" || msgs[1].Parts[1].GetText().GetText() != "answer done" {
+		t.Fatalf("unexpected replayed assistant message: %+v", msgs[1])
+	}
+	if msgs[2].Parts[0].GetToolCall().GetCallId() != "tc-replay" ||
+		msgs[2].Parts[0].GetToolCall().GetStatus() != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED {
+		t.Fatalf("unexpected replayed tool call: %+v", msgs[2])
+	}
+	if msgs[3].Parts[0].GetToolResult().GetOutput() != "file contents" {
+		t.Fatalf("unexpected replayed tool result: %+v", msgs[3])
+	}
+	if _, err := os.Stat(filepath.Join(ws, "new-called")); !os.IsNotExist(err) {
+		t.Fatalf("successful session/load unexpectedly fell back to session/new")
+	}
+}
+
+func TestACPLoadReplayIgnoredWhenCanonicalHistorySeeded(t *testing.T) {
+	acpScript := `
+import json, sys
+
+def upd(u):
+    print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":u}}), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/load":
+        upd({"sessionUpdate":"user_message_chunk","messageId":"replay-u","content":{"type":"text","text":"duplicate user"}})
+        upd({"sessionUpdate":"agent_message_chunk","messageId":"replay-a","content":{"type":"text","text":"duplicate assistant"}})
+        upd({"sessionUpdate":"tool_call","toolCallId":"tc-replay","title":"Read file","kind":"read","rawInput":{"path":"a.txt"}})
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"conv-seeded"}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	seed := []*sidekickv1.Message{
+		{
+			Seq:   1,
+			Id:    "seed-user",
+			Role:  sidekickv1.Role_ROLE_USER,
+			Parts: []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "seeded user"}}}},
+		},
+		{
+			Seq:   2,
+			Id:    "seed-assistant",
+			Role:  sidekickv1.Role_ROLE_ASSISTANT,
+			Parts: []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "seeded assistant"}}}},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := startACPRPC(ctx, StartSpec{
+		SID:             "devin test-seeded i1",
+		Tool:            "devin",
+		Cwd:             ws,
+		ResumeConvID:    "conv-seeded",
+		InitialMessages: seed,
+		CmdFactory:      makeFakeCmdFactory(map[string]string{"devin": acpScript}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = sess.Close()
+	}()
+
+	msgs := sess.Messages(0, 20)
+	if len(msgs) != 2 {
+		t.Fatalf("seeded history should suppress duplicate replay, got %d messages: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Id != "seed-user" || msgs[1].Id != "seed-assistant" {
+		t.Fatalf("canonical seeded messages changed: %+v", msgs)
+	}
+}
+
+func writeRuntimeTestDevinDB(t *testing.T, dbPath, convID, cwd string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	schema := `
+	CREATE TABLE sessions (
+		id TEXT PRIMARY KEY,
+		working_directory TEXT NOT NULL,
+		backend_type TEXT NOT NULL,
+		model TEXT NOT NULL,
+		agent_mode TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		last_activity_at INTEGER NOT NULL,
+		title TEXT,
+		main_chain_id INTEGER,
+		hidden INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE message_nodes (
+		row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT NOT NULL,
+		node_id INTEGER NOT NULL,
+		parent_node_id INTEGER,
+		chat_message TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	);`
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sessions VALUES (?, ?, 'local', 'devin-test', 'build', 1, 2, 'seeded', 2, 0)`, convID, cwd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at) VALUES
+		(?, 1, NULL, '{"message_id":"db-u1","role":"user","content":"canonical user"}', 1),
+		(?, 2, 1, '{"message_id":"db-a1","role":"assistant","content":"canonical assistant"}', 2)`, convID, convID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestACPManagerPreloadsCanonicalDevinHistoryBeforeReplay(t *testing.T) {
+	acpScript := `
+import json, sys
+
+def upd(u):
+    print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":u}}), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/load":
+        upd({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"replay duplicate user"}})
+        upd({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replay duplicate assistant"}})
+        upd({"sessionUpdate":"tool_call","toolCallId":"tc-replay","title":"Read file","kind":"read","rawInput":{"path":"a.txt"}})
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"devin-db-conv"}}), flush=True)
+    elif m == "session/prompt":
+        upd({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live answer"}})
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	dbPath := filepath.Join(tmp, "sessions.db")
+	writeRuntimeTestDevinDB(t, dbPath, "devin-db-conv", ws)
+	hist := history.NewRegistry(map[string]history.ToolCfg{
+		"devin": {Root: dbPath},
+	})
+	mgr := NewManager(filepath.Join(tmp, "state"), hist)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"devin": acpScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := mgr.Start(ctx, "devin", ws, "devin-db-conv", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := sess.Messages(0, 20)
+	if len(msgs) != 2 {
+		t.Fatalf("expected exactly the canonical DB history, got %d messages: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Id != "db-u1" || msgs[1].Id != "db-a1" {
+		t.Fatalf("canonical DB messages were replaced by replay: %+v", msgs)
+	}
+	if msgs[0].Seq != 1 || msgs[1].Seq != 2 {
+		t.Fatalf("canonical DB seq ordering changed: %+v", msgs)
+	}
+
+	ch := sess.Subscribe(ctx, 0)
+	if err := sess.SendPrompt(ctx, "continue"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
+		return e.Message != nil && e.Message.Role == sidekickv1.Role_ROLE_ASSISTANT &&
+			len(e.Message.Parts) > 0 && e.Message.Parts[0].GetText().GetText() == "live answer"
+	})
+	msgs = sess.Messages(0, 20)
+	if len(msgs) != 4 || msgs[2].Seq != 3 || msgs[3].Seq != 4 {
+		t.Fatalf("live messages did not continue canonical seq after resume: %+v", msgs)
+	}
+}
+
+func TestACPLoadFailureDoesNotFallBackToSessionNew(t *testing.T) {
+	acpScript := `
+import json, sys, os
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/load":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32015,"message":"Session 'conv-busy' is already open in another process"}}), flush=True)
+    elif m == "session/new":
+        open(os.path.join(os.getcwd(), "new-called"), "w").write("yes")
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"unexpected-new"}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	hist := history.NewRegistry(map[string]history.ToolCfg{
+		"devin": {Root: filepath.Join(tmp, "missing-devin.db")},
+	})
+	mgr := NewManager(filepath.Join(tmp, "state"), hist)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"devin": acpScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := mgr.Start(ctx, "devin", ws, "conv-busy", "")
+	if err == nil {
+		if sess != nil {
+			_ = sess.Close()
+		}
+		t.Fatal("expected session/load failure")
+	}
+	if !strings.Contains(err.Error(), "already open in another process") {
+		t.Fatalf("load error did not preserve agent failure detail: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(ws, "new-called")); !os.IsNotExist(statErr) {
+		t.Fatalf("failed session/load unexpectedly fell back to session/new")
+	}
+}
+
+func TestCodexResumeAcceptsThreadObjectResponse(t *testing.T) {
+	codexScript := `
+import json, sys, os
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"userAgent":"codex-test"}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"data":[]}}), flush=True)
+    elif m == "thread/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"thread":{"id":"codex-existing"}}}), flush=True)
+    elif m == "thread/start":
+        open(os.path.join(os.getcwd(), "new-called"), "w").write("yes")
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"thread":{"id":"unexpected-new"}}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	hist := history.NewRegistry(map[string]history.ToolCfg{
+		"codex": {Root: filepath.Join(tmp, "missing-codex")},
+	})
+	mgr := NewManager(filepath.Join(tmp, "state"), hist)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"codex": codexScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := mgr.Start(ctx, "codex", ws, "codex-existing", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+	if got := sess.ProtoSession().GetConversation().GetId(); got != "codex-existing" {
+		t.Fatalf("resumed conversation id = %q", got)
+	}
+	if _, statErr := os.Stat(filepath.Join(ws, "new-called")); !os.IsNotExist(statErr) {
+		t.Fatalf("successful thread/resume unexpectedly fell back to thread/start")
+	}
+}
+
+func TestCodexResumeFailureDoesNotFallBackToThreadStart(t *testing.T) {
+	codexScript := `
+import json, sys, os
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"userAgent":"codex-test"}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"data":[]}}), flush=True)
+    elif m == "thread/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32000,"message":"thread is already active in another process"}}), flush=True)
+    elif m == "thread/start":
+        open(os.path.join(os.getcwd(), "new-called"), "w").write("yes")
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"thread":{"id":"unexpected-new"}}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	hist := history.NewRegistry(map[string]history.ToolCfg{
+		"codex": {Root: filepath.Join(tmp, "missing-codex")},
+	})
+	mgr := NewManager(filepath.Join(tmp, "state"), hist)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"codex": codexScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := mgr.Start(ctx, "codex", ws, "codex-busy", "")
+	if err == nil {
+		if sess != nil {
+			_ = sess.Close()
+		}
+		t.Fatal("expected thread/resume failure")
+	}
+	if !strings.Contains(err.Error(), "already active in another process") {
+		t.Fatalf("resume error did not preserve agent failure detail: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(ws, "new-called")); !os.IsNotExist(statErr) {
+		t.Fatalf("failed thread/resume unexpectedly fell back to thread/start")
+	}
+}
+
+type pagingTestParser struct {
+	total int
+}
+
+func (p pagingTestParser) Provider() string { return "test" }
+func (p pagingTestParser) Roots(history.ToolCfg) []string {
+	return nil
+}
+func (p pagingTestParser) List(context.Context, string) ([]*sidekickv1.HistoryEntry, error) {
+	return nil, nil
+}
+func (p pagingTestParser) Find(context.Context, string, string) (history.Handle, error) {
+	return history.Handle{}, nil
+}
+func (p pagingTestParser) Messages(_ context.Context, _ history.Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	var out []*sidekickv1.Message
+	for seq := uint64(1); seq <= uint64(p.total); seq++ {
+		if seq <= afterSeq {
+			continue
+		}
+		out = append(out, &sidekickv1.Message{Seq: seq, Id: fmt.Sprintf("m%d", seq)})
+		if limit > 0 && uint32(len(out)) >= limit {
+			break
+		}
+	}
+	more := afterSeq+uint64(len(out)) < uint64(p.total)
+	return out, more, nil
+}
+func (p pagingTestParser) Watch(context.Context, history.Handle) (<-chan history.Event, error) {
+	return nil, nil
+}
+
+func TestLoadAllHistoryMessagesPagesPastSinglePageLimit(t *testing.T) {
+	msgs, err := loadAllHistoryMessages(context.Background(), pagingTestParser{total: 1201}, history.Handle{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1201 || msgs[len(msgs)-1].Seq != 1201 {
+		t.Fatalf("expected complete 1201-message chain, got len=%d last=%+v", len(msgs), msgs[len(msgs)-1])
 	}
 }

@@ -202,7 +202,7 @@ func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *session
 	if defaultMode == sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
 		defaultMode = sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED
 	}
-	return &sessionBase{
+	b := &sessionBase{
 		sid:            spec.SID,
 		tool:           spec.Tool,
 		cwd:            spec.Cwd,
@@ -226,6 +226,8 @@ func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *session
 			SupportsInterrupt: true,
 		},
 	}
+	b.seedMessages(spec.InitialMessages)
+	return b
 }
 
 func (b *sessionBase) basePtr() *sessionBase { return b }
@@ -555,6 +557,12 @@ func (b *sessionBase) flushDraftNow() {
 	}
 }
 
+func (b *sessionBase) hasOpenRequests() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.requests) > 0
+}
+
 func (b *sessionBase) openRequest(req *sidekickv1.RuntimeRequest) {
 	if req == nil || req.RequestId == "" {
 		return
@@ -568,6 +576,16 @@ func (b *sessionBase) openRequest(req *sidekickv1.RuntimeRequest) {
 	}
 	b.requests[cp.RequestId] = cp
 	b.emitLocked(Event{Request: proto.Clone(cp).(*sidekickv1.RuntimeRequest)})
+	if b.draft != nil && b.draft.Active {
+		status := "等待输入…"
+		if cp.Kind == sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_APPROVAL {
+			status = "等待审批…"
+		}
+		if b.draft.Status != status {
+			b.draft.Status = status
+			b.emitLocked(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+		}
+	}
 }
 
 func (b *sessionBase) resolveRequest(reqID string) {
@@ -582,6 +600,11 @@ func (b *sessionBase) resolveRequest(reqID string) {
 	req.Resolved = true
 	delete(b.requests, reqID)
 	b.emitLocked(Event{Request: req})
+	if len(b.requests) == 0 && b.draft != nil && b.draft.Active &&
+		(b.draft.Status == "等待输入…" || b.draft.Status == "等待审批…") {
+		b.draft.Status = "继续执行…"
+		b.emitLocked(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+	}
 }
 
 func (b *sessionBase) approvalCacheKey(toolName string) string {
@@ -653,6 +676,68 @@ func shouldAutoApproveForMode(mode sidekickv1.RuntimeMode, toolName string) bool
 
 func defaultThinkingLevels() []string {
 	return []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+}
+
+func thinkingLevelRank(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "off", "none":
+		return 0
+	case "minimal":
+		return 1
+	case "low":
+		return 2
+	case "medium":
+		return 3
+	case "high":
+		return 4
+	case "xhigh":
+		return 5
+	case "max":
+		return 6
+	default:
+		return -1
+	}
+}
+
+func clampThinkingLevel(current string, allowed []string) string {
+	if len(allowed) == 0 {
+		return current
+	}
+	trimmed := strings.TrimSpace(current)
+	for _, lvl := range allowed {
+		if strings.EqualFold(lvl, trimmed) {
+			return lvl
+		}
+	}
+	wantRank := thinkingLevelRank(trimmed)
+	if wantRank < 0 {
+		return allowed[0]
+	}
+	upBest := ""
+	upRank := 1 << 30
+	downBest := ""
+	downRank := -1
+	for _, lvl := range allowed {
+		r := thinkingLevelRank(lvl)
+		if r < 0 {
+			continue
+		}
+		if r >= wantRank && r < upRank {
+			upBest = lvl
+			upRank = r
+		}
+		if r <= wantRank && r > downRank {
+			downBest = lvl
+			downRank = r
+		}
+	}
+	if upBest != "" {
+		return upBest
+	}
+	if downBest != "" {
+		return downBest
+	}
+	return allowed[0]
 }
 
 func runtimeModeToString(m sidekickv1.RuntimeMode) string {

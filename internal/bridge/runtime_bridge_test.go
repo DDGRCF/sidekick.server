@@ -6,12 +6,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/history"
+	"github.com/DDGRCF/sidekick.server/internal/runtime"
 )
 
 func TestHelperBridgeAgentProcess(_ *testing.T) {
@@ -181,5 +184,87 @@ for line in sys.stdin:
 	})
 	if msgEv.GetEvent().GetMessage().Parts[0].GetText().GetText() != "已执行(max):True" {
 		t.Fatalf("unexpected RPC answer: %+v", msgEv.GetEvent().GetMessage())
+	}
+}
+
+func TestRemoteHandlerStartSessionReportsACPLoadFailure(t *testing.T) {
+	devinScript := `
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/load":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32015,"message":"Session 'conv-busy' is already open in another process"}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"unexpected-new"}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(ws, 0o755)
+	cfg := config.DefaultBridgeConfig()
+	cfg.Workspaces = []string{ws}
+	cfg.Tools = []string{"devin"}
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	hist := history.NewRegistry(map[string]history.ToolCfg{
+		"devin": {Root: filepath.Join(tmp, "missing-devin.db")},
+	})
+	svc.Runtime = runtime.NewManager(filepath.Join(tmp, "runtime-state"), hist)
+
+	exe, _ := os.Executable()
+	svc.Runtime.WithCommandFactory(func(ctx context.Context, tool, cwd string, _ []string, _ map[string]string) (*exec.Cmd, error) {
+		if tool != "devin" {
+			return nil, fmt.Errorf("unexpected tool %s", tool)
+		}
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestHelperBridgeAgentProcess$")
+		cmd.Dir = cwd
+		cmd.Env = append(os.Environ(), "GO_WANT_BRIDGE_AGENT=1", "SIDEKICK_BRIDGE_SCRIPT="+devinScript)
+		return cmd, nil
+	})
+
+	sent := make(chan *sidekickv1.Frame, 8)
+	rh := NewRemoteHandler(svc, "bridge-test", func(_ context.Context, _ string, f *sidekickv1.Frame) error {
+		sent <- f
+		return nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id: 1,
+		Body: &sidekickv1.Frame_StartSession{
+			StartSession: &sidekickv1.StartSessionRequest{Tool: "devin", Cwd: ws, ResumeConversationId: "conv-busy"},
+		},
+	})
+
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case f := <-sent:
+			if f.ReplyTo != 1 {
+				continue
+			}
+			errMsg := f.GetError()
+			if errMsg == nil {
+				t.Fatalf("expected error frame, got %+v", f.Body)
+			}
+			if errMsg.Code != sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE {
+				t.Fatalf("expected UNAVAILABLE, got %+v", errMsg)
+			}
+			if !strings.Contains(errMsg.Message, "already open in another process") {
+				t.Fatalf("agent load failure detail missing from remote error: %q", errMsg.Message)
+			}
+			return
+		case <-timer.C:
+			t.Fatal("timed out waiting for start-session error frame")
+		}
 	}
 }

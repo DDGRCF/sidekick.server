@@ -88,7 +88,7 @@ func startClaudeRPC(ctx context.Context, spec StartSpec) (*claudeRPCSession, err
 	}
 	s.cfg.SupportsSteer = true
 	s.cfg.SupportsMidTurnConfig = true
-	s.cfg.AvailableThinkingLevels = []string{"off", "low", "medium", "high", "xhigh", "max"}
+	s.cfg.AvailableThinkingLevels = []string{"off", "low", "medium", "high"}
 	s.cfg.ThinkingLevel = "high"
 
 	go func() {
@@ -165,8 +165,10 @@ func (s *claudeRPCSession) applyInitializeResponse(raw json.RawMessage) {
 			Subtype  string `json:"subtype"`
 			Response struct {
 				Models []struct {
-					Value       string `json:"value"`
-					DisplayName string `json:"displayName"`
+					Value                 string   `json:"value"`
+					DisplayName           string   `json:"displayName"`
+					SupportsEffort        *bool    `json:"supportsEffort"`
+					SupportedEffortLevels []string `json:"supportedEffortLevels"`
 				} `json:"models"`
 			} `json:"response"`
 		} `json:"response"`
@@ -175,29 +177,52 @@ func (s *claudeRPCSession) applyInitializeResponse(raw json.RawMessage) {
 		return
 	}
 	var opts []*sidekickv1.ModelOption
-	lvls := []string{"off", "low", "medium", "high", "xhigh", "max"}
+	defaultLvls := []string{"off", "low", "medium", "high"}
+	var activeLevels []string
 	for i, m := range env.Response.Response.Models {
 		if m.Value == "" {
 			continue
+		}
+		reasoning := true
+		lvls := defaultLvls
+		if len(m.SupportedEffortLevels) > 0 {
+			lvls = []string{"off"}
+			seen := map[string]bool{"off": true}
+			for _, lvl := range m.SupportedEffortLevels {
+				if lvl != "" && !seen[lvl] {
+					lvls = append(lvls, lvl)
+					seen[lvl] = true
+				}
+			}
+		} else if m.SupportsEffort != nil && !*m.SupportsEffort {
+			reasoning = false
+			lvls = []string{"off"}
+		}
+		if i == 0 {
+			activeLevels = lvls
 		}
 		opts = append(opts, &sidekickv1.ModelOption{
 			Id:             m.Value,
 			Provider:       "anthropic",
 			Name:           chooseNonEmpty(m.DisplayName, m.Value),
-			Reasoning:      true,
+			Reasoning:      reasoning,
 			ThinkingLevels: lvls,
 			Current:        i == 0,
 		})
 	}
 	if len(opts) == 0 {
 		opts = []*sidekickv1.ModelOption{
-			{Id: "claude-sonnet-4-5", Provider: "anthropic", Name: "Claude Sonnet", Reasoning: true, ThinkingLevels: lvls, Current: true},
-			{Id: "claude-opus-4-1", Provider: "anthropic", Name: "Claude Opus", Reasoning: true, ThinkingLevels: lvls},
+			{Id: "claude-sonnet-4-5", Provider: "anthropic", Name: "Claude Sonnet", Reasoning: true, ThinkingLevels: defaultLvls, Current: true},
+			{Id: "claude-opus-4-1", Provider: "anthropic", Name: "Claude Opus", Reasoning: true, ThinkingLevels: defaultLvls},
 		}
+		activeLevels = defaultLvls
 	}
 	s.mu.Lock()
 	if s.cfg.Model == "" && len(opts) > 0 {
 		s.cfg.Model = opts[0].Id
+	}
+	if len(activeLevels) > 0 {
+		s.cfg.AvailableThinkingLevels = append([]string(nil), activeLevels...)
 	}
 	s.cfg.AvailableModels = opts
 	s.emitConfigLocked()
@@ -220,6 +245,12 @@ func (s *claudeRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSes
 		s.cfg.Model = nextModel
 		for _, opt := range s.cfg.AvailableModels {
 			opt.Current = opt.Id == nextModel
+			if opt.Current && len(opt.ThinkingLevels) > 0 {
+				s.cfg.AvailableThinkingLevels = append([]string(nil), opt.ThinkingLevels...)
+			}
+		}
+		if nextThinking == "" {
+			s.cfg.ThinkingLevel = clampThinkingLevel(s.cfg.ThinkingLevel, s.cfg.AvailableThinkingLevels)
 		}
 	}
 	if nextThinking != "" {
@@ -260,16 +291,31 @@ func (s *claudeRPCSession) SendPrompt(_ context.Context, text string) error {
 	if trimmed == "" {
 		return nil
 	}
+	wasRunning := s.Config().GetIsRunning()
 	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
 		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
 	})
-	s.setRunning(true)
 	model := s.Config().GetModel()
-	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
-		Active: true,
-		Model:  model,
-		Status: "思考中…",
-	})
+	if wasRunning {
+		s.streamMu.Lock()
+		s.curStatus = "已插队引导…"
+		draft := &sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: strings.TrimSpace(s.curThinking.String()),
+			Text:     s.curText.String(),
+			Status:   s.curStatus,
+			Model:    chooseNonEmpty(s.curModel, model),
+		}
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(draft)
+	} else {
+		s.setRunning(true)
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active: true,
+			Model:  model,
+			Status: "思考中…",
+		})
+	}
 	return s.proc.writeLine(map[string]any{
 		"type": "user",
 		"message": map[string]any{
@@ -313,6 +359,19 @@ func (s *claudeRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Res
 					v = strings.Join(a.SelectedValues, ", ")
 				}
 				ansMap[a.QuestionId] = v
+			}
+			if len(ansMap) == 0 && strings.TrimSpace(req.Feedback) != "" {
+				var qi struct {
+					Questions []struct {
+						Question string `json:"question"`
+					} `json:"questions"`
+				}
+				_ = json.Unmarshal(pr.input, &qi)
+				qid := "q1"
+				if len(qi.Questions) > 0 && strings.TrimSpace(qi.Questions[0].Question) != "" {
+					qid = qi.Questions[0].Question
+				}
+				ansMap[qid] = strings.TrimSpace(req.Feedback)
 			}
 			orig["answers"] = ansMap
 			respPayload = map[string]any{"behavior": "allow", "updatedInput": orig}

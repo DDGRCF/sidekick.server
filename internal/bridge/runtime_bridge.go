@@ -58,27 +58,41 @@ func (s *Service) GetSessionConfig(ctx context.Context, sessionID string) (*side
 		if ctrl := s.controlPathForSession(sessionID); ctrl != "" {
 			if raw, rErr := os.ReadFile(siblingControlFile(ctrl, ".state.json")); rErr == nil {
 				var snap struct {
-					Model           string `json:"model"`
-					ThinkingLevel   string `json:"thinkingLevel"`
-					AvailableModels []struct {
-						ID        string `json:"id"`
-						Provider  string `json:"provider"`
-						Name      string `json:"name"`
-						Reasoning bool   `json:"reasoning"`
+					Model                   string   `json:"model"`
+					ThinkingLevel           string   `json:"thinkingLevel"`
+					AvailableThinkingLevels []string `json:"availableThinkingLevels"`
+					AvailableModels         []struct {
+						ID             string   `json:"id"`
+						Provider       string   `json:"provider"`
+						Name           string   `json:"name"`
+						Reasoning      bool     `json:"reasoning"`
+						ThinkingLevels []string `json:"thinkingLevels"`
 					} `json:"availableModels"`
 				}
 				if json.Unmarshal(raw, &snap) == nil {
 					cfg.Model = snap.Model
 					cfg.ThinkingLevel = snap.ThinkingLevel
-					cfg.AvailableThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh"}
+					levels := snap.AvailableThinkingLevels
+					if len(levels) == 0 {
+						levels = []string{"off", "minimal", "low", "medium", "high"}
+					}
+					cfg.AvailableThinkingLevels = levels
 					for _, m := range snap.AvailableModels {
+						modelLevels := m.ThinkingLevels
+						if len(modelLevels) == 0 {
+							modelLevels = levels
+						}
+						isCurrent := m.ID == snap.Model
+						if isCurrent && len(m.ThinkingLevels) > 0 {
+							cfg.AvailableThinkingLevels = append([]string(nil), m.ThinkingLevels...)
+						}
 						cfg.AvailableModels = append(cfg.AvailableModels, &sidekickv1.ModelOption{
 							Id:             m.ID,
 							Provider:       m.Provider,
 							Name:           m.Name,
 							Reasoning:      m.Reasoning,
-							ThinkingLevels: cfg.AvailableThinkingLevels,
-							Current:        m.ID == snap.Model,
+							ThinkingLevels: append([]string(nil), modelLevels...),
+							Current:        isCurrent,
 						})
 					}
 				}

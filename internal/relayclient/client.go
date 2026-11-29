@@ -71,7 +71,7 @@ func New(
 		Auth:           authClient,
 		OnFrame:        onFrame,
 		InitialBackoff: 1 * time.Second,
-		MaxBackoff:     60 * time.Second,
+		MaxBackoff:     15 * time.Second,
 		sessions:       make(map[string]*noise.Session),
 		creds:          creds,
 	}
@@ -103,7 +103,7 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	maxBackoff := c.MaxBackoff
 	if maxBackoff <= 0 {
-		maxBackoff = 60 * time.Second
+		maxBackoff = 15 * time.Second
 	}
 
 	for {
@@ -204,8 +204,29 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		onConn()
 	}
 
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-ticker.C:
+				pctx, cancel := context.WithTimeout(connCtx, 15*time.Second)
+				err := conn.Ping(pctx)
+				cancel()
+				if err != nil {
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
 	for {
-		msgTyp, data, err := conn.Read(ctx)
+		msgTyp, data, err := conn.Read(connCtx)
 		if err != nil {
 			return err
 		}
@@ -214,7 +235,7 @@ func (c *Client) connectOnce(ctx context.Context) error {
 			continue
 		}
 		if msgTyp == websocket.MessageBinary {
-			c.handleBinary(ctx, data)
+			c.handleBinary(connCtx, data)
 		}
 	}
 }
@@ -359,7 +380,23 @@ func (c *Client) handleTransport(ctx context.Context, peerID string, pkt []byte)
 		return
 	}
 	frameBytes, complete, err := sess.DecryptChunk(pkt)
-	if err != nil || !complete {
+	if err != nil {
+		// Noise transport is an ordered AEAD stream: one lost/corrupted ciphertext
+		// permanently desynchronizes the nonce counter, so every subsequent frame
+		// would fail too. Drop the session and tear down the relay connection;
+		// the reconnect path re-handshakes fresh Noise keys with the peer.
+		c.mu.Lock()
+		delete(c.sessions, peerID)
+		conn := c.conn
+		c.mu.Unlock()
+		c.audit("noise_desync", peerID, false, err.Error())
+		slog.Warn("noise transport desynchronized, reconnecting", "peer", peerID, "err", err)
+		if conn != nil {
+			_ = conn.Close(websocket.StatusGoingAway, "noise desync")
+		}
+		return
+	}
+	if !complete {
 		return
 	}
 	var frame sidekickv1.Frame
@@ -394,8 +431,22 @@ func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1
 	if err != nil {
 		return err
 	}
-	for _, p := range pkts {
+	for i, p := range pkts {
 		if err := c.writePeerBinary(ctx, peerID, p); err != nil {
+			if i > 0 {
+				// Some ciphertext chunks were transmitted but the rest were not:
+				// the peer's reassembly is now stuck mid-frame and the Noise nonce
+				// streams have diverged. Tear down the connection so both sides
+				// re-handshake instead of streaming garbage into a zombie session.
+				c.mu.Lock()
+				delete(c.sessions, peerID)
+				conn := c.conn
+				c.mu.Unlock()
+				c.audit("noise_desync", peerID, false, "partial frame write")
+				if conn != nil {
+					_ = conn.Close(websocket.StatusGoingAway, "noise partial write")
+				}
+			}
 			return err
 		}
 	}

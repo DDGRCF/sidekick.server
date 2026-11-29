@@ -342,8 +342,46 @@ func defaultExtForMedia(mimeType string, kind sidekickv1.MediaKind) string {
 		return ".ogg"
 	case strings.Contains(m, "flac"):
 		return ".flac"
+	case strings.Contains(m, "pdf"):
+		return ".pdf"
+	case strings.Contains(m, "json"):
+		return ".json"
+	case strings.Contains(m, "markdown"):
+		return ".md"
+	case strings.Contains(m, "csv"):
+		return ".csv"
+	case strings.Contains(m, "html"):
+		return ".html"
+	case strings.Contains(m, "xml"):
+		return ".xml"
+	case strings.Contains(m, "yaml"):
+		return ".yaml"
+	case strings.Contains(m, "zip"):
+		return ".zip"
+	case strings.Contains(m, "gzip"):
+		return ".gz"
+	case strings.Contains(m, "x-tar"):
+		return ".tar"
+	case strings.Contains(m, "7z"):
+		return ".7z"
+	case strings.Contains(m, "wordprocessingml"):
+		return ".docx"
+	case strings.Contains(m, "msword"):
+		return ".doc"
+	case strings.Contains(m, "spreadsheetml"):
+		return ".xlsx"
+	case strings.Contains(m, "ms-excel"):
+		return ".xls"
+	case strings.Contains(m, "presentationml"):
+		return ".pptx"
+	case strings.Contains(m, "ms-powerpoint"):
+		return ".ppt"
+	case strings.HasPrefix(m, "text/"):
+		return ".txt"
 	}
 	switch kind {
+	case sidekickv1.MediaKind_MEDIA_KIND_IMAGE:
+		return ".jpg"
 	case sidekickv1.MediaKind_MEDIA_KIND_VIDEO:
 		return ".mp4"
 	case sidekickv1.MediaKind_MEDIA_KIND_AUDIO:
@@ -398,6 +436,42 @@ func mimeTypeForMediaExt(ext string) string {
 		return "audio/aac"
 	case ".flac":
 		return "audio/flac"
+	case ".pdf":
+		return "application/pdf"
+	case ".txt", ".log", ".py", ".go", ".kt", ".ts", ".js", ".lua", ".sh", ".rs", ".c", ".cpp", ".java":
+		return "text/plain"
+	case ".md":
+		return "text/markdown"
+	case ".json":
+		return "application/json"
+	case ".yaml", ".yml":
+		return "text/yaml"
+	case ".csv":
+		return "text/csv"
+	case ".xml":
+		return "application/xml"
+	case ".html":
+		return "text/html"
+	case ".zip":
+		return "application/zip"
+	case ".tar":
+		return "application/x-tar"
+	case ".gz":
+		return "application/gzip"
+	case ".7z":
+		return "application/x-7z-compressed"
+	case ".doc":
+		return "application/msword"
+	case ".docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".xls":
+		return "application/vnd.ms-excel"
+	case ".xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	case ".ppt":
+		return "application/vnd.ms-powerpoint"
+	case ".pptx":
+		return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 	default:
 		return "application/octet-stream"
 	}
@@ -410,12 +484,14 @@ func kindFromMedia(kind sidekickv1.MediaKind, mimeType, filename string) sidekic
 	m := strings.ToLower(mimeType)
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch {
+	case strings.HasPrefix(m, "image/"), ext == ".png", ext == ".jpg", ext == ".jpeg", ext == ".webp", ext == ".gif":
+		return sidekickv1.MediaKind_MEDIA_KIND_IMAGE
 	case strings.HasPrefix(m, "video/"), ext == ".mp4", ext == ".mov", ext == ".webm", ext == ".mkv":
 		return sidekickv1.MediaKind_MEDIA_KIND_VIDEO
 	case strings.HasPrefix(m, "audio/"), ext == ".mp3", ext == ".m4a", ext == ".wav", ext == ".ogg", ext == ".opus", ext == ".aac", ext == ".flac":
 		return sidekickv1.MediaKind_MEDIA_KIND_AUDIO
 	default:
-		return sidekickv1.MediaKind_MEDIA_KIND_IMAGE
+		return sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED
 	}
 }
 

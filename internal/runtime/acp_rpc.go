@@ -39,6 +39,13 @@ type acpToolMeta struct {
 	input string
 }
 
+type acpReplayMessageState struct {
+	seq      uint64
+	role     sidekickv1.Role
+	thinking string
+	text     string
+}
+
 type acpRPCSession struct {
 	*sessionBase
 	proc   *stdioProc
@@ -63,6 +70,17 @@ type acpRPCSession struct {
 	toolResultSeq map[string]uint64
 	toolMeta      map[string]acpToolMeta
 	toolLastEmit  map[string]time.Time
+
+	turnMu        sync.Mutex
+	inFlight      int
+	queuedPrompts []string
+
+	replayMu        sync.Mutex
+	replaying       bool
+	captureReplay   bool
+	replayMessages  map[string]*acpReplayMessageState
+	replayAnonRole  string
+	replayAnonIndex int
 }
 
 func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
@@ -92,7 +110,7 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 		toolMeta:      make(map[string]acpToolMeta),
 		toolLastEmit:  make(map[string]time.Time),
 	}
-	s.cfg.SupportsSteer = false
+	s.cfg.SupportsSteer = true
 	s.cfg.SupportsMidTurnConfig = true
 
 	go func() {
@@ -117,14 +135,19 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 	}
 
 	if spec.ResumeConvID != "" {
-		if resp, err := s.call(initCtx, "session/load", map[string]any{
+		s.beginReplayCapture(len(spec.InitialMessages) == 0)
+		resp, loadErr := s.call(initCtx, "session/load", map[string]any{
 			"sessionId":  spec.ResumeConvID,
 			"cwd":        spec.Cwd,
 			"mcpServers": []any{},
-		}); err == nil {
-			s.applySessionSetupResult(spec.ResumeConvID, resp.Result)
-			return s, nil
+		})
+		s.endReplayCapture()
+		if loadErr != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("%s acp session/load %q: %w", bin, spec.ResumeConvID, loadErr)
 		}
+		s.applySessionSetupResult(spec.ResumeConvID, resp.Result)
+		return s, nil
 	}
 
 	resp, err := s.call(initCtx, "session/new", map[string]any{
@@ -190,6 +213,100 @@ func (s *acpRPCSession) failPending() {
 		delete(s.pending, k)
 	}
 	s.rpcMu.Unlock()
+}
+
+func (s *acpRPCSession) beginReplayCapture(capture bool) {
+	s.replayMu.Lock()
+	s.replaying = true
+	s.captureReplay = capture
+	s.replayMessages = make(map[string]*acpReplayMessageState)
+	s.replayAnonRole = ""
+	s.replayAnonIndex = 0
+	s.replayMu.Unlock()
+}
+
+func (s *acpRPCSession) endReplayCapture() {
+	s.replayMu.Lock()
+	s.replaying = false
+	s.captureReplay = false
+	s.replayMessages = nil
+	s.replayAnonRole = ""
+	s.replayAnonIndex = 0
+	s.replayMu.Unlock()
+}
+
+func (s *acpRPCSession) replayInProgress() bool {
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+	return s.replaying
+}
+
+func (s *acpRPCSession) replayCaptureEnabled() bool {
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+	return s.replaying && s.captureReplay
+}
+
+func acpReplayParts(st *acpReplayMessageState) []*sidekickv1.Part {
+	var parts []*sidekickv1.Part
+	if st.thinking != "" {
+		parts = append(parts, &sidekickv1.Part{Kind: &sidekickv1.Part_Thinking{Thinking: &sidekickv1.ThinkingPart{Text: st.thinking}}})
+	}
+	if st.text != "" {
+		parts = append(parts, &sidekickv1.Part{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: st.text}}})
+	}
+	return parts
+}
+
+func (s *acpRPCSession) recordReplayText(updateType, messageID, text string) {
+	if text == "" {
+		return
+	}
+	role := sidekickv1.Role_ROLE_ASSISTANT
+	roleKey := "assistant"
+	if updateType == "user_message_chunk" {
+		role = sidekickv1.Role_ROLE_USER
+		roleKey = "user"
+	}
+
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+	if !s.replaying || !s.captureReplay {
+		return
+	}
+	key := messageID
+	if key != "" {
+		key = roleKey + ":" + key
+	} else {
+		if s.replayAnonRole != roleKey {
+			s.replayAnonIndex++
+			s.replayAnonRole = roleKey
+		}
+		key = fmt.Sprintf("replay-anon-%s-%d", roleKey, s.replayAnonIndex)
+	}
+
+	st, ok := s.replayMessages[key]
+	if !ok {
+		st = &acpReplayMessageState{role: role}
+	}
+	if updateType == "agent_thought_chunk" {
+		st.thinking += text
+	} else {
+		st.text += text
+	}
+	parts := acpReplayParts(st)
+	if len(parts) == 0 {
+		return
+	}
+	if !ok {
+		msgID := messageID
+		if msg := s.appendMessage(role, msgID, "", parts...); msg != nil {
+			st.seq = msg.Seq
+			s.replayMessages[key] = st
+		}
+		return
+	}
+	s.updateMessage(st.seq, role, messageID, "", parts...)
 }
 
 func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawMessage) {
@@ -373,27 +490,107 @@ func (s *acpRPCSession) SendPrompt(_ context.Context, text string) error {
 	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
 		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
 	})
-	s.setRunning(true)
 	model := s.Config().GetModel()
-	s.streamMu.Lock()
-	s.curThinking.Reset()
-	s.curText.Reset()
-	s.curStatus = "思考中…"
-	s.streamMu.Unlock()
-	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
-		Active: true,
-		Model:  model,
-		Status: "思考中…",
-	})
 
-	go func() {
-		_, _ = s.call(context.Background(), "session/prompt", map[string]any{
-			"sessionId": s.sessionID,
-			"prompt":    []map[string]any{{"type": "text", "text": trimmed}},
-		})
-		s.finalizePromptTurn()
-	}()
+	// Native steer semantics: both devin and agy accept session/prompt while a
+	// turn is active — the message is injected into the running turn at the
+	// agent's next safe point (devin changelog: "a message typed while Devin is
+	// working is handed to the running turn ... with nothing cancelled"; agy's
+	// task service exposes a SteerTask RPC). Interrupting first would destroy
+	// the in-flight work, so never cancel here. If an agent ever rejects a
+	// concurrent prompt, runPrompt falls back to a local queue that is drained
+	// when the current turn finishes.
+	s.turnMu.Lock()
+	midTurn := s.inFlight > 0
+	s.inFlight++
+	s.turnMu.Unlock()
+
+	s.setRunning(true)
+	s.streamMu.Lock()
+	if !midTurn {
+		s.curThinking.Reset()
+		s.curText.Reset()
+	}
+	s.curStatus = "思考中…"
+	if midTurn {
+		s.curStatus = "已插队引导…"
+	}
+	draft := &sidekickv1.StreamingDraft{
+		Active:   true,
+		Thinking: strings.TrimSpace(s.curThinking.String()),
+		Text:     s.curText.String(),
+		Status:   s.curStatus,
+		Model:    model,
+	}
+	s.streamMu.Unlock()
+	s.updateDraftCoalesced(draft)
+
+	go s.runPrompt(trimmed)
 	return nil
+}
+
+func (s *acpRPCSession) runPrompt(text string) {
+	_, err := s.call(context.Background(), "session/prompt", map[string]any{
+		"sessionId": s.sessionID,
+		"prompt":    []map[string]any{{"type": "text", "text": text}},
+	})
+	if err != nil {
+		if isACPBusyError(err) {
+			// Agent cannot accept concurrent prompts: hold the message locally and
+			// send it once the active turn finishes. The user message is already
+			// rendered, so this stays honest — it just starts as a new turn later.
+			s.turnMu.Lock()
+			s.queuedPrompts = append(s.queuedPrompts, text)
+			s.turnMu.Unlock()
+		} else {
+			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[发送失败] " + err.Error()}},
+			})
+		}
+	}
+	s.finishOnePrompt()
+}
+
+func isACPBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "in progress") ||
+		strings.Contains(msg, "busy") ||
+		strings.Contains(msg, "already active") ||
+		strings.Contains(msg, "concurrent")
+}
+
+func (s *acpRPCSession) finishOnePrompt() {
+	s.turnMu.Lock()
+	if s.inFlight > 0 {
+		s.inFlight--
+	}
+	if s.inFlight > 0 {
+		// Another prompt is still being steered/executed; the turn continues.
+		s.turnMu.Unlock()
+		return
+	}
+	if len(s.queuedPrompts) > 0 {
+		// Drain locally queued prompts one at a time now that the agent is idle.
+		next := s.queuedPrompts[0]
+		s.queuedPrompts = s.queuedPrompts[1:]
+		s.inFlight++
+		s.turnMu.Unlock()
+		s.streamMu.Lock()
+		s.curStatus = "已插队执行…"
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active: true,
+			Model:  s.Config().GetModel(),
+			Status: "已插队执行…",
+		})
+		go s.runPrompt(next)
+		return
+	}
+	s.turnMu.Unlock()
+	s.finalizePromptTurn()
 }
 
 func (s *acpRPCSession) finalizePromptTurn() {
@@ -422,6 +619,11 @@ func (s *acpRPCSession) finalizePromptTurn() {
 }
 
 func (s *acpRPCSession) Interrupt(ctx context.Context) error {
+	// A user-initiated stop also discards locally queued fallback prompts:
+	// interrupt means "stop everything", not "finish this turn then keep going".
+	s.turnMu.Lock()
+	s.queuedPrompts = nil
+	s.turnMu.Unlock()
 	if s.sessionID == "" {
 		return nil
 	}
@@ -477,6 +679,9 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 				} else if len(a.SelectedValues) > 0 {
 					content[a.QuestionId] = a.SelectedValues[0]
 				}
+			}
+			if len(content) == 0 && strings.TrimSpace(req.Feedback) != "" {
+				content["response"] = strings.TrimSpace(req.Feedback)
 			}
 			result = map[string]any{"action": "accept", "content": content}
 		}
@@ -625,25 +830,40 @@ func extractACPOutputText(rawOut, rawContent json.RawMessage) string {
 func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 	var env struct {
 		Update struct {
-			SessionUpdate string          `json:"sessionUpdate"`
-			Content       json.RawMessage `json:"content"`
-			ToolCallID    string          `json:"toolCallId"`
-			Title         string          `json:"title"`
-			Kind          string          `json:"kind"`
-			Status        string          `json:"status"`
-			RawInput      json.RawMessage `json:"rawInput"`
-			RawOutput     json.RawMessage `json:"rawOutput"`
+			SessionUpdate string `json:"sessionUpdate"`
+			MessageID     string `json:"messageId"`
+			Meta          struct {
+				ClientMessageID string `json:"cognition.ai/clientMessageId"`
+			} `json:"_meta"`
+			Content    json.RawMessage `json:"content"`
+			ToolCallID string          `json:"toolCallId"`
+			Title      string          `json:"title"`
+			Kind       string          `json:"kind"`
+			Status     string          `json:"status"`
+			RawInput   json.RawMessage `json:"rawInput"`
+			RawOutput  json.RawMessage `json:"rawOutput"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &env) != nil {
 		return
 	}
 	u := env.Update
+	replaying := s.replayInProgress()
+	replayMessageID := u.MessageID
+	if replayMessageID == "" {
+		replayMessageID = u.Meta.ClientMessageID
+	}
 	model := s.Config().GetModel()
 	switch u.SessionUpdate {
+	case "user_message_chunk":
+		if replaying {
+			s.recordReplayText(u.SessionUpdate, replayMessageID, extractACPOutputText(nil, u.Content))
+		}
 	case "agent_thought_chunk":
 		txt := extractACPOutputText(nil, u.Content)
-		if txt != "" {
+		if replaying {
+			s.recordReplayText(u.SessionUpdate, replayMessageID, txt)
+		} else if txt != "" {
 			s.streamMu.Lock()
 			s.curThinking.WriteString(txt)
 			s.curStatus = "思考中…"
@@ -659,7 +879,9 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 		}
 	case "agent_message_chunk":
 		txt := extractACPOutputText(nil, u.Content)
-		if txt != "" {
+		if replaying {
+			s.recordReplayText(u.SessionUpdate, replayMessageID, txt)
+		} else if txt != "" {
 			s.streamMu.Lock()
 			s.curText.WriteString(txt)
 			s.curStatus = "正在生成回复…"
@@ -676,6 +898,12 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 	case "tool_call":
 		toolName := chooseNonEmpty(u.Title, chooseNonEmpty(u.Kind, "tool"))
 		inStr := strings.TrimSpace(string(u.RawInput))
+		if replaying {
+			if s.replayCaptureEnabled() && u.ToolCallID != "" {
+				s.upsertACPToolCall(u.ToolCallID, toolName, inStr, sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING)
+			}
+			return
+		}
 		if u.ToolCallID != "" {
 			s.upsertACPToolCall(u.ToolCallID, toolName, inStr, sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING)
 		}
@@ -691,6 +919,9 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 		s.streamMu.Unlock()
 		s.updateDraftCoalesced(draft)
 	case "tool_call_update":
+		if replaying && !s.replayCaptureEnabled() {
+			return
+		}
 		if u.ToolCallID != "" {
 			terminal := u.Status == "completed" || u.Status == "failed"
 			st := sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING

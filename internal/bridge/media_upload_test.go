@@ -297,4 +297,22 @@ func TestServiceUploadMediaAllowlist(t *testing.T) {
 	if err != nil || !resp.GetCommitted() {
 		t.Fatalf("expected allowlisted upload to succeed, got resp=%+v err=%v", resp, err)
 	}
+
+	pdfData := []byte("%PDF-1.4\nhello world")
+	pdfSum := sha256.Sum256(pdfData)
+	pdfResp, err := svc.UploadMedia(context.Background(), "phone-1", &sidekickv1.UploadMediaRequest{
+		UploadId:    "up-pdf",
+		SessionId:   allowedSID,
+		Kind:        sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED,
+		MimeType:    "application/pdf",
+		Filename:    "需求文档.pdf",
+		TotalSize:   uint64(len(pdfData)),
+		Offset:      0,
+		Data:        pdfData,
+		Eof:         true,
+		Sha256Plain: pdfSum[:],
+	})
+	if err != nil || !pdfResp.GetCommitted() || !strings.HasSuffix(pdfResp.GetRelPath(), "_需求文档.pdf") {
+		t.Fatalf("expected regular PDF upload to commit, got resp=%+v err=%v", pdfResp, err)
+	}
 }

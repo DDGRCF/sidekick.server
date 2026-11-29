@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -587,5 +588,73 @@ func TestAccessLogRequestIDAndLevels(t *testing.T) {
 	// Query strings on /auth/* must not reach the log (RedactQuery covers it).
 	if got := logging.RedactQuery("/auth/github/callback", "code=secret"); strings.Contains(got, "secret") {
 		t.Fatalf("redacted path leaked a code: %q", got)
+	}
+}
+
+func TestDeviceApprovePageAndRedirectAllowlist(t *testing.T) {
+	srv, h, _ := newTestAuthEnv(t, false)
+
+	pageRec := doJSON(t, h, http.MethodGet, "/auth/device/approve", "", nil)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET /auth/device/approve = %d, want 200", pageRec.Code)
+	}
+	if ct := pageRec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("Content-Type = %q, want text/html", ct)
+	}
+	body := pageRec.Body.String()
+	if !strings.Contains(body, "/auth/token/exchange") || !strings.Contains(body, "/auth/device/approve") {
+		t.Fatalf("device approve HTML missing expected endpoints")
+	}
+
+	approveURL := srv.Cfg.PublicURL + "/auth/device/approve"
+	startRec := doJSON(t, h, http.MethodGet, "/auth/github/start?redirect_uri="+url.QueryEscape(approveURL), "", nil)
+	if startRec.Code != http.StatusFound {
+		t.Fatalf("start status = %d body=%s", startRec.Code, startRec.Body.String())
+	}
+	loc, err := url.Parse(startRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbRec := doJSON(t, h, http.MethodGet, "/auth/github/callback?code=ok_code&state="+url.QueryEscape(loc.Query().Get("state")), "", nil)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("callback status = %d body=%s", cbRec.Code, cbRec.Body.String())
+	}
+	cbLoc, err := url.Parse(cbRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(cbLoc.String(), approveURL+"?code=") {
+		t.Fatalf("callback location = %q, want prefix %q", cbLoc, approveURL+"?code=")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDoGitHubRequestRetriesTransientErrors(t *testing.T) {
+	srv, _, _ := newTestAuthEnv(t, false)
+	attempts := 0
+	srv.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts < 3 {
+				return nil, errors.New("simulated transient dial timeout")
+			}
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.WriteString(`{"ok":true}`)
+			return rec.Result(), nil
+		}),
+	}
+	resp, err := srv.doGitHubRequest(context.Background(), func(ctx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, "https://github.com/test", nil)
+	})
+	if err != nil {
+		t.Fatalf("doGitHubRequest error = %v", err)
+	}
+	_ = resp.Body.Close()
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
 	}
 }

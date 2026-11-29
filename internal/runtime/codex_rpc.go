@@ -30,9 +30,10 @@ type codexPendingCall struct {
 }
 
 type codexServerReq struct {
-	rpcID  json.RawMessage
-	method string
-	tool   string
+	rpcID       json.RawMessage
+	method      string
+	tool        string
+	questionIDs []string
 }
 
 type codexToolMeta struct {
@@ -119,20 +120,25 @@ func startCodexRPC(ctx context.Context, spec StartSpec) (*codexRPCSession, error
 
 	if spec.ResumeConvID != "" {
 		res, err := s.call(initCtx, "thread/resume", map[string]any{"threadId": spec.ResumeConvID})
-		if err == nil {
-			s.applyThreadResponse(res.Result)
-		}
-	}
-	if s.threadID == "" {
-		res, err := s.call(initCtx, "thread/start", map[string]any{
-			"cwd": spec.Cwd,
-		})
 		if err != nil {
 			_ = s.Close()
-			return nil, fmt.Errorf("codex thread/start: %w", err)
+			return nil, fmt.Errorf("codex thread/resume %q: %w", spec.ResumeConvID, err)
 		}
 		s.applyThreadResponse(res.Result)
+		if s.threadID == "" {
+			_ = s.Close()
+			return nil, fmt.Errorf("codex thread/resume %q: response missing thread id", spec.ResumeConvID)
+		}
+		return s, nil
 	}
+	res, err := s.call(initCtx, "thread/start", map[string]any{
+		"cwd": spec.Cwd,
+	})
+	if err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("codex thread/start: %w", err)
+	}
+	s.applyThreadResponse(res.Result)
 	return s, nil
 }
 
@@ -230,7 +236,7 @@ func (s *codexRPCSession) loadModels(ctx context.Context) {
 			}
 		}
 		if len(lvls) == 0 {
-			lvls = []string{"low", "medium", "high", "xhigh"}
+			lvls = []string{"low", "medium", "high"}
 		}
 		isCur := m.IsDefault || (curModel == "" && len(opts) == 0)
 		if m.IsDefault {
@@ -317,7 +323,7 @@ func (s *codexRPCSession) applyThreadResponse(raw json.RawMessage) {
 			}
 		}
 		if !found {
-			lvls := []string{"low", "medium", "high", "xhigh"}
+			lvls := []string{"low", "medium", "high"}
 			s.cfg.AvailableModels = append([]*sidekickv1.ModelOption{{
 				Id:             m,
 				Provider:       "openai",
@@ -360,9 +366,12 @@ func (s *codexRPCSession) SetConfig(_ context.Context, req *sidekickv1.SetSessio
 				s.cfg.AvailableThinkingLevels = append([]string(nil), opt.ThinkingLevels...)
 			}
 		}
+		if strings.TrimSpace(req.ThinkingLevel) == "" {
+			s.cfg.ThinkingLevel = clampThinkingLevel(s.cfg.ThinkingLevel, s.cfg.AvailableThinkingLevels)
+		}
 	}
 	if strings.TrimSpace(req.ThinkingLevel) != "" {
-		s.cfg.ThinkingLevel = strings.TrimSpace(req.ThinkingLevel)
+		s.cfg.ThinkingLevel = clampThinkingLevel(strings.TrimSpace(req.ThinkingLevel), s.cfg.AvailableThinkingLevels)
 	}
 	if req.RuntimeMode != sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
 		s.cfg.RuntimeMode = req.RuntimeMode
@@ -389,6 +398,17 @@ func (s *codexRPCSession) SendPrompt(ctx context.Context, text string) error {
 
 	inputItem := []map[string]any{{"type": "text", "text": trimmed}}
 	if activeTurn != "" && cfg != nil && cfg.IsRunning {
+		s.streamMu.Lock()
+		s.curStatus = "已插队引导…"
+		draft := &sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: strings.TrimSpace(s.curThinking.String()),
+			Text:     s.curText.String(),
+			Status:   s.curStatus,
+			Model:    cfg.GetModel(),
+		}
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(draft)
 		_, err := s.call(ctx, "turn/steer", map[string]any{
 			"threadId":       s.threadID,
 			"expectedTurnId": activeTurn,
@@ -477,6 +497,9 @@ func (s *codexRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Resp
 				vals = append(vals, strings.TrimSpace(a.CustomText))
 			}
 			answers[a.QuestionId] = map[string]any{"answers": vals}
+		}
+		if len(answers) == 0 && strings.TrimSpace(req.Feedback) != "" && len(sr.questionIDs) > 0 {
+			answers[sr.questionIDs[0]] = map[string]any{"answers": []string{strings.TrimSpace(req.Feedback)}}
 		}
 		result = map[string]any{"answers": answers}
 	default:
@@ -971,7 +994,10 @@ func (s *codexRPCSession) handleServerRequest(msg jsonRPCResponse) {
 		s.srvReqMu.Unlock()
 
 		var qs []*sidekickv1.RuntimeQuestion
+		var qIDs []string
 		for _, q := range p.Questions {
+			qid := chooseNonEmpty(q.ID, q.Question)
+			qIDs = append(qIDs, qid)
 			var opts []*sidekickv1.RuntimeRequestOption
 			for _, o := range q.Options {
 				opts = append(opts, &sidekickv1.RuntimeRequestOption{
@@ -981,13 +1007,18 @@ func (s *codexRPCSession) handleServerRequest(msg jsonRPCResponse) {
 				})
 			}
 			qs = append(qs, &sidekickv1.RuntimeQuestion{
-				Id:                chooseNonEmpty(q.ID, q.Question),
+				Id:                qid,
 				Header:            q.Header,
 				Question:          q.Question,
 				Options:           opts,
 				AllowCustomAnswer: q.IsOther || len(opts) == 0,
 			})
 		}
+		s.srvReqMu.Lock()
+		sr := s.srvReqs[reqID]
+		sr.questionIDs = qIDs
+		s.srvReqs[reqID] = sr
+		s.srvReqMu.Unlock()
 		s.openRequest(&sidekickv1.RuntimeRequest{
 			RequestId:   reqID,
 			Kind:        sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT,

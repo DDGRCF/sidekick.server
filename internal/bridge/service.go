@@ -246,6 +246,12 @@ func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		rtSess, rErr := s.Runtime.Start(ctx, tool, resolvedCwd, resumeConvID, instanceID)
 		if rErr != nil {
 			s.auditAction(deviceID, "start", "", 0, tool, false, rErr.Error())
+			if strings.TrimSpace(resumeConvID) != "" {
+				// Remote errors intentionally carry only Message, not Err; resume failures
+				// such as "already open in another process" are actionable user-facing
+				// state, so expose the agent's detail without duplicating it in local logs.
+				return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE, "native rpc runtime failed: "+rErr.Error(), nil)
+			}
 			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE, "native rpc runtime failed", rErr)
 		}
 		s.auditAction(deviceID, "start", rtSess.ID(), 0, tool+":"+resolvedCwd, true, "")
