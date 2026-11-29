@@ -268,3 +268,152 @@ for line in sys.stdin:
 		}
 	}
 }
+
+func TestRemoteHandlerNotifyOnlySubscriptionFiltersContent(t *testing.T) {
+	piScript := `
+import json, sys
+cur_model = {"id": "m", "name": "M", "provider": "p", "reasoning": True}
+for line in sys.stdin:
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "get_available_thinking_levels":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"levels":["high"]}}), flush=True)
+    elif t == "get_available_models":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"models":[cur_model]}}), flush=True)
+    elif t == "get_state":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"model":cur_model,"thinkingLevel":"high","isStreaming":False,"sessionId":"pi-nt-1"}}), flush=True)
+    elif t == "prompt":
+        txt = msg.get("message", "")
+        if txt.startswith("/sidekick-mode"):
+            continue
+        print(json.dumps({"type":"agent_start"}), flush=True)
+        print(json.dumps({"type":"message_end","message":{"id":"m-nt-1","role":"assistant","model":"m","content":[{"type":"text","text":"done"}]}}), flush=True)
+        print(json.dumps({"type":"agent_settled"}), flush=True)
+`
+
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(ws, 0o755)
+	cfg := config.DefaultBridgeConfig()
+	cfg.Workspaces = []string{ws}
+	cfg.Tools = []string{"pi"}
+	cfg.ToolRuntimeModes = map[string]string{"pi": "approval-required"}
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	exe, _ := os.Executable()
+	svc.Runtime.WithCommandFactory(func(ctx context.Context, _, cwd string, _ []string, extraEnv map[string]string) (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestHelperBridgeAgentProcess$")
+		cmd.Dir = cwd
+		env := append(os.Environ(), "GO_WANT_BRIDGE_AGENT=1", "SIDEKICK_BRIDGE_SCRIPT="+piScript)
+		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+		return cmd, nil
+	})
+
+	sent := make(chan *sidekickv1.Frame, 256)
+	rh := NewRemoteHandler(svc, "bridge-test", func(_ context.Context, _ string, f *sidekickv1.Frame) error {
+		sent <- f
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id: 1,
+		Body: &sidekickv1.Frame_StartSession{
+			StartSession: &sidekickv1.StartSessionRequest{Tool: "pi", Cwd: ws},
+		},
+	})
+	waitFrame := func(pred func(*sidekickv1.Frame) bool) *sidekickv1.Frame {
+		timer := time.NewTimer(4 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case f := <-sent:
+				if pred(f) {
+					return f
+				}
+			case <-timer.C:
+				t.Fatal("timed out waiting for bridge frame")
+			}
+		}
+	}
+	startResp := waitFrame(func(f *sidekickv1.Frame) bool { return f.ReplyTo == 1 })
+	sess := startResp.GetSessionStarted().GetSession()
+	if sess == nil {
+		t.Fatal("expected session")
+	}
+	sid := sess.Id
+
+	// Notify-only subscription: lifecycle signals without content streams.
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id: 2,
+		Body: &sidekickv1.Frame_Subscribe{Subscribe: &sidekickv1.SubscribeRequest{
+			SessionId: sid,
+			Streams:   []sidekickv1.Stream{sidekickv1.Stream_STREAM_NOTIFY},
+		}},
+	})
+	waitFrame(func(f *sidekickv1.Frame) bool { return f.ReplyTo == 2 })
+
+	// Drain the initial config replay, then drive a full turn.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case <-sent:
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	for len(sent) > 0 {
+		<-sent
+	}
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id:   3,
+		Body: &sidekickv1.Frame_Input{Input: &sidekickv1.InputRequest{SessionId: sid, Text: "hi", Submit: true}},
+	})
+
+	// Collect every session event for a window after the turn completes.
+	var gotConfig, gotMessage, gotDraft bool
+	collect := time.NewTimer(2500 * time.Millisecond)
+	for {
+		select {
+		case f := <-sent:
+			ev := f.GetEvent()
+			if ev == nil {
+				continue
+			}
+			if ev.GetConfigUpdated() != nil {
+				gotConfig = true
+			}
+			if ev.GetMessage() != nil {
+				gotMessage = true
+			}
+			if ev.GetDraft() != nil {
+				gotDraft = true
+			}
+		case <-collect.C:
+			goto done
+		}
+	}
+done:
+	if !gotConfig {
+		t.Error("notify-only subscription must forward config_updated events")
+	}
+	if gotMessage {
+		t.Error("notify-only subscription must not forward message events")
+	}
+	if gotDraft {
+		t.Error("notify-only subscription must not forward streaming drafts")
+	}
+}

@@ -336,6 +336,11 @@ enum Stream {
   STREAM_MESSAGES = 1;
   // Rendered terminal screen.
   STREAM_SCREEN = 2;
+  // Lightweight lifecycle-only stream for background notification listeners:
+  // session config updates (running state), runtime requests (approvals),
+  // metadata updates and close events — no message bodies or streaming drafts,
+  // which are far too chatty to keep flowing while the phone is asleep in a pocket.
+  STREAM_NOTIFY = 3;
 }
 
 message SubscribeRequest {

@@ -420,6 +420,7 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 
 	wantScreen := false
 	wantMessages := false
+	wantNotify := false
 	for _, st := range req.Streams {
 		if st == sidekickv1.Stream_STREAM_SCREEN {
 			wantScreen = true
@@ -427,7 +428,15 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 		if st == sidekickv1.Stream_STREAM_MESSAGES {
 			wantMessages = true
 		}
+		if st == sidekickv1.Stream_STREAM_NOTIFY {
+			wantNotify = true
+		}
 	}
+	// A notify-only subscription is the lightweight background listener mode:
+	// lifecycle events (config/running state, runtime requests, metadata, close)
+	// without message bodies or streaming drafts. Content streams win when both
+	// are requested — the union is just the content stream.
+	notifyOnly := wantNotify && !wantMessages && !wantScreen
 
 	h.unsubscribe(peerID, sidStr)
 	subCtx, cancel := context.WithCancel(ctx)
@@ -445,7 +454,7 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 
 	if h.Svc.Runtime != nil {
 		if rtSess := h.Svc.Runtime.Get(sidStr); rtSess != nil {
-			go h.streamRPCSession(subCtx, peerID, sidStr, rtSess, req.AfterSeq)
+			go h.streamRPCSession(subCtx, peerID, sidStr, rtSess, req.AfterSeq, notifyOnly)
 			return
 		}
 	}
@@ -823,8 +832,16 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 	}
 }
 
-func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string, rtSess runtime.Session, afterSeq uint64) {
-	ch := rtSess.Subscribe(ctx, afterSeq)
+func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string, rtSess runtime.Session, afterSeq uint64, notifyOnly bool) {
+	// Notify-only subscribers are background listeners (phone asleep in a pocket):
+	// they need lifecycle signals but must not pay for message bodies or the
+	// ~25Hz streaming draft firehose. Asking for the impossible message seq keeps
+	// the runtime replay backlog empty so even the initial burst stays small.
+	effectiveAfterSeq := afterSeq
+	if notifyOnly {
+		effectiveAfterSeq = ^uint64(0)
+	}
+	ch := rtSess.Subscribe(ctx, effectiveAfterSeq)
 	for {
 		select {
 		case <-ctx.Done():
@@ -851,7 +868,7 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 					Kind:      &sidekickv1.SessionEvent_Updated{Updated: ev.Updated},
 				})
 			}
-			if ev.Message != nil {
+			if ev.Message != nil && !notifyOnly {
 				msg := ev.Message
 				if h.Svc.Media != nil {
 					if enriched := h.Svc.Media.EnrichMessages(rtSess.Cwd(), []*sidekickv1.Message{msg}); len(enriched) == 1 {
@@ -863,7 +880,7 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 					Kind:      &sidekickv1.SessionEvent_Message{Message: msg},
 				})
 			}
-			if ev.Draft != nil {
+			if ev.Draft != nil && !notifyOnly {
 				h.sendDraftEvent(ctx, peerID, sid, ev.Draft)
 			}
 			if ev.Request != nil {

@@ -355,6 +355,11 @@ const (
 	Stream_STREAM_MESSAGES Stream = 1
 	// Rendered terminal screen.
 	Stream_STREAM_SCREEN Stream = 2
+	// Lightweight lifecycle-only stream for background notification listeners:
+	// session config updates (running state), runtime requests (approvals),
+	// metadata updates and close events — no message bodies or streaming drafts,
+	// which are far too chatty to keep flowing while the phone is asleep in a pocket.
+	Stream_STREAM_NOTIFY Stream = 3
 )
 
 // Enum value maps for Stream.
@@ -363,11 +368,13 @@ var (
 		0: "STREAM_UNSPECIFIED",
 		1: "STREAM_MESSAGES",
 		2: "STREAM_SCREEN",
+		3: "STREAM_NOTIFY",
 	}
 	Stream_value = map[string]int32{
 		"STREAM_UNSPECIFIED": 0,
 		"STREAM_MESSAGES":    1,
 		"STREAM_SCREEN":      2,
+		"STREAM_NOTIFY":      3,
 	}
 )
 
@@ -6403,11 +6410,12 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x16MEDIA_KIND_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10MEDIA_KIND_IMAGE\x10\x01\x12\x14\n" +
 	"\x10MEDIA_KIND_VIDEO\x10\x02\x12\x14\n" +
-	"\x10MEDIA_KIND_AUDIO\x10\x03*H\n" +
+	"\x10MEDIA_KIND_AUDIO\x10\x03*[\n" +
 	"\x06Stream\x12\x16\n" +
 	"\x12STREAM_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fSTREAM_MESSAGES\x10\x01\x12\x11\n" +
-	"\rSTREAM_SCREEN\x10\x02*\xc3\x01\n" +
+	"\rSTREAM_SCREEN\x10\x02\x12\x11\n" +
+	"\rSTREAM_NOTIFY\x10\x03*\xc3\x01\n" +
 	"\x03Key\x12\x13\n" +
 	"\x0fKEY_UNSPECIFIED\x10\x00\x12\r\n" +
 	"\tKEY_ENTER\x10\x01\x12\x0e\n" +
