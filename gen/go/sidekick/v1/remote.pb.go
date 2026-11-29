@@ -4124,8 +4124,13 @@ type StartSessionRequest struct {
 	Cwd string `protobuf:"bytes,2,opt,name=cwd,proto3" json:"cwd,omitempty"`
 	// Optional provider conversation to resume.
 	ResumeConversationId string `protobuf:"bytes,3,opt,name=resume_conversation_id,json=resumeConversationId,proto3" json:"resume_conversation_id,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// When resuming: if the conversation already has a live owner on any backend
+	// (mux window or native RPC runtime), attach that session instead of starting
+	// a duplicate runtime. Takeover flows deliberately leave this false so they
+	// can force a fresh native runtime alongside the mux owner.
+	AttachExisting bool `protobuf:"varint,4,opt,name=attach_existing,json=attachExisting,proto3" json:"attach_existing,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StartSessionRequest) Reset() {
@@ -4177,6 +4182,13 @@ func (x *StartSessionRequest) GetResumeConversationId() string {
 		return x.ResumeConversationId
 	}
 	return ""
+}
+
+func (x *StartSessionRequest) GetAttachExisting() bool {
+	if x != nil {
+		return x.AttachExisting
+	}
+	return false
 }
 
 type StartSessionResponse struct {
@@ -6200,11 +6212,12 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\vKeysRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12$\n" +
-	"\x04keys\x18\x02 \x03(\x0e2\x10.sidekick.v1.KeyR\x04keys\"q\n" +
+	"\x04keys\x18\x02 \x03(\x0e2\x10.sidekick.v1.KeyR\x04keys\"\x9a\x01\n" +
 	"\x13StartSessionRequest\x12\x12\n" +
 	"\x04tool\x18\x01 \x01(\tR\x04tool\x12\x10\n" +
 	"\x03cwd\x18\x02 \x01(\tR\x03cwd\x124\n" +
-	"\x16resume_conversation_id\x18\x03 \x01(\tR\x14resumeConversationId\"F\n" +
+	"\x16resume_conversation_id\x18\x03 \x01(\tR\x14resumeConversationId\x12'\n" +
+	"\x0fattach_existing\x18\x04 \x01(\bR\x0eattachExisting\"F\n" +
 	"\x14StartSessionResponse\x12.\n" +
 	"\asession\x18\x01 \x01(\v2\x14.sidekick.v1.SessionR\asession\"3\n" +
 	"\x12StopSessionRequest\x12\x1d\n" +

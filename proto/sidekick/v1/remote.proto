@@ -456,6 +456,11 @@ message StartSessionRequest {
   string cwd = 2;
   // Optional provider conversation to resume.
   string resume_conversation_id = 3;
+  // When resuming: if the conversation already has a live owner on any backend
+  // (mux window or native RPC runtime), attach that session instead of starting
+  // a duplicate runtime. Takeover flows deliberately leave this false so they
+  // can force a fresh native runtime alongside the mux owner.
+  bool attach_existing = 4;
 }
 
 message StartSessionResponse {

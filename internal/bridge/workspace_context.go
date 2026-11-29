@@ -372,6 +372,23 @@ func (s *Service) OpenInNvim(ctx context.Context, deviceID string, req *sidekick
 	if req == nil {
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "open_in_nvim request is required", nil)
 	}
+	// Dedupe by the semantic identity of the open request: concurrent or retried
+	// opens of the same conversation share one execution instead of racing two
+	// nvim open calls (which the per-nvim-process dedupe cannot always catch
+	// across multiple nvim instances). In-flight sharing only — outcomes are
+	// deliberately not cached because a negative Opened=false result (no nvim
+	// running) must never replay after the user opens their editor.
+	key := "nvim\x00" + req.GetSessionId() + "\x00" + req.GetTool() + "\x00" + req.GetCwd() + "\x00" + req.GetConversationId()
+	res, err := s.ops.do(ctx, key, 0, func(ctx context.Context) (any, error) {
+		return s.openInNvim(ctx, deviceID, req)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.(*sidekickv1.OpenInNvimResponse), nil
+}
+
+func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekickv1.OpenInNvimRequest) (*sidekickv1.OpenInNvimResponse, error) {
 	sidStr := strings.TrimSpace(req.GetSessionId())
 	tool := strings.TrimSpace(req.GetTool())
 	cwd := strings.TrimSpace(req.GetCwd())

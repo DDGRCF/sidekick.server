@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -31,6 +32,24 @@ func (s *Service) HandoverSession(ctx context.Context, deviceID string, req *sid
 	if req == nil {
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "handover request is required", nil)
 	}
+	// Dedupe by the full semantic identity of the handover: a retry after a lost
+	// reply replays the recorded target session instead of spawning a second one.
+	key := "handover\x00" + req.GetSourceSessionId() + "\x00" + req.GetTargetTool() + "\x00" +
+		req.GetTargetSessionId() + "\x00" + req.GetHandoverNote()
+	res, err := s.ops.do(ctx, key, 2*time.Minute, func(ctx context.Context) (any, error) {
+		resp, err := s.handoverSession(ctx, deviceID, req)
+		if err != nil {
+			return nil, err
+		}
+		return &sessionResultHolder{id: resp.GetTargetSession().GetId(), value: resp}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.(*sessionResultHolder).value.(*sidekickv1.HandoverSessionResponse), nil
+}
+
+func (s *Service) handoverSession(ctx context.Context, deviceID string, req *sidekickv1.HandoverSessionRequest) (*sidekickv1.HandoverSessionResponse, error) {
 	sourceSID := strings.TrimSpace(req.GetSourceSessionId())
 	targetTool := strings.TrimSpace(req.GetTargetTool())
 	targetSID := strings.TrimSpace(req.GetTargetSessionId())

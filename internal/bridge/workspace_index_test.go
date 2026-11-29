@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/config"
@@ -123,9 +124,11 @@ func TestRemoteHandlerListFilesAndCommandsFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var replies []*sidekickv1.Frame
+	// Replies are produced asynchronously by the dispatcher and unkeyed frames
+	// may complete in any order, so match them by reply_to.
+	sent := make(chan *sidekickv1.Frame, 4)
 	rh := NewRemoteHandler(svc, "test-bridge", func(_ context.Context, _ string, f *sidekickv1.Frame) error {
-		replies = append(replies, f)
+		sent <- f
 		return nil
 	})
 	rh.HandleFrame(context.Background(), "phone-1", &sidekickv1.Frame{
@@ -142,13 +145,20 @@ func TestRemoteHandlerListFilesAndCommandsFrames(t *testing.T) {
 			Cwd:  ws,
 		}},
 	})
-	if len(replies) != 2 {
-		t.Fatalf("expected 2 frame replies, got %d", len(replies))
+	replies := make(map[uint64]*sidekickv1.Frame)
+	timer := time.After(4 * time.Second)
+	for len(replies) < 2 {
+		select {
+		case f := <-sent:
+			replies[f.ReplyTo] = f
+		case <-timer:
+			t.Fatalf("timed out waiting for replies, got %d", len(replies))
+		}
 	}
-	if files := replies[0].GetFiles(); files == nil || len(files.Files) != 1 || files.Files[0].RelPath != "main.go" {
-		t.Fatalf("unexpected files frame: %+v", replies[0])
+	if files := replies[1].GetFiles(); files == nil || len(files.Files) != 1 || files.Files[0].RelPath != "main.go" {
+		t.Fatalf("unexpected files frame: %+v", replies[1])
 	}
-	if cmds := replies[1].GetCommands(); cmds == nil || len(cmds.Commands) == 0 || cmds.Commands[0].Name != "compact" {
-		t.Fatalf("expected /compact first for codex commands frame, got %+v", replies[1])
+	if cmds := replies[2].GetCommands(); cmds == nil || len(cmds.Commands) == 0 || cmds.Commands[0].Name != "compact" {
+		t.Fatalf("expected /compact first for codex commands frame, got %+v", replies[2])
 	}
 }

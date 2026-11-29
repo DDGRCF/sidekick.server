@@ -232,19 +232,27 @@ func (h *Hub) ServeGin(c *gin.Context) {
 	// Notify online complementary peers that we came online.
 	h.broadcastStatus(dev.UserID, dev.ID, dev.Kind, true)
 
-	// Writer + keepalive ping goroutine.
 	writeDone := make(chan struct{})
+	pingDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
 		h.writeLoop(connCtx, pc)
+	}()
+	go func() {
+		defer close(pingDone)
+		h.pingLoop(connCtx, pc)
 	}()
 
 	// Reader / router loop.
 	for {
 		msgTyp, data, err := wsConn.Read(connCtx)
 		if err != nil {
+			if connCtx.Err() == nil {
+				slog.Info("device connection read ended", "device", dev.ID, "kind", dev.Kind, "err", err)
+			}
 			cancel()
 			<-writeDone
+			<-pingDone
 			return
 		}
 		if msgTyp != websocket.MessageBinary {
@@ -257,8 +265,10 @@ func (h *Hub) ServeGin(c *gin.Context) {
 			} else {
 				_ = wsConn.Close(CloseCodeForbiddenRoute, err.Error())
 			}
+			slog.Warn("closing unauthorized route", "device", dev.ID, "kind", dev.Kind, "err", err)
 			cancel()
 			<-writeDone
+			<-pingDone
 			return
 		}
 	}
@@ -288,6 +298,26 @@ func (pc *peerConn) send(m outMsg) {
 }
 
 func (h *Hub) writeLoop(ctx context.Context, pc *peerConn) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-pc.sendCh:
+			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := pc.conn.Write(wctx, msg.typ, msg.data)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					slog.Info("device connection write ended", "device", pc.deviceID, "kind", pc.kind, "err", err)
+				}
+				pc.cancel()
+				return
+			}
+		}
+	}
+}
+
+func (h *Hub) pingLoop(ctx context.Context, pc *peerConn) {
 	pingInterval := h.PingInterval
 	if pingInterval <= 0 {
 		pingInterval = 20 * time.Second
@@ -303,19 +333,14 @@ func (h *Hub) writeLoop(ctx context.Context, pc *peerConn) {
 		select {
 		case <-ctx.Done():
 			return
-		case msg := <-pc.sendCh:
-			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := pc.conn.Write(wctx, msg.typ, msg.data)
-			cancel()
-			if err != nil {
-				pc.cancel()
-				return
-			}
 		case <-ticker.C:
 			pctx, cancel := context.WithTimeout(ctx, pongTimeout)
 			err := pc.conn.Ping(pctx)
 			cancel()
 			if err != nil {
+				if ctx.Err() == nil {
+					slog.Warn("device ping failed", "device", pc.deviceID, "kind", pc.kind, "err", err)
+				}
 				_ = pc.conn.CloseNow()
 				pc.cancel()
 				return

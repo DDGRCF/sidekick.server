@@ -1153,3 +1153,67 @@ func TestLoadAllHistoryMessagesPagesPastSinglePageLimit(t *testing.T) {
 		t.Fatalf("expected complete 1201-message chain, got len=%d last=%+v", len(msgs), msgs[len(msgs)-1])
 	}
 }
+
+type stubRuntimeSession struct {
+	id   string
+	tool string
+	cwd  string
+	conv string
+}
+
+func (s *stubRuntimeSession) ID() string   { return s.id }
+func (s *stubRuntimeSession) Tool() string { return s.tool }
+func (s *stubRuntimeSession) Cwd() string  { return s.cwd }
+func (s *stubRuntimeSession) ProtoSession() *sidekickv1.Session {
+	ps := &sidekickv1.Session{Id: s.id, Tool: s.tool, Cwd: s.cwd, Backend: sidekickv1.Backend_BACKEND_RPC, Live: true}
+	if s.conv != "" {
+		ps.Conversation = &sidekickv1.Conversation{Id: s.conv, Provider: s.tool, Resumable: true}
+	}
+	return ps
+}
+func (s *stubRuntimeSession) Config() *sidekickv1.SessionConfig { return nil }
+func (s *stubRuntimeSession) SetConfig(context.Context, *sidekickv1.SetSessionConfigRequest) (*sidekickv1.SessionConfig, error) {
+	return nil, nil
+}
+func (s *stubRuntimeSession) SendPrompt(context.Context, string) error { return nil }
+func (s *stubRuntimeSession) Interrupt(context.Context) error          { return nil }
+func (s *stubRuntimeSession) RespondRequest(context.Context, *sidekickv1.RespondRuntimeRequest) error {
+	return nil
+}
+func (s *stubRuntimeSession) Messages(uint64, uint32) []*sidekickv1.Message { return nil }
+func (s *stubRuntimeSession) PendingRequests() []*sidekickv1.RuntimeRequest { return nil }
+func (s *stubRuntimeSession) Subscribe(_ context.Context, _ uint64) <-chan Event {
+	ch := make(chan Event)
+	close(ch)
+	return ch
+}
+func (s *stubRuntimeSession) Close() error { return nil }
+
+func TestManagerStartReusesLiveConversation(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	defer mgr.CloseAll()
+
+	existing := &stubRuntimeSession{
+		id:   "devin abc123 existing",
+		tool: "devin",
+		cwd:  tmp,
+		conv: "tranquil-bandana",
+	}
+	mgr.mu.Lock()
+	mgr.sessions[existing.id] = existing
+	mgr.mu.Unlock()
+
+	mgr.WithCommandFactory(func(context.Context, string, string, []string, map[string]string) (*exec.Cmd, error) {
+		t.Fatal("resume must reuse the live conversation instead of spawning a duplicate")
+		return nil, nil
+	})
+
+	got, err := mgr.Start(context.Background(), "devin", tmp, "tranquil-bandana", "")
+	if err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+	if got != existing {
+		t.Fatalf("Start did not reuse existing conversation session: got %#v want %#v", got, existing)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/audit"
@@ -54,6 +55,7 @@ type Service struct {
 	Media       *MediaStore
 	files       *fileIndexCache
 	StateDir    string
+	ops         *opRegistry
 	probeNvimFn func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
 	openNvimFn  func(ctx context.Context, srv string, payload nvimOpenPayload) error
 }
@@ -82,6 +84,7 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 		Media:    NewMediaStore(cfg.Workspaces),
 		files:    newFileIndexCache(),
 		StateDir: stateDir,
+		ops:      newOpRegistry(),
 	}, nil
 }
 
@@ -232,7 +235,37 @@ func (s *Service) auditAction(deviceID, action, sessionID string, nbytes int, de
 }
 
 // StartSession validates tool & workspace, runs remote.lua, and starts a tmux session.
-func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string) (*sidekickv1.Session, error) {
+// Mutating and expensive, so it executes through the operation registry: retries
+// that arrive while the first launch is still running share that execution, and
+// retries of a resume that completed moments ago replay the recorded session
+// instead of launching a duplicate agent. New (non-resume) sessions only share
+// in-flight executions — once completed, deliberately starting a second session
+// in the same directory remains possible.
+func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string, attachExisting ...bool) (*sidekickv1.Session, error) {
+	attach := len(attachExisting) > 0 && attachExisting[0]
+	resume := strings.TrimSpace(resumeConvID) != ""
+	var key string
+	var ttl time.Duration
+	if resume {
+		key = "start-resume\x00" + tool + "\x00" + cwd + "\x00" + strings.TrimSpace(resumeConvID)
+		ttl = 2 * time.Minute
+	} else {
+		key = "start-new\x00" + tool + "\x00" + cwd
+	}
+	res, err := s.ops.do(ctx, key, ttl, func(ctx context.Context) (any, error) {
+		sess, err := s.startSession(ctx, deviceID, tool, cwd, resumeConvID, instanceID, attach)
+		if err != nil {
+			return nil, err
+		}
+		return &sessionResultHolder{id: sess.GetId(), value: sess}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.(*sessionResultHolder).value.(*sidekickv1.Session), nil
+}
+
+func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string, attachExisting bool) (*sidekickv1.Session, error) {
 	if !s.Cfg.ValidateTool(tool) {
 		s.auditAction(deviceID, "start", "", 0, tool, false, "tool not allowed")
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
@@ -241,6 +274,17 @@ func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeC
 	if err != nil {
 		s.auditAction(deviceID, "start", "", 0, cwd, false, err.Error())
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, err.Error(), err)
+	}
+	if attachExisting && strings.TrimSpace(resumeConvID) != "" {
+		// The conversation may already be owned by a live session on another
+		// backend — most commonly a mux window the local nvim instance opened.
+		// Attaching that session beats both duplicating the conversation and
+		// failing on provider-level single-writer locks (e.g. devin's
+		// "already open in another process").
+		if owner := s.findConversationOwner(ctx, tool, strings.TrimSpace(resumeConvID)); owner != nil {
+			s.auditAction(deviceID, "start", owner.Session.GetId(), 0, tool+":attach:"+owner.Backend.String(), true, "")
+			return owner.Session, nil
+		}
 	}
 	if s.Runtime != nil && s.Runtime.Supports(tool) {
 		rtSess, rErr := s.Runtime.Start(ctx, tool, resolvedCwd, resumeConvID, instanceID)
@@ -393,6 +437,7 @@ func (s *Service) StopSession(ctx context.Context, deviceID, sessionID string) e
 			return newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
 		}
 		s.auditAction(deviceID, "stop", sessionID, 0, "", true, "")
+		s.ops.invalidateSession(sessionID)
 		return nil
 	}
 	b, _, err := s.findSessionBackend(ctx, sessionID)
@@ -405,6 +450,7 @@ func (s *Service) StopSession(ctx context.Context, deviceID, sessionID string) e
 		return mapMuxErr(err)
 	}
 	s.auditAction(deviceID, "stop", sessionID, 0, "", true, "")
+	s.ops.invalidateSession(sessionID)
 	return nil
 }
 

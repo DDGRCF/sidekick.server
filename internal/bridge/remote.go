@@ -45,6 +45,7 @@ type RemoteHandler struct {
 	localTyping   map[string]time.Time
 	nextEventID   atomic.Uint64
 	screenIdleDur time.Duration
+	dispatcher    *frameDispatcher
 }
 
 // NewRemoteHandler constructs a RemoteHandler for svc.
@@ -62,6 +63,7 @@ func NewRemoteHandler(svc *Service, agent string, send FrameSender) *RemoteHandl
 		lastRemoteIn:  make(map[string]time.Time),
 		localTyping:   make(map[string]time.Time),
 		screenIdleDur: idle,
+		dispatcher:    newFrameDispatcher(),
 	}
 }
 
@@ -77,8 +79,29 @@ func (h *RemoteHandler) DropPeer(peerID string) {
 	}
 }
 
-// HandleFrame processes one incoming L3 Frame from peerID.
+// HandleFrame enqueues one incoming L3 Frame from peerID for asynchronous
+// processing and returns immediately, keeping the Noise read loop unblocked.
+// Frames carrying the same ordering key (per session, per start target, per
+// upload) still execute strictly in arrival order; everything else runs
+// concurrently. Replies are correlated by reply_to, so completion order does
+// not matter. Errors inside the job are reported back to the phone as Error
+// frames by processFrame itself, so a panic is the only truly silent failure;
+// guard against it taking down the read loop's expectations by recovering here
+// and surfacing an internal error.
 func (h *RemoteHandler) HandleFrame(ctx context.Context, peerID string, f *sidekickv1.Frame) {
+	key := frameOrderKey(f)
+	h.dispatcher.Dispatch(key, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				h.replyErr(ctx, peerID, f.Id, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, "internal panic", nil))
+			}
+		}()
+		h.processFrame(ctx, peerID, f)
+	})
+}
+
+// processFrame executes one incoming L3 Frame from peerID.
+func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *sidekickv1.Frame) {
 	switch body := f.Body.(type) {
 	case *sidekickv1.Frame_Hello:
 		hello := h.Svc.HelloInfo(h.Agent, func(tool string) bool {
@@ -163,7 +186,7 @@ func (h *RemoteHandler) HandleFrame(ctx context.Context, peerID string, f *sidek
 
 	case *sidekickv1.Frame_StartSession:
 		req := body.StartSession
-		sess, err := h.Svc.StartSession(ctx, peerID, req.Tool, req.Cwd, req.ResumeConversationId, "")
+		sess, err := h.Svc.StartSession(ctx, peerID, req.Tool, req.Cwd, req.ResumeConversationId, "", req.GetAttachExisting())
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return

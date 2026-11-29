@@ -49,6 +49,16 @@ type Client struct {
 	pendingExp  time.Time
 	creds       bridge.Credentials
 	onConnected func()
+
+	// writeMu serializes Noise encryption together with websocket writes so
+	// nonce allocation order always equals wire order. Without it, concurrent
+	// SendFrame callers (replies from the dispatch pool plus streaming events)
+	// can interleave chunks — or even single-chunk frames — out of nonce order,
+	// which corrupts the ordered AEAD stream and forces a reconnect. Handshake
+	// replies take the same mutex so they cannot overtake transport frames.
+	writeMu sync.Mutex
+	// writeConnFn overrides the low-level websocket write in tests.
+	writeConnFn func(ctx context.Context, conn *websocket.Conn, peerID string, payload []byte) error
 }
 
 // New constructs a relayclient.Client.
@@ -413,6 +423,9 @@ func (c *Client) handleTransport(ctx context.Context, peerID string, pkt []byte)
 }
 
 // SendFrame marshals, encrypts, and sends frame to peerID over the WSS connection.
+// EncryptFrame and the chunk writes happen atomically under writeMu: Noise is an
+// ordered AEAD stream, so ciphertext must hit the wire in the exact order the
+// sender's nonce counter produced it. Concurrent callers are serialized here.
 func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1.Frame) error {
 	if frame.Version == sidekickv1.ProtocolVersion_PROTOCOL_VERSION_UNSPECIFIED {
 		frame.Version = sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1
@@ -427,12 +440,14 @@ func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1
 	if sess == nil || !sess.IsReady() {
 		return noise.ErrHandshakeIncomplete
 	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	pkts, err := sess.EncryptFrame(raw)
 	if err != nil {
 		return err
 	}
 	for i, p := range pkts {
-		if err := c.writePeerBinary(ctx, peerID, p); err != nil {
+		if err := c.writePeerBinaryLocked(ctx, peerID, p); err != nil {
 			if i > 0 {
 				// Some ciphertext chunks were transmitted but the rest were not:
 				// the peer's reassembly is now stuck mid-frame and the Noise nonce
@@ -453,10 +468,22 @@ func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1
 	return nil
 }
 
+// writePeerBinary writes one framed L2 packet to peerID, taking writeMu so it
+// stays ordered with respect to transport chunks (used for handshake replies).
 func (c *Client) writePeerBinary(ctx context.Context, peerID string, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writePeerBinaryLocked(ctx, peerID, payload)
+}
+
+// writePeerBinaryLocked writes one framed L2 packet; caller must hold writeMu.
+func (c *Client) writePeerBinaryLocked(ctx context.Context, peerID string, payload []byte) error {
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
+	if c.writeConnFn != nil {
+		return c.writeConnFn(ctx, conn, peerID, payload)
+	}
 	if conn == nil {
 		return errors.New("relay not connected")
 	}

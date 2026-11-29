@@ -74,6 +74,8 @@ type Manager struct {
 
 	mu       sync.RWMutex
 	sessions map[string]Session
+
+	resumeMu sync.Mutex
 }
 
 // NewManager creates a Manager using stateDir for ephemeral helper assets (such
@@ -177,6 +179,14 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	if err != nil {
 		return nil, fmt.Errorf("runtime: normalize cwd: %w", err)
 	}
+	resumeConvID = strings.TrimSpace(resumeConvID)
+	if resumeConvID != "" {
+		m.resumeMu.Lock()
+		defer m.resumeMu.Unlock()
+		if existing := m.FindByConversation(canonical, resumeConvID); existing != nil {
+			return existing, nil
+		}
+	}
 	if strings.TrimSpace(instanceID) == "" {
 		instanceID = randomInstanceID()
 	}
@@ -204,7 +214,7 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 		Tool:               canonical,
 		Cwd:                normCwd,
 		InstanceID:         instanceID,
-		ResumeConvID:       strings.TrimSpace(resumeConvID),
+		ResumeConvID:       resumeConvID,
 		ResumePath:         resumePath,
 		InitialMessages:    initialMessages,
 		StateDir:           m.stateDir,
@@ -262,10 +272,14 @@ func (m *Manager) FindByConversation(tool, convID string) Session {
 		if canon != "" && s.Tool() != canon {
 			continue
 		}
+		ps := s.ProtoSession()
+		if ps == nil || !ps.Live {
+			continue
+		}
 		if s.ID() == convID {
 			return s
 		}
-		if ps := s.ProtoSession(); ps != nil && ps.Conversation != nil && ps.Conversation.Id == convID {
+		if ps.Conversation != nil && ps.Conversation.Id == convID {
 			return s
 		}
 	}
