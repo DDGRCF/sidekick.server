@@ -12,6 +12,8 @@ import (
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/config"
 	"github.com/DDGRCF/sidekick.server/internal/mux"
+	"github.com/DDGRCF/sidekick.server/internal/sid"
+	"github.com/DDGRCF/sidekick.server/internal/state"
 )
 
 type fakeMux struct {
@@ -141,5 +143,148 @@ func TestSocketServerStatusAndList(t *testing.T) {
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("ListenAndServe err: %v", err)
+	}
+}
+
+func TestDedupeConversationSessions(t *testing.T) {
+	mk := func(id, tool, conv string, backend sidekickv1.Backend, attached bool, actMs int64) *sidekickv1.Session {
+		s := &sidekickv1.Session{
+			Id:                 id,
+			Tool:               tool,
+			Backend:            backend,
+			AttachedLocally:    attached,
+			LastActivityUnixMs: actMs,
+		}
+		if conv != "" {
+			s.Conversation = &sidekickv1.Conversation{Id: conv, Provider: tool, Resumable: true}
+		}
+		return s
+	}
+
+	t.Run("duplicates collapse to owner", func(t *testing.T) {
+		in := []*sidekickv1.Session{
+			mk("devin aaaa 1111", "devin", "conv-1", sidekickv1.Backend_BACKEND_ZELLIJ, false, 1000),
+			mk("devin aaaa 2222", "devin", "conv-1", sidekickv1.Backend_BACKEND_ZELLIJ, true, 500),
+			mk("devin aaaa 3333", "devin", "conv-2", sidekickv1.Backend_BACKEND_ZELLIJ, false, 900),
+		}
+		out := dedupeConversationSessions(in)
+		if len(out) != 2 {
+			t.Fatalf("expected 2 sessions after dedupe, got %d", len(out))
+		}
+		for _, s := range out {
+			if s.Id == "devin aaaa 1111" {
+				t.Fatalf("non-owner duplicate survived: %+v", s)
+			}
+		}
+	})
+
+	t.Run("rpc beats mux", func(t *testing.T) {
+		in := []*sidekickv1.Session{
+			mk("devin aaaa 1111", "devin", "conv-1", sidekickv1.Backend_BACKEND_ZELLIJ, true, 1000),
+			mk("devin aaaa 2222", "devin", "conv-1", sidekickv1.Backend_BACKEND_RPC, false, 100),
+		}
+		out := dedupeConversationSessions(in)
+		if len(out) != 1 || out[0].Backend != sidekickv1.Backend_BACKEND_RPC {
+			t.Fatalf("rpc owner must win, got %+v", out)
+		}
+	})
+
+	t.Run("different conversations untouched", func(t *testing.T) {
+		in := []*sidekickv1.Session{
+			mk("devin aaaa 1111", "devin", "conv-1", sidekickv1.Backend_BACKEND_ZELLIJ, false, 1000),
+			mk("devin aaaa 2222", "devin", "conv-2", sidekickv1.Backend_BACKEND_ZELLIJ, false, 500),
+			mk("codex aaaa 3333", "codex", "conv-1", sidekickv1.Backend_BACKEND_TMUX, false, 300),
+		}
+		out := dedupeConversationSessions(in)
+		if len(out) != 3 {
+			t.Fatalf("distinct conversations must survive, got %d", len(out))
+		}
+	})
+
+	t.Run("no conversation untouched", func(t *testing.T) {
+		in := []*sidekickv1.Session{
+			mk("devin aaaa 1111", "devin", "", sidekickv1.Backend_BACKEND_ZELLIJ, false, 1000),
+			mk("devin aaaa 2222", "devin", "", sidekickv1.Backend_BACKEND_ZELLIJ, false, 500),
+		}
+		out := dedupeConversationSessions(in)
+		if len(out) != 2 {
+			t.Fatalf("unbound sessions must survive, got %d", len(out))
+		}
+	})
+}
+
+func TestResolveInputTargetReroutesToOwner(t *testing.T) {
+	tmp := t.TempDir()
+	allowed := filepath.Join(tmp, "allowed")
+	if err := os.MkdirAll(allowed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultBridgeConfig()
+	cfg.Workspaces = []string{allowed}
+	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+	cfg.StateDir = filepath.Join(tmp, "state")
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerSID, err := sid.SID("devin", allowed, "11111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupSID, err := sid.SID("devin", allowed, "22222222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := mux.Session{ID: ownerSID, Tool: "devin", Backend: sidekickv1.Backend_BACKEND_TMUX, AttachedLocally: true, LastActivityUnixMs: 1000}
+	dup := mux.Session{ID: dupSID, Tool: "devin", Backend: sidekickv1.Backend_BACKEND_TMUX, AttachedLocally: false, LastActivityUnixMs: 500}
+	fm := &fakeMux{sessions: map[string]mux.Session{owner.ID: owner, dup.ID: dup}}
+	svc.Tmux = fm
+	svc.Zellij = nil
+
+	// Bind both mux sessions to the same conversation via state records.
+	for _, it := range []struct {
+		id  string
+		iid string
+	}{{owner.ID, "11111111"}, {dup.ID, "22222222"}} {
+		rec := state.Record{
+			Key:        it.id,
+			Tool:       "devin",
+			Cwd:        allowed,
+			InstanceID: it.iid,
+			Conversation: &state.Conversation{
+				ID:        "conv-x",
+				Provider:  "devin",
+				Resumable: true,
+			},
+		}
+		if err := state.Save(cfg.StateDir, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// ListSessions must hide the duplicate.
+	list, err := svc.ListSessions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Id != owner.ID {
+		ids := []string{}
+		for _, s := range list {
+			ids = append(ids, s.Id)
+		}
+		t.Fatalf("expected only owner %q listed, got %v", owner.ID, ids)
+	}
+
+	// Input addressed at the hidden duplicate must land in the owner.
+	if err := svc.Input(context.Background(), "dev-1", dup.ID, "hello", true); err != nil {
+		t.Fatalf("input reroute: %v", err)
+	}
+	if got := svc.resolveInputTarget(context.Background(), dup.ID); got != owner.ID {
+		t.Fatalf("resolveInputTarget(%q) = %q, want owner %q", dup.ID, got, owner.ID)
+	}
+	// Owner input stays put.
+	if got := svc.resolveInputTarget(context.Background(), owner.ID); got != owner.ID {
+		t.Fatalf("owner input must not reroute: %q", got)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/runtime"
 	"github.com/DDGRCF/sidekick.server/internal/sid"
 	"github.com/DDGRCF/sidekick.server/internal/state"
+	"github.com/DDGRCF/sidekick.server/internal/writerlock"
 )
 
 // Error wraps an error with a protocol ErrorCode.
@@ -142,6 +143,17 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 
 // ListSessions merges live mux sessions with persisted nvim state metadata.
 func (s *Service) ListSessions(ctx context.Context) ([]*sidekickv1.Session, error) {
+	out := s.listSessionsRaw(ctx)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LastActivityUnixMs > out[j].LastActivityUnixMs
+	})
+	return dedupeConversationSessions(out), nil
+}
+
+// listSessionsRaw is the undeduped session inventory: every live mux pane and
+// RPC runtime session, including non-owner duplicates hidden from remote
+// clients. Input routing needs it to redirect stray writes onto the owner.
+func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 	recs, _ := state.List(s.StateDir)
 	byKey := make(map[string]state.Record, len(recs))
 	for _, r := range recs {
@@ -194,10 +206,123 @@ func (s *Service) ListSessions(ctx context.Context) ([]*sidekickv1.Session, erro
 			out = append(out, ps)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].LastActivityUnixMs > out[j].LastActivityUnixMs
-	})
-	return out, nil
+	return out
+}
+
+// resolveInputTarget maps an addressed session onto its conversation owner when
+// duplicates exist. Phones normally only see owner sessions, but a subscribe or
+// input pipeline started before ownership settled (or a client holding a stale
+// session list) can still address a hidden duplicate; writing into it would
+// land keystrokes in the instance nobody watches.
+func (s *Service) resolveInputTarget(ctx context.Context, sessionID string) string {
+	raw := s.listSessionsRaw(ctx)
+	var target *sidekickv1.Session
+	for _, sess := range raw {
+		if sess.GetId() == sessionID {
+			target = sess
+			break
+		}
+	}
+	if target == nil || target.GetConversation() == nil || target.GetConversation().GetId() == "" {
+		return sessionID
+	}
+	best := target
+	for _, sess := range raw {
+		conv := sess.GetConversation()
+		if conv == nil || conv.GetId() != target.GetConversation().GetId() {
+			continue
+		}
+		toolA, toolB := sess.GetTool(), target.GetTool()
+		if cp := conv.GetProvider(); cp != "" {
+			toolA = cp
+		}
+		if tp := target.GetConversation().GetProvider(); tp != "" {
+			toolB = tp
+		}
+		if runtime.CanonicalTool(toolA) != runtime.CanonicalTool(toolB) {
+			continue
+		}
+		if ownerScore(sess) > ownerScore(best) {
+			best = sess
+		}
+	}
+	return best.GetId()
+}
+
+// dedupeConversationSessions collapses duplicate live sessions that share one
+// provider conversation. Duplicates should never exist — resume spawns are
+// serialized by the cross-process writer flock — but legacy panes and manual
+// terminal resumes can still produce them, and exposing every copy to the
+// phone is what made chat input route into whichever instance the user was
+// not looking at. The hidden duplicates keep running untouched locally; they
+// are only absent from remote listings, and input addressed to them is
+// rerouted to the owner (see ownerlessConversationReroute).
+//
+// Owner priority: RPC runtime sessions win (the agent itself confirmed the
+// conversation during handshake), then locally attached mux sessions (the
+// user is looking at that one), then most recent activity.
+func dedupeConversationSessions(sessions []*sidekickv1.Session) []*sidekickv1.Session {
+	type convKey struct {
+		tool string
+		conv string
+	}
+	groups := make(map[convKey][]int)
+	for i, sess := range sessions {
+		conv := sess.GetConversation()
+		if conv == nil || conv.GetId() == "" {
+			continue
+		}
+		tool := sess.GetTool()
+		if cp := conv.GetProvider(); cp != "" {
+			tool = cp
+		}
+		k := convKey{tool: runtime.CanonicalTool(tool), conv: conv.GetId()}
+		groups[k] = append(groups[k], i)
+	}
+	drop := make(map[int]bool)
+	for _, idxs := range groups {
+		if len(idxs) < 2 {
+			continue
+		}
+		owner := idxs[0]
+		for _, idx := range idxs[1:] {
+			if ownerScore(sessions[idx]) > ownerScore(sessions[owner]) {
+				owner = idx
+			}
+		}
+		for _, idx := range idxs {
+			if idx != owner {
+				drop[idx] = true
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return sessions
+	}
+	out := make([]*sidekickv1.Session, 0, len(sessions)-len(drop))
+	for i, sess := range sessions {
+		if !drop[i] {
+			out = append(out, sess)
+		}
+	}
+	return out
+}
+
+func ownerScore(sess *sidekickv1.Session) int {
+	score := 0
+	if sess.GetBackend() == sidekickv1.Backend_BACKEND_RPC {
+		score += 1 << 40
+	}
+	if sess.GetAttachedLocally() {
+		score += 1 << 30
+	}
+	// Recency breaks remaining ties; clamp into the low bits so it can never
+	// outweigh the structural signals above.
+	act := sess.GetLastActivityUnixMs() / 1000
+	if act > 0 && act < 1<<29 {
+		score += int(act)
+	}
+	return score
 }
 
 func (s *Service) findSessionBackend(ctx context.Context, id string) (mux.Backend, *mux.Session, error) {
@@ -285,6 +410,21 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 			s.auditAction(deviceID, "start", owner.Session.GetId(), 0, tool+":attach:"+owner.Backend.String(), true, "")
 			return owner.Session, nil
 		}
+		// No discoverable owner, but the cross-process writer flock may still be
+		// held — by a mux pane whose conversation binding never persisted, or a
+		// terminal-mode session inside another nvim. Spawning now would either
+		// duplicate the writer or die instantly on the flock wrap; fail early
+		// with an actionable message instead.
+		switch writerlock.Status(s.StateDir, tool, strings.TrimSpace(resumeConvID)) {
+		case "active":
+			s.auditAction(deviceID, "start", "", 0, tool+":writer-lock", false, "active_writer")
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE,
+				"conversation already has an active writer in another session; attach to it or stop it first", nil)
+		case "unknown":
+			s.auditAction(deviceID, "start", "", 0, tool+":writer-lock", false, "writer_unknown")
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE,
+				"conversation writer state could not be confirmed; not starting a duplicate resume", nil)
+		}
 	}
 	if s.Runtime != nil && s.Runtime.Supports(tool) {
 		rtSess, rErr := s.Runtime.Start(ctx, tool, resolvedCwd, resumeConvID, instanceID)
@@ -363,6 +503,10 @@ func (s *Service) Capture(ctx context.Context, sessionID string, lines int) (mux
 
 // Input pastes text (and optional Enter) into sessionID.
 func (s *Service) Input(ctx context.Context, deviceID, sessionID, text string, submit bool) error {
+	if owner := s.resolveInputTarget(ctx, sessionID); owner != sessionID {
+		s.auditAction(deviceID, "input", sessionID, 0, "rerouted to owner "+owner, true, "")
+		sessionID = owner
+	}
 	if len(text) > s.Cfg.MaxInputBytes {
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, "max_input_bytes exceeded")
 		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "input exceeds max_input_bytes", nil)
@@ -411,6 +555,10 @@ func (s *Service) Input(ctx context.Context, deviceID, sessionID, text string, s
 
 // Keys sends allowlisted special keys to sessionID.
 func (s *Service) Keys(ctx context.Context, deviceID, sessionID string, keys []sidekickv1.Key) error {
+	if owner := s.resolveInputTarget(ctx, sessionID); owner != sessionID {
+		s.auditAction(deviceID, "keys", sessionID, 0, "rerouted to owner "+owner, true, "")
+		sessionID = owner
+	}
 	detail := keysSummary(keys)
 	b, ms, err := s.findSessionBackend(ctx, sessionID)
 	if err != nil {

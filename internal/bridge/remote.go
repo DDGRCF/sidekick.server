@@ -460,7 +460,7 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 	}
 
 	if wantScreen || wantMessages {
-		go h.streamScreen(subCtx, peerID, sidStr, wantScreen, wantMessages, parsedTool)
+		go h.streamScreen(subCtx, peerID, sidStr, wantScreen, wantMessages, parsedTool, ls)
 	}
 	if wantMessages {
 		go h.streamMessages(subCtx, peerID, sidStr, req.AfterSeq, ls)
@@ -477,12 +477,40 @@ func fnv64(b []byte) uint64 {
 // streamScreen streams raw PTY/tmux ANSI snapshots for the Terminal tab (when emitScreen)
 // and detects secondary interactive TUI popups (e.g. /model, /thinking, permission menus)
 // as structured SessionEvent.Dialog events. It NEVER emits Chat Messages or StreamingDrafts.
-func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, emitScreen, detectDialogs bool, tool string) {
+func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, emitScreen, detectDialogs bool, tool string, ls *liveStreamState) {
 	var revision uint64
 	var lastHash uint64
 	havePrev := false
 	var lastDialogOpen bool
 	var lastDialogDigest [32]byte
+
+	// Typewriter streaming for mux sessions: devin renders prose on screen long
+	// before it commits the turn to SQLite, so the screen's prose region is the
+	// only live-text source here. Extraction is gated on an active-turn status
+	// line — an idle screen must never resurrect finished prose as a draft.
+	// End-of-turn cleanup is left to the committed-message path, which emits
+	// the final inactive draft through liveStreamState.
+	proseActive := false
+	emitProseDraft := func(ansi []byte) {
+		if ls == nil || tool != "devin" {
+			return
+		}
+		tail := extractDevinProseTail(string(ansi))
+		active := tail.status != ""
+		if !active && !proseActive {
+			return
+		}
+		proseActive = active
+		var draft *sidekickv1.StreamingDraft
+		if active {
+			draft = &sidekickv1.StreamingDraft{Active: true, Text: tail.text, Status: tail.status}
+		} else {
+			draft = &sidekickv1.StreamingDraft{Active: false}
+		}
+		if emit, d := ls.onAgentDraft(draft); emit && d != nil {
+			h.sendDraftEvent(ctx, peerID, sid, d)
+		}
+	}
 
 	emitOnce := func() bool {
 		capRes, err := h.Svc.Capture(ctx, sid, h.Svc.Cfg.MuxDumpLines)
@@ -552,6 +580,7 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 				}},
 			})
 		}
+		emitProseDraft(capRes.ANSI)
 		return true
 	}
 
