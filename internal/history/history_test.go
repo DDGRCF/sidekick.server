@@ -195,7 +195,7 @@ func TestProvidersTable(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			msgs, more, err := tc.parser.Messages(ctx, h, 0, 100)
+			msgs, more, err := tc.parser.Messages(ctx, h, 0, 0, 100)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -209,7 +209,7 @@ func TestProvidersTable(t *testing.T) {
 			}
 
 			// Verify pagination with afterSeq and limit.
-			page, hasMore, err := tc.parser.Messages(ctx, h, 1, 2)
+			page, hasMore, err := tc.parser.Messages(ctx, h, 1, 0, 2)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -367,7 +367,122 @@ func TestRegistryAndAntigravity(t *testing.T) {
 	if agyMsgs[1].Parts[0].GetThinking().GetText() != "Check files" {
 		t.Fatalf("expected thinking part in agy PLANNER_RESPONSE")
 	}
+	if agyMsgs[2].Role != sidekickv1.Role_ROLE_TOOL {
+		t.Fatalf("expected ROLE_TOOL for GENERIC step, got %v", agyMsgs[2].Role)
+	}
+	if gotID := agyMsgs[2].Parts[0].GetToolResult().GetCallId(); gotID != "step-1-tc-0" {
+		t.Fatalf("expected paired CallId step-1-tc-0, got %q", gotID)
+	}
 	if agyMsgs[2].Parts[0].GetToolResult().GetOutput() != "package main" {
 		t.Fatalf("expected tool result part from GENERIC step")
+	}
+}
+
+func TestAntigravityOrderingAndToolResultPairing(t *testing.T) {
+	lines := []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-25T15:10:00Z","content":"<USER_REQUEST>\nInspect project\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T15:10:02Z","model":"gemini-4","thinking":"Need two reads","content":"Checking two files first.","tool_calls":[{"name":"read_file","args":{"Path":"a.go"}},{"name":"read_file","args":{"Path":"b.go"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T15:10:03Z","content":"package a"}`,
+		`{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T15:10:04Z","content":"package b"}`,
+		// Interrupted step with 1 tool call and 0 GENERIC outputs must not shift pairing for step 5.
+		`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T15:10:05Z","model":"gemini-4","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 10"}}]}`,
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T15:10:06Z","model":"gemini-4","content":"Running replacement command.","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo ok"}}]}`,
+		`{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-25T15:10:07Z","content":"ok"}`,
+	}
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, _, _, _, err := parseAntigravityTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 7 {
+		t.Fatalf("got %d messages, want 7", len(msgs))
+	}
+
+	// Step 1 must emit parts in order: Thinking -> Text -> ToolCall(0) -> ToolCall(1).
+	p1 := msgs[1].Parts
+	if len(p1) != 4 {
+		t.Fatalf("step 1 parts len = %d, want 4", len(p1))
+	}
+	if p1[0].GetThinking().GetText() != "Need two reads" {
+		t.Fatalf("part[0] = %+v, want Thinking", p1[0])
+	}
+	if p1[1].GetText().GetText() != "Checking two files first." {
+		t.Fatalf("part[1] = %+v, want Text", p1[1])
+	}
+	if p1[2].GetToolCall().GetCallId() != "step-1-tc-0" || p1[3].GetToolCall().GetCallId() != "step-1-tc-1" {
+		t.Fatalf("unexpected tool call ids: %q, %q", p1[2].GetToolCall().GetCallId(), p1[3].GetToolCall().GetCallId())
+	}
+
+	// Steps 2 & 3 pair FIFO with step-1-tc-0 and step-1-tc-1 under ROLE_TOOL.
+	if msgs[2].Role != sidekickv1.Role_ROLE_TOOL || msgs[2].Parts[0].GetToolResult().GetCallId() != "step-1-tc-0" {
+		t.Fatalf("step 2 = (role=%v, callId=%q)", msgs[2].Role, msgs[2].Parts[0].GetToolResult().GetCallId())
+	}
+	if msgs[3].Role != sidekickv1.Role_ROLE_TOOL || msgs[3].Parts[0].GetToolResult().GetCallId() != "step-1-tc-1" {
+		t.Fatalf("step 3 = (role=%v, callId=%q)", msgs[3].Role, msgs[3].Parts[0].GetToolResult().GetCallId())
+	}
+
+	// Step 6 pairs with step-5-tc-0, unaffected by interrupted step 4.
+	if msgs[6].Role != sidekickv1.Role_ROLE_TOOL || msgs[6].Parts[0].GetToolResult().GetCallId() != "step-5-tc-0" {
+		t.Fatalf("step 6 = (role=%v, callId=%q), want step-5-tc-0", msgs[6].Role, msgs[6].Parts[0].GetToolResult().GetCallId())
+	}
+}
+
+func TestPaginateMessagesBeforeWindow(t *testing.T) {
+	msgs := make([]*sidekickv1.Message, 0, 10)
+	for i := 1; i <= 10; i++ {
+		msgs = append(msgs, &sidekickv1.Message{Seq: uint64(i)})
+	}
+	seqs := func(in []*sidekickv1.Message) []uint64 {
+		out := make([]uint64, len(in))
+		for i, m := range in {
+			out[i] = m.Seq
+		}
+		return out
+	}
+	eq := func(got, want []uint64) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	// First paint: no cursors returns the newest page, oldest-first, so the client can render the
+	// tail of a long transcript without downloading all of it.
+	page, more := paginateMessagesBefore(msgs, 0, 0, 4)
+	if want := []uint64{7, 8, 9, 10}; !eq(seqs(page), want) || !more {
+		t.Fatalf("tail page = %v more=%v, want %v more=true", seqs(page), more, want)
+	}
+
+	// Backfill: before_seq walks backwards one page at a time.
+	page, more = paginateMessagesBefore(msgs, 0, 7, 3)
+	if want := []uint64{4, 5, 6}; !eq(seqs(page), want) || !more {
+		t.Fatalf("backfill page = %v more=%v, want %v more=true", seqs(page), more, want)
+	}
+
+	// Oldest page reports no more history behind it.
+	page, more = paginateMessagesBefore(msgs, 0, 4, 5)
+	if want := []uint64{1, 2, 3}; !eq(seqs(page), want) || more {
+		t.Fatalf("first page = %v more=%v, want %v more=false", seqs(page), more, want)
+	}
+
+	// Forward cursor still means the live tail: seq > after_seq.
+	page, more = paginateMessagesBefore(msgs, 8, 0, 5)
+	if want := []uint64{9, 10}; !eq(seqs(page), want) || more {
+		t.Fatalf("forward page = %v more=%v, want %v more=false", seqs(page), more, want)
+	}
+
+	// Empty transcript must not panic or report phantom history.
+	page, more = paginateMessagesBefore(nil, 0, 0, 10)
+	if len(page) != 0 || more {
+		t.Fatalf("empty page = %v more=%v", seqs(page), more)
 	}
 }

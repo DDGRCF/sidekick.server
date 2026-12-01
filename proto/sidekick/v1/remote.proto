@@ -124,6 +124,15 @@ message Conversation {
   bool resumable = 3;
 }
 
+enum SessionActivity {
+  SESSION_ACTIVITY_UNSPECIFIED = 0;
+  SESSION_ACTIVITY_IDLE = 1;
+  SESSION_ACTIVITY_WORKING = 2;
+  SESSION_ACTIVITY_WAITING_APPROVAL = 3;
+  SESSION_ACTIVITY_WAITING_INPUT = 4;
+  SESSION_ACTIVITY_ERROR = 5;
+}
+
 // A live (or recently live) multiplexer session running a sidekick tool.
 message Session {
   // Multiplexer session name, i.e. sidekick's sid:
@@ -140,6 +149,9 @@ message Session {
   // A local client (Neovim terminal or mux client) is attached right now.
   bool attached_locally = 9;
   int64 last_activity_unix_ms = 10;
+  SessionActivity activity = 11;
+  string status_text = 12;
+  int64 activity_since_unix_ms = 13;
 }
 
 message ListSessionsRequest {}
@@ -317,9 +329,16 @@ message GetMessagesRequest {
   string tool = 1;
   string conversation_id = 2;
   // Return messages with seq > after_seq.
+  // Ignored when before_seq > 0; the two cursors are mutually exclusive so a
+  // client either walks forward (live tail) or backward (history backfill).
   uint64 after_seq = 3;
   // Defaults to 100, capped at 500 by the bridge.
   uint32 limit = 4;
+  // Return the newest messages with seq < before_seq, oldest-first in the
+  // response. 0 means "unset". First page: before_seq = 0 returns the newest
+  // `limit` messages, so a phone can render the tail without downloading the
+  // whole transcript.
+  uint64 before_seq = 5;
 }
 
 message GetMessagesResponse {

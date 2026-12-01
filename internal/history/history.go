@@ -58,7 +58,7 @@ type Parser interface {
 	Roots(cfg ToolCfg) []string
 	List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error)
 	Find(ctx context.Context, root, convID string) (Handle, error)
-	Messages(ctx context.Context, h Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error)
+	Messages(ctx context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error)
 	Watch(ctx context.Context, h Handle) (<-chan Event, error)
 }
 
@@ -125,11 +125,29 @@ func ParseTimestamp(v any) int64 {
 }
 
 func paginateMessages(msgs []*sidekickv1.Message, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool) {
+	return paginateMessagesBefore(msgs, afterSeq, 0, limit)
+}
+
+// paginateMessagesBefore selects a window of messages by cursor.
+//
+// Two mutually exclusive modes:
+//   - forward (beforeSeq == 0): messages with seq > afterSeq, oldest first. This is the live
+//     tail a client polls for new turns.
+//   - backward (beforeSeq > 0, or beforeSeq == 0 with afterSeq == 0 via paginateMessagesBeforeTail):
+//     the newest messages with seq < beforeSeq, returned oldest-first so the caller can prepend
+//     the page without re-sorting.
+//
+// Returning the tail page by default matters for first paint: a phone must be able to render the
+// bottom of a long transcript without downloading the whole thing.
+func paginateMessagesBefore(msgs []*sidekickv1.Message, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool) {
 	if limit == 0 {
 		limit = 100
 	}
 	if limit > 500 {
 		limit = 500
+	}
+	if beforeSeq > 0 || (afterSeq == 0 && beforeSeq == 0) {
+		return tailPage(msgs, beforeSeq, limit)
 	}
 	var filtered []*sidekickv1.Message
 	for _, m := range msgs {
@@ -141,6 +159,22 @@ func paginateMessages(msgs []*sidekickv1.Message, afterSeq uint64, limit uint32)
 		return filtered[:limit], true
 	}
 	return filtered, false
+}
+
+// tailPage returns up to limit messages with seq < beforeSeq (all of them when beforeSeq is 0),
+// oldest-first. The bool reports whether older messages remain before the returned window.
+func tailPage(msgs []*sidekickv1.Message, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool) {
+	eligible := make([]*sidekickv1.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if beforeSeq == 0 || m.Seq < beforeSeq {
+			eligible = append(eligible, m)
+		}
+	}
+	if uint32(len(eligible)) <= limit {
+		return eligible, false
+	}
+	start := len(eligible) - int(limit)
+	return eligible[start:], true
 }
 
 func lastPreview(msgs []*sidekickv1.Message) string {

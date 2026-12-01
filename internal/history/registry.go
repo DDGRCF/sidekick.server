@@ -147,9 +147,15 @@ func (r *Registry) Find(ctx context.Context, tool, convID string) (Handle, Parse
 
 // GetMessages finds convID and returns messages after afterSeq.
 func (r *Registry) GetMessages(ctx context.Context, tool, convID string, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	return r.GetMessagesBefore(ctx, tool, convID, afterSeq, 0, limit)
+}
+
+// GetMessagesBefore adds the backward cursor: beforeSeq > 0 returns the newest messages older
+// than that seq, which is how a client backfills a long transcript page by page.
+func (r *Registry) GetMessagesBefore(ctx context.Context, tool, convID string, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
 	h, p, err := r.Find(ctx, tool, convID)
 	if err != nil {
 		return nil, false, err
 	}
-	return p.Messages(ctx, h, afterSeq, limit)
+	return p.Messages(ctx, h, afterSeq, beforeSeq, limit)
 }

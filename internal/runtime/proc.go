@@ -178,11 +178,12 @@ type sessionBase struct {
 	instanceID string
 	stateDir   string
 
-	mu             sync.Mutex
-	convID         string
-	title          string
-	lastActivityMs int64
-	closed         bool
+	mu              sync.Mutex
+	convID          string
+	title           string
+	lastActivityMs  int64
+	activitySinceMs int64
+	closed          bool
 
 	cfg          *sidekickv1.SessionConfig
 	draft        *sidekickv1.StreamingDraft
@@ -209,9 +210,10 @@ func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *session
 		instanceID:     spec.InstanceID,
 		stateDir:       spec.StateDir,
 		convID:         spec.ResumeConvID,
-		title:          defaultTitle(spec.Tool, spec.Cwd),
-		lastActivityMs: now,
-		requests:       make(map[string]*sidekickv1.RuntimeRequest),
+		title:           defaultTitle(spec.Tool, spec.Cwd),
+		lastActivityMs:  now,
+		activitySinceMs: now,
+		requests:        make(map[string]*sidekickv1.RuntimeRequest),
 		approvedKeys:   make(map[string]bool),
 		subs:           make(map[*subscriber]struct{}),
 		cfg: &sidekickv1.SessionConfig{
@@ -235,6 +237,51 @@ func (b *sessionBase) ID() string            { return b.sid }
 func (b *sessionBase) Tool() string          { return b.tool }
 func (b *sessionBase) Cwd() string           { return b.cwd }
 
+func (b *sessionBase) activityLocked() (sidekickv1.SessionActivity, string, int64) {
+	for _, id := range b.requestOrder {
+		req, ok := b.requests[id]
+		if !ok || req.Resolved {
+			continue
+		}
+		if req.Kind == sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_APPROVAL {
+			txt := strings.TrimSpace(req.Title)
+			if txt == "" {
+				if tn := strings.TrimSpace(req.ToolName); tn != "" {
+					txt = "申请执行 " + tn
+				} else {
+					txt = "等待审批"
+				}
+			}
+			return sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_APPROVAL, txt, b.activitySinceMs
+		}
+	}
+	for _, id := range b.requestOrder {
+		req, ok := b.requests[id]
+		if !ok || req.Resolved {
+			continue
+		}
+		if req.Kind == sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT {
+			txt := ""
+			if n := len(req.Questions); n > 0 {
+				txt = fmt.Sprintf("%d 个问题等待你的选择", n)
+			} else if t := strings.TrimSpace(req.Title); t != "" {
+				txt = t
+			} else {
+				txt = "等待你的选择"
+			}
+			return sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT, txt, b.activitySinceMs
+		}
+	}
+	if b.cfg != nil && b.cfg.IsRunning {
+		txt := "正在处理…"
+		if b.draft != nil && b.draft.Active && strings.TrimSpace(b.draft.Status) != "" {
+			txt = strings.TrimSpace(b.draft.Status)
+		}
+		return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, txt, b.activitySinceMs
+	}
+	return sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE, "", b.lastActivityMs
+}
+
 func (b *sessionBase) ProtoSession() *sidekickv1.Session {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -246,17 +293,21 @@ func (b *sessionBase) ProtoSession() *sidekickv1.Session {
 			Resumable: true,
 		}
 	}
+	act, statusText, sinceMs := b.activityLocked()
 	return &sidekickv1.Session{
-		Id:                 b.sid,
-		Tool:               b.tool,
-		Cwd:                b.cwd,
-		InstanceId:         b.instanceID,
-		Title:              b.title,
-		Conversation:       conv,
-		Backend:            sidekickv1.Backend_BACKEND_RPC,
-		Live:               !b.closed,
-		AttachedLocally:    false,
-		LastActivityUnixMs: b.lastActivityMs,
+		Id:                  b.sid,
+		Tool:                b.tool,
+		Cwd:                 b.cwd,
+		InstanceId:          b.instanceID,
+		Title:               b.title,
+		Conversation:        conv,
+		Backend:             sidekickv1.Backend_BACKEND_RPC,
+		Live:                !b.closed,
+		AttachedLocally:     false,
+		LastActivityUnixMs:  b.lastActivityMs,
+		Activity:            act,
+		StatusText:          statusText,
+		ActivitySinceUnixMs: sinceMs,
 	}
 }
 
@@ -481,16 +532,20 @@ func (b *sessionBase) setConversationID(cid string) {
 	b.convID = cid
 	b.persistStateLocked()
 	conv := &sidekickv1.Conversation{Id: cid, Provider: b.tool, Resumable: true}
+	act, statusText, sinceMs := b.activityLocked()
 	sess := &sidekickv1.Session{
-		Id:                 b.sid,
-		Tool:               b.tool,
-		Cwd:                b.cwd,
-		InstanceId:         b.instanceID,
-		Title:              b.title,
-		Conversation:       conv,
-		Backend:            sidekickv1.Backend_BACKEND_RPC,
-		Live:               !b.closed,
-		LastActivityUnixMs: b.lastActivityMs,
+		Id:                  b.sid,
+		Tool:                b.tool,
+		Cwd:                 b.cwd,
+		InstanceId:          b.instanceID,
+		Title:               b.title,
+		Conversation:        conv,
+		Backend:             sidekickv1.Backend_BACKEND_RPC,
+		Live:                !b.closed,
+		LastActivityUnixMs:  b.lastActivityMs,
+		Activity:            act,
+		StatusText:          statusText,
+		ActivitySinceUnixMs: sinceMs,
 	}
 	b.emitLocked(Event{Updated: sess})
 	b.mu.Unlock()
@@ -499,10 +554,12 @@ func (b *sessionBase) setConversationID(cid string) {
 func (b *sessionBase) setRunning(running bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.lastActivityMs = time.Now().UnixMilli()
+	now := time.Now().UnixMilli()
+	b.lastActivityMs = now
 	if b.cfg == nil || b.cfg.IsRunning == running {
 		return
 	}
+	b.activitySinceMs = now
 	b.cfg.IsRunning = running
 	b.emitConfigLocked()
 }
@@ -575,6 +632,7 @@ func (b *sessionBase) openRequest(req *sidekickv1.RuntimeRequest) {
 		b.requestOrder = append(b.requestOrder, cp.RequestId)
 	}
 	b.requests[cp.RequestId] = cp
+	b.activitySinceMs = time.Now().UnixMilli()
 	b.emitLocked(Event{Request: proto.Clone(cp).(*sidekickv1.RuntimeRequest)})
 	if b.draft != nil && b.draft.Active {
 		status := "等待输入…"
@@ -599,6 +657,7 @@ func (b *sessionBase) resolveRequest(reqID string) {
 	}
 	req.Resolved = true
 	delete(b.requests, reqID)
+	b.activitySinceMs = time.Now().UnixMilli()
 	b.emitLocked(Event{Request: req})
 	if len(b.requests) == 0 && b.draft != nil && b.draft.Active &&
 		(b.draft.Status == "等待输入…" || b.draft.Status == "等待审批…") {

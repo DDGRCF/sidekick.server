@@ -56,6 +56,7 @@ func parseCodexFile(path string) (codexParsed, error) {
 	var res codexParsed
 	var currentModel string
 	var seq uint64
+	var lastFromEventMsg bool
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 8192), 16*1024*1024)
@@ -106,12 +107,46 @@ func parseCodexFile(path string) (codexParsed, error) {
 			if err := json.Unmarshal(raw.Payload, &tc); err == nil && tc.Model != "" {
 				currentModel = tc.Model
 			}
-		case "response_item":
-			msg := parseCodexResponseItem(raw.Payload, ts, currentModel)
+		case "event_msg":
+			// Older Codex CLI versions (<=0.146) emit `event_msg/agent_message` for running
+			// commentary (sometimes without a matching `response_item`), while otherwise
+			// duplicating an adjacent `response_item/message`. Newer versions (>=0.147) write
+			// commentary directly to `response_item`; adjacent identical pairs are merged below.
+			msg := parseCodexEventMsg(raw.Payload, ts, currentModel)
 			if msg != nil {
+				if len(res.msgs) > 0 && !lastFromEventMsg {
+					if prevTxt := codexAssistantText(res.msgs[len(res.msgs)-1]); prevTxt != "" && prevTxt == codexAssistantText(msg) {
+						continue
+					}
+				}
 				seq++
 				msg.Seq = seq
 				res.msgs = append(res.msgs, msg)
+				lastFromEventMsg = true
+			}
+		case "response_item":
+			msg := parseCodexResponseItem(raw.Payload, ts, currentModel)
+			if msg != nil {
+				if lastFromEventMsg && len(res.msgs) > 0 {
+					prev := res.msgs[len(res.msgs)-1]
+					if prevTxt := codexAssistantText(prev); prevTxt != "" && prevTxt == codexAssistantText(msg) {
+						// Merge in-place while preserving prev.Seq so watchJSONLFile never observes a length drop or seq shift.
+						msg.Seq = prev.Seq
+						if msg.CreatedUnixMs == 0 {
+							msg.CreatedUnixMs = prev.CreatedUnixMs
+						}
+						if msg.Model == "" {
+							msg.Model = prev.Model
+						}
+						res.msgs[len(res.msgs)-1] = msg
+						lastFromEventMsg = false
+						continue
+					}
+				}
+				seq++
+				msg.Seq = seq
+				res.msgs = append(res.msgs, msg)
+				lastFromEventMsg = false
 				if res.title == "" && msg.Role == sidekickv1.Role_ROLE_USER {
 					for _, p := range msg.Parts {
 						if tp := p.GetText(); tp != nil && strings.TrimSpace(tp.Text) != "" {
@@ -130,6 +165,48 @@ func parseCodexFile(path string) (codexParsed, error) {
 		res.updatedMs = info.ModTime().UnixMilli()
 	}
 	return res, nil
+}
+
+func codexAssistantText(m *sidekickv1.Message) string {
+	if m == nil || m.Role != sidekickv1.Role_ROLE_ASSISTANT || len(m.Parts) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, p := range m.Parts {
+		tp := p.GetText()
+		if tp == nil {
+			return ""
+		}
+		if t := strings.TrimSpace(tp.Text); t != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(t)
+		}
+	}
+	return sb.String()
+}
+
+// parseCodexEventMsg extracts assistant text from legacy Codex `event_msg/agent_message` records.
+// Adjacent duplicates with `response_item/message` are deduplicated in-place by parseCodexFile.
+func parseCodexEventMsg(payload json.RawMessage, ts int64, model string) *sidekickv1.Message {
+	var ev struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(payload, &ev); err != nil || ev.Type != "agent_message" {
+		return nil
+	}
+	txt := strings.TrimSpace(ev.Message)
+	if txt == "" {
+		return nil
+	}
+	return &sidekickv1.Message{
+		Role:          sidekickv1.Role_ROLE_ASSISTANT,
+		Parts:         []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}}}},
+		CreatedUnixMs: ts,
+		Model:         model,
+	}
 }
 
 func parseCodexResponseItem(payload json.RawMessage, ts int64, model string) *sidekickv1.Message {
@@ -528,12 +605,12 @@ func (p CodexParser) Find(ctx context.Context, root, convID string) (Handle, err
 }
 
 // Messages returns normalized messages on the main chain after afterSeq.
-func (CodexParser) Messages(_ context.Context, h Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+func (CodexParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
 	parsed, err := parseCodexFile(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
-	msgs, more := paginateMessages(parsed.msgs, afterSeq, limit)
+	msgs, more := paginateMessagesBefore(parsed.msgs, afterSeq, beforeSeq, limit)
 	return msgs, more, nil
 }
 

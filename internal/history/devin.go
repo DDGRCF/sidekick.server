@@ -331,12 +331,12 @@ func extractDevinThinking(v any) string {
 }
 
 // Messages loads the main chain for h and paginates after afterSeq.
-func (DevinParser) Messages(ctx context.Context, h Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+func (DevinParser) Messages(ctx context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
 	msgs, _, _, err := loadDevinChain(ctx, h.Path, h.ConversationID)
 	if err != nil {
 		return nil, false, err
 	}
-	out, more := paginateMessages(msgs, afterSeq, limit)
+	out, more := paginateMessagesBefore(msgs, afterSeq, beforeSeq, limit)
 	return out, more, nil
 }
 

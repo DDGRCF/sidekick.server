@@ -1126,7 +1126,8 @@ func (p pagingTestParser) List(context.Context, string) ([]*sidekickv1.HistoryEn
 func (p pagingTestParser) Find(context.Context, string, string) (history.Handle, error) {
 	return history.Handle{}, nil
 }
-func (p pagingTestParser) Messages(_ context.Context, _ history.Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+func (p pagingTestParser) Messages(_ context.Context, _ history.Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	_ = beforeSeq
 	var out []*sidekickv1.Message
 	for seq := uint64(1); seq <= uint64(p.total); seq++ {
 		if seq <= afterSeq {
@@ -1215,5 +1216,52 @@ func TestManagerStartReusesLiveConversation(t *testing.T) {
 	}
 	if got != existing {
 		t.Fatalf("Start did not reuse existing conversation session: got %#v want %#v", got, existing)
+	}
+}
+
+func TestSessionBaseProtoSessionActivity(t *testing.T) {
+	b := newSessionBase(StartSpec{
+		SID:  "pi test",
+		Tool: "pi",
+		Cwd:  t.TempDir(),
+	}, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED)
+
+	if ps := b.ProtoSession(); ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE {
+		t.Fatalf("initial activity = %v, want IDLE", ps.Activity)
+	}
+
+	b.setRunning(true)
+	if ps := b.ProtoSession(); ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING || ps.ActivitySinceUnixMs <= 0 {
+		t.Fatalf("running activity = (%v, since=%d), want WORKING", ps.Activity, ps.ActivitySinceUnixMs)
+	}
+
+	b.openRequest(&sidekickv1.RuntimeRequest{
+		RequestId: "in-1",
+		Kind:      sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT,
+		Questions: []*sidekickv1.RuntimeQuestion{{Id: "q1", Question: "Choose"}},
+	})
+	if ps := b.ProtoSession(); ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT || !strings.Contains(ps.StatusText, "1 个问题") {
+		t.Fatalf("input activity = (%v, %q), want WAITING_INPUT", ps.Activity, ps.StatusText)
+	}
+
+	// Approval takes precedence over user input.
+	b.openRequest(&sidekickv1.RuntimeRequest{
+		RequestId: "ap-1",
+		Kind:      sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_APPROVAL,
+		ToolName:  "bash",
+	})
+	if ps := b.ProtoSession(); ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_APPROVAL || !strings.Contains(ps.StatusText, "bash") {
+		t.Fatalf("approval activity = (%v, %q), want WAITING_APPROVAL", ps.Activity, ps.StatusText)
+	}
+
+	b.resolveRequest("ap-1")
+	if ps := b.ProtoSession(); ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT {
+		t.Fatalf("after approval resolved = %v, want WAITING_INPUT", ps.Activity)
+	}
+
+	b.resolveRequest("in-1")
+	b.setRunning(false)
+	if ps := b.ProtoSession(); ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE {
+		t.Fatalf("after idle = %v, want IDLE", ps.Activity)
 	}
 }

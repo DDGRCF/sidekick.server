@@ -147,7 +147,7 @@ func loadAllHistoryMessages(ctx context.Context, p history.Parser, h history.Han
 	var out []*sidekickv1.Message
 	var after uint64
 	for {
-		page, more, err := p.Messages(ctx, h, after, 500)
+		page, more, err := p.Messages(ctx, h, after, 0, 500)
 		if err != nil {
 			return nil, err
 		}

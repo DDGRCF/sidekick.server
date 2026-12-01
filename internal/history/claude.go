@@ -495,12 +495,12 @@ func (p ClaudeParser) Find(ctx context.Context, root, convID string) (Handle, er
 }
 
 // Messages returns normalized messages after afterSeq.
-func (ClaudeParser) Messages(_ context.Context, h Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+func (ClaudeParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
 	parsed, err := parseClaudeFile(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
-	msgs, more := paginateMessages(parsed.msgs, afterSeq, limit)
+	msgs, more := paginateMessagesBefore(parsed.msgs, afterSeq, beforeSeq, limit)
 	return msgs, more, nil
 }
 

@@ -531,12 +531,12 @@ func (p PiParser) Find(ctx context.Context, root, convID string) (Handle, error)
 }
 
 // Messages returns normalized messages on the flattened main chain.
-func (PiParser) Messages(_ context.Context, h Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+func (PiParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
 	parsed, err := parsePiFile(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
-	msgs, more := paginateMessages(parsed.msgs, afterSeq, limit)
+	msgs, more := paginateMessagesBefore(parsed.msgs, afterSeq, beforeSeq, limit)
 	return msgs, more, nil
 }
 

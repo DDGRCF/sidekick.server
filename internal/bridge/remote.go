@@ -135,7 +135,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 
 	case *sidekickv1.Frame_GetMessages:
 		req := body.GetMessages
-		msgs, more, err := h.Svc.GetMessages(ctx, req.Tool, req.ConversationId, req.AfterSeq, req.Limit)
+		msgs, more, err := h.Svc.GetMessagesBefore(ctx, req.Tool, req.ConversationId, req.AfterSeq, req.BeforeSeq, req.Limit)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -739,7 +739,7 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 
 	// Seed already-known messages so committed tail won't duplicate in live draft,
 	// while sending any new items after afterSeq.
-	allMsgs, _, err := parser.Messages(ctx, handle, 0, 500)
+	allMsgs, _, err := parser.Messages(ctx, handle, 0, 0, 500)
 	if err == nil {
 		var lastAssistant *sidekickv1.Message
 		for _, m := range allMsgs {

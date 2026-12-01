@@ -188,6 +188,7 @@ func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 				Live:               true,
 				AttachedLocally:    ms.AttachedLocally,
 				LastActivityUnixMs: ms.LastActivityUnixMs,
+				Activity:           sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE,
 			}
 			if rec, ok := byKey[ms.ID]; ok {
 				ps.Cwd = rec.Cwd
@@ -201,6 +202,13 @@ func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 						Provider:  rec.Conversation.Provider,
 						Resumable: rec.Conversation.Resumable,
 					}
+				}
+			}
+			if ps.Conversation != nil && ps.Conversation.Id != "" {
+				if act, ok := state.ReadNativeActivity(s.StateDir, ps.Tool, ps.Conversation.Id, time.Now()); ok {
+					ps.Activity = act.Activity
+					ps.StatusText = act.StatusText
+					ps.ActivitySinceUnixMs = act.UpdatedMs
 				}
 			}
 			out = append(out, ps)
@@ -632,10 +640,17 @@ func (s *Service) ListHistory(ctx context.Context, tool, cwd string, limit uint3
 
 // GetMessages returns normalized messages for tool/convID after afterSeq.
 func (s *Service) GetMessages(ctx context.Context, tool, convID string, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	return s.GetMessagesBefore(ctx, tool, convID, afterSeq, 0, limit)
+}
+
+// GetMessagesBefore is GetMessages with the backward cursor. beforeSeq > 0 asks for the newest
+// messages older than that seq, which lets a client load only the tail of a long transcript on
+// first paint instead of pulling every message before it can render anything.
+func (s *Service) GetMessagesBefore(ctx context.Context, tool, convID string, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
 	if !s.Cfg.ValidateTool(tool) {
 		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
 	}
-	if s.Runtime != nil {
+	if s.Runtime != nil && beforeSeq == 0 {
 		if rtSess := s.Runtime.FindByConversation(tool, convID); rtSess != nil {
 			if memMsgs := rtSess.Messages(afterSeq, limit); len(memMsgs) > 0 {
 				if s.Media != nil {
@@ -651,7 +666,7 @@ func (s *Service) GetMessages(ctx context.Context, tool, convID string, afterSeq
 	if !s.History.SupportsStructured(tool) {
 		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tool does not support structured history", nil)
 	}
-	msgs, more, err := s.History.GetMessages(ctx, tool, convID, afterSeq, limit)
+	msgs, more, err := s.History.GetMessagesBefore(ctx, tool, convID, afterSeq, beforeSeq, limit)
 	if err != nil {
 		if errors.Is(err, history.ErrNotFound) {
 			return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error(), err)

@@ -185,6 +185,64 @@ func (Backend) EnumDescriptor() ([]byte, []int) {
 	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{2}
 }
 
+type SessionActivity int32
+
+const (
+	SessionActivity_SESSION_ACTIVITY_UNSPECIFIED      SessionActivity = 0
+	SessionActivity_SESSION_ACTIVITY_IDLE             SessionActivity = 1
+	SessionActivity_SESSION_ACTIVITY_WORKING          SessionActivity = 2
+	SessionActivity_SESSION_ACTIVITY_WAITING_APPROVAL SessionActivity = 3
+	SessionActivity_SESSION_ACTIVITY_WAITING_INPUT    SessionActivity = 4
+	SessionActivity_SESSION_ACTIVITY_ERROR            SessionActivity = 5
+)
+
+// Enum value maps for SessionActivity.
+var (
+	SessionActivity_name = map[int32]string{
+		0: "SESSION_ACTIVITY_UNSPECIFIED",
+		1: "SESSION_ACTIVITY_IDLE",
+		2: "SESSION_ACTIVITY_WORKING",
+		3: "SESSION_ACTIVITY_WAITING_APPROVAL",
+		4: "SESSION_ACTIVITY_WAITING_INPUT",
+		5: "SESSION_ACTIVITY_ERROR",
+	}
+	SessionActivity_value = map[string]int32{
+		"SESSION_ACTIVITY_UNSPECIFIED":      0,
+		"SESSION_ACTIVITY_IDLE":             1,
+		"SESSION_ACTIVITY_WORKING":          2,
+		"SESSION_ACTIVITY_WAITING_APPROVAL": 3,
+		"SESSION_ACTIVITY_WAITING_INPUT":    4,
+		"SESSION_ACTIVITY_ERROR":            5,
+	}
+)
+
+func (x SessionActivity) Enum() *SessionActivity {
+	p := new(SessionActivity)
+	*p = x
+	return p
+}
+
+func (x SessionActivity) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SessionActivity) Descriptor() protoreflect.EnumDescriptor {
+	return file_sidekick_v1_remote_proto_enumTypes[3].Descriptor()
+}
+
+func (SessionActivity) Type() protoreflect.EnumType {
+	return &file_sidekick_v1_remote_proto_enumTypes[3]
+}
+
+func (x SessionActivity) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SessionActivity.Descriptor instead.
+func (SessionActivity) EnumDescriptor() ([]byte, []int) {
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{3}
+}
+
 type Role int32
 
 const (
@@ -224,11 +282,11 @@ func (x Role) String() string {
 }
 
 func (Role) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[3].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[4].Descriptor()
 }
 
 func (Role) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[3]
+	return &file_sidekick_v1_remote_proto_enumTypes[4]
 }
 
 func (x Role) Number() protoreflect.EnumNumber {
@@ -237,7 +295,7 @@ func (x Role) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Role.Descriptor instead.
 func (Role) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{3}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{4}
 }
 
 type ToolCallStatus int32
@@ -279,11 +337,11 @@ func (x ToolCallStatus) String() string {
 }
 
 func (ToolCallStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[4].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[5].Descriptor()
 }
 
 func (ToolCallStatus) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[4]
+	return &file_sidekick_v1_remote_proto_enumTypes[5]
 }
 
 func (x ToolCallStatus) Number() protoreflect.EnumNumber {
@@ -292,7 +350,7 @@ func (x ToolCallStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ToolCallStatus.Descriptor instead.
 func (ToolCallStatus) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{4}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{5}
 }
 
 type MediaKind int32
@@ -331,11 +389,11 @@ func (x MediaKind) String() string {
 }
 
 func (MediaKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[5].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[6].Descriptor()
 }
 
 func (MediaKind) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[5]
+	return &file_sidekick_v1_remote_proto_enumTypes[6]
 }
 
 func (x MediaKind) Number() protoreflect.EnumNumber {
@@ -344,7 +402,7 @@ func (x MediaKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MediaKind.Descriptor instead.
 func (MediaKind) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{5}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{6}
 }
 
 type Stream int32
@@ -389,11 +447,11 @@ func (x Stream) String() string {
 }
 
 func (Stream) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[6].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[7].Descriptor()
 }
 
 func (Stream) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[6]
+	return &file_sidekick_v1_remote_proto_enumTypes[7]
 }
 
 func (x Stream) Number() protoreflect.EnumNumber {
@@ -402,7 +460,7 @@ func (x Stream) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Stream.Descriptor instead.
 func (Stream) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{6}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{7}
 }
 
 // Allow-listed special keys; arbitrary key names are never accepted.
@@ -466,11 +524,11 @@ func (x Key) String() string {
 }
 
 func (Key) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[7].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[8].Descriptor()
 }
 
 func (Key) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[7]
+	return &file_sidekick_v1_remote_proto_enumTypes[8]
 }
 
 func (x Key) Number() protoreflect.EnumNumber {
@@ -479,7 +537,7 @@ func (x Key) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Key.Descriptor instead.
 func (Key) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{7}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{8}
 }
 
 type PresenceSource int32
@@ -515,11 +573,11 @@ func (x PresenceSource) String() string {
 }
 
 func (PresenceSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[8].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[9].Descriptor()
 }
 
 func (PresenceSource) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[8]
+	return &file_sidekick_v1_remote_proto_enumTypes[9]
 }
 
 func (x PresenceSource) Number() protoreflect.EnumNumber {
@@ -528,7 +586,7 @@ func (x PresenceSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PresenceSource.Descriptor instead.
 func (PresenceSource) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{8}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{9}
 }
 
 type SlashCommandSource int32
@@ -573,11 +631,11 @@ func (x SlashCommandSource) String() string {
 }
 
 func (SlashCommandSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[9].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[10].Descriptor()
 }
 
 func (SlashCommandSource) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[9]
+	return &file_sidekick_v1_remote_proto_enumTypes[10]
 }
 
 func (x SlashCommandSource) Number() protoreflect.EnumNumber {
@@ -586,7 +644,7 @@ func (x SlashCommandSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SlashCommandSource.Descriptor instead.
 func (SlashCommandSource) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{9}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{10}
 }
 
 type RuntimeMode int32
@@ -628,11 +686,11 @@ func (x RuntimeMode) String() string {
 }
 
 func (RuntimeMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[10].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[11].Descriptor()
 }
 
 func (RuntimeMode) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[10]
+	return &file_sidekick_v1_remote_proto_enumTypes[11]
 }
 
 func (x RuntimeMode) Number() protoreflect.EnumNumber {
@@ -641,7 +699,7 @@ func (x RuntimeMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RuntimeMode.Descriptor instead.
 func (RuntimeMode) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{10}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{11}
 }
 
 type RuntimeRequestKind int32
@@ -677,11 +735,11 @@ func (x RuntimeRequestKind) String() string {
 }
 
 func (RuntimeRequestKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_sidekick_v1_remote_proto_enumTypes[11].Descriptor()
+	return file_sidekick_v1_remote_proto_enumTypes[12].Descriptor()
 }
 
 func (RuntimeRequestKind) Type() protoreflect.EnumType {
-	return &file_sidekick_v1_remote_proto_enumTypes[11]
+	return &file_sidekick_v1_remote_proto_enumTypes[12]
 }
 
 func (x RuntimeRequestKind) Number() protoreflect.EnumNumber {
@@ -690,7 +748,7 @@ func (x RuntimeRequestKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RuntimeRequestKind.Descriptor instead.
 func (RuntimeRequestKind) EnumDescriptor() ([]byte, []int) {
-	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{11}
+	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{12}
 }
 
 type Frame struct {
@@ -1713,10 +1771,13 @@ type Session struct {
 	// The multiplexer session currently exists.
 	Live bool `protobuf:"varint,8,opt,name=live,proto3" json:"live,omitempty"`
 	// A local client (Neovim terminal or mux client) is attached right now.
-	AttachedLocally    bool  `protobuf:"varint,9,opt,name=attached_locally,json=attachedLocally,proto3" json:"attached_locally,omitempty"`
-	LastActivityUnixMs int64 `protobuf:"varint,10,opt,name=last_activity_unix_ms,json=lastActivityUnixMs,proto3" json:"last_activity_unix_ms,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	AttachedLocally     bool            `protobuf:"varint,9,opt,name=attached_locally,json=attachedLocally,proto3" json:"attached_locally,omitempty"`
+	LastActivityUnixMs  int64           `protobuf:"varint,10,opt,name=last_activity_unix_ms,json=lastActivityUnixMs,proto3" json:"last_activity_unix_ms,omitempty"`
+	Activity            SessionActivity `protobuf:"varint,11,opt,name=activity,proto3,enum=sidekick.v1.SessionActivity" json:"activity,omitempty"`
+	StatusText          string          `protobuf:"bytes,12,opt,name=status_text,json=statusText,proto3" json:"status_text,omitempty"`
+	ActivitySinceUnixMs int64           `protobuf:"varint,13,opt,name=activity_since_unix_ms,json=activitySinceUnixMs,proto3" json:"activity_since_unix_ms,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *Session) Reset() {
@@ -1815,6 +1876,27 @@ func (x *Session) GetAttachedLocally() bool {
 func (x *Session) GetLastActivityUnixMs() int64 {
 	if x != nil {
 		return x.LastActivityUnixMs
+	}
+	return 0
+}
+
+func (x *Session) GetActivity() SessionActivity {
+	if x != nil {
+		return x.Activity
+	}
+	return SessionActivity_SESSION_ACTIVITY_UNSPECIFIED
+}
+
+func (x *Session) GetStatusText() string {
+	if x != nil {
+		return x.StatusText
+	}
+	return ""
+}
+
+func (x *Session) GetActivitySinceUnixMs() int64 {
+	if x != nil {
+		return x.ActivitySinceUnixMs
 	}
 	return 0
 }
@@ -3179,9 +3261,16 @@ type GetMessagesRequest struct {
 	Tool           string                 `protobuf:"bytes,1,opt,name=tool,proto3" json:"tool,omitempty"`
 	ConversationId string                 `protobuf:"bytes,2,opt,name=conversation_id,json=conversationId,proto3" json:"conversation_id,omitempty"`
 	// Return messages with seq > after_seq.
+	// Ignored when before_seq > 0; the two cursors are mutually exclusive so a
+	// client either walks forward (live tail) or backward (history backfill).
 	AfterSeq uint64 `protobuf:"varint,3,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
 	// Defaults to 100, capped at 500 by the bridge.
-	Limit         uint32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	Limit uint32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	// Return the newest messages with seq < before_seq, oldest-first in the
+	// response. 0 means "unset". First page: before_seq = 0 returns the newest
+	// `limit` messages, so a phone can render the tail without downloading the
+	// whole transcript.
+	BeforeSeq     uint64 `protobuf:"varint,5,opt,name=before_seq,json=beforeSeq,proto3" json:"before_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3240,6 +3329,13 @@ func (x *GetMessagesRequest) GetAfterSeq() uint64 {
 func (x *GetMessagesRequest) GetLimit() uint32 {
 	if x != nil {
 		return x.Limit
+	}
+	return 0
+}
+
+func (x *GetMessagesRequest) GetBeforeSeq() uint64 {
+	if x != nil {
+		return x.BeforeSeq
 	}
 	return 0
 }
@@ -6019,7 +6115,7 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\fConversation\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\bprovider\x18\x02 \x01(\tR\bprovider\x12\x1c\n" +
-	"\tresumable\x18\x03 \x01(\bR\tresumable\"\xd7\x02\n" +
+	"\tresumable\x18\x03 \x01(\bR\tresumable\"\xe7\x03\n" +
 	"\aSession\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04tool\x18\x02 \x01(\tR\x04tool\x12\x10\n" +
@@ -6032,7 +6128,11 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x04live\x18\b \x01(\bR\x04live\x12)\n" +
 	"\x10attached_locally\x18\t \x01(\bR\x0fattachedLocally\x121\n" +
 	"\x15last_activity_unix_ms\x18\n" +
-	" \x01(\x03R\x12lastActivityUnixMs\"\x15\n" +
+	" \x01(\x03R\x12lastActivityUnixMs\x128\n" +
+	"\bactivity\x18\v \x01(\x0e2\x1c.sidekick.v1.SessionActivityR\bactivity\x12\x1f\n" +
+	"\vstatus_text\x18\f \x01(\tR\n" +
+	"statusText\x123\n" +
+	"\x16activity_since_unix_ms\x18\r \x01(\x03R\x13activitySinceUnixMs\"\x15\n" +
 	"\x13ListSessionsRequest\"H\n" +
 	"\x14ListSessionsResponse\x120\n" +
 	"\bsessions\x18\x01 \x03(\v2\x14.sidekick.v1.SessionR\bsessions\"\xb7\x02\n" +
@@ -6145,12 +6245,14 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x04role\x18\x03 \x01(\x0e2\x11.sidekick.v1.RoleR\x04role\x12'\n" +
 	"\x05parts\x18\x04 \x03(\v2\x11.sidekick.v1.PartR\x05parts\x12&\n" +
 	"\x0fcreated_unix_ms\x18\x05 \x01(\x03R\rcreatedUnixMs\x12\x14\n" +
-	"\x05model\x18\x06 \x01(\tR\x05model\"\x84\x01\n" +
+	"\x05model\x18\x06 \x01(\tR\x05model\"\xa3\x01\n" +
 	"\x12GetMessagesRequest\x12\x12\n" +
 	"\x04tool\x18\x01 \x01(\tR\x04tool\x12'\n" +
 	"\x0fconversation_id\x18\x02 \x01(\tR\x0econversationId\x12\x1b\n" +
 	"\tafter_seq\x18\x03 \x01(\x04R\bafterSeq\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\rR\x05limit\"x\n" +
+	"\x05limit\x18\x04 \x01(\rR\x05limit\x12\x1d\n" +
+	"\n" +
+	"before_seq\x18\x05 \x01(\x04R\tbeforeSeq\"x\n" +
 	"\x13GetMessagesResponse\x120\n" +
 	"\bmessages\x18\x01 \x03(\v2\x14.sidekick.v1.MessageR\bmessages\x12\x19\n" +
 	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x12\x14\n" +
@@ -6393,7 +6495,14 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x13BACKEND_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fBACKEND_TMUX\x10\x01\x12\x12\n" +
 	"\x0eBACKEND_ZELLIJ\x10\x02\x12\x0f\n" +
-	"\vBACKEND_RPC\x10\x03*_\n" +
+	"\vBACKEND_RPC\x10\x03*\xd3\x01\n" +
+	"\x0fSessionActivity\x12 \n" +
+	"\x1cSESSION_ACTIVITY_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15SESSION_ACTIVITY_IDLE\x10\x01\x12\x1c\n" +
+	"\x18SESSION_ACTIVITY_WORKING\x10\x02\x12%\n" +
+	"!SESSION_ACTIVITY_WAITING_APPROVAL\x10\x03\x12\"\n" +
+	"\x1eSESSION_ACTIVITY_WAITING_INPUT\x10\x04\x12\x1a\n" +
+	"\x16SESSION_ACTIVITY_ERROR\x10\x05*_\n" +
 	"\x04Role\x12\x14\n" +
 	"\x10ROLE_UNSPECIFIED\x10\x00\x12\r\n" +
 	"\tROLE_USER\x10\x01\x12\x12\n" +
@@ -6469,177 +6578,179 @@ func file_sidekick_v1_remote_proto_rawDescGZIP() []byte {
 	return file_sidekick_v1_remote_proto_rawDescData
 }
 
-var file_sidekick_v1_remote_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
+var file_sidekick_v1_remote_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
 var file_sidekick_v1_remote_proto_msgTypes = make([]protoimpl.MessageInfo, 64)
 var file_sidekick_v1_remote_proto_goTypes = []any{
 	(ProtocolVersion)(0),               // 0: sidekick.v1.ProtocolVersion
 	(ErrorCode)(0),                     // 1: sidekick.v1.ErrorCode
 	(Backend)(0),                       // 2: sidekick.v1.Backend
-	(Role)(0),                          // 3: sidekick.v1.Role
-	(ToolCallStatus)(0),                // 4: sidekick.v1.ToolCallStatus
-	(MediaKind)(0),                     // 5: sidekick.v1.MediaKind
-	(Stream)(0),                        // 6: sidekick.v1.Stream
-	(Key)(0),                           // 7: sidekick.v1.Key
-	(PresenceSource)(0),                // 8: sidekick.v1.PresenceSource
-	(SlashCommandSource)(0),            // 9: sidekick.v1.SlashCommandSource
-	(RuntimeMode)(0),                   // 10: sidekick.v1.RuntimeMode
-	(RuntimeRequestKind)(0),            // 11: sidekick.v1.RuntimeRequestKind
-	(*Frame)(nil),                      // 12: sidekick.v1.Frame
-	(*Hello)(nil),                      // 13: sidekick.v1.Hello
-	(*ToolInfo)(nil),                   // 14: sidekick.v1.ToolInfo
-	(*Workspace)(nil),                  // 15: sidekick.v1.Workspace
-	(*Error)(nil),                      // 16: sidekick.v1.Error
-	(*Ack)(nil),                        // 17: sidekick.v1.Ack
-	(*Conversation)(nil),               // 18: sidekick.v1.Conversation
-	(*Session)(nil),                    // 19: sidekick.v1.Session
-	(*ListSessionsRequest)(nil),        // 20: sidekick.v1.ListSessionsRequest
-	(*ListSessionsResponse)(nil),       // 21: sidekick.v1.ListSessionsResponse
-	(*HistoryEntry)(nil),               // 22: sidekick.v1.HistoryEntry
-	(*ListHistoryRequest)(nil),         // 23: sidekick.v1.ListHistoryRequest
-	(*ListHistoryResponse)(nil),        // 24: sidekick.v1.ListHistoryResponse
-	(*TextPart)(nil),                   // 25: sidekick.v1.TextPart
-	(*ThinkingPart)(nil),               // 26: sidekick.v1.ThinkingPart
-	(*ToolCallPart)(nil),               // 27: sidekick.v1.ToolCallPart
-	(*ToolResultPart)(nil),             // 28: sidekick.v1.ToolResultPart
-	(*MediaPart)(nil),                  // 29: sidekick.v1.MediaPart
-	(*Part)(nil),                       // 30: sidekick.v1.Part
-	(*GetMediaRequest)(nil),            // 31: sidekick.v1.GetMediaRequest
-	(*GetMediaResponse)(nil),           // 32: sidekick.v1.GetMediaResponse
-	(*UploadMediaRequest)(nil),         // 33: sidekick.v1.UploadMediaRequest
-	(*UploadMediaResponse)(nil),        // 34: sidekick.v1.UploadMediaResponse
-	(*HandoverSessionRequest)(nil),     // 35: sidekick.v1.HandoverSessionRequest
-	(*HandoverSessionResponse)(nil),    // 36: sidekick.v1.HandoverSessionResponse
-	(*Message)(nil),                    // 37: sidekick.v1.Message
-	(*GetMessagesRequest)(nil),         // 38: sidekick.v1.GetMessagesRequest
-	(*GetMessagesResponse)(nil),        // 39: sidekick.v1.GetMessagesResponse
-	(*SubscribeRequest)(nil),           // 40: sidekick.v1.SubscribeRequest
-	(*UnsubscribeRequest)(nil),         // 41: sidekick.v1.UnsubscribeRequest
-	(*Screen)(nil),                     // 42: sidekick.v1.Screen
-	(*SessionClosed)(nil),              // 43: sidekick.v1.SessionClosed
-	(*StreamingDraft)(nil),             // 44: sidekick.v1.StreamingDraft
-	(*InteractiveDialogOption)(nil),    // 45: sidekick.v1.InteractiveDialogOption
-	(*InteractiveDialog)(nil),          // 46: sidekick.v1.InteractiveDialog
-	(*SessionEvent)(nil),               // 47: sidekick.v1.SessionEvent
-	(*InputRequest)(nil),               // 48: sidekick.v1.InputRequest
-	(*KeysRequest)(nil),                // 49: sidekick.v1.KeysRequest
-	(*StartSessionRequest)(nil),        // 50: sidekick.v1.StartSessionRequest
-	(*StartSessionResponse)(nil),       // 51: sidekick.v1.StartSessionResponse
-	(*StopSessionRequest)(nil),         // 52: sidekick.v1.StopSessionRequest
-	(*Presence)(nil),                   // 53: sidekick.v1.Presence
-	(*ListFilesRequest)(nil),           // 54: sidekick.v1.ListFilesRequest
-	(*FileEntry)(nil),                  // 55: sidekick.v1.FileEntry
-	(*ListFilesResponse)(nil),          // 56: sidekick.v1.ListFilesResponse
-	(*SlashCommand)(nil),               // 57: sidekick.v1.SlashCommand
-	(*ListCommandsRequest)(nil),        // 58: sidekick.v1.ListCommandsRequest
-	(*ListCommandsResponse)(nil),       // 59: sidekick.v1.ListCommandsResponse
-	(*ModelOption)(nil),                // 60: sidekick.v1.ModelOption
-	(*SessionConfig)(nil),              // 61: sidekick.v1.SessionConfig
-	(*GetSessionConfigRequest)(nil),    // 62: sidekick.v1.GetSessionConfigRequest
-	(*SetSessionConfigRequest)(nil),    // 63: sidekick.v1.SetSessionConfigRequest
-	(*RuntimeRequestOption)(nil),       // 64: sidekick.v1.RuntimeRequestOption
-	(*RuntimeQuestion)(nil),            // 65: sidekick.v1.RuntimeQuestion
-	(*RuntimeRequest)(nil),             // 66: sidekick.v1.RuntimeRequest
-	(*RuntimeAnswer)(nil),              // 67: sidekick.v1.RuntimeAnswer
-	(*RespondRuntimeRequest)(nil),      // 68: sidekick.v1.RespondRuntimeRequest
-	(*InterruptTurnRequest)(nil),       // 69: sidekick.v1.InterruptTurnRequest
-	(*ChangedFile)(nil),                // 70: sidekick.v1.ChangedFile
-	(*DiagnosticItem)(nil),             // 71: sidekick.v1.DiagnosticItem
-	(*GetWorkspaceContextRequest)(nil), // 72: sidekick.v1.GetWorkspaceContextRequest
-	(*WorkspaceContext)(nil),           // 73: sidekick.v1.WorkspaceContext
-	(*OpenInNvimRequest)(nil),          // 74: sidekick.v1.OpenInNvimRequest
-	(*OpenInNvimResponse)(nil),         // 75: sidekick.v1.OpenInNvimResponse
+	(SessionActivity)(0),               // 3: sidekick.v1.SessionActivity
+	(Role)(0),                          // 4: sidekick.v1.Role
+	(ToolCallStatus)(0),                // 5: sidekick.v1.ToolCallStatus
+	(MediaKind)(0),                     // 6: sidekick.v1.MediaKind
+	(Stream)(0),                        // 7: sidekick.v1.Stream
+	(Key)(0),                           // 8: sidekick.v1.Key
+	(PresenceSource)(0),                // 9: sidekick.v1.PresenceSource
+	(SlashCommandSource)(0),            // 10: sidekick.v1.SlashCommandSource
+	(RuntimeMode)(0),                   // 11: sidekick.v1.RuntimeMode
+	(RuntimeRequestKind)(0),            // 12: sidekick.v1.RuntimeRequestKind
+	(*Frame)(nil),                      // 13: sidekick.v1.Frame
+	(*Hello)(nil),                      // 14: sidekick.v1.Hello
+	(*ToolInfo)(nil),                   // 15: sidekick.v1.ToolInfo
+	(*Workspace)(nil),                  // 16: sidekick.v1.Workspace
+	(*Error)(nil),                      // 17: sidekick.v1.Error
+	(*Ack)(nil),                        // 18: sidekick.v1.Ack
+	(*Conversation)(nil),               // 19: sidekick.v1.Conversation
+	(*Session)(nil),                    // 20: sidekick.v1.Session
+	(*ListSessionsRequest)(nil),        // 21: sidekick.v1.ListSessionsRequest
+	(*ListSessionsResponse)(nil),       // 22: sidekick.v1.ListSessionsResponse
+	(*HistoryEntry)(nil),               // 23: sidekick.v1.HistoryEntry
+	(*ListHistoryRequest)(nil),         // 24: sidekick.v1.ListHistoryRequest
+	(*ListHistoryResponse)(nil),        // 25: sidekick.v1.ListHistoryResponse
+	(*TextPart)(nil),                   // 26: sidekick.v1.TextPart
+	(*ThinkingPart)(nil),               // 27: sidekick.v1.ThinkingPart
+	(*ToolCallPart)(nil),               // 28: sidekick.v1.ToolCallPart
+	(*ToolResultPart)(nil),             // 29: sidekick.v1.ToolResultPart
+	(*MediaPart)(nil),                  // 30: sidekick.v1.MediaPart
+	(*Part)(nil),                       // 31: sidekick.v1.Part
+	(*GetMediaRequest)(nil),            // 32: sidekick.v1.GetMediaRequest
+	(*GetMediaResponse)(nil),           // 33: sidekick.v1.GetMediaResponse
+	(*UploadMediaRequest)(nil),         // 34: sidekick.v1.UploadMediaRequest
+	(*UploadMediaResponse)(nil),        // 35: sidekick.v1.UploadMediaResponse
+	(*HandoverSessionRequest)(nil),     // 36: sidekick.v1.HandoverSessionRequest
+	(*HandoverSessionResponse)(nil),    // 37: sidekick.v1.HandoverSessionResponse
+	(*Message)(nil),                    // 38: sidekick.v1.Message
+	(*GetMessagesRequest)(nil),         // 39: sidekick.v1.GetMessagesRequest
+	(*GetMessagesResponse)(nil),        // 40: sidekick.v1.GetMessagesResponse
+	(*SubscribeRequest)(nil),           // 41: sidekick.v1.SubscribeRequest
+	(*UnsubscribeRequest)(nil),         // 42: sidekick.v1.UnsubscribeRequest
+	(*Screen)(nil),                     // 43: sidekick.v1.Screen
+	(*SessionClosed)(nil),              // 44: sidekick.v1.SessionClosed
+	(*StreamingDraft)(nil),             // 45: sidekick.v1.StreamingDraft
+	(*InteractiveDialogOption)(nil),    // 46: sidekick.v1.InteractiveDialogOption
+	(*InteractiveDialog)(nil),          // 47: sidekick.v1.InteractiveDialog
+	(*SessionEvent)(nil),               // 48: sidekick.v1.SessionEvent
+	(*InputRequest)(nil),               // 49: sidekick.v1.InputRequest
+	(*KeysRequest)(nil),                // 50: sidekick.v1.KeysRequest
+	(*StartSessionRequest)(nil),        // 51: sidekick.v1.StartSessionRequest
+	(*StartSessionResponse)(nil),       // 52: sidekick.v1.StartSessionResponse
+	(*StopSessionRequest)(nil),         // 53: sidekick.v1.StopSessionRequest
+	(*Presence)(nil),                   // 54: sidekick.v1.Presence
+	(*ListFilesRequest)(nil),           // 55: sidekick.v1.ListFilesRequest
+	(*FileEntry)(nil),                  // 56: sidekick.v1.FileEntry
+	(*ListFilesResponse)(nil),          // 57: sidekick.v1.ListFilesResponse
+	(*SlashCommand)(nil),               // 58: sidekick.v1.SlashCommand
+	(*ListCommandsRequest)(nil),        // 59: sidekick.v1.ListCommandsRequest
+	(*ListCommandsResponse)(nil),       // 60: sidekick.v1.ListCommandsResponse
+	(*ModelOption)(nil),                // 61: sidekick.v1.ModelOption
+	(*SessionConfig)(nil),              // 62: sidekick.v1.SessionConfig
+	(*GetSessionConfigRequest)(nil),    // 63: sidekick.v1.GetSessionConfigRequest
+	(*SetSessionConfigRequest)(nil),    // 64: sidekick.v1.SetSessionConfigRequest
+	(*RuntimeRequestOption)(nil),       // 65: sidekick.v1.RuntimeRequestOption
+	(*RuntimeQuestion)(nil),            // 66: sidekick.v1.RuntimeQuestion
+	(*RuntimeRequest)(nil),             // 67: sidekick.v1.RuntimeRequest
+	(*RuntimeAnswer)(nil),              // 68: sidekick.v1.RuntimeAnswer
+	(*RespondRuntimeRequest)(nil),      // 69: sidekick.v1.RespondRuntimeRequest
+	(*InterruptTurnRequest)(nil),       // 70: sidekick.v1.InterruptTurnRequest
+	(*ChangedFile)(nil),                // 71: sidekick.v1.ChangedFile
+	(*DiagnosticItem)(nil),             // 72: sidekick.v1.DiagnosticItem
+	(*GetWorkspaceContextRequest)(nil), // 73: sidekick.v1.GetWorkspaceContextRequest
+	(*WorkspaceContext)(nil),           // 74: sidekick.v1.WorkspaceContext
+	(*OpenInNvimRequest)(nil),          // 75: sidekick.v1.OpenInNvimRequest
+	(*OpenInNvimResponse)(nil),         // 76: sidekick.v1.OpenInNvimResponse
 }
 var file_sidekick_v1_remote_proto_depIdxs = []int32{
 	0,  // 0: sidekick.v1.Frame.version:type_name -> sidekick.v1.ProtocolVersion
-	13, // 1: sidekick.v1.Frame.hello:type_name -> sidekick.v1.Hello
-	16, // 2: sidekick.v1.Frame.error:type_name -> sidekick.v1.Error
-	17, // 3: sidekick.v1.Frame.ack:type_name -> sidekick.v1.Ack
-	20, // 4: sidekick.v1.Frame.list_sessions:type_name -> sidekick.v1.ListSessionsRequest
-	21, // 5: sidekick.v1.Frame.sessions:type_name -> sidekick.v1.ListSessionsResponse
-	23, // 6: sidekick.v1.Frame.list_history:type_name -> sidekick.v1.ListHistoryRequest
-	24, // 7: sidekick.v1.Frame.history:type_name -> sidekick.v1.ListHistoryResponse
-	38, // 8: sidekick.v1.Frame.get_messages:type_name -> sidekick.v1.GetMessagesRequest
-	39, // 9: sidekick.v1.Frame.messages:type_name -> sidekick.v1.GetMessagesResponse
-	40, // 10: sidekick.v1.Frame.subscribe:type_name -> sidekick.v1.SubscribeRequest
-	41, // 11: sidekick.v1.Frame.unsubscribe:type_name -> sidekick.v1.UnsubscribeRequest
-	47, // 12: sidekick.v1.Frame.event:type_name -> sidekick.v1.SessionEvent
-	48, // 13: sidekick.v1.Frame.input:type_name -> sidekick.v1.InputRequest
-	49, // 14: sidekick.v1.Frame.keys:type_name -> sidekick.v1.KeysRequest
-	50, // 15: sidekick.v1.Frame.start_session:type_name -> sidekick.v1.StartSessionRequest
-	51, // 16: sidekick.v1.Frame.session_started:type_name -> sidekick.v1.StartSessionResponse
-	52, // 17: sidekick.v1.Frame.stop_session:type_name -> sidekick.v1.StopSessionRequest
-	53, // 18: sidekick.v1.Frame.presence:type_name -> sidekick.v1.Presence
-	31, // 19: sidekick.v1.Frame.get_media:type_name -> sidekick.v1.GetMediaRequest
-	32, // 20: sidekick.v1.Frame.media:type_name -> sidekick.v1.GetMediaResponse
-	54, // 21: sidekick.v1.Frame.list_files:type_name -> sidekick.v1.ListFilesRequest
-	56, // 22: sidekick.v1.Frame.files:type_name -> sidekick.v1.ListFilesResponse
-	58, // 23: sidekick.v1.Frame.list_commands:type_name -> sidekick.v1.ListCommandsRequest
-	59, // 24: sidekick.v1.Frame.commands:type_name -> sidekick.v1.ListCommandsResponse
-	33, // 25: sidekick.v1.Frame.upload_media:type_name -> sidekick.v1.UploadMediaRequest
-	34, // 26: sidekick.v1.Frame.upload_media_resp:type_name -> sidekick.v1.UploadMediaResponse
-	35, // 27: sidekick.v1.Frame.handover_session:type_name -> sidekick.v1.HandoverSessionRequest
-	36, // 28: sidekick.v1.Frame.handover_session_resp:type_name -> sidekick.v1.HandoverSessionResponse
-	62, // 29: sidekick.v1.Frame.get_session_config:type_name -> sidekick.v1.GetSessionConfigRequest
-	61, // 30: sidekick.v1.Frame.session_config:type_name -> sidekick.v1.SessionConfig
-	63, // 31: sidekick.v1.Frame.set_session_config:type_name -> sidekick.v1.SetSessionConfigRequest
-	68, // 32: sidekick.v1.Frame.respond_runtime_request:type_name -> sidekick.v1.RespondRuntimeRequest
-	69, // 33: sidekick.v1.Frame.interrupt_turn:type_name -> sidekick.v1.InterruptTurnRequest
-	72, // 34: sidekick.v1.Frame.get_workspace_context:type_name -> sidekick.v1.GetWorkspaceContextRequest
-	73, // 35: sidekick.v1.Frame.workspace_context:type_name -> sidekick.v1.WorkspaceContext
-	74, // 36: sidekick.v1.Frame.open_in_nvim:type_name -> sidekick.v1.OpenInNvimRequest
-	75, // 37: sidekick.v1.Frame.open_in_nvim_resp:type_name -> sidekick.v1.OpenInNvimResponse
-	14, // 38: sidekick.v1.Hello.tools:type_name -> sidekick.v1.ToolInfo
-	15, // 39: sidekick.v1.Hello.workspaces:type_name -> sidekick.v1.Workspace
+	14, // 1: sidekick.v1.Frame.hello:type_name -> sidekick.v1.Hello
+	17, // 2: sidekick.v1.Frame.error:type_name -> sidekick.v1.Error
+	18, // 3: sidekick.v1.Frame.ack:type_name -> sidekick.v1.Ack
+	21, // 4: sidekick.v1.Frame.list_sessions:type_name -> sidekick.v1.ListSessionsRequest
+	22, // 5: sidekick.v1.Frame.sessions:type_name -> sidekick.v1.ListSessionsResponse
+	24, // 6: sidekick.v1.Frame.list_history:type_name -> sidekick.v1.ListHistoryRequest
+	25, // 7: sidekick.v1.Frame.history:type_name -> sidekick.v1.ListHistoryResponse
+	39, // 8: sidekick.v1.Frame.get_messages:type_name -> sidekick.v1.GetMessagesRequest
+	40, // 9: sidekick.v1.Frame.messages:type_name -> sidekick.v1.GetMessagesResponse
+	41, // 10: sidekick.v1.Frame.subscribe:type_name -> sidekick.v1.SubscribeRequest
+	42, // 11: sidekick.v1.Frame.unsubscribe:type_name -> sidekick.v1.UnsubscribeRequest
+	48, // 12: sidekick.v1.Frame.event:type_name -> sidekick.v1.SessionEvent
+	49, // 13: sidekick.v1.Frame.input:type_name -> sidekick.v1.InputRequest
+	50, // 14: sidekick.v1.Frame.keys:type_name -> sidekick.v1.KeysRequest
+	51, // 15: sidekick.v1.Frame.start_session:type_name -> sidekick.v1.StartSessionRequest
+	52, // 16: sidekick.v1.Frame.session_started:type_name -> sidekick.v1.StartSessionResponse
+	53, // 17: sidekick.v1.Frame.stop_session:type_name -> sidekick.v1.StopSessionRequest
+	54, // 18: sidekick.v1.Frame.presence:type_name -> sidekick.v1.Presence
+	32, // 19: sidekick.v1.Frame.get_media:type_name -> sidekick.v1.GetMediaRequest
+	33, // 20: sidekick.v1.Frame.media:type_name -> sidekick.v1.GetMediaResponse
+	55, // 21: sidekick.v1.Frame.list_files:type_name -> sidekick.v1.ListFilesRequest
+	57, // 22: sidekick.v1.Frame.files:type_name -> sidekick.v1.ListFilesResponse
+	59, // 23: sidekick.v1.Frame.list_commands:type_name -> sidekick.v1.ListCommandsRequest
+	60, // 24: sidekick.v1.Frame.commands:type_name -> sidekick.v1.ListCommandsResponse
+	34, // 25: sidekick.v1.Frame.upload_media:type_name -> sidekick.v1.UploadMediaRequest
+	35, // 26: sidekick.v1.Frame.upload_media_resp:type_name -> sidekick.v1.UploadMediaResponse
+	36, // 27: sidekick.v1.Frame.handover_session:type_name -> sidekick.v1.HandoverSessionRequest
+	37, // 28: sidekick.v1.Frame.handover_session_resp:type_name -> sidekick.v1.HandoverSessionResponse
+	63, // 29: sidekick.v1.Frame.get_session_config:type_name -> sidekick.v1.GetSessionConfigRequest
+	62, // 30: sidekick.v1.Frame.session_config:type_name -> sidekick.v1.SessionConfig
+	64, // 31: sidekick.v1.Frame.set_session_config:type_name -> sidekick.v1.SetSessionConfigRequest
+	69, // 32: sidekick.v1.Frame.respond_runtime_request:type_name -> sidekick.v1.RespondRuntimeRequest
+	70, // 33: sidekick.v1.Frame.interrupt_turn:type_name -> sidekick.v1.InterruptTurnRequest
+	73, // 34: sidekick.v1.Frame.get_workspace_context:type_name -> sidekick.v1.GetWorkspaceContextRequest
+	74, // 35: sidekick.v1.Frame.workspace_context:type_name -> sidekick.v1.WorkspaceContext
+	75, // 36: sidekick.v1.Frame.open_in_nvim:type_name -> sidekick.v1.OpenInNvimRequest
+	76, // 37: sidekick.v1.Frame.open_in_nvim_resp:type_name -> sidekick.v1.OpenInNvimResponse
+	15, // 38: sidekick.v1.Hello.tools:type_name -> sidekick.v1.ToolInfo
+	16, // 39: sidekick.v1.Hello.workspaces:type_name -> sidekick.v1.Workspace
 	1,  // 40: sidekick.v1.Error.code:type_name -> sidekick.v1.ErrorCode
-	18, // 41: sidekick.v1.Session.conversation:type_name -> sidekick.v1.Conversation
+	19, // 41: sidekick.v1.Session.conversation:type_name -> sidekick.v1.Conversation
 	2,  // 42: sidekick.v1.Session.backend:type_name -> sidekick.v1.Backend
-	19, // 43: sidekick.v1.ListSessionsResponse.sessions:type_name -> sidekick.v1.Session
-	18, // 44: sidekick.v1.HistoryEntry.conversation:type_name -> sidekick.v1.Conversation
-	22, // 45: sidekick.v1.ListHistoryResponse.entries:type_name -> sidekick.v1.HistoryEntry
-	4,  // 46: sidekick.v1.ToolCallPart.status:type_name -> sidekick.v1.ToolCallStatus
-	5,  // 47: sidekick.v1.MediaPart.kind:type_name -> sidekick.v1.MediaKind
-	25, // 48: sidekick.v1.Part.text:type_name -> sidekick.v1.TextPart
-	26, // 49: sidekick.v1.Part.thinking:type_name -> sidekick.v1.ThinkingPart
-	27, // 50: sidekick.v1.Part.tool_call:type_name -> sidekick.v1.ToolCallPart
-	28, // 51: sidekick.v1.Part.tool_result:type_name -> sidekick.v1.ToolResultPart
-	29, // 52: sidekick.v1.Part.media:type_name -> sidekick.v1.MediaPart
-	5,  // 53: sidekick.v1.UploadMediaRequest.kind:type_name -> sidekick.v1.MediaKind
-	19, // 54: sidekick.v1.HandoverSessionResponse.target_session:type_name -> sidekick.v1.Session
-	3,  // 55: sidekick.v1.Message.role:type_name -> sidekick.v1.Role
-	30, // 56: sidekick.v1.Message.parts:type_name -> sidekick.v1.Part
-	37, // 57: sidekick.v1.GetMessagesResponse.messages:type_name -> sidekick.v1.Message
-	6,  // 58: sidekick.v1.SubscribeRequest.streams:type_name -> sidekick.v1.Stream
-	45, // 59: sidekick.v1.InteractiveDialog.options:type_name -> sidekick.v1.InteractiveDialogOption
-	37, // 60: sidekick.v1.SessionEvent.message:type_name -> sidekick.v1.Message
-	42, // 61: sidekick.v1.SessionEvent.screen:type_name -> sidekick.v1.Screen
-	19, // 62: sidekick.v1.SessionEvent.updated:type_name -> sidekick.v1.Session
-	43, // 63: sidekick.v1.SessionEvent.closed:type_name -> sidekick.v1.SessionClosed
-	44, // 64: sidekick.v1.SessionEvent.draft:type_name -> sidekick.v1.StreamingDraft
-	46, // 65: sidekick.v1.SessionEvent.dialog:type_name -> sidekick.v1.InteractiveDialog
-	61, // 66: sidekick.v1.SessionEvent.config_updated:type_name -> sidekick.v1.SessionConfig
-	66, // 67: sidekick.v1.SessionEvent.runtime_request:type_name -> sidekick.v1.RuntimeRequest
-	7,  // 68: sidekick.v1.KeysRequest.keys:type_name -> sidekick.v1.Key
-	19, // 69: sidekick.v1.StartSessionResponse.session:type_name -> sidekick.v1.Session
-	8,  // 70: sidekick.v1.Presence.source:type_name -> sidekick.v1.PresenceSource
-	55, // 71: sidekick.v1.ListFilesResponse.files:type_name -> sidekick.v1.FileEntry
-	9,  // 72: sidekick.v1.SlashCommand.source:type_name -> sidekick.v1.SlashCommandSource
-	57, // 73: sidekick.v1.ListCommandsResponse.commands:type_name -> sidekick.v1.SlashCommand
-	10, // 74: sidekick.v1.SessionConfig.runtime_mode:type_name -> sidekick.v1.RuntimeMode
-	60, // 75: sidekick.v1.SessionConfig.available_models:type_name -> sidekick.v1.ModelOption
-	10, // 76: sidekick.v1.SessionConfig.supported_runtime_modes:type_name -> sidekick.v1.RuntimeMode
-	10, // 77: sidekick.v1.SetSessionConfigRequest.runtime_mode:type_name -> sidekick.v1.RuntimeMode
-	64, // 78: sidekick.v1.RuntimeQuestion.options:type_name -> sidekick.v1.RuntimeRequestOption
-	11, // 79: sidekick.v1.RuntimeRequest.kind:type_name -> sidekick.v1.RuntimeRequestKind
-	64, // 80: sidekick.v1.RuntimeRequest.approval_options:type_name -> sidekick.v1.RuntimeRequestOption
-	65, // 81: sidekick.v1.RuntimeRequest.questions:type_name -> sidekick.v1.RuntimeQuestion
-	67, // 82: sidekick.v1.RespondRuntimeRequest.answers:type_name -> sidekick.v1.RuntimeAnswer
-	70, // 83: sidekick.v1.WorkspaceContext.changed_files:type_name -> sidekick.v1.ChangedFile
-	71, // 84: sidekick.v1.WorkspaceContext.diagnostics:type_name -> sidekick.v1.DiagnosticItem
-	85, // [85:85] is the sub-list for method output_type
-	85, // [85:85] is the sub-list for method input_type
-	85, // [85:85] is the sub-list for extension type_name
-	85, // [85:85] is the sub-list for extension extendee
-	0,  // [0:85] is the sub-list for field type_name
+	3,  // 43: sidekick.v1.Session.activity:type_name -> sidekick.v1.SessionActivity
+	20, // 44: sidekick.v1.ListSessionsResponse.sessions:type_name -> sidekick.v1.Session
+	19, // 45: sidekick.v1.HistoryEntry.conversation:type_name -> sidekick.v1.Conversation
+	23, // 46: sidekick.v1.ListHistoryResponse.entries:type_name -> sidekick.v1.HistoryEntry
+	5,  // 47: sidekick.v1.ToolCallPart.status:type_name -> sidekick.v1.ToolCallStatus
+	6,  // 48: sidekick.v1.MediaPart.kind:type_name -> sidekick.v1.MediaKind
+	26, // 49: sidekick.v1.Part.text:type_name -> sidekick.v1.TextPart
+	27, // 50: sidekick.v1.Part.thinking:type_name -> sidekick.v1.ThinkingPart
+	28, // 51: sidekick.v1.Part.tool_call:type_name -> sidekick.v1.ToolCallPart
+	29, // 52: sidekick.v1.Part.tool_result:type_name -> sidekick.v1.ToolResultPart
+	30, // 53: sidekick.v1.Part.media:type_name -> sidekick.v1.MediaPart
+	6,  // 54: sidekick.v1.UploadMediaRequest.kind:type_name -> sidekick.v1.MediaKind
+	20, // 55: sidekick.v1.HandoverSessionResponse.target_session:type_name -> sidekick.v1.Session
+	4,  // 56: sidekick.v1.Message.role:type_name -> sidekick.v1.Role
+	31, // 57: sidekick.v1.Message.parts:type_name -> sidekick.v1.Part
+	38, // 58: sidekick.v1.GetMessagesResponse.messages:type_name -> sidekick.v1.Message
+	7,  // 59: sidekick.v1.SubscribeRequest.streams:type_name -> sidekick.v1.Stream
+	46, // 60: sidekick.v1.InteractiveDialog.options:type_name -> sidekick.v1.InteractiveDialogOption
+	38, // 61: sidekick.v1.SessionEvent.message:type_name -> sidekick.v1.Message
+	43, // 62: sidekick.v1.SessionEvent.screen:type_name -> sidekick.v1.Screen
+	20, // 63: sidekick.v1.SessionEvent.updated:type_name -> sidekick.v1.Session
+	44, // 64: sidekick.v1.SessionEvent.closed:type_name -> sidekick.v1.SessionClosed
+	45, // 65: sidekick.v1.SessionEvent.draft:type_name -> sidekick.v1.StreamingDraft
+	47, // 66: sidekick.v1.SessionEvent.dialog:type_name -> sidekick.v1.InteractiveDialog
+	62, // 67: sidekick.v1.SessionEvent.config_updated:type_name -> sidekick.v1.SessionConfig
+	67, // 68: sidekick.v1.SessionEvent.runtime_request:type_name -> sidekick.v1.RuntimeRequest
+	8,  // 69: sidekick.v1.KeysRequest.keys:type_name -> sidekick.v1.Key
+	20, // 70: sidekick.v1.StartSessionResponse.session:type_name -> sidekick.v1.Session
+	9,  // 71: sidekick.v1.Presence.source:type_name -> sidekick.v1.PresenceSource
+	56, // 72: sidekick.v1.ListFilesResponse.files:type_name -> sidekick.v1.FileEntry
+	10, // 73: sidekick.v1.SlashCommand.source:type_name -> sidekick.v1.SlashCommandSource
+	58, // 74: sidekick.v1.ListCommandsResponse.commands:type_name -> sidekick.v1.SlashCommand
+	11, // 75: sidekick.v1.SessionConfig.runtime_mode:type_name -> sidekick.v1.RuntimeMode
+	61, // 76: sidekick.v1.SessionConfig.available_models:type_name -> sidekick.v1.ModelOption
+	11, // 77: sidekick.v1.SessionConfig.supported_runtime_modes:type_name -> sidekick.v1.RuntimeMode
+	11, // 78: sidekick.v1.SetSessionConfigRequest.runtime_mode:type_name -> sidekick.v1.RuntimeMode
+	65, // 79: sidekick.v1.RuntimeQuestion.options:type_name -> sidekick.v1.RuntimeRequestOption
+	12, // 80: sidekick.v1.RuntimeRequest.kind:type_name -> sidekick.v1.RuntimeRequestKind
+	65, // 81: sidekick.v1.RuntimeRequest.approval_options:type_name -> sidekick.v1.RuntimeRequestOption
+	66, // 82: sidekick.v1.RuntimeRequest.questions:type_name -> sidekick.v1.RuntimeQuestion
+	68, // 83: sidekick.v1.RespondRuntimeRequest.answers:type_name -> sidekick.v1.RuntimeAnswer
+	71, // 84: sidekick.v1.WorkspaceContext.changed_files:type_name -> sidekick.v1.ChangedFile
+	72, // 85: sidekick.v1.WorkspaceContext.diagnostics:type_name -> sidekick.v1.DiagnosticItem
+	86, // [86:86] is the sub-list for method output_type
+	86, // [86:86] is the sub-list for method input_type
+	86, // [86:86] is the sub-list for extension type_name
+	86, // [86:86] is the sub-list for extension extendee
+	0,  // [0:86] is the sub-list for field type_name
 }
 
 func init() { file_sidekick_v1_remote_proto_init() }
@@ -6709,7 +6820,7 @@ func file_sidekick_v1_remote_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sidekick_v1_remote_proto_rawDesc), len(file_sidekick_v1_remote_proto_rawDesc)),
-			NumEnums:      12,
+			NumEnums:      13,
 			NumMessages:   64,
 			NumExtensions: 0,
 			NumServices:   0,

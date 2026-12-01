@@ -130,6 +130,7 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 	}()
 
 	var seq uint64
+	var pendingCallIDs []string
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 8192), 16*1024*1024)
 	for scanner.Scan() {
@@ -154,6 +155,7 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 		msgID := fmt.Sprintf("step-%d", raw.StepIndex)
 		switch {
 		case raw.Type == "USER_INPUT" || raw.Source == "USER_EXPLICIT":
+			pendingCallIDs = nil
 			txt := extractAntigravityUserPrompt(raw.Content)
 			if txt == "" {
 				continue
@@ -173,10 +175,16 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 			})
 
 		case raw.Type == "PLANNER_RESPONSE" || (raw.Source == "MODEL" && (raw.Thinking != "" || len(raw.ToolCalls) > 0)):
+			pendingCallIDs = pendingCallIDs[:0]
 			var parts []*sidekickv1.Part
 			if thinking := strings.TrimSpace(raw.Thinking); thinking != "" {
 				parts = append(parts, &sidekickv1.Part{
 					Kind: &sidekickv1.Part_Thinking{Thinking: &sidekickv1.ThinkingPart{Text: thinking}},
+				})
+			}
+			if txt := strings.TrimSpace(raw.Content); txt != "" {
+				parts = append(parts, &sidekickv1.Part{
+					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}},
 				})
 			}
 			tcStatus := sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
@@ -184,18 +192,15 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 				tcStatus = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING
 			}
 			for i, tc := range raw.ToolCalls {
+				callID := fmt.Sprintf("%s-tc-%d", msgID, i)
+				pendingCallIDs = append(pendingCallIDs, callID)
 				parts = append(parts, &sidekickv1.Part{
 					Kind: &sidekickv1.Part_ToolCall{ToolCall: &sidekickv1.ToolCallPart{
-						CallId:    fmt.Sprintf("%s-tc-%d", msgID, i),
+						CallId:    callID,
 						Name:      tc.Name,
 						InputJson: jsonString(tc.Args),
 						Status:    tcStatus,
 					}},
-				})
-			}
-			if txt := strings.TrimSpace(raw.Content); txt != "" {
-				parts = append(parts, &sidekickv1.Part{
-					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}},
 				})
 			}
 			if len(parts) == 0 {
@@ -212,6 +217,11 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 			})
 
 		case raw.Source == "MODEL" && raw.Type == "GENERIC":
+			var callID string
+			if len(pendingCallIDs) > 0 {
+				callID = pendingCallIDs[0]
+				pendingCallIDs = pendingCallIDs[1:]
+			}
 			isErr := raw.Error != nil
 			out := strings.TrimSpace(raw.Content)
 			if isErr {
@@ -230,9 +240,10 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 			msgs = append(msgs, &sidekickv1.Message{
 				Seq:  seq,
 				Id:   msgID,
-				Role: sidekickv1.Role_ROLE_ASSISTANT,
+				Role: sidekickv1.Role_ROLE_TOOL,
 				Parts: []*sidekickv1.Part{{
 					Kind: &sidekickv1.Part_ToolResult{ToolResult: &sidekickv1.ToolResultPart{
+						CallId:    callID,
 						Output:    out,
 						IsError:   isErr,
 						Truncated: trunc,
@@ -460,12 +471,12 @@ func (p AntigravityParser) Find(ctx context.Context, root, convID string) (Handl
 }
 
 // Messages returns normalized messages after afterSeq.
-func (AntigravityParser) Messages(_ context.Context, h Handle, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+func (AntigravityParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
 	msgs, _, _, _, err := parseAntigravityTranscript(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
-	paged, more := paginateMessages(msgs, afterSeq, limit)
+	paged, more := paginateMessagesBefore(msgs, afterSeq, beforeSeq, limit)
 	return paged, more, nil
 }
 

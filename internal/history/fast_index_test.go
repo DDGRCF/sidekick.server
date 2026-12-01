@@ -43,7 +43,7 @@ func TestCleanUserPromptAndCodexSystemFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msgs, _, err := p.Messages(context.Background(), h, 0, 50)
+	msgs, _, err := p.Messages(context.Background(), h, 0, 0, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
