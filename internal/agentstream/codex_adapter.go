@@ -90,8 +90,8 @@ func (CodexAdapter) Watch(ctx context.Context, req WatchRequest) (<-chan Event, 
 					if !sendEvent(ctx, out, Event{Message: ev.Message}) {
 						return
 					}
-					if emit, active, mod := inferDraftFromMessage(ev.Message, model); emit {
-						emitDraft(active, "", "", "", mod)
+					if emit, draft := inferDraftDetails(ev.Message, model); emit {
+						emitDraft(draft.Active, "", "", draft.Status, draft.Model)
 					}
 				}
 			}

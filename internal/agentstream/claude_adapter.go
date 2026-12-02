@@ -2,8 +2,6 @@ package agentstream
 
 import (
 	"context"
-
-	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 )
 
 // ClaudeAdapter translates Claude Code's structured project JSONL transcript
@@ -50,14 +48,8 @@ func watchStructuredParser(ctx context.Context, defaultModel string, req WatchRe
 					if !sendEvent(ctx, out, Event{Message: ev.Message}) {
 						return
 					}
-					if emit, active, mod := inferDraftFromMessage(ev.Message, model); emit {
-						sendEvent(ctx, out, Event{
-							Draft: &sidekickv1.StreamingDraft{
-								Active: active,
-								Text:   "",
-								Model:  mod,
-							},
-						})
+					if emit, draft := inferDraftDetails(ev.Message, model); emit {
+						sendEvent(ctx, out, Event{Draft: draft})
 					}
 				}
 			}

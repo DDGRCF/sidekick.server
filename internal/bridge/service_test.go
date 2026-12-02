@@ -5,12 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/history"
 	"github.com/DDGRCF/sidekick.server/internal/mux"
 	"github.com/DDGRCF/sidekick.server/internal/sid"
 	"github.com/DDGRCF/sidekick.server/internal/state"
@@ -301,5 +303,183 @@ func TestOwnerScoreRecencyParticipates(t *testing.T) {
 	freshPlain := &sidekickv1.Session{LastActivityUnixMs: nowMs}
 	if ownerScore(attached) <= ownerScore(freshPlain) {
 		t.Fatal("attached-locally must outweigh recency")
+	}
+}
+
+func TestEnrichActivityFromAntigravityTranscript(t *testing.T) {
+	stateDir := t.TempDir()
+	agyRoot := t.TempDir()
+	eventsDir := filepath.Join(stateDir, "events")
+	if err := os.MkdirAll(eventsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	convID := "agy-live-1"
+	tpath := filepath.Join(agyRoot, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tpath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hook event says generic PostInvocation ("执行工具中…"), while transcript shows edit_file still running.
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	eventLine := `{"conversationId":"` + convID + `","hookEventName":"PostInvocation","timestamp":"` + nowISO + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(eventsDir, "agy-unknown.jsonl"), []byte(eventLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	transcriptLines := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"` + nowISO + `","content":"<USER_REQUEST>\nUpdate file\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","model":"gemini-3-pro","tool_calls":[{"name":"edit_file","args":{"Path":"main.go"}}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tpath, []byte(transcriptLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &Service{
+		StateDir: stateDir,
+		History: history.NewRegistry(map[string]history.ToolCfg{
+			"antigravity": {Root: agyRoot},
+		}),
+	}
+	ps := &sidekickv1.Session{
+		Id:   "agy:1",
+		Tool: "agy",
+		Conversation: &sidekickv1.Conversation{
+			Id:       convID,
+			Provider: "antigravity",
+		},
+		Activity: sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE,
+	}
+	act, actOk := state.ReadNativeActivity(stateDir, ps.Tool, convID, time.Now())
+	if !actOk || act.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING {
+		t.Fatalf("native PostInvocation act = (%+v, %v), want WORKING", act, actOk)
+	}
+	ps.Activity = act.Activity
+	ps.StatusText = act.StatusText
+	ps.ActivitySinceUnixMs = act.UpdatedMs
+	svc.enrichActivityFromTranscript(context.Background(), ps, act, actOk, time.Now())
+	if ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING || ps.StatusText != "正在运行 edit_file…" {
+		t.Fatalf("enriched session = (%v, %q), want WORKING / 正在运行 edit_file…", ps.Activity, ps.StatusText)
+	}
+}
+
+func TestListSessionsReadsManagedPiControlEvents(t *testing.T) {
+	stateDir := t.TempDir()
+	ctrlDir := t.TempDir()
+	ctrlPath := filepath.Join(ctrlDir, "pi-ctrl.json")
+	if err := os.WriteFile(ctrlPath, []byte(`{"id":"pi-conv-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(ctrlDir, "pi-ctrl.events.jsonl")
+	recentMs := time.Now().UnixMilli()
+	evLine := `{"ts":` + strconv.FormatInt(recentMs, 10) + `,"type":"tool_execution_start","toolName":"bash"}` + "\n"
+	if err := os.WriteFile(eventsPath, []byte(evLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	piSid, err := sid.SID("pi", "/repo", "10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	muxImpl := &fakeMux{sessions: map[string]mux.Session{
+		piSid: {
+			ID:                 piSid,
+			Tool:               "pi",
+			Backend:            sidekickv1.Backend_BACKEND_TMUX,
+			LastActivityUnixMs: recentMs,
+		},
+	}}
+	if err := state.Save(stateDir, state.Record{
+		Key:        piSid,
+		Tool:       "pi",
+		Cwd:        "/repo",
+		InstanceID: "10",
+		Conversation: &state.Conversation{
+			ID:       "pi-conv-1",
+			Provider: "pi",
+			Data:     map[string]any{"control": ctrlPath},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &Service{
+		StateDir: stateDir,
+		Tmux:     muxImpl,
+	}
+	list := svc.listSessionsRaw(context.Background())
+	if len(list) != 1 {
+		t.Fatalf("list len = %d, want 1", len(list))
+	}
+	if list[0].Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING || list[0].StatusText != "运行 bash" {
+		t.Fatalf("pi managed activity = (%v, %q), want WORKING / 运行 bash", list[0].Activity, list[0].StatusText)
+	}
+}
+
+func TestEnrichActivityClearsPostInvocationWhenFinalProseReplyExists(t *testing.T) {
+	stateDir := t.TempDir()
+	agyRoot := t.TempDir()
+	eventsDir := filepath.Join(stateDir, "events")
+	if err := os.MkdirAll(eventsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	convID := "agy-done-1"
+	tpath := filepath.Join(agyRoot, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tpath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	nowISO := now.Format(time.RFC3339)
+	eventLine := `{"conversationId":"` + convID + `","hookEventName":"PostInvocation","timestamp":"` + nowISO + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(eventsDir, "agy-unknown.jsonl"), []byte(eventLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	transcriptLines := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"` + nowISO + `","content":"<USER_REQUEST>\nDone check\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"` + nowISO + `","model":"gemini-3-pro","content":"已完成全部修改。"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tpath, []byte(transcriptLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &Service{
+		StateDir: stateDir,
+		History: history.NewRegistry(map[string]history.ToolCfg{
+			"antigravity": {Root: agyRoot},
+		}),
+	}
+	ps := &sidekickv1.Session{
+		Id:   "agy:2",
+		Tool: "agy",
+		Conversation: &sidekickv1.Conversation{
+			Id:       convID,
+			Provider: "antigravity",
+		},
+		Activity: sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE,
+	}
+	act, actOk := state.ReadNativeActivity(stateDir, ps.Tool, convID, now)
+	if !actOk || act.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING {
+		t.Fatalf("native PostInvocation act = (%+v, %v), want WORKING", act, actOk)
+	}
+	ps.Activity = act.Activity
+	ps.StatusText = act.StatusText
+	ps.ActivitySinceUnixMs = act.UpdatedMs
+	svc.enrichActivityFromTranscript(context.Background(), ps, act, actOk, now)
+	if ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE || ps.StatusText != "" {
+		t.Fatalf("after final prose reply = (%v, %q), want IDLE / empty", ps.Activity, ps.StatusText)
+	}
+
+	// A newer PreInvocation after the older prose reply must stay WORKING.
+	laterISO := now.Add(10 * time.Second).Format(time.RFC3339)
+	eventLine2 := `{"conversationId":"` + convID + `","hookEventName":"PreInvocation","timestamp":"` + laterISO + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(eventsDir, "agy-unknown.jsonl"), []byte(eventLine+eventLine2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	act2, actOk2 := state.ReadNativeActivity(stateDir, ps.Tool, convID, now.Add(12*time.Second))
+	ps.Activity = act2.Activity
+	ps.StatusText = act2.StatusText
+	ps.ActivitySinceUnixMs = act2.UpdatedMs
+	svc.enrichActivityFromTranscript(context.Background(), ps, act2, actOk2, now.Add(12*time.Second))
+	if ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING {
+		t.Fatalf("newer PreInvocation after old prose = (%v, %q), want WORKING", ps.Activity, ps.StatusText)
 	}
 }

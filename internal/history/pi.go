@@ -164,6 +164,7 @@ func parsePiFile(path string) (piParsed, error) {
 	if info, err := os.Stat(path); err == nil && res.updatedMs == 0 {
 		res.updatedMs = info.ModTime().UnixMilli()
 	}
+	reconcileToolCallStatuses(res.msgs)
 	return res, nil
 }
 
@@ -530,14 +531,24 @@ func (p PiParser) Find(ctx context.Context, root, convID string) (Handle, error)
 	return Handle{}, ErrNotFound
 }
 
+func loadPiMessagesCached(path string) ([]*sidekickv1.Message, []string, error) {
+	return loadOrParseTranscript("pi", path, func() ([]*sidekickv1.Message, []string, error) {
+		parsed, err := parsePiFile(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return parsed.msgs, parsed.chainIDs, nil
+	})
+}
+
 // Messages returns normalized messages on the flattened main chain.
 func (PiParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
-	parsed, err := parsePiFile(h.Path)
+	msgs, _, err := loadPiMessagesCached(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
-	msgs, more := paginateMessagesBefore(parsed.msgs, afterSeq, beforeSeq, limit)
-	return msgs, more, nil
+	paged, more := paginateMessagesBefore(msgs, afterSeq, beforeSeq, limit)
+	return paged, more, nil
 }
 
 // Watch watches the pi JSONL transcript, emitting Reset when truncated or switched to a forked branch.
@@ -551,14 +562,13 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 	_ = watcher.Add(h.Path)
 
 	prevSig := statSig(h.Path)
-	initial, err := parsePiFile(h.Path)
+	initMsgs, prevChain, err := loadPiMessagesCached(h.Path)
 	if err != nil {
 		_ = watcher.Close()
 		return nil, err
 	}
-	prevChain := initial.chainIDs
-	sentDigests := make(map[uint64][32]byte, len(initial.msgs))
-	for _, m := range initial.msgs {
+	sentDigests := make(map[uint64][32]byte, len(initMsgs))
+	for _, m := range initMsgs {
 		sentDigests[m.Seq] = messageDigest(m)
 	}
 
@@ -582,7 +592,7 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 			}
 			prevSig = cur
 
-			parsed, err := parsePiFile(h.Path)
+			msgs, chainIDs, err := loadPiMessagesCached(h.Path)
 			if err != nil {
 				select {
 				case ch <- Event{Err: err}:
@@ -590,10 +600,10 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 				}
 				return
 			}
-			prefixMatches := len(parsed.chainIDs) >= len(prevChain)
+			prefixMatches := len(chainIDs) >= len(prevChain)
 			if prefixMatches {
 				for i := range prevChain {
-					if parsed.chainIDs[i] != prevChain[i] {
+					if chainIDs[i] != prevChain[i] {
 						prefixMatches = false
 						break
 					}
@@ -607,7 +617,7 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 					return
 				}
 			}
-			for _, m := range parsed.msgs {
+			for _, m := range msgs {
 				d := messageDigest(m)
 				if prev, ok := sentDigests[m.Seq]; !ok || prev != d {
 					select {
@@ -618,7 +628,7 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 					sentDigests[m.Seq] = d
 				}
 			}
-			prevChain = parsed.chainIDs
+			prevChain = chainIDs
 		}
 
 		for {

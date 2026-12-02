@@ -190,6 +190,7 @@ func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 				LastActivityUnixMs: ms.LastActivityUnixMs,
 				Activity:           sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE,
 			}
+			var extraEventPaths []string
 			if rec, ok := byKey[ms.ID]; ok {
 				ps.Cwd = rec.Cwd
 				ps.Title = rec.Title
@@ -202,19 +203,162 @@ func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 						Provider:  rec.Conversation.Provider,
 						Resumable: rec.Conversation.Resumable,
 					}
+					if rec.Conversation.Data != nil {
+						if ctrl, ok := rec.Conversation.Data["control"].(string); ok && ctrl != "" {
+							extraEventPaths = append(extraEventPaths, siblingControlFile(ctrl, ".events.jsonl"))
+						}
+					}
 				}
 			}
-			if ps.Conversation != nil && ps.Conversation.Id != "" {
-				if act, ok := state.ReadNativeActivity(s.StateDir, ps.Tool, ps.Conversation.Id, time.Now()); ok {
+			if (ps.Conversation != nil && ps.Conversation.Id != "") || len(extraEventPaths) > 0 {
+				convID := ""
+				if ps.Conversation != nil {
+					convID = ps.Conversation.Id
+				}
+				act, actOk := state.ReadNativeActivityWithExtra(s.StateDir, ps.Tool, convID, extraEventPaths, time.Now())
+				if actOk {
 					ps.Activity = act.Activity
 					ps.StatusText = act.StatusText
 					ps.ActivitySinceUnixMs = act.UpdatedMs
 				}
+				s.enrichActivityFromTranscript(ctx, ps, act, actOk, time.Now())
 			}
 			out = append(out, ps)
 		}
 	}
 	return out
+}
+
+const transcriptWorkingStaleWindow = 3 * time.Minute
+
+// enrichActivityFromTranscript refines native hook activity using cached transcript tail state
+// (e.g. upgrading generic "执行工具中…" / "正在处理…" labels to the active tool name, or reflecting
+// transcript progress that occurred after the last hook event).
+func (s *Service) enrichActivityFromTranscript(ctx context.Context, ps *sidekickv1.Session, act state.NativeActivity, actOk bool, now time.Time) {
+	if s.History == nil || ps == nil || ps.Conversation == nil || ps.Conversation.Id == "" {
+		return
+	}
+	msgs, _, _, _, err := s.History.GetMessagesPage(ctx, ps.Tool, ps.Conversation.Id, 0, 0, 1)
+	if err != nil || len(msgs) == 0 {
+		return
+	}
+	last := msgs[len(msgs)-1]
+	if last == nil {
+		return
+	}
+	msgAct, msgStatus := activityFromLastMessage(last, now)
+	if msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_UNSPECIFIED {
+		return
+	}
+
+	switch {
+	case !actOk:
+		if msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING ||
+			msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT {
+			ps.Activity = msgAct
+			ps.StatusText = msgStatus
+			if ps.ActivitySinceUnixMs == 0 {
+				ps.ActivitySinceUnixMs = last.CreatedUnixMs
+			}
+		}
+	case ps.Activity == sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING:
+		if msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE && isFinalAssistantProseMessage(last) &&
+			(last.CreatedUnixMs > act.UpdatedMs ||
+				(ps.StatusText == "执行工具中…" && last.CreatedUnixMs >= act.UpdatedMs-5000)) {
+			// PostInvocation fires after each LLM invocation; if the transcript already ends with a
+			// final prose reply (no tool calls) from that turn, the agent is idle rather than running a tool.
+			ps.Activity = sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE
+			ps.StatusText = ""
+			if last.CreatedUnixMs > 0 {
+				ps.ActivitySinceUnixMs = last.CreatedUnixMs
+			}
+			return
+		}
+		if msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT && last.CreatedUnixMs >= act.UpdatedMs {
+			ps.Activity = msgAct
+			ps.StatusText = msgStatus
+			return
+		}
+		if msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING && msgStatus != "" &&
+			(ps.StatusText == "" || ps.StatusText == "正在处理…" || ps.StatusText == "执行工具中…") {
+			ps.StatusText = msgStatus
+		}
+	case ps.Activity == sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE:
+		if last.CreatedUnixMs > act.UpdatedMs &&
+			(msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING ||
+				msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT) {
+			ps.Activity = msgAct
+			ps.StatusText = msgStatus
+			ps.ActivitySinceUnixMs = last.CreatedUnixMs
+		}
+	}
+}
+
+func isFinalAssistantProseMessage(m *sidekickv1.Message) bool {
+	if m == nil || m.GetRole() != sidekickv1.Role_ROLE_ASSISTANT {
+		return false
+	}
+	var hasText bool
+	for _, p := range m.GetParts() {
+		if p.GetToolCall() != nil {
+			return false
+		}
+		if tp := p.GetText(); tp != nil && strings.TrimSpace(tp.GetText()) != "" {
+			hasText = true
+		}
+	}
+	return hasText
+}
+
+func activityFromLastMessage(m *sidekickv1.Message, now time.Time) (sidekickv1.SessionActivity, string) {
+	if m == nil {
+		return sidekickv1.SessionActivity_SESSION_ACTIVITY_UNSPECIFIED, ""
+	}
+	fresh := m.CreatedUnixMs <= 0 || now.Sub(time.UnixMilli(m.CreatedUnixMs)) <= transcriptWorkingStaleWindow
+	switch m.GetRole() {
+	case sidekickv1.Role_ROLE_USER:
+		if !fresh {
+			return sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE, ""
+		}
+		return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, "思考中…"
+	case sidekickv1.Role_ROLE_TOOL:
+		if !fresh {
+			return sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE, ""
+		}
+		return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, "思考下一步…"
+	case sidekickv1.Role_ROLE_ASSISTANT:
+		var hasText, hasThinking bool
+		for _, p := range m.GetParts() {
+			if tc := p.GetToolCall(); tc != nil {
+				n := strings.ToLower(strings.TrimSpace(tc.GetName()))
+				if n == "ask_user_question" || n == "askuserquestion" || n == "ask_question" {
+					return sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT, "等待你的选择"
+				}
+				if tc.GetStatus() == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING ||
+					tc.GetStatus() == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_PENDING {
+					if !fresh {
+						return sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE, ""
+					}
+					if name := strings.TrimSpace(tc.GetName()); name != "" {
+						return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, "正在运行 " + name + "…"
+					}
+					return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, "执行工具中…"
+				}
+			}
+			if tp := p.GetText(); tp != nil && strings.TrimSpace(tp.GetText()) != "" {
+				hasText = true
+			}
+			if th := p.GetThinking(); th != nil && strings.TrimSpace(th.GetText()) != "" {
+				hasThinking = true
+			}
+		}
+		if !hasText && hasThinking && fresh {
+			return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, "思考中…"
+		}
+		return sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE, ""
+	default:
+		return sidekickv1.SessionActivity_SESSION_ACTIVITY_UNSPECIFIED, ""
+	}
 }
 
 // resolveInputTarget maps an addressed session onto its conversation owner when
@@ -647,37 +791,53 @@ func (s *Service) GetMessages(ctx context.Context, tool, convID string, afterSeq
 // messages older than that seq, which lets a client load only the tail of a long transcript on
 // first paint instead of pulling every message before it can render anything.
 func (s *Service) GetMessagesBefore(ctx context.Context, tool, convID string, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	msgs, more, _, err := s.GetMessagesPage(ctx, tool, convID, afterSeq, beforeSeq, limit)
+	return msgs, more, err
+}
+
+// GetMessagesPage resolves the requested message window plus the transcript's latest
+// sequence number in a single lookup, avoiding duplicate Find/parse passes and false
+// reset detection on conversations exceeding 500 messages.
+func (s *Service) GetMessagesPage(ctx context.Context, tool, convID string, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, uint64, error) {
 	if !s.Cfg.ValidateTool(tool) {
-		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+		return nil, false, 0, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
 	}
 	if s.Runtime != nil && beforeSeq == 0 {
 		if rtSess := s.Runtime.FindByConversation(tool, convID); rtSess != nil {
-			if memMsgs := rtSess.Messages(afterSeq, limit); len(memMsgs) > 0 {
+			memMsgs := rtSess.Messages(afterSeq, limit)
+			if len(memMsgs) > 0 {
 				if s.Media != nil {
 					memMsgs = s.Media.EnrichMessages(rtSess.Cwd(), memMsgs)
 				}
-				return memMsgs, false, nil
+				return memMsgs, false, memMsgs[len(memMsgs)-1].Seq, nil
+			}
+			if afterSeq > 0 {
+				if tail := rtSess.Messages(0, 1); len(tail) > 0 && tail[len(tail)-1].Seq >= afterSeq {
+					return nil, false, tail[len(tail)-1].Seq, nil
+				}
 			}
 		}
 	}
 	if s.History == nil {
-		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "history registry unavailable", nil)
+		return nil, false, 0, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "history registry unavailable", nil)
 	}
 	if !s.History.SupportsStructured(tool) {
-		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tool does not support structured history", nil)
+		return nil, false, 0, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tool does not support structured history", nil)
 	}
-	msgs, more, err := s.History.GetMessagesBefore(ctx, tool, convID, afterSeq, beforeSeq, limit)
+	msgs, more, latestSeq, convCwd, err := s.History.GetMessagesPage(ctx, tool, convID, afterSeq, beforeSeq, limit)
 	if err != nil {
 		if errors.Is(err, history.ErrNotFound) {
-			return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error(), err)
+			return nil, false, 0, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error(), err)
 		}
-		return nil, false, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+		return nil, false, 0, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
 	}
-	if s.Media != nil {
-		convCwd := s.conversationCwd(ctx, tool, convID)
+	if s.Media != nil && len(msgs) > 0 {
+		if convCwd == "" {
+			convCwd = s.conversationCwd(ctx, tool, convID)
+		}
 		msgs = s.Media.EnrichMessages(convCwd, msgs)
 	}
-	return msgs, more, nil
+	return msgs, more, latestSeq, nil
 }
 
 // GetMedia returns one chunk of cached image bytes for mediaID.

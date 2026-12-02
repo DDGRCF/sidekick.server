@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -484,5 +485,284 @@ func TestPaginateMessagesBeforeWindow(t *testing.T) {
 	page, more = paginateMessagesBefore(nil, 0, 0, 10)
 	if len(page) != 0 || more {
 		t.Fatalf("empty page = %v more=%v", seqs(page), more)
+	}
+}
+
+func TestGetMessagesPageLatestSeqAbove500AndCache(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "-tmp-proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	sb.WriteString(`{"type":"session","id":"pi-big-1","cwd":"/tmp/proj","timestamp":"2026-12-01T00:00:00Z"}` + "\n")
+	parent := ""
+	for i := 1; i <= 550; i++ {
+		id := "n-" + strconv.Itoa(i)
+		sb.WriteString(`{"type":"message","id":"` + id + `","parentId":"` + parent + `","timestamp":"2026-12-01T00:00:01Z","message":{"role":"user","content":"msg ` + strconv.Itoa(i) + `"}}` + "\n")
+		parent = id
+	}
+	tpath := filepath.Join(proj, "2026-12-01_pi-big-1.jsonl")
+	if err := os.WriteFile(tpath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry(map[string]ToolCfg{"pi": {Root: root}})
+	ctx := context.Background()
+
+	// Tail page returns newest 40 messages and latestSeq == 550.
+	msgs, more, latest, cwd, err := reg.GetMessagesPage(ctx, "pi", "pi-big-1", 0, 0, 40)
+	if err != nil {
+		t.Fatalf("GetMessagesPage: %v", err)
+	}
+	if len(msgs) != 40 || !more || latest != 550 || cwd != "/tmp/proj" {
+		t.Fatalf("got len=%d more=%v latest=%d cwd=%q", len(msgs), more, latest, cwd)
+	}
+
+	// Incremental sync at latestSeq == 550 must report latestSeq == 550 (never < 550),
+	// preventing false reset=true wipes on conversations longer than 500 messages.
+	inc, incMore, incLatest, _, err := reg.GetMessagesPage(ctx, "pi", "pi-big-1", 550, 0, 500)
+	if err != nil {
+		t.Fatalf("GetMessagesPage incremental: %v", err)
+	}
+	if len(inc) != 0 || incMore || incLatest != 550 {
+		t.Fatalf("incremental got len=%d more=%v latest=%d, want 0/false/550", len(inc), incMore, incLatest)
+	}
+}
+
+func TestAntigravityDeduplicatesStepIndexAndDefersToolCompletionUntilGeneric(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+
+	// Phase 1: PLANNER_RESPONSE written twice for step_index=1 (with status=DONE before GENERIC runs).
+	initial := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T15:00:00Z","content":"<USER_REQUEST>\nFix bug\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-12-01T15:00:01Z","model":"gemini-3-pro","thinking":"Checking"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T15:00:02Z","model":"gemini-3-pro","thinking":"Checking","tool_calls":[{"name":"edit_file","args":{"Path":"a.go"}}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, _, _, _, err := parseAntigravityTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("phase 1 len = %d, want 2 (dedup step_index=1)", len(msgs))
+	}
+	var tc *sidekickv1.ToolCallPart
+	for _, p := range msgs[1].Parts {
+		if c := p.GetToolCall(); c != nil {
+			tc = c
+		}
+	}
+	if tc == nil || tc.Status != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING {
+		t.Fatalf("tool call before GENERIC status = %v, want RUNNING", tc.GetStatus())
+	}
+
+	// Phase 2: Append GENERIC output -> deduplicated step count becomes 3 and tool transitions to COMPLETED.
+	if f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600); err != nil {
+		t.Fatal(err)
+	} else {
+		_, _ = f.WriteString(`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-01T15:00:03Z","content":"Edited a.go"}` + "\n")
+		_ = f.Close()
+	}
+
+	msgs, _, _, _, err = parseAntigravityTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("phase 2 len = %d, want 3", len(msgs))
+	}
+	var tcDone *sidekickv1.ToolCallPart
+	for _, p := range msgs[1].Parts {
+		if c := p.GetToolCall(); c != nil {
+			tcDone = c
+		}
+	}
+	if tcDone == nil || tcDone.Status != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED {
+		t.Fatalf("tool call after GENERIC status = %v, want COMPLETED", tcDone.GetStatus())
+	}
+}
+
+func TestReconcileToolCallStatusesAcrossProviders(t *testing.T) {
+	dir := t.TempDir()
+
+	// Claude: in-flight tool_use stays RUNNING, then flips to FAILED when ROLE_USER tool_result has is_error=true.
+	claudePath := filepath.Join(dir, "claude.jsonl")
+	claudeRunning := strings.Join([]string{
+		`{"type":"user","uuid":"u1","sessionId":"c1","timestamp":"2026-12-01T15:00:00Z","message":{"role":"user","content":"Check"}}`,
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-12-01T15:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"tu-1","name":"bash","input":{"command":"ls"}}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(claudePath, []byte(claudeRunning), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := parseClaudeFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := cp.msgs[1].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING {
+		t.Fatalf("claude running status = %v, want RUNNING", st)
+	}
+	claudeDone := claudeRunning + `{"type":"user","uuid":"u2","parentUuid":"a1","timestamp":"2026-12-01T15:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-1","content":"boom","is_error":true}]}}` + "\n"
+	if err := os.WriteFile(claudePath, []byte(claudeDone), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cp, err = parseClaudeFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := cp.msgs[1].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
+		t.Fatalf("claude error status = %v, want FAILED", st)
+	}
+
+	// Codex: parallel function_calls stay RUNNING even if payload status="completed" until each output arrives.
+	codexPath := filepath.Join(dir, "codex.jsonl")
+	codexMid := strings.Join([]string{
+		`{"timestamp":"2026-12-01T15:00:00Z","type":"session_meta","payload":{"id":"cx1","cwd":"/repo"}}`,
+		`{"timestamp":"2026-12-01T15:00:01Z","type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{\"path\":\"a\"}","call_id":"call-1","status":"completed"}}`,
+		`{"timestamp":"2026-12-01T15:00:01Z","type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{\"path\":\"b\"}","call_id":"call-2","status":"completed"}}`,
+		`{"timestamp":"2026-12-01T15:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"ok a"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(codexPath, []byte(codexMid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cxp, err := parseCodexFile(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := cxp.msgs[0].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED {
+		t.Fatalf("codex call-1 status = %v, want COMPLETED", st)
+	}
+	if st := cxp.msgs[1].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING {
+		t.Fatalf("codex call-2 status = %v, want RUNNING", st)
+	}
+
+	// Pi: toolCall remains RUNNING until toolResult arrives.
+	piPath := filepath.Join(dir, "pi.jsonl")
+	piRunning := strings.Join([]string{
+		`{"type":"session","id":"p1","cwd":"/repo"}`,
+		`{"type":"message","id":"m1","parentId":"","timestamp":"2026-12-01T15:00:01Z","message":{"role":"assistant","model":"sonnet","content":[{"type":"toolCall","id":"pi-tc-1","name":"edit","arguments":{"path":"a.go"}}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(piPath, []byte(piRunning), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pp, err := parsePiFile(piPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := pp.msgs[0].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING {
+		t.Fatalf("pi running status = %v, want RUNNING", st)
+	}
+	piDone := piRunning + `{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-01T15:00:02Z","message":{"role":"toolResult","toolCallId":"pi-tc-1","content":[{"type":"text","text":"ok"}]}}` + "\n"
+	if err := os.WriteFile(piPath, []byte(piDone), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pp, err = parsePiFile(piPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := pp.msgs[0].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED {
+		t.Fatalf("pi completed status = %v, want COMPLETED", st)
+	}
+
+	// Devin: reconciler keeps ToolCall RUNNING before ROLE_TOOL and marks COMPLETED after ROLE_TOOL.
+	devinMsgs := []*sidekickv1.Message{
+		{
+			Seq:  1,
+			Role: sidekickv1.Role_ROLE_ASSISTANT,
+			Parts: []*sidekickv1.Part{{
+				Kind: &sidekickv1.Part_ToolCall{ToolCall: &sidekickv1.ToolCallPart{
+					CallId: "dv-1",
+					Name:   "edit_file",
+					Status: sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED,
+				}},
+			}},
+		},
+	}
+	reconcileToolCallStatuses(devinMsgs)
+	if st := devinMsgs[0].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING {
+		t.Fatalf("devin before result = %v, want RUNNING", st)
+	}
+	devinMsgs = append(devinMsgs, &sidekickv1.Message{
+		Seq:  2,
+		Role: sidekickv1.Role_ROLE_TOOL,
+		Parts: []*sidekickv1.Part{{
+			Kind: &sidekickv1.Part_ToolResult{ToolResult: &sidekickv1.ToolResultPart{
+				CallId: "dv-1",
+				Output: "ok",
+			}},
+		}},
+	})
+	reconcileToolCallStatuses(devinMsgs)
+	if st := devinMsgs[0].Parts[0].GetToolCall().GetStatus(); st != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED {
+		t.Fatalf("devin after result = %v, want COMPLETED", st)
+	}
+}
+
+func TestAntigravityBackgroundRunningGenericFinalizesOnSubsequentStep(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+
+	// Phase 1: PLANNER_RESPONSE emits 2 run_command calls; GENERIC DONE + GENERIC RUNNING.
+	phase1 := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T15:00:00Z","content":"<USER_REQUEST>\nBuild\n</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T15:00:01Z","model":"gemini-3-pro","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo ok"}},{"name":"run_command","args":{"CommandLine":"./gradlew test"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-01T15:00:02Z","content":"ok"}`,
+		`{"step_index":3,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-01T15:00:03Z","content":"Tool is running as a background task"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(phase1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _, _, _, err := parseAntigravityTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc0 := msgs[1].Parts[0].GetToolCall()
+	tc1 := msgs[1].Parts[1].GetToolCall()
+	if tc0.Status != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED {
+		t.Fatalf("tc-0 status = %v, want COMPLETED", tc0.Status)
+	}
+	if tc1.Status != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING {
+		t.Fatalf("tc-1 background RUNNING status = %v, want RUNNING before subsequent step", tc1.Status)
+	}
+
+	// Phase 2: Background SYSTEM_MESSAGE arrives -> tc-1 must finalize to COMPLETED.
+	phase2 := phase1 + `{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-01T15:00:10Z","content":"finished"}` + "\n"
+	if err := os.WriteFile(path, []byte(phase2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _, _, _, err = parseAntigravityTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := msgs[1].Parts[1].GetToolCall().GetStatus(); got != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED {
+		t.Fatalf("tc-1 after SYSTEM_MESSAGE status = %v, want COMPLETED", got)
+	}
+
+	// Phase 3: New turn with GENERIC status="ERROR" (and no error object) must mark FAILED.
+	phase3 := phase2 + strings.Join([]string{
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T15:00:11Z","model":"gemini-3-pro","tool_calls":[{"name":"run_command","args":{"CommandLine":"false"}}]}`,
+		`{"step_index":6,"source":"MODEL","type":"GENERIC","status":"ERROR","created_at":"2026-12-01T15:00:12Z","content":"exit 1"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(phase3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _, _, _, err = parseAntigravityTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastCall *sidekickv1.ToolCallPart
+	for _, m := range msgs {
+		for _, p := range m.Parts {
+			if tc := p.GetToolCall(); tc != nil {
+				lastCall = tc
+			}
+		}
+	}
+	if lastCall == nil || lastCall.Status != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
+		t.Fatalf("GENERIC status=ERROR call status = %v, want FAILED", lastCall.GetStatus())
 	}
 }

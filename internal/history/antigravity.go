@@ -50,7 +50,7 @@ var (
 )
 
 type antigravityLine struct {
-	StepIndex int    `json:"step_index"`
+	StepIndex *int   `json:"step_index"`
 	Source    string `json:"source"`
 	Type      string `json:"type"`
 	Status    string `json:"status"`
@@ -129,8 +129,8 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 		_ = f.Close()
 	}()
 
-	var seq uint64
-	var pendingCallIDs []string
+	var records []antigravityLine
+	posByStep := make(map[int]int)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 8192), 16*1024*1024)
 	for scanner.Scan() {
@@ -142,6 +142,37 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 		if jerr := json.Unmarshal([]byte(line), &raw); jerr != nil {
 			continue
 		}
+		// Antigravity re-appends updated snapshots with the same step_index as a step transitions.
+		// Replace the previous snapshot in place while preserving chronological first-seen order.
+		if raw.StepIndex != nil {
+			idx := *raw.StepIndex
+			if pos, ok := posByStep[idx]; ok {
+				records[pos] = raw
+				continue
+			}
+			posByStep[idx] = len(records)
+		}
+		records = append(records, raw)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, "", 0, 0, err
+	}
+
+	var seq uint64
+	var unpairedCallIDs []string
+	pendingCallByID := make(map[string]*sidekickv1.ToolCallPart)
+	finalizePending := func() {
+		for id, tc := range pendingCallByID {
+			if tc != nil && (tc.Status == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING ||
+				tc.Status == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_PENDING) {
+				tc.Status = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
+			}
+			delete(pendingCallByID, id)
+		}
+		unpairedCallIDs = unpairedCallIDs[:0]
+	}
+
+	for recIdx, raw := range records {
 		ts := parseAntigravityTime(raw.CreatedAt)
 		if ts > 0 {
 			if createdMs == 0 {
@@ -152,10 +183,14 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 			}
 		}
 
-		msgID := fmt.Sprintf("step-%d", raw.StepIndex)
+		stepNum := recIdx
+		if raw.StepIndex != nil {
+			stepNum = *raw.StepIndex
+		}
+		msgID := fmt.Sprintf("step-%d", stepNum)
 		switch {
 		case raw.Type == "USER_INPUT" || raw.Source == "USER_EXPLICIT":
-			pendingCallIDs = nil
+			finalizePending()
 			txt := extractAntigravityUserPrompt(raw.Content)
 			if txt == "" {
 				continue
@@ -175,7 +210,9 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 			})
 
 		case raw.Type == "PLANNER_RESPONSE" || (raw.Source == "MODEL" && (raw.Thinking != "" || len(raw.ToolCalls) > 0)):
-			pendingCallIDs = pendingCallIDs[:0]
+			// Finalize any earlier step's unpaired tool calls (e.g. interrupted or internal calls
+			// without GENERIC outputs) before registering the new step's pending calls.
+			finalizePending()
 			var parts []*sidekickv1.Part
 			if thinking := strings.TrimSpace(raw.Thinking); thinking != "" {
 				parts = append(parts, &sidekickv1.Part{
@@ -187,20 +224,20 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}},
 				})
 			}
-			tcStatus := sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
-			if strings.EqualFold(raw.Status, "RUNNING") || strings.EqualFold(raw.Status, "PENDING") {
-				tcStatus = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING
-			}
 			for i, tc := range raw.ToolCalls {
 				callID := fmt.Sprintf("%s-tc-%d", msgID, i)
-				pendingCallIDs = append(pendingCallIDs, callID)
+				unpairedCallIDs = append(unpairedCallIDs, callID)
+				// PLANNER_RESPONSE often writes status="DONE" as soon as the model emits tool_calls;
+				// keep each tool call RUNNING until its paired GENERIC result (or next step) arrives.
+				tcPart := &sidekickv1.ToolCallPart{
+					CallId:    callID,
+					Name:      tc.Name,
+					InputJson: jsonString(tc.Args),
+					Status:    sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING,
+				}
+				pendingCallByID[callID] = tcPart
 				parts = append(parts, &sidekickv1.Part{
-					Kind: &sidekickv1.Part_ToolCall{ToolCall: &sidekickv1.ToolCallPart{
-						CallId:    callID,
-						Name:      tc.Name,
-						InputJson: jsonString(tc.Args),
-						Status:    tcStatus,
-					}},
+					Kind: &sidekickv1.Part_ToolCall{ToolCall: tcPart},
 				})
 			}
 			if len(parts) == 0 {
@@ -218,11 +255,26 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 
 		case raw.Source == "MODEL" && raw.Type == "GENERIC":
 			var callID string
-			if len(pendingCallIDs) > 0 {
-				callID = pendingCallIDs[0]
-				pendingCallIDs = pendingCallIDs[1:]
+			if len(unpairedCallIDs) > 0 {
+				callID = unpairedCallIDs[0]
+				unpairedCallIDs = unpairedCallIDs[1:]
 			}
-			isErr := raw.Error != nil
+			isErr := raw.Error != nil || strings.EqualFold(raw.Status, "ERROR") || strings.EqualFold(raw.Status, "FAILED")
+			isRunning := !isErr && (strings.EqualFold(raw.Status, "RUNNING") || strings.EqualFold(raw.Status, "PENDING"))
+			if tc := pendingCallByID[callID]; tc != nil {
+				switch {
+				case isErr:
+					tc.Status = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_FAILED
+					delete(pendingCallByID, callID)
+				case isRunning:
+					// Background commands write GENERIC status="RUNNING" without rewriting
+					// this step later; keep callID in pendingCallByID so the next step finalizes it.
+					tc.Status = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING
+				default:
+					tc.Status = sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
+					delete(pendingCallByID, callID)
+				}
+			}
 			out := strings.TrimSpace(raw.Content)
 			if isErr {
 				errText := jsonString(raw.Error)
@@ -252,13 +304,17 @@ func parseAntigravityTranscript(path string) (msgs []*sidekickv1.Message, title 
 				CreatedUnixMs: ts,
 			})
 
+		case raw.Type == "SYSTEM_MESSAGE":
+			// A background task completion system notification arrives only after all
+			// foreground tool calls were paired; finalize remaining background RUNNING calls.
+			if len(unpairedCallIDs) == 0 && len(pendingCallByID) > 0 {
+				finalizePending()
+			}
+
 		case raw.Type == "CHECKPOINT":
 			// Internal Antigravity checkpoint records are non-conversational metadata; omit from Chat.
 			continue
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, "", 0, 0, err
 	}
 	if info, err := os.Stat(path); err == nil && updatedMs == 0 {
 		updatedMs = info.ModTime().UnixMilli()
@@ -470,9 +526,20 @@ func (p AntigravityParser) Find(ctx context.Context, root, convID string) (Handl
 	}, nil
 }
 
+func loadAntigravityMessagesCached(path string) ([]*sidekickv1.Message, error) {
+	msgs, _, err := loadOrParseTranscript("antigravity", path, func() ([]*sidekickv1.Message, []string, error) {
+		parsed, _, _, _, err := parseAntigravityTranscript(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return parsed, nil, nil
+	})
+	return msgs, err
+}
+
 // Messages returns normalized messages after afterSeq.
 func (AntigravityParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
-	msgs, _, _, _, err := parseAntigravityTranscript(h.Path)
+	msgs, err := loadAntigravityMessagesCached(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
@@ -483,7 +550,6 @@ func (AntigravityParser) Messages(_ context.Context, h Handle, afterSeq, beforeS
 // Watch watches Antigravity transcript.jsonl for live step appends or compaction resets.
 func (AntigravityParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 	return watchJSONLFile(ctx, h.Path, func() ([]*sidekickv1.Message, error) {
-		msgs, _, _, _, err := parseAntigravityTranscript(h.Path)
-		return msgs, err
+		return loadAntigravityMessagesCached(h.Path)
 	})
 }

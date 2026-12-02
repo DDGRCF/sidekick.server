@@ -23,7 +23,7 @@ func TestStatusFreeActiveUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Close()
+	_ = f.Close()
 	if got := Status(dir, "devin", "conv-1"); got != "free" {
 		t.Fatalf("unheld lock file must be free, got %q", got)
 	}
@@ -33,7 +33,9 @@ func TestStatusFreeActiveUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer hold.Close()
+	defer func() {
+		_ = hold.Close()
+	}()
 	if err := unix.Flock(int(hold.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		t.Fatalf("acquire: %v", err)
 	}

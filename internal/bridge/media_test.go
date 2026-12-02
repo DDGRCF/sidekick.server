@@ -104,3 +104,71 @@ func TestMediaStoreWorkspaceExtractionAndChunking(t *testing.T) {
 		t.Fatalf("reassembled PNG bytes mismatch")
 	}
 }
+
+func TestEnrichMessagesAttachesWorkspaceApkAndCachesHash(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+
+	apkDir := filepath.Join(ws, "app", "build")
+	if err := os.MkdirAll(apkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	apkPath := filepath.Join(apkDir, "app-release.apk")
+	apkBytes := bytes.Repeat([]byte("PK\x03\x04sidekick-apk-"), 70000) // ~1.2 MiB to test >1 MiB chunking
+	if err := os.WriteFile(apkPath, apkBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideApk := filepath.Join(outside, "evil.apk")
+	if err := os.WriteFile(outsideApk, []byte("PK\x03\x04"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sourceGo := filepath.Join(ws, "main.go")
+	if err := os.WriteFile(sourceGo, []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewMediaStore([]string{ws})
+	msg := &sidekickv1.Message{
+		Seq:  1,
+		Role: sidekickv1.Role_ROLE_ASSISTANT,
+		Parts: []*sidekickv1.Part{{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{
+				Text: "已打包 [app-release.apk](file://" + apkPath + ")，源码见 [main.go](file://" + sourceGo + ")，越界文件 " + outsideApk,
+			}},
+		}},
+	}
+
+	enriched := store.EnrichMessages(ws, []*sidekickv1.Message{msg})
+	var mediaPart *sidekickv1.MediaPart
+	mediaCount := 0
+	for _, p := range enriched[0].Parts {
+		if mp := p.GetMedia(); mp != nil {
+			mediaCount++
+			mediaPart = mp
+		}
+	}
+	if mediaCount != 1 || mediaPart == nil {
+		t.Fatalf("expected 1 APK media part (ignoring .go and outside apk), got %d", mediaCount)
+	}
+	if mediaPart.MimeType != "application/vnd.android.package-archive" || mediaPart.Filename != "app-release.apk" {
+		t.Fatalf("unexpected APK metadata: mime=%q name=%q", mediaPart.MimeType, mediaPart.Filename)
+	}
+
+	// Verify 1 MiB chunking limit is allowed on GetChunk.
+	resp, err := store.GetChunk(mediaPart.MediaId, 0, MaxMediaChunkBytes)
+	if err != nil {
+		t.Fatalf("GetChunk(1MiB): %v", err)
+	}
+	if len(resp.Data) != MaxMediaChunkBytes || resp.Eof {
+		t.Fatalf("chunk 0 len=%d eof=%v, want %d/false", len(resp.Data), resp.Eof, MaxMediaChunkBytes)
+	}
+
+	// Second EnrichMessages call reuses cached stat hash.
+	_ = store.EnrichMessages(ws, []*sidekickv1.Message{msg})
+	store.mu.RLock()
+	_, cached := store.statHashes[apkPath]
+	store.mu.RUnlock()
+	if !cached {
+		t.Fatalf("expected statHashes to cache %s", apkPath)
+	}
+}

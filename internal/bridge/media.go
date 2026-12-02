@@ -28,7 +28,7 @@ const (
 	// DefaultMediaChunkBytes is the default chunk size returned by GetMedia.
 	DefaultMediaChunkBytes = 256 * 1024
 	// MaxMediaChunkBytes caps single GetMedia chunk size below L2 transport limits.
-	MaxMediaChunkBytes = 512 * 1024
+	MaxMediaChunkBytes = 1024 * 1024
 	// MaxThumbnailBytes caps thumbnail bytes inlined directly into Message parts.
 	MaxThumbnailBytes = 24 * 1024
 	// ThumbnailMaxDim caps thumbnail width/height in pixels.
@@ -49,14 +49,21 @@ type mediaEntry struct {
 	thumb     []byte
 }
 
+type cachedFileHash struct {
+	size    uint64
+	modNano int64
+	sha256  []byte
+}
+
 // MediaStore resolves workspace-scoped media and serves chunked payloads over GetMedia.
 type MediaStore struct {
 	workspaces []string
 
-	mu      sync.RWMutex
-	items   map[string]mediaEntry
-	order   []string
-	uploads map[string]*uploadSession
+	mu         sync.RWMutex
+	items      map[string]mediaEntry
+	order      []string
+	statHashes map[string]cachedFileHash
+	uploads    map[string]*uploadSession
 }
 
 // NewMediaStore constructs a MediaStore bounded to allowlisted workspaces.
@@ -64,13 +71,15 @@ func NewMediaStore(workspaces []string) *MediaStore {
 	return &MediaStore{
 		workspaces: workspaces,
 		items:      make(map[string]mediaEntry),
+		statHashes: make(map[string]cachedFileHash),
 		uploads:    make(map[string]*uploadSession),
 	}
 }
 
 var (
-	mdImageRe   = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)`)
-	pathMediaRe = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|opus|aac|flac))(?:\b|$)`)
+	mdImageRe    = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)`)
+	mdFileLinkRe = regexp.MustCompile(`\[[^\]]*\]\((file://[^)\s]+)\)`)
+	pathMediaRe  = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|opus|aac|flac|apk))(?:\b|$)`)
 )
 
 // EnrichMessages clones msgs, downscales inline image thumbnails while caching full
@@ -122,7 +131,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 	}
 
 	for _, cand := range candidates {
-		resolved, sizeBytes, ok := m.resolveWorkspaceMedia(convCwd, cand)
+		resolved, sizeBytes, modNano, ok := m.resolveWorkspaceMedia(convCwd, cand)
 		if !ok {
 			continue
 		}
@@ -160,7 +169,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 			continue
 		}
 
-		sum, err := hashFileSHA256(resolved)
+		sum, err := m.hashFileSHA256Cached(resolved, sizeBytes, modNano)
 		if err != nil || len(sum) == 0 {
 			continue
 		}
@@ -317,14 +326,56 @@ func entryShaID(sum []byte) string {
 	return hex.EncodeToString(sum)
 }
 
-func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uint64, bool) {
-	if rawPath == "" || strings.Contains(rawPath, "://") || strings.HasPrefix(rawPath, "data:") {
-		return "", 0, false
+func (m *MediaStore) hashFileSHA256Cached(resolved string, sizeBytes uint64, modNano int64) ([]byte, error) {
+	m.mu.RLock()
+	if cached, ok := m.statHashes[resolved]; ok && cached.size == sizeBytes && cached.modNano == modNano && len(cached.sha256) > 0 {
+		out := append([]byte(nil), cached.sha256...)
+		m.mu.RUnlock()
+		return out, nil
+	}
+	m.mu.RUnlock()
+
+	sum, err := hashFileSHA256(resolved)
+	if err != nil || len(sum) == 0 {
+		return sum, err
+	}
+	m.mu.Lock()
+	if len(m.statHashes) >= maxCachedMedia*4 {
+		clear(m.statHashes)
+	}
+	m.statHashes[resolved] = cachedFileHash{
+		size:    sizeBytes,
+		modNano: modNano,
+		sha256:  append([]byte(nil), sum...),
+	}
+	m.mu.Unlock()
+	return sum, nil
+}
+
+func isAttachableMediaExt(ext string) bool {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif",
+		".mp4", ".mov", ".webm", ".mkv",
+		".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".flac",
+		".apk":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uint64, int64, bool) {
+	if rawPath == "" || strings.HasPrefix(rawPath, "data:") {
+		return "", 0, 0, false
 	}
 	clean := strings.Trim(rawPath, `"'<>`)
+	clean = strings.TrimPrefix(clean, "file://")
+	if clean == "" || strings.Contains(clean, "://") {
+		return "", 0, 0, false
+	}
 	expanded, err := config.ExpandHome(clean)
 	if err != nil {
-		return "", 0, false
+		return "", 0, 0, false
 	}
 
 	var attempts []string
@@ -344,6 +395,9 @@ func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uin
 		if err != nil {
 			continue
 		}
+		if !isAttachableMediaExt(strings.ToLower(filepath.Ext(resolved))) {
+			continue
+		}
 		info, err := os.Stat(resolved)
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxStreamMediaBytes {
 			continue
@@ -351,9 +405,9 @@ func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uin
 		if !isInsideAllowlistedWorkspace(m.workspaces, resolved) {
 			continue
 		}
-		return resolved, uint64(info.Size()), true
+		return resolved, uint64(info.Size()), info.ModTime().UnixNano(), true
 	}
-	return "", 0, false
+	return "", 0, 0, false
 }
 
 func isInsideAllowlistedWorkspace(workspaces []string, resolvedFile string) bool {
@@ -387,6 +441,11 @@ func extractImageCandidates(text string) []string {
 	}
 	var out []string
 	for _, sub := range mdImageRe.FindAllStringSubmatch(text, -1) {
+		if len(sub) > 1 {
+			out = append(out, sub[1])
+		}
+	}
+	for _, sub := range mdFileLinkRe.FindAllStringSubmatch(text, -1) {
 		if len(sub) > 1 {
 			out = append(out, sub[1])
 		}

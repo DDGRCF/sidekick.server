@@ -3,8 +3,10 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -135,19 +137,12 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 
 	case *sidekickv1.Frame_GetMessages:
 		req := body.GetMessages
-		msgs, more, err := h.Svc.GetMessagesBefore(ctx, req.Tool, req.ConversationId, req.AfterSeq, req.BeforeSeq, req.Limit)
+		msgs, more, latestSeq, err := h.Svc.GetMessagesPage(ctx, req.Tool, req.ConversationId, req.AfterSeq, req.BeforeSeq, req.Limit)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
-		reset := false
-		if req.AfterSeq > 0 && len(msgs) == 0 {
-			// Check if total history is now shorter than after_seq (compaction/rewrite).
-			all, _, allErr := h.Svc.GetMessages(ctx, req.Tool, req.ConversationId, 0, 500)
-			if allErr == nil && uint64(len(all)) < req.AfterSeq {
-				reset = true
-			}
-		}
+		reset := req.AfterSeq > 0 && len(msgs) == 0 && latestSeq < req.AfterSeq
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
 			Body: &sidekickv1.Frame_Messages_{Messages_: &sidekickv1.GetMessagesResponse{
 				Messages: msgs,
@@ -738,12 +733,18 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 	}
 
 	// Seed already-known messages so committed tail won't duplicate in live draft,
-	// while sending any new items after afterSeq.
+	// while sending any new items after afterSeq. Cap unbatched replay when afterSeq == 0
+	// so subscribing to a fresh session never bursts hundreds of frames into relayhub.
+	const maxStreamInitialReplay = 40
 	allMsgs, _, err := parser.Messages(ctx, handle, 0, 0, 500)
 	if err == nil {
+		tailCutoff := 0
+		if afterSeq == 0 && len(allMsgs) > maxStreamInitialReplay {
+			tailCutoff = len(allMsgs) - maxStreamInitialReplay
+		}
 		var lastAssistant *sidekickv1.Message
-		for _, m := range allMsgs {
-			if m.Seq <= afterSeq {
+		for idx, m := range allMsgs {
+			if m.Seq <= afterSeq || idx < tailCutoff {
 				sentDigests[m.Seq] = messageProtoDigest(m)
 				if m.Role == sidekickv1.Role_ROLE_ASSISTANT {
 					lastAssistant = m
@@ -828,35 +829,110 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 	defer func() {
 		_ = watcher.Close()
 	}()
-	if h.Svc.StateDir != "" {
-		_ = watcher.Add(h.Svc.StateDir)
+
+	watchedDirs := make(map[string]bool)
+	addWatchDir := func(dir string) {
+		dir = filepath.Clean(dir)
+		if dir == "" || dir == "." || watchedDirs[dir] {
+			return
+		}
+		if wErr := watcher.Add(dir); wErr == nil {
+			watchedDirs[dir] = true
+		}
 	}
 
+	var eventsDir string
+	if h.Svc.StateDir != "" {
+		addWatchDir(h.Svc.StateDir)
+		eventsDir = filepath.Clean(filepath.Join(h.Svc.StateDir, "events"))
+		addWatchDir(eventsDir)
+	}
+
+	var transcriptFile string
+	var controlEventsFile string
+	refreshDynamicWatchPaths := func() {
+		if h.Svc.History != nil {
+			if recs, lerr := state.List(h.Svc.StateDir); lerr == nil {
+				for _, r := range recs {
+					if r.Key == sid && r.Conversation != nil && r.Conversation.ID != "" {
+						if handle, _, herr := h.Svc.History.Find(ctx, r.Tool, r.Conversation.ID); herr == nil && handle.Path != "" {
+							transcriptFile = filepath.Clean(handle.Path)
+							addWatchDir(filepath.Dir(transcriptFile))
+						}
+						break
+					}
+				}
+			}
+		}
+		if ctrl := h.resolveSessionControlPath(sid); ctrl != "" {
+			controlEventsFile = filepath.Clean(siblingControlFile(ctrl, ".events.jsonl"))
+			addWatchDir(filepath.Dir(controlEventsFile))
+		}
+	}
+	refreshDynamicWatchPaths()
+
 	targetFile := filepath.Clean(filepath.Join(h.Svc.StateDir, sid+".json"))
+	sessionMetaSig := func(s *sidekickv1.Session) string {
+		if s == nil {
+			return ""
+		}
+		return fmt.Sprintf("%d|%s|%s|%s|%v", s.Activity, s.StatusText, s.GetConversation().GetId(), s.Title, s.AttachedLocally)
+	}
+	lastSig := ""
+	emitIfChanged := func(force bool) {
+		sessions, lerr := h.Svc.ListSessions(ctx)
+		if lerr != nil {
+			return
+		}
+		for _, s := range sessions {
+			if s.Id == sid {
+				sig := sessionMetaSig(s)
+				if !force && sig == lastSig {
+					return
+				}
+				lastSig = sig
+				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+					SessionId: sid,
+					Kind:      &sidekickv1.SessionEvent_Updated{Updated: s},
+				})
+				return
+			}
+		}
+	}
+
+	// Emit initial authoritative metadata on subscribe so background STREAM_NOTIFY listeners
+	// converge immediately without waiting for the next filesystem change or manual refresh.
+	emitIfChanged(true)
+
+	safetyTicker := time.NewTicker(2 * time.Second)
+	defer safetyTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-safetyTicker.C:
+			refreshDynamicWatchPaths()
+			emitIfChanged(false)
 		case ev, ok := <-watcher.Events:
 			if !ok {
 				return
 			}
-			if filepath.Clean(ev.Name) != targetFile {
+			cleanName := filepath.Clean(ev.Name)
+			if eventsDir != "" && cleanName == eventsDir {
+				addWatchDir(eventsDir)
+			}
+			isMetaFile := cleanName == targetFile
+			if isMetaFile {
+				refreshDynamicWatchPaths()
+			}
+			isEventFile := eventsDir != "" && filepath.Clean(filepath.Dir(cleanName)) == eventsDir && strings.HasSuffix(cleanName, ".jsonl")
+			isTranscriptFile := transcriptFile != "" && cleanName == transcriptFile
+			isControlEventFile := controlEventsFile != "" && cleanName == controlEventsFile
+			if !isMetaFile && !isEventFile && !isTranscriptFile && !isControlEventFile {
 				continue
 			}
-			sessions, err := h.Svc.ListSessions(ctx)
-			if err != nil {
-				continue
-			}
-			for _, s := range sessions {
-				if s.Id == sid {
-					h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
-						SessionId: sid,
-						Kind:      &sidekickv1.SessionEvent_Updated{Updated: s},
-					})
-					break
-				}
-			}
+			emitIfChanged(isMetaFile)
 		}
 	}
 }

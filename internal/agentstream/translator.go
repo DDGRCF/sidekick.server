@@ -101,19 +101,22 @@ func messageHasText(m *sidekickv1.Message) bool {
 	return false
 }
 
-func messageHasRunningTool(m *sidekickv1.Message) bool {
+func firstRunningToolName(m *sidekickv1.Message) string {
 	if m == nil {
-		return false
+		return ""
 	}
 	for _, p := range m.GetParts() {
 		if tc := p.GetToolCall(); tc != nil {
 			if tc.GetStatus() == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING ||
 				tc.GetStatus() == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_PENDING {
-				return true
+				if name := strings.TrimSpace(tc.GetName()); name != "" {
+					return name
+				}
+				return "tool"
 			}
 		}
 	}
-	return false
+	return ""
 }
 
 func messageHasInteractiveQuestion(m *sidekickv1.Message) bool {
@@ -146,35 +149,47 @@ func messageHasNonQuestionToolCall(m *sidekickv1.Message) bool {
 	return false
 }
 
-// inferDraftFromMessage derives a clean structured active/idle state solely from
-// committed native conversation messages (never from terminal screen output).
-func inferDraftFromMessage(m *sidekickv1.Message, defaultModel string) (emit bool, active bool, model string) {
+// inferDraftDetails derives a structured active/idle draft (including a concise status label)
+// solely from committed native conversation messages.
+func inferDraftDetails(m *sidekickv1.Message, defaultModel string) (bool, *sidekickv1.StreamingDraft) {
 	if m == nil {
-		return false, false, defaultModel
+		return false, nil
 	}
-	model = m.GetModel()
+	model := m.GetModel()
 	if model == "" {
 		model = defaultModel
 	}
+	makeDraft := func(active bool, status string) *sidekickv1.StreamingDraft {
+		return &sidekickv1.StreamingDraft{
+			Active: active,
+			Model:  model,
+			Status: status,
+		}
+	}
 	switch m.GetRole() {
-	case sidekickv1.Role_ROLE_USER, sidekickv1.Role_ROLE_TOOL:
-		return true, true, model
+	case sidekickv1.Role_ROLE_USER:
+		return true, makeDraft(true, "思考中…")
+	case sidekickv1.Role_ROLE_TOOL:
+		return true, makeDraft(true, "思考下一步…")
 	case sidekickv1.Role_ROLE_ASSISTANT:
 		if messageHasInteractiveQuestion(m) {
-			return true, false, model
+			return true, makeDraft(false, "")
 		}
-		if messageHasRunningTool(m) || messageHasNonQuestionToolCall(m) {
+		if runningTool := firstRunningToolName(m); runningTool != "" {
+			return true, makeDraft(true, "正在运行 "+runningTool+"…")
+		}
+		if messageHasNonQuestionToolCall(m) {
 			// Assistant invoked a tool (even with brief narration text before it):
 			// keep the turn active so consecutive steps stay unified.
-			return true, true, model
+			return true, makeDraft(true, "执行工具中…")
 		}
 		if messageHasText(m) {
-			return true, false, model
+			return true, makeDraft(false, "")
 		}
 		// Thinking-only assistant message means turn is still in progress.
-		return true, true, model
+		return true, makeDraft(true, "思考中…")
 	default:
-		return false, false, model
+		return false, nil
 	}
 }
 

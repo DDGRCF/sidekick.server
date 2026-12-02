@@ -174,7 +174,7 @@ func (h *Hub) ServeGin(c *gin.Context) {
 		userID:   dev.UserID,
 		kind:     dev.Kind,
 		conn:     wsConn,
-		sendCh:   make(chan outMsg, 256),
+		sendCh:   make(chan outMsg, 512),
 		cancel:   cancel,
 	}
 

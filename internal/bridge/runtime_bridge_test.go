@@ -14,7 +14,10 @@ import (
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/config"
 	"github.com/DDGRCF/sidekick.server/internal/history"
+	"github.com/DDGRCF/sidekick.server/internal/mux"
 	"github.com/DDGRCF/sidekick.server/internal/runtime"
+	"github.com/DDGRCF/sidekick.server/internal/sid"
+	"github.com/DDGRCF/sidekick.server/internal/state"
 )
 
 func TestHelperBridgeAgentProcess(_ *testing.T) {
@@ -415,5 +418,75 @@ done:
 	}
 	if gotDraft {
 		t.Error("notify-only subscription must not forward streaming drafts")
+	}
+}
+
+func TestLegacyTmuxPiSetSessionConfigOverlaysStaleSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(ws, 0o755)
+	stateDir := filepath.Join(tmp, "state")
+	_ = os.MkdirAll(stateDir, 0o755)
+
+	sessionID, err := sid.SID("pi", ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlPath := filepath.Join(tmp, "pi-ctrl.json")
+	snapPath := siblingControlFile(ctrlPath, ".state.json")
+	snapJSON := `{
+		"model": "gpt-5",
+		"thinkingLevel": "high",
+		"availableThinkingLevels": ["off","low","medium","high","max"],
+		"availableModels": [
+			{"id":"gpt-5","provider":"openai","name":"GPT-5","reasoning":true,"thinkingLevels":["off","low","medium","high","max"]}
+		]
+	}`
+	if err := os.WriteFile(snapPath, []byte(snapJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := state.Record{
+		Key:  sessionID,
+		Tool: "pi",
+		Cwd:  ws,
+		Conversation: &state.Conversation{
+			ID:   "conv-legacy-pi",
+			Data: map[string]any{"control": ctrlPath},
+		},
+	}
+	if err := state.Save(stateDir, rec); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultBridgeConfig()
+	cfg.Workspaces = []string{ws}
+	cfg.Tools = []string{"pi"}
+	cfg.StateDir = stateDir
+	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	svc.Tmux = &fakeMux{
+		sessions: map[string]mux.Session{
+			sessionID: {ID: sessionID, Tool: "pi", Backend: sidekickv1.Backend_BACKEND_TMUX},
+		},
+	}
+	svc.Zellij = nil
+
+	updated, err := svc.SetSessionConfig(context.Background(), "phone-1", &sidekickv1.SetSessionConfigRequest{
+		SessionId:     sessionID,
+		ThinkingLevel: "max",
+	})
+	if err != nil {
+		t.Fatalf("SetSessionConfig: %v", err)
+	}
+	if updated.GetThinkingLevel() != "max" {
+		t.Fatalf("ThinkingLevel = %q, want %q (must not bounce back to stale snapshot)", updated.GetThinkingLevel(), "max")
+	}
+	cmdRaw, err := os.ReadFile(siblingControlFile(ctrlPath, ".cmd.jsonl"))
+	if err != nil || !strings.Contains(string(cmdRaw), `"set_thinking_level"`) || !strings.Contains(string(cmdRaw), `"max"`) {
+		t.Fatalf("expected set_thinking_level command written to .cmd.jsonl, got err=%v raw=%q", err, string(cmdRaw))
 	}
 }

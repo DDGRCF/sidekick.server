@@ -176,6 +176,7 @@ func parseClaudeFile(path string) (claudeParsed, error) {
 	if info, err := os.Stat(path); err == nil && res.updatedMs == 0 {
 		res.updatedMs = info.ModTime().UnixMilli()
 	}
+	reconcileToolCallStatuses(res.msgs)
 	return res, nil
 }
 
@@ -494,23 +495,30 @@ func (p ClaudeParser) Find(ctx context.Context, root, convID string) (Handle, er
 	return Handle{}, ErrNotFound
 }
 
+func loadClaudeMessagesCached(path string) ([]*sidekickv1.Message, error) {
+	msgs, _, err := loadOrParseTranscript("claude", path, func() ([]*sidekickv1.Message, []string, error) {
+		parsed, err := parseClaudeFile(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return parsed.msgs, nil, nil
+	})
+	return msgs, err
+}
+
 // Messages returns normalized messages after afterSeq.
 func (ClaudeParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
-	parsed, err := parseClaudeFile(h.Path)
+	all, err := loadClaudeMessagesCached(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
-	msgs, more := paginateMessagesBefore(parsed.msgs, afterSeq, beforeSeq, limit)
+	msgs, more := paginateMessagesBefore(all, afterSeq, beforeSeq, limit)
 	return msgs, more, nil
 }
 
 // Watch watches the claude JSONL file for updates.
 func (ClaudeParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 	return watchJSONLFile(ctx, h.Path, func() ([]*sidekickv1.Message, error) {
-		parsed, err := parseClaudeFile(h.Path)
-		if err != nil {
-			return nil, err
-		}
-		return parsed.msgs, nil
+		return loadClaudeMessagesCached(h.Path)
 	})
 }

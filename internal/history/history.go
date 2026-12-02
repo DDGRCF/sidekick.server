@@ -124,10 +124,6 @@ func ParseTimestamp(v any) int64 {
 	return 0
 }
 
-func paginateMessages(msgs []*sidekickv1.Message, afterSeq uint64, limit uint32) ([]*sidekickv1.Message, bool) {
-	return paginateMessagesBefore(msgs, afterSeq, 0, limit)
-}
-
 // paginateMessagesBefore selects a window of messages by cursor.
 //
 // Two mutually exclusive modes:

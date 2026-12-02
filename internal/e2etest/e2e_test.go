@@ -31,7 +31,6 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/store"
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
-	"google.golang.org/protobuf/proto"
 )
 
 type simMux struct {
@@ -201,7 +200,7 @@ func (p *fakePhone) connectWithNoise(t *testing.T, useXX bool, psk []byte) {
 				continue
 			}
 			var f sidekickv1.Frame
-			if proto.Unmarshal(raw, &f) == nil {
+			if relayclient.UnmarshalFrameWire(raw, &f) == nil {
 				p.framesCh <- &f
 			}
 		}
@@ -219,8 +218,7 @@ func (p *fakePhone) close() {
 
 func (p *fakePhone) sendFrame(t *testing.T, f *sidekickv1.Frame) {
 	t.Helper()
-	f.Version = sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1
-	raw, err := proto.Marshal(f)
+	raw, err := relayclient.MarshalFrameWire(f)
 	if err != nil {
 		t.Fatal(err)
 	}

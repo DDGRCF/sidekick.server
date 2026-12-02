@@ -3,6 +3,7 @@ package history
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"io"
 	"io/fs"
@@ -51,6 +52,127 @@ type cachedHistorySummary struct {
 }
 
 var historySummaryCache sync.Map // key: provider+"\x00"+path -> cachedHistorySummary
+
+var historyHandleCache sync.Map // key: provider+"\x00"+root+"\x00"+convID -> Handle
+
+func lookupHandleCache(provider, root, convID string) (Handle, bool) {
+	if convID == "" {
+		return Handle{}, false
+	}
+	v, ok := historyHandleCache.Load(provider + "\x00" + root + "\x00" + convID)
+	if !ok {
+		return Handle{}, false
+	}
+	h := v.(Handle)
+	if h.Path == "" {
+		return Handle{}, false
+	}
+	if _, err := os.Stat(h.Path); err != nil {
+		historyHandleCache.Delete(provider + "\x00" + root + "\x00" + convID)
+		return Handle{}, false
+	}
+	return h, true
+}
+
+func storeHandleCache(provider, root, convID string, h Handle) {
+	if convID == "" || h.Path == "" {
+		return
+	}
+	historyHandleCache.Store(provider+"\x00"+root+"\x00"+convID, h)
+}
+
+const transcriptCacheCapacity = 16
+
+type cachedParsedTranscript struct {
+	key     string
+	size    int64
+	modNano int64
+	msgs    []*sidekickv1.Message
+	extra   []string
+}
+
+type transcriptLRUCache struct {
+	mu    sync.Mutex
+	items map[string]*list.Element
+	order *list.List
+}
+
+var parsedTranscriptCache = &transcriptLRUCache{
+	items: make(map[string]*list.Element, transcriptCacheCapacity),
+	order: list.New(),
+}
+
+func (c *transcriptLRUCache) get(key string, size, modNano int64) ([]*sidekickv1.Message, []string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return nil, nil, false
+	}
+	entry := el.Value.(*cachedParsedTranscript)
+	if entry.size != size || entry.modNano != modNano {
+		return nil, nil, false
+	}
+	c.order.MoveToFront(el)
+	return entry.msgs, entry.extra, true
+}
+
+func (c *transcriptLRUCache) put(key string, size, modNano int64, msgs []*sidekickv1.Message, extra []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		entry := el.Value.(*cachedParsedTranscript)
+		entry.size = size
+		entry.modNano = modNano
+		entry.msgs = msgs
+		entry.extra = extra
+		c.order.MoveToFront(el)
+		return
+	}
+	if c.order.Len() >= transcriptCacheCapacity {
+		oldest := c.order.Back()
+		if oldest != nil {
+			c.order.Remove(oldest)
+			delete(c.items, oldest.Value.(*cachedParsedTranscript).key)
+		}
+	}
+	entry := &cachedParsedTranscript{
+		key:     key,
+		size:    size,
+		modNano: modNano,
+		msgs:    msgs,
+		extra:   extra,
+	}
+	c.items[key] = c.order.PushFront(entry)
+}
+
+// loadOrParseTranscript caches full parsed message slices per (provider, path) keyed
+// by file size and mtime, eliminating redundant JSONL scans across GetMessages,
+// Subscribe, pagination, and Watch ticks.
+func loadOrParseTranscript(
+	provider, path string,
+	parseFn func() ([]*sidekickv1.Message, []string, error),
+) ([]*sidekickv1.Message, []string, error) {
+	key := provider + "\x00" + path
+	info1, statErr := os.Stat(path)
+	if statErr == nil {
+		if msgs, extra, ok := parsedTranscriptCache.get(key, info1.Size(), info1.ModTime().UnixNano()); ok {
+			return msgs, extra, nil
+		}
+	}
+	msgs, extra, err := parseFn()
+	if err != nil {
+		return nil, nil, err
+	}
+	if statErr == nil {
+		if info2, err2 := os.Stat(path); err2 == nil &&
+			info2.Size() == info1.Size() &&
+			info2.ModTime().UnixNano() == info1.ModTime().UnixNano() {
+			parsedTranscriptCache.put(key, info2.Size(), info2.ModTime().UnixNano(), msgs, extra)
+		}
+	}
+	return msgs, extra, nil
+}
 
 type jsonlFileMeta struct {
 	path    string

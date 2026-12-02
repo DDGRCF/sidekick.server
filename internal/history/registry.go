@@ -137,8 +137,12 @@ func (r *Registry) Find(ctx context.Context, tool, convID string) (Handle, Parse
 	}
 	cfg := r.cfgs[tool]
 	for _, root := range p.Roots(cfg) {
+		if h, hit := lookupHandleCache(tool, root, convID); hit {
+			return h, p, nil
+		}
 		h, err := p.Find(ctx, root, convID)
 		if err == nil {
+			storeHandleCache(tool, root, convID, h)
 			return h, p, nil
 		}
 	}
@@ -153,9 +157,29 @@ func (r *Registry) GetMessages(ctx context.Context, tool, convID string, afterSe
 // GetMessagesBefore adds the backward cursor: beforeSeq > 0 returns the newest messages older
 // than that seq, which is how a client backfills a long transcript page by page.
 func (r *Registry) GetMessagesBefore(ctx context.Context, tool, convID string, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	msgs, more, _, _, err := r.GetMessagesPage(ctx, tool, convID, afterSeq, beforeSeq, limit)
+	return msgs, more, err
+}
+
+// GetMessagesPage finds convID once and returns the requested window together with
+// the transcript's latest sequence number and workspace cwd so callers avoid a second
+// Find/parse round trip for reset detection and media enrichment.
+func (r *Registry) GetMessagesPage(ctx context.Context, tool, convID string, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, uint64, string, error) {
 	h, p, err := r.Find(ctx, tool, convID)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, "", err
 	}
-	return p.Messages(ctx, h, afterSeq, beforeSeq, limit)
+	msgs, more, err := p.Messages(ctx, h, afterSeq, beforeSeq, limit)
+	if err != nil {
+		return nil, false, 0, "", err
+	}
+	var latestSeq uint64
+	if len(msgs) > 0 && beforeSeq == 0 {
+		latestSeq = msgs[len(msgs)-1].Seq
+	} else if afterSeq > 0 && len(msgs) == 0 {
+		if tail, _, tailErr := p.Messages(ctx, h, 0, 0, 1); tailErr == nil && len(tail) > 0 {
+			latestSeq = tail[len(tail)-1].Seq
+		}
+	}
+	return msgs, more, latestSeq, h.Cwd, nil
 }

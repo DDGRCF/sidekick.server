@@ -22,7 +22,6 @@ import (
 	"github.com/coder/websocket"
 	flynnnoise "github.com/flynn/noise"
 	"github.com/google/uuid"
-	"google.golang.org/protobuf/proto"
 )
 
 // FrameHandler handles one decrypted L3 Frame received from peerDeviceID.
@@ -497,7 +496,7 @@ func (c *Client) handleTransport(ctx context.Context, peerID string, pkt []byte)
 		return
 	}
 	var frame sidekickv1.Frame
-	if err := proto.Unmarshal(frameBytes, &frame); err != nil {
+	if err := UnmarshalFrameWire(frameBytes, &frame); err != nil {
 		return
 	}
 	if frame.Version != sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1 {
@@ -514,10 +513,7 @@ func (c *Client) handleTransport(ctx context.Context, peerID string, pkt []byte)
 // ordered AEAD stream, so ciphertext must hit the wire in the exact order the
 // sender's nonce counter produced it. Concurrent callers are serialized here.
 func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1.Frame) error {
-	if frame.Version == sidekickv1.ProtocolVersion_PROTOCOL_VERSION_UNSPECIFIED {
-		frame.Version = sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1
-	}
-	raw, err := proto.Marshal(frame)
+	raw, err := MarshalFrameWire(frame)
 	if err != nil {
 		return err
 	}

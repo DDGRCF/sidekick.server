@@ -204,18 +204,18 @@ func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *session
 		defaultMode = sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED
 	}
 	b := &sessionBase{
-		sid:            spec.SID,
-		tool:           spec.Tool,
-		cwd:            spec.Cwd,
-		instanceID:     spec.InstanceID,
-		stateDir:       spec.StateDir,
-		convID:         spec.ResumeConvID,
+		sid:             spec.SID,
+		tool:            spec.Tool,
+		cwd:             spec.Cwd,
+		instanceID:      spec.InstanceID,
+		stateDir:        spec.StateDir,
+		convID:          spec.ResumeConvID,
 		title:           defaultTitle(spec.Tool, spec.Cwd),
 		lastActivityMs:  now,
 		activitySinceMs: now,
 		requests:        make(map[string]*sidekickv1.RuntimeRequest),
-		approvedKeys:   make(map[string]bool),
-		subs:           make(map[*subscriber]struct{}),
+		approvedKeys:    make(map[string]bool),
+		subs:            make(map[*subscriber]struct{}),
 		cfg: &sidekickv1.SessionConfig{
 			SessionId:   spec.SID,
 			RuntimeMode: defaultMode,

@@ -164,6 +164,7 @@ func parseCodexFile(path string) (codexParsed, error) {
 	if info, err := os.Stat(path); err == nil && res.updatedMs == 0 {
 		res.updatedMs = info.ModTime().UnixMilli()
 	}
+	reconcileToolCallStatuses(res.msgs)
 	return res, nil
 }
 
@@ -604,23 +605,30 @@ func (p CodexParser) Find(ctx context.Context, root, convID string) (Handle, err
 	return Handle{}, ErrNotFound
 }
 
+func loadCodexMessagesCached(path string) ([]*sidekickv1.Message, error) {
+	msgs, _, err := loadOrParseTranscript("codex", path, func() ([]*sidekickv1.Message, []string, error) {
+		parsed, err := parseCodexFile(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return parsed.msgs, nil, nil
+	})
+	return msgs, err
+}
+
 // Messages returns normalized messages on the main chain after afterSeq.
 func (CodexParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
-	parsed, err := parseCodexFile(h.Path)
+	all, err := loadCodexMessagesCached(h.Path)
 	if err != nil {
 		return nil, false, err
 	}
-	msgs, more := paginateMessagesBefore(parsed.msgs, afterSeq, beforeSeq, limit)
+	msgs, more := paginateMessagesBefore(all, afterSeq, beforeSeq, limit)
 	return msgs, more, nil
 }
 
 // Watch watches the codex JSONL file for appended or truncated messages.
 func (CodexParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 	return watchJSONLFile(ctx, h.Path, func() ([]*sidekickv1.Message, error) {
-		parsed, err := parseCodexFile(h.Path)
-		if err != nil {
-			return nil, err
-		}
-		return parsed.msgs, nil
+		return loadCodexMessagesCached(h.Path)
 	})
 }

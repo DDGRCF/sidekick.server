@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	// MaxStreamMediaBytes bounds on-demand chunked media streaming (audio/video/image)
+	// MaxStreamMediaBytes bounds on-demand chunked media streaming (audio/video/image/apk)
 	// served directly from workspace files on disk.
-	MaxStreamMediaBytes = 24 * 1024 * 1024
+	MaxStreamMediaBytes = 48 * 1024 * 1024
 
 	// MaxUploadMediaBytes bounds single uploaded attachment size per phone->bridge transfer.
 	MaxUploadMediaBytes = 16 * 1024 * 1024
@@ -436,6 +436,8 @@ func mimeTypeForMediaExt(ext string) string {
 		return "audio/aac"
 	case ".flac":
 		return "audio/flac"
+	case ".apk":
+		return "application/vnd.android.package-archive"
 	case ".pdf":
 		return "application/pdf"
 	case ".txt", ".log", ".py", ".go", ".kt", ".ts", ".js", ".lua", ".sh", ".rs", ".c", ".cpp", ".java":

@@ -111,8 +111,7 @@ func (z *Zellij) Start(_ context.Context, _ StartSpec) (Session, error) {
 func (z *Zellij) Capture(ctx context.Context, id string, _ int) (ScreenCapture, error) {
 	out, stderr, err := z.run(ctx, "-s", id, "action", "dump-screen", "-f")
 	if err != nil {
-		s := strings.ToLower(string(stderr))
-		if strings.Contains(s, "not found") || strings.Contains(s, "no session") {
+		if isZellijMissingSession(stderr) {
 			return ScreenCapture{}, ErrNotFound
 		}
 		return ScreenCapture{}, fmt.Errorf("zellij dump-screen: %w: %s", err, strings.TrimSpace(string(stderr)))
@@ -157,7 +156,7 @@ func (z *Zellij) Input(ctx context.Context, id, text string, submit, _ bool) err
 
 func isZellijMissingSession(stderr []byte) bool {
 	s := strings.ToLower(string(stderr))
-	return strings.Contains(s, "not found") || strings.Contains(s, "no session")
+	return strings.Contains(s, "not found") || strings.Contains(s, "no session") || strings.Contains(s, "no active session")
 }
 
 func (z *Zellij) writeBytes(ctx context.Context, id string, bs ...byte) error {

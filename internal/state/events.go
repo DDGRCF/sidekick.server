@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	nativeEventsTailBytes  = 64 * 1024
-	nativeWorkingStaleAge  = 15 * time.Minute
+	nativeEventsTailBytes = 64 * 1024
+	nativeWorkingStaleAge = 15 * time.Minute
 )
 
 // NativeActivity summarizes the latest hook-derived activity for a mux session.
@@ -29,15 +29,21 @@ type NativeActivity struct {
 // ReadNativeActivity inspects sidekick's native hook event logs under stateDir/events
 // and returns the latest activity state for (tool, convID) when available.
 func ReadNativeActivity(stateDir, tool, convID string, now time.Time) (NativeActivity, bool) {
-	if stateDir == "" || convID == "" {
+	return ReadNativeActivityWithExtra(stateDir, tool, convID, nil, now)
+}
+
+// ReadNativeActivityWithExtra extends ReadNativeActivity with explicit sideband event log paths
+// (such as a managed Pi session's control `.events.jsonl` file).
+func ReadNativeActivityWithExtra(stateDir, tool, convID string, extraPaths []string, now time.Time) (NativeActivity, bool) {
+	if (stateDir == "" && len(extraPaths) == 0) || (convID == "" && len(extraPaths) == 0) {
 		return NativeActivity{}, false
 	}
-	eventsDir := filepath.Join(stateDir, "events")
 	tool = strings.ToLower(strings.TrimSpace(tool))
 	prefixes := []string{tool}
-	if tool == "antigravity" {
+	switch tool {
+	case "antigravity":
 		prefixes = append(prefixes, "agy")
-	} else if tool == "agy" {
+	case "agy":
 		prefixes = append(prefixes, "antigravity")
 	}
 
@@ -49,7 +55,8 @@ func ReadNativeActivity(stateDir, tool, convID string, now time.Time) (NativeAct
 	var cands []candidate
 	seen := make(map[string]bool)
 	addCandidate := func(p string, shared bool) {
-		if seen[p] {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
 			return
 		}
 		seen[p] = true
@@ -58,13 +65,23 @@ func ReadNativeActivity(stateDir, tool, convID string, now time.Time) (NativeAct
 		}
 	}
 
-	for _, p := range prefixes {
-		if p == "" {
-			continue
-		}
-		addCandidate(filepath.Join(eventsDir, p+"-"+convID+".jsonl"), false)
-		addCandidate(filepath.Join(eventsDir, p+"-"+convID+".events.jsonl"), false)
-		if p == "agy" || p == "antigravity" {
+	for _, p := range extraPaths {
+		addCandidate(p, false)
+	}
+
+	if stateDir != "" {
+		eventsDir := filepath.Join(stateDir, "events")
+		for _, p := range prefixes {
+			if p == "" {
+				continue
+			}
+			if convID != "" {
+				addCandidate(filepath.Join(eventsDir, p+"-"+convID+".jsonl"), false)
+				addCandidate(filepath.Join(eventsDir, p+"-"+convID+".events.jsonl"), false)
+				if p == "pi" {
+					addCandidate(filepath.Join(stateDir, "pi", convID+".events.jsonl"), false)
+				}
+			}
 			addCandidate(filepath.Join(eventsDir, p+"-unknown.jsonl"), true)
 		}
 	}
@@ -131,6 +148,7 @@ func parseNativeActivityTail(path string, modTime time.Time, convID string, filt
 			SessionID      string `json:"sessionId"`
 			SessionID2     string `json:"session_id"`
 			Timestamp      any    `json:"timestamp"`
+			TS             any    `json:"ts"`
 		}
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue
@@ -150,7 +168,11 @@ func parseNativeActivityTail(path string, modTime time.Time, convID string, filt
 		if !ok {
 			continue
 		}
-		ts := parseNativeEventTimestamp(ev.Timestamp, modTime.UnixMilli())
+		rawTS := ev.Timestamp
+		if rawTS == nil {
+			rawTS = ev.TS
+		}
+		ts := parseNativeEventTimestamp(rawTS, modTime.UnixMilli())
 		if act == sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING && ts > 0 && now.Sub(time.UnixMilli(ts)) > nativeWorkingStaleAge {
 			act = sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE
 			statusText = ""
@@ -185,11 +207,18 @@ func classifyNativeEvent(name, toolName string) (sidekickv1.SessionActivity, str
 		return sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_APPROVAL, "等待审批", true
 	case "Notification", "notification", "ui_prompt_start", "extension_ui_request":
 		return sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT, "等待你的选择", true
-	case "Stop", "stop", "PostInvocation", "post_invocation",
+	case "Stop", "stop",
 		"agent_end", "agent_settled",
 		"SessionStart", "SessionEnd", "session_start", "session_end",
 		"sessionStart", "sessionEnd":
 		return sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE, "", true
+	case "PostInvocation", "post_invocation":
+		// Antigravity fires PostInvocation after an LLM invocation finishes, while
+		// tool execution or the next planner step may still follow; Stop marks turn end.
+		if toolName != "" {
+			return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, "运行 " + toolName, true
+		}
+		return sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING, "执行工具中…", true
 	default:
 		return sidekickv1.SessionActivity_SESSION_ACTIVITY_UNSPECIFIED, "", false
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -99,7 +100,7 @@ func TestSendFrameConcurrentNoiseOrdering(t *testing.T) {
 		}
 		if complete {
 			var f sidekickv1.Frame
-			if err := proto.Unmarshal(full, &f); err != nil {
+			if err := UnmarshalFrameWire(full, &f); err != nil {
 				t.Errorf("unmarshal reassembled frame: %v", err)
 				return nil
 			}
@@ -160,5 +161,93 @@ func TestSendFrameConcurrentNoiseOrdering(t *testing.T) {
 	want := senders * perSender
 	if len(reassembled) != want {
 		t.Fatalf("expected %d reassembled frames, got %d", want, len(reassembled))
+	}
+}
+
+func TestFrameWireGzipCompressionAndCompat(t *testing.T) {
+	small := &sidekickv1.Frame{
+		Id:   1,
+		Body: &sidekickv1.Frame_Ack{Ack: &sidekickv1.Ack{}},
+	}
+	smallWire, err := MarshalFrameWire(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(smallWire) >= 2 && smallWire[0] == 0x1f && smallWire[1] == 0x8b {
+		t.Fatalf("expected small frame to stay uncompressed, got gzip header")
+	}
+
+	msgs := make([]*sidekickv1.Message, 40)
+	for i := range msgs {
+		msgs[i] = &sidekickv1.Message{
+			Seq:  uint64(i + 1),
+			Role: sidekickv1.Role_ROLE_ASSISTANT,
+			Parts: []*sidekickv1.Part{{
+				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{
+					Text: strings.Repeat("Streaming message payload line for compression check. ", 8),
+				}},
+			}},
+		}
+	}
+	large := &sidekickv1.Frame{
+		Id:   99,
+		Body: &sidekickv1.Frame_Messages_{Messages_: &sidekickv1.GetMessagesResponse{Messages: msgs}},
+	}
+	rawPB, err := proto.Marshal(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzWire, err := MarshalFrameWire(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gzWire) < 2 || gzWire[0] != 0x1f || gzWire[1] != 0x8b {
+		t.Fatalf("expected large frame to use gzip compression")
+	}
+	if len(gzWire)*3 >= len(rawPB) {
+		t.Fatalf("expected >3x compression ratio, got raw=%d gz=%d", len(rawPB), len(gzWire))
+	}
+
+	var decodedGz sidekickv1.Frame
+	if err := UnmarshalFrameWire(gzWire, &decodedGz); err != nil {
+		t.Fatalf("unmarshal gzip frame: %v", err)
+	}
+	if got := len(decodedGz.GetMessages_().GetMessages()); got != len(msgs) {
+		t.Fatalf("decoded messages = %d, want %d", got, len(msgs))
+	}
+
+	// Raw uncompressed protobuf must still decode cleanly for backward compatibility.
+	var decodedRaw sidekickv1.Frame
+	if err := UnmarshalFrameWire(rawPB, &decodedRaw); err != nil {
+		t.Fatalf("unmarshal raw frame: %v", err)
+	}
+	if got := len(decodedRaw.GetMessages_().GetMessages()); got != len(msgs) {
+		t.Fatalf("decoded raw messages = %d, want %d", got, len(msgs))
+	}
+
+	// Pre-compressed payloads like APK media chunks skip gzip overhead while still round-tripping.
+	apkFrame := &sidekickv1.Frame{
+		Id: 100,
+		Body: &sidekickv1.Frame_Media_{
+			Media_: &sidekickv1.GetMediaResponse{
+				MediaId:  "apk1",
+				MimeType: "application/vnd.android.package-archive",
+				Data:     []byte(strings.Repeat("A", 4096)),
+			},
+		},
+	}
+	apkWire, err := MarshalFrameWire(apkFrame)
+	if err != nil {
+		t.Fatalf("MarshalFrameWire apk: %v", err)
+	}
+	if len(apkWire) >= 2 && apkWire[0] == 0x1f && apkWire[1] == 0x8b {
+		t.Fatalf("expected APK GetMediaResponse frame to bypass gzip")
+	}
+	var decodedApk sidekickv1.Frame
+	if err := UnmarshalFrameWire(apkWire, &decodedApk); err != nil {
+		t.Fatalf("UnmarshalFrameWire apk: %v", err)
+	}
+	if len(decodedApk.GetMedia_().GetData()) != 4096 {
+		t.Fatalf("decoded APK bytes = %d, want 4096", len(decodedApk.GetMedia_().GetData()))
 	}
 }

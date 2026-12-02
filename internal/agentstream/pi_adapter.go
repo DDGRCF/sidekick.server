@@ -123,8 +123,8 @@ func (PiAdapter) Watch(ctx context.Context, req WatchRequest) (<-chan Event, err
 					modelNow := lastModel
 					mu.Unlock()
 					if !hasSideband {
-						if emit, active, mod := inferDraftFromMessage(ev.Message, modelNow); emit {
-							emitDraft(active, "", "", "", mod)
+						if emit, draft := inferDraftDetails(ev.Message, modelNow); emit {
+							emitDraft(draft.Active, "", "", draft.Status, draft.Model)
 						}
 					} else if ev.Message.GetRole() == sidekickv1.Role_ROLE_ASSISTANT &&
 						(messageHasInteractiveQuestion(ev.Message) || (messageHasText(ev.Message) && !messageHasNonQuestionToolCall(ev.Message))) {

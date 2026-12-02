@@ -243,6 +243,7 @@ func loadDevinChainTx(ctx context.Context, tx *sql.Tx, convID, model string, mai
 		m.Seq = seq
 		msgs = append(msgs, m)
 	}
+	reconcileToolCallStatuses(msgs)
 	return msgs, maxRowID, nil
 }
 

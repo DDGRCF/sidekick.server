@@ -145,7 +145,26 @@ func (s *Service) SetSessionConfig(ctx context.Context, deviceID string, req *si
 				}
 				_ = f.Close()
 				s.auditAction(deviceID, "set_config", req.SessionId, 0, req.Model+":"+req.ThinkingLevel, true, "")
-				return s.GetSessionConfig(ctx, req.SessionId)
+				cfg, cfgErr := s.GetSessionConfig(ctx, req.SessionId)
+				if cfgErr != nil || cfg == nil {
+					return cfg, cfgErr
+				}
+				// Overlay the just-written command onto the sideband snapshot so the caller
+				// never gets bounced back to the stale pre-command thinking level / model
+				// before pi-sidekick.ts finishes processing .cmd.jsonl.
+				if req.Model != "" {
+					cfg.Model = req.Model
+					for _, opt := range cfg.AvailableModels {
+						opt.Current = opt.Id == req.Model
+						if opt.Current && len(opt.ThinkingLevels) > 0 {
+							cfg.AvailableThinkingLevels = append([]string(nil), opt.ThinkingLevels...)
+						}
+					}
+				}
+				if req.ThinkingLevel != "" {
+					cfg.ThinkingLevel = req.ThinkingLevel
+				}
+				return cfg, nil
 			}
 		}
 	}

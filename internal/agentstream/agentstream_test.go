@@ -266,13 +266,21 @@ func TestAntigravityAdapterStructuredEventsAndLifecycle(t *testing.T) {
 	}
 
 	appendLine(t, transcript, `{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-11-27T00:00:02Z","model":"gemini-3-pro","thinking":"Checking files","tool_calls":[{"name":"read_file","args":{"Path":"/repo/main.go"}}]}`)
+	dEv := waitForEvent(t, ch, 2*time.Second, func(e Event) bool {
+		return e.Draft != nil && e.Draft.Active && strings.Contains(e.Draft.Status, "read_file")
+	})
+	if dEv.Draft.Model != "gemini-3-pro" {
+		t.Fatalf("unexpected agy draft model: %+v", dEv.Draft)
+	}
+
+	appendLine(t, transcript, `{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-27T00:00:02.500Z","content":"package main"}`)
 	_ = waitForEvent(t, ch, 2*time.Second, func(e Event) bool {
-		return e.Draft != nil && e.Draft.Active
+		return e.Draft != nil && e.Draft.Active && e.Draft.Status == "思考下一步…"
 	})
 
-	appendLine(t, transcript, `{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T00:00:03Z","model":"gemini-3-pro","content":"agy 结构化转译正常。"}`)
+	appendLine(t, transcript, `{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T00:00:03Z","model":"gemini-3-pro","content":"agy 结构化转译正常。"}`)
 	aEv := waitForEvent(t, ch, 2*time.Second, func(e Event) bool {
-		return e.Message != nil && e.Message.Id == "step-3"
+		return e.Message != nil && e.Message.Id == "step-4"
 	})
 	if aEv.Message.Parts[0].GetText().GetText() != "agy 结构化转译正常。" {
 		t.Fatalf("unexpected agy reply: %+v", aEv.Message.Parts)
