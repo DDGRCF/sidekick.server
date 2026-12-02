@@ -65,4 +65,12 @@ func TestExtractAntigravityLiveStatus(t *testing.T) {
 	if got := extractAntigravityLiveStatus(idleScreen); got != "" {
 		t.Fatalf("expected empty status on idle agy screen, got %q", got)
 	}
+
+	idleModelDialog := "● Done updating UI.\n" +
+		"Select model:\n" +
+		"  › gemini-4-neon\n" +
+		"Enter to select · Esc to cancel\n"
+	if got := extractAntigravityLiveStatus(idleModelDialog); got != "" {
+		t.Fatalf("expected empty status on idle agy model dialog, got %q", got)
+	}
 }

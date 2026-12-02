@@ -24,8 +24,6 @@ const (
 	maxHandoverTurns        = 6
 )
 
-var handoverAnsiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
-
 // HandoverSession transfers work from source_session_id to another agent (or existing live session)
 // on the same machine, bundling optional user instructions and recent conversation/terminal context.
 func (s *Service) HandoverSession(ctx context.Context, deviceID string, req *sidekickv1.HandoverSessionRequest) (*sidekickv1.HandoverSessionResponse, error) {
@@ -292,7 +290,7 @@ func (s *Service) collectHandoverContext(ctx context.Context, srcTool, srcConvID
 	if err != nil || len(capOut.ANSI) == 0 {
 		return ""
 	}
-	cleaned := handoverAnsiRe.ReplaceAllString(string(capOut.ANSI), "")
+	cleaned := dialogAnsiRe.ReplaceAllString(string(capOut.ANSI), "")
 	var lines []string
 	for _, line := range strings.Split(strings.ReplaceAll(cleaned, "\r\n", "\n"), "\n") {
 		if t := strings.TrimRight(line, " \t"); t != "" {

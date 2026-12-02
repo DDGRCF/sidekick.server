@@ -34,6 +34,10 @@ const (
 	// ThumbnailMaxDim caps thumbnail width/height in pixels.
 	ThumbnailMaxDim = 320
 	maxCachedMedia  = 256
+	// maxCachedMediaBytes caps total in-memory payload bytes held in MediaStore.items.
+	maxCachedMediaBytes = 64 * 1024 * 1024
+	// maxThumbnailDecodePixels limits image decode allocations to avoid decompression bombs.
+	maxThumbnailDecodePixels int64 = 36_000_000
 )
 
 type mediaEntry struct {
@@ -59,11 +63,12 @@ type cachedFileHash struct {
 type MediaStore struct {
 	workspaces []string
 
-	mu         sync.RWMutex
-	items      map[string]mediaEntry
-	order      []string
-	statHashes map[string]cachedFileHash
-	uploads    map[string]*uploadSession
+	mu          sync.RWMutex
+	items       map[string]mediaEntry
+	order       []string
+	cachedBytes int
+	statHashes  map[string]cachedFileHash
+	uploads     map[string]*uploadSession
 }
 
 // NewMediaStore constructs a MediaStore bounded to allowlisted workspaces.
@@ -132,7 +137,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 			if sizeBytes > MaxInlineMediaBytes {
 				return nil
 			}
-			raw, err := os.ReadFile(resolved)
+			raw, err := readFileCapped(resolved, MaxInlineMediaBytes)
 			if err != nil || len(raw) == 0 || len(raw) > MaxInlineMediaBytes {
 				return nil
 			}
@@ -177,15 +182,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 			sha256:    sum,
 		}
 		m.mu.Lock()
-		if _, existed := m.items[id]; !existed {
-			m.order = append(m.order, id)
-		}
-		m.items[id] = entry
-		for len(m.order) > maxCachedMedia {
-			evict := m.order[0]
-			m.order = m.order[1:]
-			delete(m.items, evict)
-		}
+		m.putItemLocked(id, entry)
 		m.mu.Unlock()
 		return &sidekickv1.Part{
 			Kind: &sidekickv1.Part_Media{Media: &sidekickv1.MediaPart{
@@ -316,14 +313,35 @@ func (m *MediaStore) registerBytes(raw []byte, mimeType, filename string) mediaE
 	if existing, ok := m.items[id]; ok {
 		return existing
 	}
+	m.putItemLocked(id, entry)
+	return entry
+}
+
+func (m *MediaStore) putItemLocked(id string, entry mediaEntry) {
+	if old, existed := m.items[id]; !existed {
+		m.order = append(m.order, id)
+	} else {
+		m.cachedBytes -= len(old.data) + len(old.thumb)
+	}
 	m.items[id] = entry
-	m.order = append(m.order, id)
-	for len(m.order) > maxCachedMedia {
+	m.cachedBytes += len(entry.data) + len(entry.thumb)
+	for len(m.order) > maxCachedMedia || (m.cachedBytes > maxCachedMediaBytes && len(m.order) > 1) {
 		evict := m.order[0]
 		m.order = m.order[1:]
-		delete(m.items, evict)
+		if prev, ok := m.items[evict]; ok {
+			m.cachedBytes -= len(prev.data) + len(prev.thumb)
+			delete(m.items, evict)
+		}
 	}
-	return entry
+}
+
+func readFileCapped(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes+1))
 }
 
 func entryShaID(sum []byte) string {
@@ -489,6 +507,11 @@ func detectImageMime(filename string, raw []byte) string {
 }
 
 func makeThumbnail(raw []byte, mimeType string) []byte {
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxThumbnailDecodePixels {
+			return nil
+		}
+	}
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		// Fallback for formats not decoded by stdlib (e.g. WebP) when already tiny.

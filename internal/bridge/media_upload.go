@@ -43,6 +43,7 @@ type uploadSession struct {
 	tempPath  string
 	file      *os.File
 	updatedAt time.Time
+	inUse     bool
 }
 
 // ReceiveUploadChunk verifies framing, bounds, workspace containment, and SHA-256
@@ -122,10 +123,31 @@ func (m *MediaStore) ReceiveUploadChunk(peerID, cwd string, req *sidekickv1.Uplo
 			tempPath:  tmpFile.Name(),
 			file:      tmpFile,
 			updatedAt: time.Now(),
+			inUse:     true,
 		}
 		m.uploads[key] = sess
+	} else {
+		if sess.inUse {
+			m.mu.Unlock()
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "concurrent upload chunk for same upload_id", nil)
+		}
+		if sess.cwd != resolvedCwd {
+			m.mu.Unlock()
+			m.abortUpload(key)
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "upload workspace mismatch", nil)
+		}
+		sess.inUse = true
 	}
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		if cur, ok := m.uploads[key]; ok && cur == sess {
+			cur.updatedAt = time.Now()
+			cur.inUse = false
+		}
+		m.mu.Unlock()
+	}()
 
 	if req.GetOffset() != sess.written {
 		m.abortUpload(key)
@@ -143,7 +165,6 @@ func (m *MediaStore) ReceiveUploadChunk(peerID, cwd string, req *sidekickv1.Uplo
 		}
 		sess.written += uint64(len(data))
 	}
-	sess.updatedAt = time.Now()
 
 	if !req.GetEof() {
 		return &sidekickv1.UploadMediaResponse{
@@ -176,6 +197,12 @@ func (m *MediaStore) ReceiveUploadChunk(peerID, cwd string, req *sidekickv1.Uplo
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "uploaded media sha256 mismatch", nil)
 	}
 
+	attachDir = filepath.Join(sess.cwd, ".sidekick", "attachments")
+	if err := ensureAttachmentsDir(sess.cwd, attachDir); err != nil {
+		m.abortUpload(key)
+		return nil, err
+	}
+
 	sha12 := hex.EncodeToString(sum)[:12]
 	finalName := sha12 + "_" + sess.filename
 	finalPath := filepath.Join(attachDir, finalName)
@@ -198,15 +225,7 @@ func (m *MediaStore) ReceiveUploadChunk(peerID, cwd string, req *sidekickv1.Uplo
 		sizeBytes: sess.totalSize,
 		sha256:    sum,
 	}
-	if _, existed := m.items[sha12]; !existed {
-		m.order = append(m.order, sha12)
-	}
-	m.items[sha12] = entry
-	for len(m.order) > maxCachedMedia {
-		evict := m.order[0]
-		m.order = m.order[1:]
-		delete(m.items, evict)
-	}
+	m.putItemLocked(entryShaID(sum), entry)
 	m.mu.Unlock()
 
 	relPath := filepath.ToSlash(filepath.Join(".sidekick", "attachments", finalName))
@@ -221,7 +240,7 @@ func (m *MediaStore) ReceiveUploadChunk(peerID, cwd string, req *sidekickv1.Uplo
 
 func (m *MediaStore) pruneStaleUploadsLocked(now time.Time) {
 	for k, s := range m.uploads {
-		if now.Sub(s.updatedAt) > uploadIdleTTL {
+		if !s.inUse && now.Sub(s.updatedAt) > uploadIdleTTL {
 			if s.file != nil {
 				_ = s.file.Close()
 			}

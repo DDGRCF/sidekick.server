@@ -89,6 +89,32 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 		}
 		return nil, fmt.Errorf("tmux list-sessions: %w: %s", err, strings.TrimSpace(string(stderr)))
 	}
+	type paneInfo struct {
+		id  string
+		pid int
+	}
+	panesBySession := make(map[string]paneInfo)
+	if paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}"); paneErr == nil {
+		for _, pl := range strings.Split(strings.TrimSpace(string(paneOut)), "\n") {
+			if pl == "" {
+				continue
+			}
+			pCols := strings.Split(pl, "\t")
+			if len(pCols) < 2 {
+				continue
+			}
+			sname := pCols[0]
+			if _, exists := panesBySession[sname]; exists {
+				continue
+			}
+			pid := 0
+			if len(pCols) >= 3 {
+				pid, _ = strconv.Atoi(strings.TrimSpace(pCols[2]))
+			}
+			panesBySession[sname] = paneInfo{id: strings.TrimSpace(pCols[1]), pid: pid}
+		}
+	}
+
 	var sessions []Session
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if line == "" {
@@ -107,20 +133,7 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 		activitySec, _ := strconv.ParseInt(cols[2], 10, 64)
 		windows, _ := strconv.Atoi(cols[3])
 
-		paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-t", exactTarget(name), "-F", "#{pane_id}\t#{pane_pid}")
-		paneID := ""
-		panePID := 0
-		if paneErr == nil {
-			lines := strings.Split(strings.TrimSpace(string(paneOut)), "\n")
-			if len(lines) > 0 {
-				paneCols := strings.Split(strings.TrimSpace(lines[0]), "\t")
-				paneID = strings.TrimSpace(paneCols[0])
-				if len(paneCols) >= 2 {
-					panePID, _ = strconv.Atoi(strings.TrimSpace(paneCols[1]))
-				}
-			}
-		}
-
+		pi := panesBySession[name]
 		sessions = append(sessions, Session{
 			ID:                 name,
 			Tool:               parsed.Tool,
@@ -128,8 +141,8 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 			AttachedLocally:    attached > 0,
 			LastActivityUnixMs: activitySec * 1000,
 			Windows:            windows,
-			PaneID:             paneID,
-			PanePID:            panePID,
+			PaneID:             pi.id,
+			PanePID:            pi.pid,
 			Backend:            sidekickv1.Backend_BACKEND_TMUX,
 		})
 	}

@@ -404,7 +404,6 @@ func (p AntigravityParser) List(ctx context.Context, root string) ([]*sidekickv1
 	summaries, hasDB, err := queryAntigravitySummaries(ctx, root)
 	if err == nil && hasDB {
 		entries := make([]*sidekickv1.HistoryEntry, 0, len(summaries))
-		seen := make(map[string]bool, len(summaries))
 		for _, s := range summaries {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -419,7 +418,6 @@ func (p AntigravityParser) List(ctx context.Context, root string) ([]*sidekickv1
 			if info, statErr := os.Stat(tpath); statErr != nil || info.IsDir() {
 				continue
 			}
-			seen[s.id] = true
 			title := strings.TrimSpace(s.title)
 			if title == "" {
 				title = Preview(s.preview)

@@ -1,7 +1,6 @@
 package bridge
 
 import (
-	"regexp"
 	"strings"
 )
 
@@ -23,8 +22,6 @@ import (
 //	──────… <title> ─                ← footer rule
 //	❭ Guide Devin while it works     ← input box placeholder
 //	──────…                          ← bottom rule
-var ansiRE = regexp.MustCompile("\x1b\\[[0-9;?]*[a-zA-Z]")
-
 type proseTail struct {
 	text   string
 	status string
@@ -33,7 +30,7 @@ type proseTail struct {
 // extractDevinProseTail parses a devin terminal capture and returns the prose
 // of the current turn plus the status-line text when present.
 func extractDevinProseTail(capture string) proseTail {
-	plain := ansiRE.ReplaceAllString(capture, "")
+	plain := dialogAnsiRe.ReplaceAllString(capture, "")
 	lines := strings.Split(plain, "\n")
 
 	// 1. Footer boundary: the input box is the last line starting with ❭ whose
@@ -68,7 +65,7 @@ func extractDevinProseTail(capture string) proseTail {
 		}
 		if strings.Contains(t, "Thinking") || strings.Contains(t, "esc twice") ||
 			strings.Contains(t, "Compacting") || strings.Contains(t, "interrupt") {
-			status = cleanupSpaces(t)
+			status = collapseSpace(t)
 		}
 		break
 	}
@@ -129,7 +126,7 @@ func extractDevinProseTail(capture string) proseTail {
 		case isSpinnerGlyph(t):
 			// bare spinner lines
 		default:
-			out = append(out, cleanupSpaces(t))
+			out = append(out, collapseSpace(t))
 		}
 	}
 	// trim trailing blanks
@@ -168,20 +165,6 @@ func isSpinnerGlyph(t string) bool {
 	return len(t) > 0
 }
 
-// cleanupSpaces normalizes the wide spacing devin applies to CJK text and
-// collapses runs of ASCII whitespace.
-func cleanupSpaces(s string) string {
-	return strings.Join(strings.Fields(s), " ")
-}
-
-func truncateStatusRunes(s string, max int) string {
-	rs := []rune(strings.TrimSpace(s))
-	if len(rs) <= max {
-		return string(rs)
-	}
-	return strings.TrimSpace(string(rs[:max-1])) + "…"
-}
-
 // extractAntigravityLiveStatus extracts the lightweight active phase label
 // (e.g. "Running command... 1s", "Reading...", "Writing...", "Working...") from
 // an Antigravity (`agy`) TUI capture while a turn is in progress. Returns "" on
@@ -190,7 +173,7 @@ func extractAntigravityLiveStatus(capture string) string {
 	if capture == "" {
 		return ""
 	}
-	plain := ansiRE.ReplaceAllString(capture, "")
+	plain := dialogAnsiRe.ReplaceAllString(capture, "")
 	lines := strings.Split(plain, "\n")
 
 	// Confirm an active turn footer near the bottom before reading status lines.
@@ -203,7 +186,9 @@ func extractAntigravityLiveStatus(capture string) string {
 		}
 		checked++
 		low := strings.ToLower(t)
-		if strings.Contains(low, "esc to cancel") || strings.Contains(low, "esc to interrupt") {
+		if (strings.Contains(low, "esc to cancel") || strings.Contains(low, "esc to interrupt")) &&
+			!strings.Contains(low, "enter to select") &&
+			!strings.Contains(low, "enter to confirm") {
 			footerIdx = i
 			break
 		}
@@ -243,15 +228,15 @@ func extractAntigravityLiveStatus(capture string) string {
 			cleaned := strings.TrimLeftFunc(t, func(r rune) bool {
 				return (r >= '⠀' && r <= '⣿') || r == ' ' || r == '\t'
 			})
-			cleaned = cleanupSpaces(cleaned)
+			cleaned = collapseSpace(cleaned)
 			if cleaned != "" {
-				return truncateStatusRunes(cleaned, 72)
+				return truncateRunes(strings.TrimSpace(cleaned), 72)
 			}
 		}
 
 		for _, prefix := range []string{"● ", "○ "} {
 			if strings.HasPrefix(t, prefix) {
-				body := cleanupSpaces(strings.TrimPrefix(t, prefix))
+				body := collapseSpace(strings.TrimPrefix(t, prefix))
 				low := strings.ToLower(body)
 				if strings.HasPrefix(low, "thought") ||
 					strings.HasPrefix(low, "thinking") ||
@@ -265,7 +250,7 @@ func extractAntigravityLiveStatus(capture string) string {
 					strings.HasPrefix(low, "ran ") ||
 					strings.HasPrefix(low, "searching") ||
 					strings.HasPrefix(low, "editing") {
-					return truncateStatusRunes(body, 72)
+					return truncateRunes(strings.TrimSpace(body), 72)
 				}
 			}
 		}

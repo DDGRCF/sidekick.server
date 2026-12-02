@@ -262,11 +262,14 @@ func (s *Store) SetUserDisabled(ctx context.Context, userID string, disabled boo
 
 // SetUserTOTPSecret stores a pending TOTP secret (totp_enabled remains 0 until confirmed).
 func (s *Store) SetUserTOTPSecret(ctx context.Context, userID, secret string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?`, secret, userID)
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ? AND totp_enabled = 0`, secret, userID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := s.GetUserByID(ctx, userID); err == nil {
+			return ErrUsed
+		}
 		return ErrNotFound
 	}
 	return nil
@@ -533,7 +536,13 @@ func (s *Store) ConsumeApprovedDeviceCode(ctx context.Context, deviceCode string
 	if dc.ApprovedAt == nil || dc.UserID == "" {
 		return dc, nil
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM device_codes WHERE device_code = ?`, deviceCode)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM device_codes WHERE device_code = ? AND approved_at IS NOT NULL`, deviceCode)
+	if err != nil {
+		return DeviceCode{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return DeviceCode{}, ErrUsed
+	}
 	return dc, nil
 }
 

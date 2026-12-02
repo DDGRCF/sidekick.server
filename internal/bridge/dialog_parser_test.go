@@ -216,4 +216,21 @@ func TestDetectInteractiveDialogIgnoresNormalChatProseMentioningThinkingLevel(t 
 	if qDlg != nil && qDlg.Kind == "thinking" {
 		t.Fatalf("expected split-pane question NOT to be misclassified as thinking dialog, got %+v", qDlg)
 	}
+
+	// 5. Boxed Pi dialog with left `│` border must keep unselected options, and a blank line
+	// above Pi's footer bar in 80x24 fallback must not clip the top border.
+	boxedPi := []byte(
+		"────────────────────────────────────────────────────────────────────────────────\n" +
+			"│ Thinking Level                                                               │\n" +
+			"│ → ✓ high       Deep reasoning                                                │\n" +
+			"│     medium     Balanced                                                      │\n" +
+			"│     low        Fast                                                          │\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n" +
+			"\n" +
+			"deepseek/deepseek-v4.1-flash • high                                    0%/1.0M\n",
+	)
+	boxed := DetectInteractiveDialog("pi", boxedPi)
+	if boxed == nil || !boxed.Open || len(boxed.Options) != 3 {
+		t.Fatalf("expected 3 options for │-bordered Pi dialog with blank-line footer, got %+v", boxed)
+	}
 }

@@ -231,14 +231,20 @@ func watchCodexEventMsgs(ctx context.Context, path string, initialOffset int64, 
 	defer ticker.Stop()
 
 	var wEvents <-chan fsnotify.Event
+	var wErrors <-chan error
 	if watcher != nil {
 		wEvents = watcher.Events
+		wErrors = watcher.Errors
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case _, ok := <-wErrors:
+			if !ok {
+				wErrors = nil
+			}
 		case ev, ok := <-wEvents:
 			if !ok {
 				wEvents = nil

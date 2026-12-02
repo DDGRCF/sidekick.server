@@ -68,7 +68,6 @@ type outMsg struct {
 // Hub manages active /ws/device WebSocket connections and forwards L2 ciphertext frames.
 type Hub struct {
 	Store        *store.Store
-	PrivKey      interface{ Public() any }
 	PingInterval time.Duration
 	PongTimeout  time.Duration
 
@@ -178,14 +177,26 @@ func (h *Hub) ServeGin(c *gin.Context) {
 		cancel:   cancel,
 	}
 
-	// Replace any stale connection for the same deviceID.
-	h.mu.Lock()
-	if old, exists := h.conns[dev.ID]; exists {
-		_ = old.conn.Close(websocket.StatusNormalClosure, "replaced")
-		old.cancel()
+	// Send L1 ack before registering in h.conns so peer binary frames cannot beat L1 JSON ack on the wire.
+	paired, err := h.pairedDevices(context.Background(), dev.UserID, dev.Kind)
+	if err != nil {
+		_ = wsConn.Close(websocket.StatusInternalError, "failed to load devices")
+		return
 	}
+	ackBytes, _ := json.Marshal(L1HandshakeAck{OK: true, PairedDevices: paired})
+	pc.send(outMsg{typ: websocket.MessageText, data: ackBytes})
+
+	// Replace any stale connection for the same deviceID without closing under lock.
+	h.mu.Lock()
+	old := h.conns[dev.ID]
 	h.conns[dev.ID] = pc
 	h.mu.Unlock()
+	if old != nil {
+		old.cancel()
+		go func(c *websocket.Conn) {
+			_ = c.Close(websocket.StatusNormalClosure, "replaced")
+		}(old.conn)
+	}
 	_ = h.Store.TouchDevice(context.Background(), dev.ID)
 
 	defer func() {
@@ -210,15 +221,6 @@ func (h *Hub) ServeGin(c *gin.Context) {
 			"online", h.onlineCount(),
 		)
 	}()
-
-	// Send L1 ack with complementary paired devices.
-	paired, err := h.pairedDevices(context.Background(), dev.UserID, dev.Kind)
-	if err != nil {
-		_ = wsConn.Close(websocket.StatusInternalError, "failed to load devices")
-		return
-	}
-	ackBytes, _ := json.Marshal(L1HandshakeAck{OK: true, PairedDevices: paired})
-	pc.send(outMsg{typ: websocket.MessageText, data: ackBytes})
 
 	slog.Info("device connected",
 		"device", dev.ID,
@@ -301,8 +303,10 @@ func (pc *peerConn) send(m outMsg) {
 		// so both peers reconnect and re-handshake fresh Noise keys instead of
 		// streaming undecryptable ciphertext into a zombie session.
 		slog.Warn("closing slow consumer connection", "device", pc.deviceID, "kind", pc.kind)
-		_ = pc.conn.Close(CloseCodeBackpressure, "slow consumer")
 		pc.cancel()
+		go func(c *websocket.Conn) {
+			_ = c.Close(CloseCodeBackpressure, "slow consumer")
+		}(pc.conn)
 	}
 }
 

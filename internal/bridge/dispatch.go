@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"container/list"
+	"strings"
 	"sync"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -113,7 +114,7 @@ func frameOrderKey(f *sidekickv1.Frame) string {
 	case *sidekickv1.Frame_UploadMedia:
 		// Chunk writes carry explicit offsets, but eof triggers hash verification
 		// and finalization, so chunks of one upload must apply in send order.
-		return "upload" + sep + body.UploadMedia.GetUploadId()
+		return "upload" + sep + strings.TrimSpace(body.UploadMedia.GetUploadId())
 	default:
 		return ""
 	}

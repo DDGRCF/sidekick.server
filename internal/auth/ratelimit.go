@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+const (
+	bucketIdleTTL     = 10 * time.Minute
+	maxRateLimitKeys  = 10_000
+	sweepIntervalMask = 0xff
+)
+
 type bucket struct {
 	tokens float64
 	last   time.Time
@@ -15,6 +21,7 @@ type RateLimiter struct {
 	mu      sync.Mutex
 	rate    float64 // tokens per second
 	burst   float64
+	ops     uint64
 	buckets map[string]*bucket
 }
 
@@ -27,6 +34,31 @@ func NewRateLimiter(perMinute, burst int) *RateLimiter {
 	}
 }
 
+func (r *RateLimiter) pruneLocked(now time.Time) {
+	for k, b := range r.buckets {
+		if now.Sub(b.last) > bucketIdleTTL {
+			delete(r.buckets, k)
+		}
+	}
+	if len(r.buckets) < maxRateLimitKeys {
+		return
+	}
+	// Evict the oldest bucket when still over cap to bound memory under header floods.
+	var oldestKey string
+	var oldestTime time.Time
+	first := true
+	for k, b := range r.buckets {
+		if first || b.last.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = b.last
+			first = false
+		}
+	}
+	if !first {
+		delete(r.buckets, oldestKey)
+	}
+}
+
 // Allow consumes one token for key, returning false if rate limited.
 func (r *RateLimiter) Allow(key string) bool {
 	if r == nil || key == "" {
@@ -35,6 +67,10 @@ func (r *RateLimiter) Allow(key string) bool {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ops++
+	if (r.ops&sweepIntervalMask) == 0 || len(r.buckets) >= maxRateLimitKeys {
+		r.pruneLocked(now)
+	}
 	b, ok := r.buckets[key]
 	if !ok {
 		r.buckets[key] = &bucket{tokens: r.burst - 1, last: now}

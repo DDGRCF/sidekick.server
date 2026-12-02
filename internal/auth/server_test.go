@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -656,5 +657,104 @@ func TestDoGitHubRequestRetriesTransientErrors(t *testing.T) {
 	_ = resp.Body.Close()
 	if attempts != 3 {
 		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+}
+
+func TestSecurityTOTPRenrollRejectedAndDisabledEnforced(t *testing.T) {
+	srv, h, st := newTestAuthEnv(t, true)
+	ctx := context.Background()
+
+	u, err := st.UpsertGitHubUser(ctx, "u-totp", 9001, "victim", "Victim", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetUserTOTPSecret(ctx, u.ID, "JBSWY3DPEHPK3PXP"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnableUserTOTP(ctx, u.ID, []string{"hash1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateMFATicket(ctx, "ticket-1", u.ID, time.Now().Add(5*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attacker holding mfa_ticket must NOT overwrite an already-enabled TOTP secret.
+	rec := doJSON(t, h, http.MethodPost, "/auth/totp/enroll", "", map[string]string{"mfa_ticket": "ticket-1"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("re-enroll on enabled TOTP = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+
+	// Disabled user cannot consume device_code or pass resolveUserFromAuthOrTicket.
+	if err := st.CreateDeviceCode(ctx, "dc-disabled", "ABCD12", 5, time.Now().Add(5*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApproveDeviceCode(ctx, "ABCD12", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetUserDisabled(ctx, u.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	dcRec := doJSON(t, h, http.MethodPost, "/auth/device/token", "", map[string]string{"device_code": "dc-disabled"})
+	if dcRec.Code != http.StatusForbidden {
+		t.Fatalf("disabled device token = %d %s, want 403", dcRec.Code, dcRec.Body.String())
+	}
+	_ = srv
+}
+
+func TestDeviceCodeTokenConcurrentSingleIssueAndXFFRateLimit(t *testing.T) {
+	_, h, st := newTestAuthEnv(t, false)
+	ctx := context.Background()
+	u, err := st.UpsertGitHubUser(ctx, "u-race", 9002, "racer", "Racer", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateDeviceCode(ctx, "dc-once", "ZXCV12", 5, time.Now().Add(5*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApproveDeviceCode(ctx, "ZXCV12", u.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	okCount := 0
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := doJSON(t, h, http.MethodPost, "/auth/device/token", "", map[string]string{"device_code": "dc-once"})
+			if r.Code == http.StatusOK {
+				mu.Lock()
+				okCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount != 1 {
+		t.Fatalf("concurrent /auth/device/token issued %d tokens, want 1", okCount)
+	}
+
+	// Spoofed X-Forwarded-For from an untrusted remote IP must not bypass /auth rate limiting.
+	limited := false
+	for i := 0; i < 50; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/auth/relay", nil)
+		req.RemoteAddr = "198.51.100.77:12345"
+		req.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+i%9)))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatal("expected spoofed X-Forwarded-For requests from untrusted remote IP to hit 429")
+	}
+
+	// Malformed percent escape in redirect_uri must be rejected at /auth/github/start.
+	badStart := doJSON(t, h, http.MethodGet, "/auth/github/start?redirect_uri="+url.QueryEscape("https://relay.example.com/admin/ui/%zz"), "", nil)
+	if badStart.Code != http.StatusBadRequest {
+		t.Fatalf("bad redirect_uri status = %d %s, want 400", badStart.Code, badStart.Body.String())
 	}
 }

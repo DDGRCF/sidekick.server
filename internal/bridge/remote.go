@@ -526,7 +526,7 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 	emitOnce := func() bool {
 		capRes, err := h.Svc.Capture(ctx, sid, h.Svc.Cfg.MuxDumpLines)
 		if err != nil {
-			if emitScreen && errors.Is(err, mux.ErrNotFound) {
+			if errors.Is(err, mux.ErrNotFound) {
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 					SessionId: sid,
 					Kind:      &sidekickv1.SessionEvent_Closed{Closed: &sidekickv1.SessionClosed{Reason: "session closed"}},
@@ -591,7 +591,9 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 				}},
 			})
 		}
-		emitProseDraft(capRes.ANSI)
+		if !lastDialogOpen {
+			emitProseDraft(capRes.ANSI)
+		}
 		return true
 	}
 
@@ -925,6 +927,8 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 	defer debounceTimer.Stop()
 	debounceActive := false
 	pendingForce := false
+	watchEvents := watcher.Events
+	watchErrors := watcher.Errors
 
 	for {
 		select {
@@ -938,7 +942,11 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 			force := pendingForce
 			pendingForce = false
 			emitIfChanged(force)
-		case ev, ok := <-watcher.Events:
+		case _, ok := <-watchErrors:
+			if !ok {
+				watchErrors = nil
+			}
+		case ev, ok := <-watchEvents:
 			if !ok {
 				return
 			}

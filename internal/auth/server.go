@@ -79,6 +79,14 @@ func NewServer(cfg config.RelayConfig, st *store.Store, priv ed25519.PrivateKey)
 func (s *Server) Router() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	_ = r.SetTrustedProxies([]string{
+		"127.0.0.1/8",
+		"::1/128",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"fc00::/7",
+	})
 	r.Use(requestIDMiddleware(), recoveryMiddleware(), s.slogMiddleware())
 
 	authGroup := r.Group("/auth", s.rateLimitMiddleware())
@@ -191,7 +199,7 @@ func (s *Server) slogMiddleware() gin.HandlerFunc {
 			}
 		}
 		if claims, ok := c.Get(ctxClaimsKey); ok {
-			if cl, isClaims := claims.(Claims); isClaims && cl.DeviceID != "" {
+			if cl, isClaims := claims.(*Claims); isClaims && cl != nil && cl.DeviceID != "" {
 				attrs = append(attrs, "device", cl.DeviceID)
 			}
 		}
@@ -292,8 +300,15 @@ func (s *Server) allowedRedirectURI(uri string) bool {
 	if uri == "sidekick://auth/callback" {
 		return true
 	}
+	if strings.HasPrefix(uri, "sidekick://") {
+		_, err := url.Parse(uri)
+		return err == nil
+	}
 	pub := strings.TrimRight(s.Cfg.PublicURL, "/")
 	if pub == "" {
+		return false
+	}
+	if _, err := url.Parse(uri); err != nil {
 		return false
 	}
 	if uri == pub+"/auth/github/callback" {
@@ -389,7 +404,11 @@ func (s *Server) handleGitHubCallback(c *gin.Context) {
 			return
 		}
 		_ = s.Store.AddAuditEvent(ctx, user.ID, "", "login_oauth", user.Login, c.ClientIP())
-		u, _ := url.Parse(redirectURI)
+		u, err := url.Parse(redirectURI)
+		if err != nil {
+			jsonErr(c, http.StatusBadRequest, "invalid_redirect_uri", "invalid redirect_uri")
+			return
+		}
 		q := u.Query()
 		q.Set("code", appCode)
 		u.RawQuery = q.Encode()
@@ -1039,6 +1058,11 @@ func (s *Server) handleDeviceToken(c *gin.Context) {
 		c.JSON(http.StatusAccepted, gin.H{"status": "pending"})
 		return
 	}
+	user, err := s.Store.GetUserByID(ctx, dc.UserID)
+	if err != nil || user.DisabledAt != nil {
+		jsonErr(c, http.StatusForbidden, "account_disabled", "account is disabled")
+		return
+	}
 	s.issueTokenPair(c, dc.UserID, "")
 }
 
@@ -1065,8 +1089,20 @@ func (s *Server) resolveUserFromAuthOrTicket(c *gin.Context, mfaTicket string) (
 		if err != nil {
 			return store.User{}, false, errors.New("invalid bearer token")
 		}
+		if claims.DeviceID != "" {
+			dev, derr := s.Store.GetDevice(ctx, claims.DeviceID)
+			if derr != nil || dev.RevokedAt != nil {
+				return store.User{}, false, errors.New("device revoked")
+			}
+		}
 		u, err := s.Store.GetUserByID(ctx, claims.Subject)
-		return u, false, err
+		if err != nil {
+			return store.User{}, false, err
+		}
+		if u.DisabledAt != nil {
+			return store.User{}, false, errors.New("account disabled")
+		}
+		return u, false, nil
 	}
 	if mfaTicket != "" {
 		uid, err := s.Store.GetMFATicket(ctx, mfaTicket)
@@ -1074,7 +1110,13 @@ func (s *Server) resolveUserFromAuthOrTicket(c *gin.Context, mfaTicket string) (
 			return store.User{}, false, err
 		}
 		u, err := s.Store.GetUserByID(ctx, uid)
-		return u, true, err
+		if err != nil {
+			return store.User{}, false, err
+		}
+		if u.DisabledAt != nil {
+			return store.User{}, false, errors.New("account disabled")
+		}
+		return u, true, nil
 	}
 	return store.User{}, false, errors.New("authorization or mfa_ticket required")
 }
@@ -1089,6 +1131,10 @@ func (s *Server) handleTOTPEnroll(c *gin.Context) {
 		jsonErr(c, http.StatusUnauthorized, "unauthorized", err.Error())
 		return
 	}
+	if user.TOTPEnabled {
+		jsonErr(c, http.StatusConflict, "totp_already_enabled", "totp already enabled")
+		return
+	}
 	key, err := totp.Generate(totp.GenerateOpts{
 		Issuer:      "sidekick-relay",
 		AccountName: user.Login,
@@ -1101,6 +1147,10 @@ func (s *Server) handleTOTPEnroll(c *gin.Context) {
 		return
 	}
 	if err := s.Store.SetUserTOTPSecret(c.Request.Context(), user.ID, key.Secret()); err != nil {
+		if errors.Is(err, store.ErrUsed) {
+			jsonErr(c, http.StatusConflict, "totp_already_enabled", "totp already enabled")
+			return
+		}
 		jsonErr(c, http.StatusInternalServerError, "internal", "failed to save totp secret")
 		return
 	}
@@ -1162,11 +1212,28 @@ func (s *Server) handleTOTPConfirm(c *gin.Context) {
 			jsonErr(c, http.StatusUnauthorized, "invalid_ticket", "mfa ticket invalid")
 			return
 		}
-		accessTTL, _ := s.Cfg.AccessDuration()
-		refreshTTL, _ := s.Cfg.RefreshDuration()
-		access, expMs, _ := IssueAccessToken(s.PrivKey, user.ID, "", accessTTL)
-		rawRefresh, hashRefresh, _ := GenerateOpaqueToken()
-		_ = s.Store.CreateRefreshToken(ctx, uuid.NewString(), user.ID, uuid.NewString(), hashRefresh, "", time.Now().Add(refreshTTL).UnixMilli())
+		accessTTL, err := s.Cfg.AccessDuration()
+		if err != nil {
+			accessTTL = 15 * time.Minute
+		}
+		refreshTTL, err := s.Cfg.RefreshDuration()
+		if err != nil {
+			refreshTTL = 720 * time.Hour
+		}
+		access, expMs, err := IssueAccessToken(s.PrivKey, user.ID, "", accessTTL)
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, "internal", "failed to issue access token")
+			return
+		}
+		rawRefresh, hashRefresh, err := GenerateOpaqueToken()
+		if err != nil {
+			jsonErr(c, http.StatusInternalServerError, "internal", "failed to generate refresh token")
+			return
+		}
+		if err := s.Store.CreateRefreshToken(ctx, uuid.NewString(), user.ID, uuid.NewString(), hashRefresh, "", time.Now().Add(refreshTTL).UnixMilli()); err != nil {
+			jsonErr(c, http.StatusInternalServerError, "internal", "failed to persist refresh token")
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"recovery_codes": plainCodes,
 			"access_token":   access,
@@ -1187,6 +1254,10 @@ func (s *Server) handleTOTPVerify(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.MFATicket == "" || body.Code == "" {
 		jsonErr(c, http.StatusBadRequest, "invalid_request", "mfa_ticket and code required")
+		return
+	}
+	if !s.Limiter.Allow("totp:" + body.MFATicket) {
+		jsonErr(c, http.StatusTooManyRequests, "rate_limited", "too many attempts")
 		return
 	}
 	ctx := c.Request.Context()
@@ -1464,6 +1535,10 @@ func (s *Server) handleEnrollPoll(c *gin.Context) {
 func (s *Server) handleEnrollApprove(c *gin.Context) {
 	u := c.MustGet(ctxUserKey).(store.User)
 	claims := c.MustGet(ctxClaimsKey).(*Claims)
+	if !s.Limiter.Allow("enroll:" + u.ID) {
+		jsonErr(c, http.StatusTooManyRequests, "rate_limited", "too many attempts")
+		return
+	}
 	var body struct {
 		EnrollID string `json:"enroll_id"`
 		EID      string `json:"eid"`
@@ -1677,6 +1752,13 @@ func (s *Server) handleAdminPatchUser(c *gin.Context) {
 		}
 		jsonErr(c, http.StatusInternalServerError, "internal", "failed to update user")
 		return
+	}
+	if body.Disabled && s.OnDeviceRevoked != nil {
+		if devs, derr := s.Store.ListDevicesByUser(ctx, targetID); derr == nil {
+			for _, d := range devs {
+				s.OnDeviceRevoked(d.ID)
+			}
+		}
 	}
 	_ = s.Store.AddAuditEvent(ctx, admin.ID, "", "admin_user_patched", fmt.Sprintf("%s:disabled=%v", targetID, body.Disabled), c.ClientIP())
 	c.JSON(http.StatusOK, gin.H{"ok": true})

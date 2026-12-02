@@ -197,7 +197,7 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 	if endIdx < 0 {
 		anchorIdx := -1
 		for i := len(lines) - 1; i >= 0; i-- {
-			low := strings.ToLower(strings.TrimSpace(lines[i]))
+			low := strings.ToLower(strings.TrimSpace(splitLeftColumnPreserveIndent(lines[i])))
 			if strings.Contains(low, "only showing models from configured providers") ||
 				(strings.Contains(low, "scope:") && strings.Contains(low, "scoped")) ||
 				(strings.Contains(low, "tab scope") && strings.Contains(low, "scoped")) ||
@@ -213,7 +213,7 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 		endIdx = len(lines)
 		for i := len(lines) - 1; i > anchorIdx; i-- {
 			t := strings.TrimSpace(lines[i])
-			if isDialogRuleLine(t) || isPiFooterStatusLine(t) {
+			if t == "" || isDialogRuleLine(t) || isPiFooterStatusLine(t) {
 				endIdx = i
 			} else if endIdx < len(lines) {
 				break
@@ -349,7 +349,7 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 		}
 
 		// Skip wrapped trailing token continuations from a previous model line (e.g. bare "default").
-		if len(options) > 0 && !strings.HasPrefix(raw, " ") && !strings.HasPrefix(t, "→") && !strings.HasPrefix(t, "❯") && !strings.HasPrefix(t, "›") && !strings.HasPrefix(t, "▸") {
+		if len(options) > 0 && !strings.HasPrefix(colRaw, " ") && !strings.HasPrefix(t, "→") && !strings.HasPrefix(t, "❯") && !strings.HasPrefix(t, "›") && !strings.HasPrefix(t, "▸") {
 			continue
 		}
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -150,7 +151,7 @@ func TestMediaStoreUploadChunkedCommitsAndWritesGitignore(t *testing.T) {
 		t.Fatalf("unexpected .gitignore: %q err=%v", string(gi), err)
 	}
 
-	chunkResp, err := store.GetChunk(sha12, 0, 0)
+	chunkResp, err := store.GetChunk(entryShaID(sum[:]), 0, 0)
 	if err != nil || len(chunkResp.Data) == 0 {
 		t.Fatalf("expected uploaded file to be readable via GetChunk: err=%v", err)
 	}
@@ -315,4 +316,87 @@ func TestServiceUploadMediaAllowlist(t *testing.T) {
 	if err != nil || !pdfResp.GetCommitted() || !strings.HasSuffix(pdfResp.GetRelPath(), "_需求文档.pdf") {
 		t.Fatalf("expected regular PDF upload to commit, got resp=%+v err=%v", pdfResp, err)
 	}
+
+	// Cross-workspace chunk switch must be rejected even if target workspace has a symlinked attachments dir.
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsB, ".sidekick"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(wsB, ".sidekick", "attachments")); err != nil {
+		t.Fatal(err)
+	}
+	ms := NewMediaStore([]string{wsA, wsB})
+	part1 := []byte("hello ")
+	part2 := []byte("world")
+	full := append(append([]byte(nil), part1...), part2...)
+	fullSum := sha256.Sum256(full)
+	if _, err := ms.ReceiveUploadChunk("p1", wsA, &sidekickv1.UploadMediaRequest{
+		UploadId:  "cross-ws",
+		Kind:      sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED,
+		MimeType:  "text/plain",
+		Filename:  "note.txt",
+		TotalSize: uint64(len(full)),
+		Offset:    0,
+		Data:      part1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.ReceiveUploadChunk("p1", wsB, &sidekickv1.UploadMediaRequest{
+		UploadId:    "cross-ws",
+		Kind:        sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED,
+		MimeType:    "text/plain",
+		Filename:    "note.txt",
+		TotalSize:   uint64(len(full)),
+		Offset:      uint64(len(part1)),
+		Data:        part2,
+		Eof:         true,
+		Sha256Plain: fullSum[:],
+	}); err == nil {
+		t.Fatal("expected cross-workspace chunk swap to be rejected")
+	}
+
+	// Uploaded media must be retrievable via GetChunk using the canonical 24-char entryShaID(sum).
+	okResp, err := ms.ReceiveUploadChunk("p1", wsA, &sidekickv1.UploadMediaRequest{
+		UploadId:    "cache-id",
+		Kind:        sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED,
+		MimeType:    "text/plain",
+		Filename:    "cached.txt",
+		TotalSize:   uint64(len(full)),
+		Offset:      0,
+		Data:        full,
+		Eof:         true,
+		Sha256Plain: fullSum[:],
+	})
+	if err != nil || !okResp.GetCommitted() {
+		t.Fatalf("upload failed: %+v err=%v", okResp, err)
+	}
+	if _, err := ms.GetChunk(entryShaID(fullSum[:]), 0, 1024); err != nil {
+		t.Fatalf("expected committed upload to be cached under 24-char entryShaID: %v", err)
+	}
+
+	// Concurrent uploads under -race must not race on uploadSession.updatedAt.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			payload := []byte("concurrent-chunk-" + string(rune('a'+idx)))
+			s := sha256.Sum256(payload)
+			uid := "conc-" + string(rune('a'+idx))
+			_, _ = ms.ReceiveUploadChunk("p1", wsA, &sidekickv1.UploadMediaRequest{
+				UploadId:    uid,
+				Kind:        sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED,
+				MimeType:    "text/plain",
+				Filename:    uid + ".txt",
+				TotalSize:   uint64(len(payload)),
+				Offset:      0,
+				Data:        payload,
+				Eof:         true,
+				Sha256Plain: s[:],
+			})
+		}(i)
+	}
+	wg.Wait()
 }
