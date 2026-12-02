@@ -255,6 +255,15 @@ func (h *Hub) ServeGin(c *gin.Context) {
 			<-pingDone
 			return
 		}
+		if msgTyp == websocket.MessageText {
+			var ctrl struct {
+				Ping bool `json:"ping"`
+			}
+			if json.Unmarshal(data, &ctrl) == nil && ctrl.Ping {
+				pc.send(outMsg{typ: websocket.MessageText, data: []byte(`{"pong":true}`)})
+			}
+			continue
+		}
 		if msgTyp != websocket.MessageBinary {
 			continue
 		}

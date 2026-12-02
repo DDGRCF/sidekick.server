@@ -25,3 +25,44 @@ func TestExtractDevinProseTailRealCapture(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractAntigravityLiveStatus(t *testing.T) {
+	runningScreen := "○ Thought for 1m 10s\n" +
+		"● Explored 2 files\n" +
+		"⣾  Running command... 1s\n" +
+		"└ Tip: You can switch conversations with /resume.\n" +
+		"────────────────────────────────────────────\n" +
+		">\n" +
+		"────────────────────────────────────────────\n" +
+		"esc to cancel   accept-edits · Gemini 4 Neon\n"
+	if got := extractAntigravityLiveStatus(runningScreen); got != "Running command... 1s" {
+		t.Fatalf("expected Running command... 1s, got %q", got)
+	}
+
+	writingScreen := "⠋ Writing response...\n" +
+		"────────────────────────────────────────────\n" +
+		">\n" +
+		"────────────────────────────────────────────\n" +
+		"esc to cancel   accept-edits\n"
+	if got := extractAntigravityLiveStatus(writingScreen); got != "Writing response..." {
+		t.Fatalf("expected Writing response..., got %q", got)
+	}
+
+	readingScreen := "⠙ Reading SessionScreen.kt...\n" +
+		"────────────────────────────────────────────\n" +
+		">\n" +
+		"────────────────────────────────────────────\n" +
+		"esc to interrupt\n"
+	if got := extractAntigravityLiveStatus(readingScreen); got != "Reading SessionScreen.kt..." {
+		t.Fatalf("expected Reading SessionScreen.kt..., got %q", got)
+	}
+
+	idleScreen := "● Done updating UI.\n" +
+		"────────────────────────────────────────────\n" +
+		"> 修复一下\n" +
+		"────────────────────────────────────────────\n" +
+		"  accept-edits · Orchestrator\n"
+	if got := extractAntigravityLiveStatus(idleScreen); got != "" {
+		t.Fatalf("expected empty status on idle agy screen, got %q", got)
+	}
+}

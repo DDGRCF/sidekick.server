@@ -120,40 +120,30 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 		}
 	}
 
-	var candidates []string
-	for _, p := range cloned.Parts {
-		if tp := p.GetText(); tp != nil {
-			candidates = append(candidates, extractImageCandidates(tp.Text)...)
-		}
-		if tr := p.GetToolResult(); tr != nil {
-			candidates = append(candidates, extractImageCandidates(tr.Output)...)
-		}
-	}
-
-	for _, cand := range candidates {
+	buildMediaPart := func(cand string) *sidekickv1.Part {
 		resolved, sizeBytes, modNano, ok := m.resolveWorkspaceMedia(convCwd, cand)
 		if !ok {
-			continue
+			return nil
 		}
 		baseName := filepath.Base(resolved)
 		ext := strings.ToLower(filepath.Ext(baseName))
 		kind := kindFromMedia(sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED, "", baseName)
 		if kind == sidekickv1.MediaKind_MEDIA_KIND_IMAGE {
 			if sizeBytes > MaxInlineMediaBytes {
-				continue
+				return nil
 			}
 			raw, err := os.ReadFile(resolved)
 			if err != nil || len(raw) == 0 || len(raw) > MaxInlineMediaBytes {
-				continue
+				return nil
 			}
 			mime := detectImageMime(resolved, raw)
 			entry := m.registerBytes(raw, mime, baseName)
 			id := entryShaID(entry.sha256)
 			if seen[id] {
-				continue
+				return nil
 			}
 			seen[id] = true
-			cloned.Parts = append(cloned.Parts, &sidekickv1.Part{
+			return &sidekickv1.Part{
 				Kind: &sidekickv1.Part_Media{Media: &sidekickv1.MediaPart{
 					MediaId:     id,
 					Kind:        sidekickv1.MediaKind_MEDIA_KIND_IMAGE,
@@ -165,17 +155,16 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 					Sha256Plain: entry.sha256,
 					Thumbnail:   entry.thumb,
 				}},
-			})
-			continue
+			}
 		}
 
 		sum, err := m.hashFileSHA256Cached(resolved, sizeBytes, modNano)
 		if err != nil || len(sum) == 0 {
-			continue
+			return nil
 		}
 		id := entryShaID(sum)
 		if seen[id] {
-			continue
+			return nil
 		}
 		seen[id] = true
 		mime := mimeTypeForMediaExt(ext)
@@ -198,7 +187,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 			delete(m.items, evict)
 		}
 		m.mu.Unlock()
-		cloned.Parts = append(cloned.Parts, &sidekickv1.Part{
+		return &sidekickv1.Part{
 			Kind: &sidekickv1.Part_Media{Media: &sidekickv1.MediaPart{
 				MediaId:     id,
 				Kind:        kind,
@@ -207,8 +196,26 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 				SizeBytes:   sizeBytes,
 				Sha256Plain: sum,
 			}},
-		})
+		}
 	}
+
+	enrichedParts := make([]*sidekickv1.Part, 0, len(cloned.Parts)+2)
+	for _, p := range cloned.Parts {
+		enrichedParts = append(enrichedParts, p)
+		var candidates []string
+		if tp := p.GetText(); tp != nil {
+			candidates = append(candidates, extractImageCandidates(tp.Text)...)
+		}
+		if tr := p.GetToolResult(); tr != nil {
+			candidates = append(candidates, extractImageCandidates(tr.Output)...)
+		}
+		for _, cand := range candidates {
+			if mp := buildMediaPart(cand); mp != nil {
+				enrichedParts = append(enrichedParts, mp)
+			}
+		}
+	}
+	cloned.Parts = enrichedParts
 	return cloned
 }
 

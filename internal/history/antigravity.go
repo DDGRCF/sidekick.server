@@ -498,6 +498,34 @@ func (p AntigravityParser) List(ctx context.Context, root string) ([]*sidekickv1
 	return entries, nil
 }
 
+// queryAntigravityWorkspaceURI looks up workspace_uris for a single conversation
+// without scanning the entire conversation_summaries table.
+func queryAntigravityWorkspaceURI(ctx context.Context, root, convID string) string {
+	dbPath := filepath.Join(root, "conversation_summaries.db")
+	if _, statErr := os.Stat(dbPath); statErr != nil {
+		return ""
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	var urisJSON string
+	err = db.QueryRowContext(ctx, `
+		SELECT COALESCE(workspace_uris, '')
+		FROM conversation_summaries
+		WHERE conversation_id = ?
+		LIMIT 1`, convID).Scan(&urisJSON)
+	if err != nil {
+		return ""
+	}
+	return parseAntigravityWorkspaceURI(urisJSON)
+}
+
 // Find locates convID's transcript.jsonl under root.
 func (p AntigravityParser) Find(ctx context.Context, root, convID string) (Handle, error) {
 	tpath, err := antigravityTranscriptPath(root, convID)
@@ -508,15 +536,7 @@ func (p AntigravityParser) Find(ctx context.Context, root, convID string) (Handl
 	if err != nil || info.IsDir() {
 		return Handle{}, ErrNotFound
 	}
-	var cwd string
-	if summaries, hasDB, qerr := queryAntigravitySummaries(ctx, root); qerr == nil && hasDB {
-		for _, s := range summaries {
-			if s.id == convID {
-				cwd = s.cwd
-				break
-			}
-		}
-	}
+	cwd := queryAntigravityWorkspaceURI(ctx, root, convID)
 	return Handle{
 		Provider:       p.Provider(),
 		ConversationID: convID,

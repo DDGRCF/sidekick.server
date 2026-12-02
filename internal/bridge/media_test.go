@@ -172,3 +172,36 @@ func TestEnrichMessagesAttachesWorkspaceApkAndCachesHash(t *testing.T) {
 		t.Fatalf("expected statHashes to cache %s", apkPath)
 	}
 }
+
+func TestEnrichMessagesPreservesInlineMediaOrder(t *testing.T) {
+	ws := t.TempDir()
+	imgPath := filepath.Join(ws, "a.png")
+	if err := os.WriteFile(imgPath, makeSamplePNG(t, 120, 90), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewMediaStore([]string{ws})
+	msg := &sidekickv1.Message{
+		Seq:  1,
+		Role: sidekickv1.Role_ROLE_ASSISTANT,
+		Parts: []*sidekickv1.Part{
+			{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "see ![a](a.png)"}}},
+			{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "later text"}}},
+		},
+	}
+
+	enriched := store.EnrichMessages(ws, []*sidekickv1.Message{msg})
+	parts := enriched[0].Parts
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 parts, got %d", len(parts))
+	}
+	if parts[0].GetText().GetText() != "see ![a](a.png)" {
+		t.Fatalf("unexpected part[0]: %+v", parts[0])
+	}
+	if parts[1].GetMedia() == nil || parts[1].GetMedia().GetFilename() != "a.png" {
+		t.Fatalf("expected inline media immediately after first text at part[1], got %+v", parts[1])
+	}
+	if parts[2].GetText().GetText() != "later text" {
+		t.Fatalf("unexpected part[2]: %+v", parts[2])
+	}
+}

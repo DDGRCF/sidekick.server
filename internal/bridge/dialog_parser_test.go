@@ -159,3 +159,61 @@ func TestDetectInteractiveDialogRealPi80x24ClippedModelAndSettings(t *testing.T)
 		t.Fatalf("unexpected settings option[1]: %+v", sDlg.Options[1])
 	}
 }
+
+func TestDetectInteractiveDialogIgnoresNormalChatProseMentioningThinkingLevel(t *testing.T) {
+	// 1. Prose discussing "thinking level" + numbered items above Pi's idle composer must NOT open a popup.
+	proseWithList := []byte(
+		"关于模型切换，我们需要对齐以下两项思考强度 (thinking level) 策略：\n" +
+			"  1. 保留 high 作为默认 reasoning effort\n" +
+			"  2. 切换模型时按模型能力自动裁剪 thinking level\n\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n" +
+			"❯\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n" +
+			"  deepseek/deepseek-v4.1-flash ◕ high · ░░░░░░░░░░ 0%/1.0M\n",
+	)
+	if got := DetectInteractiveDialog("pi", proseWithList); got != nil {
+		t.Fatalf("expected nil dialog for chat prose mentioning thinking level, got %+v", got)
+	}
+
+	// 2. Prose quoting "Thinking Level" + "Shift+Tab cycles thinking levels" without a cursor selector box must NOT open a popup.
+	quotedDocs := []byte(
+		"说明文档里写了：\n" +
+			"Thinking Level\n" +
+			"Shift+Tab cycles thinking levels in-session\n" +
+			"  1. off\n" +
+			"  2. high\n\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n" +
+			"❯ 好的\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n",
+	)
+	if got := DetectInteractiveDialog("pi", quotedDocs); got != nil {
+		t.Fatalf("expected nil dialog for quoted thinking level docs above idle prompt, got %+v", got)
+	}
+
+	// 3. Quoted "Enter to select · Esc to cancel" above Pi's idle composer must NOT open a popup.
+	quotedHint := []byte(
+		"弹窗底部提示为 Enter to select · Esc to cancel：\n" +
+			"  1. 选项一\n" +
+			"  2. 选项二\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n" +
+			"❯\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n",
+	)
+	if got := DetectInteractiveDialog("pi", quotedHint); got != nil {
+		t.Fatalf("expected nil dialog for historical hint above idle prompt, got %+v", got)
+	}
+
+	// 4. Split-pane rpiv-ask-user-question screen whose right preview column mentions "thinking level"
+	// must NOT hijack the question into a "thinking" ("思考强度") popup.
+	splitPaneQuestion := []byte(
+		"  是否同步下线默认配置？                           │  ## 说明预览\n" +
+			"  ❯ 1. 只下线默认条目                              │  注意 thinking level 与\n" +
+			"    2. 彻底移除代码                                │  reasoning effort 保持不变\n" +
+			"────────────────────────────────────────────────────────────────────────────────\n" +
+			" Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel\n",
+	)
+	qDlg := DetectInteractiveDialog("pi", splitPaneQuestion)
+	if qDlg != nil && qDlg.Kind == "thinking" {
+		t.Fatalf("expected split-pane question NOT to be misclassified as thinking dialog, got %+v", qDlg)
+	}
+}

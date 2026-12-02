@@ -479,31 +479,47 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 	var lastDialogOpen bool
 	var lastDialogDigest [32]byte
 
-	// Typewriter streaming for mux sessions: devin renders prose on screen long
-	// before it commits the turn to SQLite, so the screen's prose region is the
-	// only live-text source here. Extraction is gated on an active-turn status
-	// line — an idle screen must never resurrect finished prose as a draft.
-	// End-of-turn cleanup is left to the committed-message path, which emits
-	// the final inactive draft through liveStreamState.
+	// Typewriter streaming / live phase labels for mux sessions: devin renders prose on screen
+	// before committing, while antigravity exposes spinner phase labels (Reading/Writing/Working)
+	// before transcript.jsonl writes the completed step.
 	proseActive := false
 	emitProseDraft := func(ansi []byte) {
-		if ls == nil || tool != "devin" {
+		if ls == nil {
 			return
 		}
-		tail := extractDevinProseTail(string(ansi))
-		active := tail.status != ""
-		if !active && !proseActive {
-			return
-		}
-		proseActive = active
-		var draft *sidekickv1.StreamingDraft
-		if active {
-			draft = &sidekickv1.StreamingDraft{Active: true, Text: tail.text, Status: tail.status}
-		} else {
-			draft = &sidekickv1.StreamingDraft{Active: false}
-		}
-		if emit, d := ls.onAgentDraft(draft); emit && d != nil {
-			h.sendDraftEvent(ctx, peerID, sid, d)
+		switch tool {
+		case "devin":
+			tail := extractDevinProseTail(string(ansi))
+			active := tail.status != ""
+			if !active && !proseActive {
+				return
+			}
+			proseActive = active
+			var draft *sidekickv1.StreamingDraft
+			if active {
+				draft = &sidekickv1.StreamingDraft{Active: true, Text: tail.text, Status: tail.status}
+			} else {
+				draft = &sidekickv1.StreamingDraft{Active: false}
+			}
+			if emit, d := ls.onAgentDraft(draft); emit && d != nil {
+				h.sendDraftEvent(ctx, peerID, sid, d)
+			}
+		case "antigravity", "agy":
+			status := extractAntigravityLiveStatus(string(ansi))
+			active := status != ""
+			if !active && !proseActive {
+				return
+			}
+			proseActive = active
+			var draft *sidekickv1.StreamingDraft
+			if active {
+				draft = &sidekickv1.StreamingDraft{Active: true, Status: status}
+			} else {
+				draft = &sidekickv1.StreamingDraft{Active: false}
+			}
+			if emit, d := ls.onAgentDraft(draft); emit && d != nil {
+				h.sendDraftEvent(ctx, peerID, sid, d)
+			}
 		}
 	}
 
@@ -653,6 +669,7 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 				cand := entries[0]
 				if cand.GetConversation() != nil && cand.GetUpdatedUnixMs() >= subStartedMs-15_000 {
 					convID = cand.GetConversation().GetId()
+					h.Svc.RememberSessionConversation(sid, convID)
 					if matchedSess != nil {
 						matchedSess.Conversation = cand.GetConversation()
 						h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
@@ -807,15 +824,10 @@ func (h *RemoteHandler) resolveSessionControlPath(sid string) string {
 	if h.Svc == nil || h.Svc.StateDir == "" {
 		return ""
 	}
-	recs, err := state.List(h.Svc.StateDir)
-	if err != nil {
-		return ""
-	}
-	for _, r := range recs {
-		if r.Key == sid && r.Conversation != nil && r.Conversation.Data != nil {
-			if p, ok := r.Conversation.Data["control"].(string); ok && p != "" {
-				return p
-			}
+	r, ok := state.Read(h.Svc.StateDir, sid)
+	if ok && r.Conversation != nil && r.Conversation.Data != nil {
+		if p, ok := r.Conversation.Data["control"].(string); ok && p != "" {
+			return p
 		}
 	}
 	return ""
@@ -852,15 +864,10 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 	var controlEventsFile string
 	refreshDynamicWatchPaths := func() {
 		if h.Svc.History != nil {
-			if recs, lerr := state.List(h.Svc.StateDir); lerr == nil {
-				for _, r := range recs {
-					if r.Key == sid && r.Conversation != nil && r.Conversation.ID != "" {
-						if handle, _, herr := h.Svc.History.Find(ctx, r.Tool, r.Conversation.ID); herr == nil && handle.Path != "" {
-							transcriptFile = filepath.Clean(handle.Path)
-							addWatchDir(filepath.Dir(transcriptFile))
-						}
-						break
-					}
+			if r, ok := state.Read(h.Svc.StateDir, sid); ok && r.Conversation != nil && r.Conversation.ID != "" {
+				if handle, _, herr := h.Svc.History.Find(ctx, r.Tool, r.Conversation.ID); herr == nil && handle.Path != "" {
+					transcriptFile = filepath.Clean(handle.Path)
+					addWatchDir(filepath.Dir(transcriptFile))
 				}
 			}
 		}
@@ -904,8 +911,20 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 	// converge immediately without waiting for the next filesystem change or manual refresh.
 	emitIfChanged(true)
 
-	safetyTicker := time.NewTicker(2 * time.Second)
+	safetyTicker := time.NewTicker(5 * time.Second)
 	defer safetyTicker.Stop()
+
+	const metadataDebounce = 250 * time.Millisecond
+	debounceTimer := time.NewTimer(metadataDebounce)
+	if !debounceTimer.Stop() {
+		select {
+		case <-debounceTimer.C:
+		default:
+		}
+	}
+	defer debounceTimer.Stop()
+	debounceActive := false
+	pendingForce := false
 
 	for {
 		select {
@@ -914,6 +933,11 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 		case <-safetyTicker.C:
 			refreshDynamicWatchPaths()
 			emitIfChanged(false)
+		case <-debounceTimer.C:
+			debounceActive = false
+			force := pendingForce
+			pendingForce = false
+			emitIfChanged(force)
 		case ev, ok := <-watcher.Events:
 			if !ok {
 				return
@@ -932,7 +956,13 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 			if !isMetaFile && !isEventFile && !isTranscriptFile && !isControlEventFile {
 				continue
 			}
-			emitIfChanged(isMetaFile)
+			if isMetaFile {
+				pendingForce = true
+			}
+			if !debounceActive {
+				debounceActive = true
+				debounceTimer.Reset(metadataDebounce)
+			}
 		}
 	}
 }

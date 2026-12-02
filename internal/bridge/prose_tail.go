@@ -173,3 +173,102 @@ func isSpinnerGlyph(t string) bool {
 func cleanupSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
+
+func truncateStatusRunes(s string, max int) string {
+	rs := []rune(strings.TrimSpace(s))
+	if len(rs) <= max {
+		return string(rs)
+	}
+	return strings.TrimSpace(string(rs[:max-1])) + "…"
+}
+
+// extractAntigravityLiveStatus extracts the lightweight active phase label
+// (e.g. "Running command... 1s", "Reading...", "Writing...", "Working...") from
+// an Antigravity (`agy`) TUI capture while a turn is in progress. Returns "" on
+// idle screens so finished turns never synthesize stale activity.
+func extractAntigravityLiveStatus(capture string) string {
+	if capture == "" {
+		return ""
+	}
+	plain := ansiRE.ReplaceAllString(capture, "")
+	lines := strings.Split(plain, "\n")
+
+	// Confirm an active turn footer near the bottom before reading status lines.
+	footerIdx := -1
+	checked := 0
+	for i := len(lines) - 1; i >= 0 && checked < 6; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		checked++
+		low := strings.ToLower(t)
+		if strings.Contains(low, "esc to cancel") || strings.Contains(low, "esc to interrupt") {
+			footerIdx = i
+			break
+		}
+	}
+	if footerIdx < 0 {
+		return ""
+	}
+
+	// Skip the composer input box (`>` bounded by rule lines) above the footer.
+	scanTop := footerIdx
+	for i := footerIdx - 1; i >= 0 && i >= footerIdx-10; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == ">" || strings.HasPrefix(t, "> ") || t == "❯" || strings.HasPrefix(t, "❯ ") {
+			scanTop = i
+			for scanTop-1 >= 0 {
+				above := strings.TrimSpace(lines[scanTop-1])
+				if above == "" || isRuleLine(above) {
+					scanTop--
+					continue
+				}
+				break
+			}
+			break
+		}
+	}
+
+	seenNonEmpty := 0
+	for i := scanTop - 1; i >= 0 && seenNonEmpty < 8; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" || isRuleLine(t) || strings.HasPrefix(t, "└") {
+			continue
+		}
+		seenNonEmpty++
+
+		rs := []rune(t)
+		if len(rs) > 0 && rs[0] >= '⠀' && rs[0] <= '⣿' {
+			cleaned := strings.TrimLeftFunc(t, func(r rune) bool {
+				return (r >= '⠀' && r <= '⣿') || r == ' ' || r == '\t'
+			})
+			cleaned = cleanupSpaces(cleaned)
+			if cleaned != "" {
+				return truncateStatusRunes(cleaned, 72)
+			}
+		}
+
+		for _, prefix := range []string{"● ", "○ "} {
+			if strings.HasPrefix(t, prefix) {
+				body := cleanupSpaces(strings.TrimPrefix(t, prefix))
+				low := strings.ToLower(body)
+				if strings.HasPrefix(low, "thought") ||
+					strings.HasPrefix(low, "thinking") ||
+					strings.HasPrefix(low, "reading") ||
+					strings.HasPrefix(low, "resolving") ||
+					strings.HasPrefix(low, "writing") ||
+					strings.HasPrefix(low, "working") ||
+					strings.HasPrefix(low, "running") ||
+					strings.HasPrefix(low, "explored") ||
+					strings.HasPrefix(low, "used ") ||
+					strings.HasPrefix(low, "ran ") ||
+					strings.HasPrefix(low, "searching") ||
+					strings.HasPrefix(low, "editing") {
+					return truncateStatusRunes(body, 72)
+				}
+			}
+		}
+	}
+	return "工作中…"
+}

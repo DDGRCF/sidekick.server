@@ -165,3 +165,22 @@ func TestSaveAndListNvimServers(t *testing.T) {
 		t.Fatalf("expected live runtime socket %s in %+v", liveRtSock, rtSrvs)
 	}
 }
+
+func TestRead(t *testing.T) {
+	dir := testDir(t)
+	rec, ok := Read(dir, "codex 59bb842411d 00c6f0aa")
+	if !ok {
+		t.Fatal("expected Read to find existing record")
+	}
+	if rec.Tool != "codex" || rec.Conversation == nil || rec.Conversation.ID != "01a03978-33ec-77e1-af76-0dae846c77ae" {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+	if _, ok := Read(dir, "nonexistent"); ok {
+		t.Fatal("expected Read on missing key to return false")
+	}
+	for _, bad := range []string{"", "../secret", "a/b", `a\b`, ".."} {
+		if _, ok := Read(dir, bad); ok {
+			t.Fatalf("expected Read to reject unsafe key %q", bad)
+		}
+	}
+}

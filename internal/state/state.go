@@ -83,7 +83,8 @@ func List(dir string) ([]Record, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		rec, ok := parse(dir, e)
+		info, _ := e.Info()
+		rec, ok := parseFile(dir, e.Name(), info)
 		if ok {
 			recs = append(recs, rec)
 		}
@@ -92,6 +93,17 @@ func List(dir string) ([]Record, error) {
 		return recs[i].ModTime.After(recs[j].ModTime)
 	})
 	return recs, nil
+}
+
+// Read loads and validates a single persisted session record by key without
+// scanning the entire state directory.
+func Read(dir, key string) (Record, bool) {
+	if strings.TrimSpace(dir) == "" || strings.TrimSpace(key) == "" ||
+		filepath.Base(key) != key || strings.Contains(key, "..") ||
+		strings.ContainsAny(key, `/\`) {
+		return Record{}, false
+	}
+	return parseFile(dir, key+".json", nil)
 }
 
 type fileData struct {
@@ -103,8 +115,8 @@ type fileData struct {
 	ForkedFrom   *ForkInfo       `json:"forked_from"`
 }
 
-func parse(dir string, e fs.DirEntry) (Record, bool) {
-	path := filepath.Join(dir, e.Name())
+func parseFile(dir, name string, info fs.FileInfo) (Record, bool) {
+	path := filepath.Join(dir, name)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return Record{}, false
@@ -114,7 +126,7 @@ func parse(dir string, e fs.DirEntry) (Record, bool) {
 		return Record{}, false
 	}
 
-	key := strings.TrimSuffix(e.Name(), ".json")
+	key := strings.TrimSuffix(name, ".json")
 	full, err := sid.SID(d.Tool, d.Cwd, d.InstanceID)
 	if err != nil {
 		return Record{}, false
@@ -137,7 +149,10 @@ func parse(dir string, e fs.DirEntry) (Record, bool) {
 	if len(d.Conversation) > 0 {
 		rec.Conversation = parseConversation(d.Conversation)
 	}
-	if info, err := e.Info(); err == nil {
+	if info == nil {
+		info, _ = os.Stat(path)
+	}
+	if info != nil {
 		rec.ModTime = info.ModTime()
 	}
 	return rec, true

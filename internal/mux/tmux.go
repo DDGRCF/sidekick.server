@@ -107,12 +107,17 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 		activitySec, _ := strconv.ParseInt(cols[2], 10, 64)
 		windows, _ := strconv.Atoi(cols[3])
 
-		paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-t", exactTarget(name), "-F", "#{pane_id}")
+		paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-t", exactTarget(name), "-F", "#{pane_id}\t#{pane_pid}")
 		paneID := ""
+		panePID := 0
 		if paneErr == nil {
 			lines := strings.Split(strings.TrimSpace(string(paneOut)), "\n")
 			if len(lines) > 0 {
-				paneID = strings.TrimSpace(lines[0])
+				paneCols := strings.Split(strings.TrimSpace(lines[0]), "\t")
+				paneID = strings.TrimSpace(paneCols[0])
+				if len(paneCols) >= 2 {
+					panePID, _ = strconv.Atoi(strings.TrimSpace(paneCols[1]))
+				}
 			}
 		}
 
@@ -124,6 +129,7 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 			LastActivityUnixMs: activitySec * 1000,
 			Windows:            windows,
 			PaneID:             paneID,
+			PanePID:            panePID,
 			Backend:            sidekickv1.Backend_BACKEND_TMUX,
 		})
 	}

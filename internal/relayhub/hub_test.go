@@ -180,3 +180,27 @@ func TestRelayHubPingTimeout(t *testing.T) {
 		t.Fatal("expected ping timeout disconnect")
 	}
 }
+
+func TestRelayHubL1PingPong(t *testing.T) {
+	srv, _, st, ts := setupTestRelay(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	u1, _ := st.UpsertGitHubUser(ctx, uuid.NewString(), 11, "l1ping", "L1Ping", "")
+	pID := uuid.NewString()
+	_, _ = st.CreateDevice(ctx, store.Device{ID: pID, UserID: u1.ID, Kind: "phone", Name: "p1", Pubkey: "pkp"})
+	pTok, _, _ := auth.IssueAccessToken(srv.PrivKey, u1.ID, pID, time.Hour)
+
+	conn := dialWS(t, ts.URL, pTok, pID, "phone")
+	defer func() {
+		_ = conn.CloseNow()
+	}()
+
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"ping":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	typ, raw, err := conn.Read(ctx)
+	if err != nil || typ != websocket.MessageText || !strings.Contains(string(raw), `"pong":true`) {
+		t.Fatalf("expected pong json reply, got typ=%v raw=%q err=%v", typ, string(raw), err)
+	}
+}

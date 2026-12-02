@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -57,6 +58,8 @@ type Service struct {
 	files       *fileIndexCache
 	StateDir    string
 	ops         *opRegistry
+	convCacheMu sync.RWMutex
+	resolvedConv map[string]string
 	probeNvimFn func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
 	openNvimFn  func(ctx context.Context, srv string, payload nvimOpenPayload) error
 }
@@ -83,10 +86,35 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 		History:  hist,
 		Runtime:  rtMgr,
 		Media:    NewMediaStore(cfg.Workspaces),
-		files:    newFileIndexCache(),
-		StateDir: stateDir,
-		ops:      newOpRegistry(),
+		files:        newFileIndexCache(),
+		StateDir:     stateDir,
+		ops:          newOpRegistry(),
+		resolvedConv: make(map[string]string),
 	}, nil
+}
+
+// RememberSessionConversation caches a resolved conversation ID for a live session
+// so subsequent ListSessions calls immediately surface the binding.
+func (s *Service) RememberSessionConversation(sid, convID string) {
+	if s == nil || sid == "" || convID == "" {
+		return
+	}
+	s.convCacheMu.Lock()
+	if s.resolvedConv == nil {
+		s.resolvedConv = make(map[string]string)
+	}
+	s.resolvedConv[sid] = convID
+	s.convCacheMu.Unlock()
+}
+
+func (s *Service) rememberedSessionConversation(sid string) string {
+	if s == nil || sid == "" {
+		return ""
+	}
+	s.convCacheMu.RLock()
+	id := s.resolvedConv[sid]
+	s.convCacheMu.RUnlock()
+	return id
 }
 
 // Close terminates managed native RPC runtime child processes.
@@ -154,12 +182,6 @@ func (s *Service) ListSessions(ctx context.Context) ([]*sidekickv1.Session, erro
 // RPC runtime session, including non-owner duplicates hidden from remote
 // clients. Input routing needs it to redirect stray writes onto the owner.
 func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
-	recs, _ := state.List(s.StateDir)
-	byKey := make(map[string]state.Record, len(recs))
-	for _, r := range recs {
-		byKey[r.Key] = r
-	}
-
 	var out []*sidekickv1.Session
 	seen := make(map[string]bool)
 	if s.Runtime != nil {
@@ -191,7 +213,7 @@ func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 				Activity:           sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE,
 			}
 			var extraEventPaths []string
-			if rec, ok := byKey[ms.ID]; ok {
+			if rec, ok := state.Read(s.StateDir, ms.ID); ok {
 				ps.Cwd = rec.Cwd
 				ps.Title = rec.Title
 				if ps.InstanceId == "" {
@@ -207,6 +229,20 @@ func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 						if ctrl, ok := rec.Conversation.Data["control"].(string); ok && ctrl != "" {
 							extraEventPaths = append(extraEventPaths, siblingControlFile(ctrl, ".events.jsonl"))
 						}
+					}
+				}
+			}
+			if ps.Conversation == nil || ps.Conversation.Id == "" {
+				cid := resolveConvIDFromPID(ps.Tool, ms.PanePID)
+				if cid == "" {
+					cid = s.rememberedSessionConversation(ms.ID)
+				}
+				if cid != "" {
+					s.RememberSessionConversation(ms.ID, cid)
+					ps.Conversation = &sidekickv1.Conversation{
+						Id:        cid,
+						Provider:  runtime.CanonicalTool(ps.Tool),
+						Resumable: true,
 					}
 				}
 			}

@@ -6,7 +6,9 @@ package agentstream
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -101,20 +103,65 @@ func messageHasText(m *sidekickv1.Message) bool {
 	return false
 }
 
-func firstRunningToolName(m *sidekickv1.Message) string {
+func formatRunningToolStatus(m *sidekickv1.Message) string {
 	if m == nil {
 		return ""
 	}
 	for _, p := range m.GetParts() {
-		if tc := p.GetToolCall(); tc != nil {
-			if tc.GetStatus() == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING ||
-				tc.GetStatus() == sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_PENDING {
-				if name := strings.TrimSpace(tc.GetName()); name != "" {
-					return name
-				}
-				return "tool"
-			}
+		tc := p.GetToolCall()
+		if tc == nil {
+			continue
 		}
+		if tc.GetStatus() != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING &&
+			tc.GetStatus() != sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_PENDING {
+			continue
+		}
+		name := strings.TrimSpace(tc.GetName())
+		if name == "" {
+			name = "tool"
+		}
+		target := extractToolDraftTarget(tc.GetInputJson())
+		if target != "" {
+			return "正在运行 " + name + " · " + target + "…"
+		}
+		return "正在运行 " + name + "…"
+	}
+	return ""
+}
+
+func extractToolDraftTarget(rawJSON string) string {
+	rawJSON = strings.TrimSpace(rawJSON)
+	if !strings.HasPrefix(rawJSON, "{") {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(rawJSON), &obj) != nil {
+		return ""
+	}
+	for _, key := range []string{"toolSummary", "Path", "path", "file_path", "CommandLine", "command", "cmd", "pattern", "query", "Description"} {
+		v, ok := obj[key]
+		if !ok {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if key == "Path" || key == "path" || key == "file_path" {
+			s = filepath.Base(s)
+		}
+		if firstLine, _, hasNL := strings.Cut(s, "\n"); hasNL {
+			s = strings.TrimSpace(firstLine)
+		}
+		rs := []rune(s)
+		if len(rs) > 28 {
+			s = string(rs[:27]) + "…"
+		}
+		return s
 	}
 	return ""
 }
@@ -175,8 +222,8 @@ func inferDraftDetails(m *sidekickv1.Message, defaultModel string) (bool, *sidek
 		if messageHasInteractiveQuestion(m) {
 			return true, makeDraft(false, "")
 		}
-		if runningTool := firstRunningToolName(m); runningTool != "" {
-			return true, makeDraft(true, "正在运行 "+runningTool+"…")
+		if runningStatus := formatRunningToolStatus(m); runningStatus != "" {
+			return true, makeDraft(true, runningStatus)
 		}
 		if messageHasNonQuestionToolCall(m) {
 			// Assistant invoked a tool (even with brief narration text before it):

@@ -26,6 +26,7 @@ type Session struct {
 	LastActivityUnixMs int64
 	Windows            int
 	PaneID             string
+	PanePID            int
 	Backend            sidekickv1.Backend
 }
 

@@ -101,6 +101,61 @@ func hasPiDialogSignature(lines []string) bool {
 	return false
 }
 
+func hasPiIdleComposerPrompt(lines []string, fromIdx int) bool {
+	if fromIdx < 0 {
+		fromIdx = 0
+	}
+	for i := fromIdx; i < len(lines); i++ {
+		tr := strings.TrimSpace(lines[i])
+		if tr != "❯" && !strings.HasPrefix(tr, "❯ ") {
+			continue
+		}
+		hasRuleAbove := false
+		for j := i - 1; j >= fromIdx && j >= i-3; j-- {
+			prev := strings.TrimSpace(lines[j])
+			if prev == "" {
+				continue
+			}
+			hasRuleAbove = isDialogRuleLine(prev)
+			break
+		}
+		hasRuleBelow := false
+		for j := i + 1; j < len(lines) && j <= i+3; j++ {
+			next := strings.TrimSpace(lines[j])
+			if next == "" {
+				continue
+			}
+			hasRuleBelow = isDialogRuleLine(next)
+			break
+		}
+		if hasRuleAbove && hasRuleBelow {
+			return true
+		}
+	}
+	return false
+}
+
+func splitLeftColumnPreserveIndent(raw string) string {
+	trimmed := strings.TrimLeft(raw, " \t")
+	if strings.HasPrefix(trimmed, "│") {
+		stripped := strings.TrimRight(strings.TrimPrefix(trimmed, "│"), " \t│")
+		if idx := strings.Index(stripped, "│"); idx >= 0 {
+			if left := stripped[:idx]; strings.TrimSpace(left) != "" {
+				return left
+			}
+			return ""
+		}
+		return stripped
+	}
+	if idx := strings.Index(raw, "│"); idx >= 0 {
+		if left := raw[:idx]; strings.TrimSpace(left) != "" {
+			return left
+		}
+		return ""
+	}
+	return raw
+}
+
 func isPiFooterStatusLine(t string) bool {
 	low := strings.ToLower(strings.TrimSpace(t))
 	if low == "" {
@@ -134,10 +189,11 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 		}
 	}
 
-	// On short terminals (e.g. 80x24), Pi's bottom hint line can clip off the bottom of
-	// the viewport while the model/thinking/settings header + options are still active.
-	// Allow strong Pi dialog header anchors as a fallback when hintIdx < 0.
+	// 80x24 viewport fallback when bottom hint line clips off.
 	endIdx := hintIdx
+	if endIdx >= 0 && hasPiIdleComposerPrompt(lines, hintIdx+1) {
+		return nil
+	}
 	if endIdx < 0 {
 		anchorIdx := -1
 		for i := len(lines) - 1; i >= 0; i-- {
@@ -151,7 +207,7 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 				break
 			}
 		}
-		if anchorIdx < 0 {
+		if anchorIdx < 0 || hasPiIdleComposerPrompt(lines, anchorIdx+1) {
 			return nil
 		}
 		endIdx = len(lines)
@@ -168,11 +224,16 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 
 	// Find the top border of this dialog block above endIdx.
 	startIdx := 0
+	foundTopBorder := false
 	for i := endIdx - 1; i >= 0; i-- {
 		if isDialogRuleLine(strings.TrimSpace(lines[i])) {
 			startIdx = i + 1
+			foundTopBorder = true
 			break
 		}
+	}
+	if hintIdx < 0 && !foundTopBorder {
+		return nil
 	}
 	block := lines[startIdx:endIdx]
 	if len(block) == 0 {
@@ -196,7 +257,7 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 	}
 	hasCursorRow := false
 	for _, raw := range block {
-		tr := strings.TrimSpace(strings.Trim(raw, "│"))
+		tr := strings.TrimSpace(splitLeftColumnPreserveIndent(raw))
 		for _, cursor := range []string{"→ ", "❯ ", "› ", "▸ "} {
 			if strings.HasPrefix(tr, cursor) {
 				hasCursorRow = true
@@ -213,44 +274,44 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 	footerReached := false
 
 	for _, raw := range block {
-		t := strings.TrimSpace(raw)
+		colRaw := splitLeftColumnPreserveIndent(raw)
+		t := strings.TrimSpace(colRaw)
 		if t == "" || isDialogRuleLine(t) || isPiFooterStatusLine(t) {
-			continue
-		}
-		// Strip optional vertical box borders around dialog rows.
-		t = strings.TrimSpace(strings.Trim(t, "│"))
-		if t == "" {
 			continue
 		}
 		low := strings.ToLower(t)
 
-		// Detect dialog kind & title metadata.
+		// Detect dialog kind & title metadata only before options begin.
+		if len(options) == 0 {
+			switch {
+			case strings.Contains(low, "only showing models from configured providers") ||
+				(strings.Contains(low, "scope:") && strings.Contains(low, "scoped")):
+				kind = "model"
+				title = "选择模型"
+				searchable = true
+				continue
+			case strings.Contains(low, "select model") || strings.Contains(low, "choose a model"):
+				kind = "model"
+				title = "选择模型"
+				continue
+			case strings.Contains(low, "tab") && strings.Contains(low, "scope"):
+				kind = "model"
+				title = "选择模型"
+				searchable = true
+				continue
+			case low == "thinking level":
+				kind = "thinking"
+				title = "思考强度"
+				searchable = true
+				continue
+			case strings.Contains(low, "cycles thinking levels"):
+				kind = "thinking"
+				title = "思考强度"
+				searchable = true
+				continue
+			}
+		}
 		switch {
-		case strings.Contains(low, "only showing models from configured providers") ||
-			(strings.Contains(low, "scope:") && strings.Contains(low, "scoped")):
-			kind = "model"
-			title = "选择模型"
-			searchable = true
-			continue
-		case strings.Contains(low, "select model") || strings.Contains(low, "choose a model"):
-			kind = "model"
-			title = "选择模型"
-			continue
-		case strings.Contains(low, "tab") && strings.Contains(low, "scope"):
-			kind = "model"
-			title = "选择模型"
-			searchable = true
-			continue
-		case low == "thinking level":
-			kind = "thinking"
-			title = "思考强度"
-			searchable = true
-			continue
-		case strings.Contains(low, "cycles thinking levels"):
-			kind = "thinking"
-			title = "思考强度"
-			searchable = true
-			continue
 		case strings.HasPrefix(low, "model name:") ||
 			strings.HasPrefix(low, "model catalogs refreshed") ||
 			strings.HasPrefix(low, "refreshing model catalogs"):
@@ -301,7 +362,7 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 		if optKind == "select" && (searchable || hasCursorRow) {
 			optKind = "settings"
 		}
-		if opt := parseOptionRow(raw, optKind); opt != nil {
+		if opt := parseOptionRow(colRaw, optKind); opt != nil {
 			if opt.Selected && selectedIdx < 0 {
 				selectedIdx = int32(len(options))
 			}
@@ -316,6 +377,9 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 	}
 
 	if len(options) == 0 {
+		if hintIdx < 0 && !hasCursorRow && !(searchable && (noMatches || query != "")) {
+			return nil
+		}
 		if searchable && (noMatches || query != "") {
 			return &sidekickv1.InteractiveDialog{
 				Open:          true,
@@ -329,6 +393,9 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 				Searchable:    true,
 			}
 		}
+		return nil
+	}
+	if hintIdx < 0 && !hasCursorRow {
 		return nil
 	}
 	if selectedIdx < 0 {
@@ -348,9 +415,9 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 	}
 }
 
-func parseGenericInteractiveDialog(_ string, lines []string) *sidekickv1.InteractiveDialog {
-	// Require a strong interactive dialog anchor (permission prompt, model selector title,
-	// or explicit confirm/cancel navigation hint) so normal chat prose is NEVER misclassified.
+func parseGenericInteractiveDialog(tool string, lines []string) *sidekickv1.InteractiveDialog {
+	// Require a bottom confirm/navigation hint (`anchorIdx >= 0`) so chat prose mentioning
+	// "thinking level", "reasoning effort", or "select model" can never phantom-trigger a dialog.
 	anchorIdx := -1
 	kind := "menu"
 	title := ""
@@ -371,26 +438,35 @@ func parseGenericInteractiveDialog(_ string, lines []string) *sidekickv1.Interac
 		}
 	}
 
-	scanEnd := len(lines)
-	if anchorIdx >= 0 {
-		scanEnd = anchorIdx
+	if anchorIdx < 0 {
+		return nil
 	}
+	if tool == "pi" && hasPiIdleComposerPrompt(lines, anchorIdx+1) {
+		return nil
+	}
+
+	scanEnd := anchorIdx
 	scanStart := scanEnd - 22
 	if scanStart < 0 {
 		scanStart = 0
 	}
 
-	// Scan for explicit dialog titles (Claude/Codex/Devin/Agy).
+	// Scan for explicit dialog titles (Claude/Codex/Devin/Agy), ignoring right-hand split panes.
 	titleIdx := -1
 	for i := scanEnd - 1; i >= scanStart; i-- {
-		t := strings.TrimSpace(strings.Trim(lines[i], "│"))
+		t := strings.TrimSpace(splitLeftColumnPreserveIndent(lines[i]))
+		if t == "" {
+			continue
+		}
 		low := strings.ToLower(t)
 		switch {
-		case strings.Contains(low, "select model") || strings.Contains(low, "choose a model") || low == "models":
+		case low == "select model" || low == "choose a model" || low == "models" ||
+			strings.HasPrefix(low, "select model "):
 			kind = "model"
 			title = "选择模型"
 			titleIdx = i
-		case strings.Contains(low, "thinking level") || strings.Contains(low, "reasoning effort"):
+		case low == "thinking level" || low == "reasoning effort" ||
+			strings.HasPrefix(low, "select thinking") || strings.HasPrefix(low, "select reasoning"):
 			kind = "thinking"
 			title = "思考强度"
 			titleIdx = i
@@ -408,16 +484,12 @@ func parseGenericInteractiveDialog(_ string, lines []string) *sidekickv1.Interac
 		}
 	}
 
-	if anchorIdx < 0 && titleIdx < 0 {
-		return nil
-	}
-
 	blockStart := scanStart
 	if titleIdx >= 0 {
 		blockStart = titleIdx + 1
 	} else {
 		for i := scanEnd - 1; i >= scanStart; i-- {
-			if isDialogRuleLine(strings.TrimSpace(lines[i])) {
+			if isDialogRuleLine(strings.TrimSpace(lines[i])) && i < scanEnd-1 {
 				blockStart = i + 1
 				break
 			}
@@ -429,8 +501,8 @@ func parseGenericInteractiveDialog(_ string, lines []string) *sidekickv1.Interac
 	query := ""
 
 	for i := blockStart; i < scanEnd; i++ {
-		raw := lines[i]
-		t := strings.TrimSpace(strings.Trim(raw, "│"))
+		colRaw := splitLeftColumnPreserveIndent(lines[i])
+		t := strings.TrimSpace(colRaw)
 		if t == "" || isDialogRuleLine(t) {
 			continue
 		}
@@ -441,7 +513,7 @@ func parseGenericInteractiveDialog(_ string, lines []string) *sidekickv1.Interac
 			}
 			continue
 		}
-		if opt := parseOptionRow(raw, kind); opt != nil {
+		if opt := parseOptionRow(colRaw, kind); opt != nil {
 			if opt.Selected && selectedIdx < 0 {
 				selectedIdx = int32(len(options))
 			}
