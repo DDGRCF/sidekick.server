@@ -899,7 +899,7 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 		if s == nil {
 			return ""
 		}
-		return fmt.Sprintf("%d|%s|%s|%s|%v", s.Activity, s.StatusText, s.GetConversation().GetId(), s.Title, s.AttachedLocally)
+		return fmt.Sprintf("%d|%s|%s|%s|%v|%s", s.Activity, s.StatusText, s.GetConversation().GetId(), s.Title, s.AttachedLocally, s.LastReplyPreview)
 	}
 	lastSig := ""
 	emitIfChanged := func(force bool) {
@@ -999,6 +999,8 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 		effectiveAfterSeq = ^uint64(0)
 	}
 	ch := rtSess.Subscribe(ctx, effectiveAfterSeq)
+	lastNotifyStatus := ""
+	var lastNotifyDraftAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -1037,8 +1039,26 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 					Kind:      &sidekickv1.SessionEvent_Message{Message: msg},
 				})
 			}
-			if ev.Draft != nil && !notifyOnly {
-				h.sendDraftEvent(ctx, peerID, sid, ev.Draft)
+			if ev.Draft != nil {
+				if !notifyOnly {
+					h.sendDraftEvent(ctx, peerID, sid, ev.Draft)
+				} else if ev.Draft.Active {
+					st := strings.TrimSpace(ev.Draft.Status)
+					if st != "" && st != lastNotifyStatus && time.Since(lastNotifyDraftAt) >= time.Second {
+						lastNotifyStatus = st
+						lastNotifyDraftAt = time.Now()
+						if snap := rtSess.ProtoSession(); snap != nil {
+							snap.Activity = sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING
+							snap.StatusText = st
+							h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+								SessionId: sid,
+								Kind:      &sidekickv1.SessionEvent_Updated{Updated: snap},
+							})
+						}
+					}
+				} else {
+					lastNotifyStatus = ""
+				}
 			}
 			if ev.Request != nil {
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{

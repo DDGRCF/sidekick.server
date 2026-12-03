@@ -152,6 +152,7 @@ message Session {
   SessionActivity activity = 11;
   string status_text = 12;
   int64 activity_since_unix_ms = 13;
+  string last_reply_preview = 14;
 }
 
 message ListSessionsRequest {}

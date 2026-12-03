@@ -344,6 +344,9 @@ func (s *Service) enrichActivityFromTranscript(ctx context.Context, ps *sidekick
 	if last == nil {
 		return
 	}
+	if preview := runtime.MessageReplyPreview(last, 180); preview != "" && strings.TrimSpace(ps.LastReplyPreview) == "" {
+		ps.LastReplyPreview = preview
+	}
 	msgAct, msgStatus := activityFromLastMessage(last, now)
 	if msgAct == sidekickv1.SessionActivity_SESSION_ACTIVITY_UNSPECIFIED {
 		return

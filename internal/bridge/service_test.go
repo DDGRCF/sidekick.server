@@ -467,6 +467,9 @@ func TestEnrichActivityClearsPostInvocationWhenFinalProseReplyExists(t *testing.
 	if ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE || ps.StatusText != "" {
 		t.Fatalf("after final prose reply = (%v, %q), want IDLE / empty", ps.Activity, ps.StatusText)
 	}
+	if ps.LastReplyPreview != "已完成全部修改。" {
+		t.Fatalf("LastReplyPreview = %q, want %q", ps.LastReplyPreview, "已完成全部修改。")
+	}
 
 	// A newer PreInvocation after the older prose reply must stay WORKING.
 	laterISO := now.Add(10 * time.Second).Format(time.RFC3339)

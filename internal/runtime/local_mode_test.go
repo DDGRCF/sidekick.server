@@ -153,3 +153,50 @@ func TestACPAcceptForSessionCachesAndAutoApprovesQueuedAndFutureRequests(t *test
 		t.Fatalf("expected #103 auto-approve write to stdin, got %q", out.String())
 	}
 }
+
+func TestMessageReplyPreviewAndSetRunningUpdatedOrder(t *testing.T) {
+	userMsg := &sidekickv1.Message{
+		Role:  sidekickv1.Role_ROLE_USER,
+		Parts: []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "ignored user prompt"}}}},
+	}
+	if got := MessageReplyPreview(userMsg, 180); got != "" {
+		t.Fatalf("user message preview = %q, want empty", got)
+	}
+
+	raw := "### 总结\n- 已修复 **审批** 逻辑，详见 [docs](https://example.com) 中的 `RespondRequest`。\n```go\nreturn nil\n```"
+	assistantMsg := &sidekickv1.Message{
+		Role:  sidekickv1.Role_ROLE_ASSISTANT,
+		Parts: []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: raw}}}},
+	}
+	got := MessageReplyPreview(assistantMsg, 180)
+	want := "总结 已修复 审批 逻辑，详见 docs 中的 RespondRequest。 return nil"
+	if got != want {
+		t.Fatalf("MessageReplyPreview = %q, want %q", got, want)
+	}
+	if truncated := MessageReplyPreview(assistantMsg, 8); truncated != "总结 已修复 …" && []rune(truncated)[len([]rune(truncated))-1] != '…' {
+		t.Fatalf("truncated preview = %q, want ellipsis suffix within 8 runes", truncated)
+	}
+
+	b := newSessionBase(StartSpec{
+		SID:  "codex 1234",
+		Tool: "codex",
+		Cwd:  "/repo",
+	}, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED)
+	b.setRunning(true)
+	b.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "m1", "gpt-5", &sidekickv1.Part{
+		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "**全部单测已通过**"}},
+	})
+
+	ch := b.Subscribe(t.Context(), ^uint64(0))
+	// Drain initial snapshot (Config running=true).
+	<-ch
+	b.setRunning(false)
+	ev1 := <-ch
+	ev2 := <-ch
+	if ev1.Updated == nil || ev1.Updated.LastReplyPreview != "全部单测已通过" || ev1.Updated.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE {
+		t.Fatalf("first event on setRunning(false) = %+v, want Updated IDLE with preview", ev1)
+	}
+	if ev2.Config == nil || ev2.Config.IsRunning {
+		t.Fatalf("second event on setRunning(false) = %+v, want Config IsRunning=false", ev2)
+	}
+}

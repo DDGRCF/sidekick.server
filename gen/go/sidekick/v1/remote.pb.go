@@ -1776,6 +1776,7 @@ type Session struct {
 	Activity            SessionActivity `protobuf:"varint,11,opt,name=activity,proto3,enum=sidekick.v1.SessionActivity" json:"activity,omitempty"`
 	StatusText          string          `protobuf:"bytes,12,opt,name=status_text,json=statusText,proto3" json:"status_text,omitempty"`
 	ActivitySinceUnixMs int64           `protobuf:"varint,13,opt,name=activity_since_unix_ms,json=activitySinceUnixMs,proto3" json:"activity_since_unix_ms,omitempty"`
+	LastReplyPreview    string          `protobuf:"bytes,14,opt,name=last_reply_preview,json=lastReplyPreview,proto3" json:"last_reply_preview,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -1899,6 +1900,13 @@ func (x *Session) GetActivitySinceUnixMs() int64 {
 		return x.ActivitySinceUnixMs
 	}
 	return 0
+}
+
+func (x *Session) GetLastReplyPreview() string {
+	if x != nil {
+		return x.LastReplyPreview
+	}
+	return ""
 }
 
 type ListSessionsRequest struct {
@@ -6115,7 +6123,7 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\fConversation\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\bprovider\x18\x02 \x01(\tR\bprovider\x12\x1c\n" +
-	"\tresumable\x18\x03 \x01(\bR\tresumable\"\xe7\x03\n" +
+	"\tresumable\x18\x03 \x01(\bR\tresumable\"\x95\x04\n" +
 	"\aSession\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04tool\x18\x02 \x01(\tR\x04tool\x12\x10\n" +
@@ -6132,7 +6140,8 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\bactivity\x18\v \x01(\x0e2\x1c.sidekick.v1.SessionActivityR\bactivity\x12\x1f\n" +
 	"\vstatus_text\x18\f \x01(\tR\n" +
 	"statusText\x123\n" +
-	"\x16activity_since_unix_ms\x18\r \x01(\x03R\x13activitySinceUnixMs\"\x15\n" +
+	"\x16activity_since_unix_ms\x18\r \x01(\x03R\x13activitySinceUnixMs\x12,\n" +
+	"\x12last_reply_preview\x18\x0e \x01(\tR\x10lastReplyPreview\"\x15\n" +
 	"\x13ListSessionsRequest\"H\n" +
 	"\x14ListSessionsResponse\x120\n" +
 	"\bsessions\x18\x01 \x03(\v2\x14.sidekick.v1.SessionR\bsessions\"\xb7\x02\n" +

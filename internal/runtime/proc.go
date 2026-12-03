@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,12 +179,13 @@ type sessionBase struct {
 	instanceID string
 	stateDir   string
 
-	mu              sync.Mutex
-	convID          string
-	title           string
-	lastActivityMs  int64
-	activitySinceMs int64
-	closed          bool
+	mu               sync.Mutex
+	convID           string
+	title            string
+	lastReplyPreview string
+	lastActivityMs   int64
+	activitySinceMs  int64
+	closed           bool
 
 	cfg          *sidekickv1.SessionConfig
 	draft        *sidekickv1.StreamingDraft
@@ -196,6 +198,91 @@ type sessionBase struct {
 	draftFlushTimer *time.Timer
 	draftDirty      bool
 	reqSeq          atomic.Uint64
+}
+
+var (
+	previewCodeFenceRe  = regexp.MustCompile("(?m)^\\s*```[\\w+-]*\\s*$")
+	previewLinkRe       = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]+\)`)
+	previewInlineCodeRe = regexp.MustCompile("`([^`]*)`")
+	previewHeadingRe    = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s+`)
+	previewQuoteRe      = regexp.MustCompile(`(?m)^\s{0,3}>\s?`)
+	previewListRe       = regexp.MustCompile(`(?m)^\s{0,3}(?:[-*+]|\d+\.)\s+`)
+	previewSpaceRe      = regexp.MustCompile(`\s+`)
+)
+
+// MessageReplyPreview extracts a plain-text, single-line summary from an assistant message.
+func MessageReplyPreview(m *sidekickv1.Message, maxRunes int) string {
+	if m == nil || m.GetRole() != sidekickv1.Role_ROLE_ASSISTANT {
+		return ""
+	}
+	if maxRunes <= 0 {
+		maxRunes = 180
+	}
+	var rawParts []string
+	for _, p := range m.GetParts() {
+		if tp := p.GetText(); tp != nil {
+			if t := strings.TrimSpace(tp.GetText()); t != "" {
+				rawParts = append(rawParts, t)
+			}
+		}
+	}
+	if len(rawParts) == 0 {
+		return ""
+	}
+	txt := strings.Join(rawParts, "\n")
+	txt = previewCodeFenceRe.ReplaceAllString(txt, " ")
+	txt = previewLinkRe.ReplaceAllString(txt, "$1")
+	txt = previewInlineCodeRe.ReplaceAllString(txt, "$1")
+	txt = previewHeadingRe.ReplaceAllString(txt, "")
+	txt = previewQuoteRe.ReplaceAllString(txt, "")
+	txt = previewListRe.ReplaceAllString(txt, "")
+	txt = strings.NewReplacer("**", "", "__", "", "~~", "").Replace(txt)
+	txt = strings.TrimSpace(previewSpaceRe.ReplaceAllString(txt, " "))
+	if txt == "" {
+		return ""
+	}
+	runes := []rune(txt)
+	if len(runes) <= maxRunes {
+		return txt
+	}
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
+func (b *sessionBase) updateReplyPreviewLocked(m *sidekickv1.Message) {
+	if p := MessageReplyPreview(m, 180); p != "" {
+		b.lastReplyPreview = p
+	}
+}
+
+func (b *sessionBase) protoSessionLocked() *sidekickv1.Session {
+	var conv *sidekickv1.Conversation
+	if b.convID != "" {
+		conv = &sidekickv1.Conversation{
+			Id:        b.convID,
+			Provider:  b.tool,
+			Resumable: true,
+		}
+	}
+	act, statusText, sinceMs := b.activityLocked()
+	return &sidekickv1.Session{
+		Id:                  b.sid,
+		Tool:                b.tool,
+		Cwd:                 b.cwd,
+		InstanceId:          b.instanceID,
+		Title:               b.title,
+		Conversation:        conv,
+		Backend:             sidekickv1.Backend_BACKEND_RPC,
+		Live:                !b.closed,
+		AttachedLocally:     false,
+		LastActivityUnixMs:  b.lastActivityMs,
+		Activity:            act,
+		StatusText:          statusText,
+		ActivitySinceUnixMs: sinceMs,
+		LastReplyPreview:    b.lastReplyPreview,
+	}
 }
 
 func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *sessionBase {
@@ -285,30 +372,7 @@ func (b *sessionBase) activityLocked() (sidekickv1.SessionActivity, string, int6
 func (b *sessionBase) ProtoSession() *sidekickv1.Session {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var conv *sidekickv1.Conversation
-	if b.convID != "" {
-		conv = &sidekickv1.Conversation{
-			Id:        b.convID,
-			Provider:  b.tool,
-			Resumable: true,
-		}
-	}
-	act, statusText, sinceMs := b.activityLocked()
-	return &sidekickv1.Session{
-		Id:                  b.sid,
-		Tool:                b.tool,
-		Cwd:                 b.cwd,
-		InstanceId:          b.instanceID,
-		Title:               b.title,
-		Conversation:        conv,
-		Backend:             sidekickv1.Backend_BACKEND_RPC,
-		Live:                !b.closed,
-		AttachedLocally:     false,
-		LastActivityUnixMs:  b.lastActivityMs,
-		Activity:            act,
-		StatusText:          statusText,
-		ActivitySinceUnixMs: sinceMs,
-	}
+	return b.protoSessionLocked()
 }
 
 func (b *sessionBase) Config() *sidekickv1.SessionConfig {
@@ -330,6 +394,7 @@ func (b *sessionBase) seedMessages(msgs []*sidekickv1.Message) {
 		cp := proto.Clone(m).(*sidekickv1.Message)
 		cp.Seq = uint64(len(b.messages) + 1)
 		b.messages = append(b.messages, cp)
+		b.updateReplyPreviewLocked(cp)
 	}
 }
 
@@ -445,6 +510,7 @@ func (b *sessionBase) appendMessage(role sidekickv1.Role, id, model string, part
 		Parts:         parts,
 	}
 	b.messages = append(b.messages, msg)
+	b.updateReplyPreviewLocked(msg)
 	b.emitLocked(Event{Message: proto.Clone(msg).(*sidekickv1.Message)})
 	return msg
 }
@@ -467,6 +533,7 @@ func (b *sessionBase) updateMessage(seq uint64, role sidekickv1.Role, id, model 
 		cur.Role = role
 	}
 	cur.Parts = parts
+	b.updateReplyPreviewLocked(cur)
 	b.emitLocked(Event{Message: proto.Clone(cur).(*sidekickv1.Message)})
 	return cur
 }
@@ -531,23 +598,7 @@ func (b *sessionBase) setConversationID(cid string) {
 	}
 	b.convID = cid
 	b.persistStateLocked()
-	conv := &sidekickv1.Conversation{Id: cid, Provider: b.tool, Resumable: true}
-	act, statusText, sinceMs := b.activityLocked()
-	sess := &sidekickv1.Session{
-		Id:                  b.sid,
-		Tool:                b.tool,
-		Cwd:                 b.cwd,
-		InstanceId:          b.instanceID,
-		Title:               b.title,
-		Conversation:        conv,
-		Backend:             sidekickv1.Backend_BACKEND_RPC,
-		Live:                !b.closed,
-		LastActivityUnixMs:  b.lastActivityMs,
-		Activity:            act,
-		StatusText:          statusText,
-		ActivitySinceUnixMs: sinceMs,
-	}
-	b.emitLocked(Event{Updated: sess})
+	b.emitLocked(Event{Updated: b.protoSessionLocked()})
 	b.mu.Unlock()
 }
 
@@ -561,6 +612,9 @@ func (b *sessionBase) setRunning(running bool) {
 	}
 	b.activitySinceMs = now
 	b.cfg.IsRunning = running
+	if !running {
+		b.emitLocked(Event{Updated: b.protoSessionLocked()})
+	}
 	b.emitConfigLocked()
 }
 
