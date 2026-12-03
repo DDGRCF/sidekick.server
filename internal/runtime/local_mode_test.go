@@ -200,3 +200,47 @@ func TestMessageReplyPreviewAndSetRunningUpdatedOrder(t *testing.T) {
 		t.Fatalf("second event on setRunning(false) = %+v, want Config IsRunning=false", ev2)
 	}
 }
+
+func TestSessionBaseMessagesPageWindowAndPagination(t *testing.T) {
+	b := newSessionBase(StartSpec{
+		SID:  "pi 9999",
+		Tool: "pi",
+		Cwd:  "/repo",
+	}, sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS)
+	for i := 1; i <= 10; i++ {
+		b.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: string(rune('a' + i - 1))}},
+		})
+	}
+
+	// Tail window: newest 4 (7..10), hasMore=true, latestSeq=10.
+	msgs, more, latest := b.MessagesPage(0, 0, 4)
+	if latest != 10 || !more || len(msgs) != 4 || msgs[0].Seq != 7 || msgs[3].Seq != 10 {
+		t.Fatalf("tail page = (len=%d, first=%d, last=%d, more=%v, latest=%d), want 7..10 more=true latest=10",
+			len(msgs), msgs[0].Seq, msgs[len(msgs)-1].Seq, more, latest)
+	}
+
+	// Caught up: afterSeq=10 must return empty msgs AND true latestSeq=10 (no reset trigger).
+	msgs, more, latest = b.MessagesPage(10, 0, 500)
+	if len(msgs) != 0 || more || latest != 10 {
+		t.Fatalf("caught-up page = (len=%d, more=%v, latest=%d), want 0/false/10", len(msgs), more, latest)
+	}
+
+	// Incremental with limit: afterSeq=6, limit=2 -> 7..8 with hasMore=true.
+	msgs, more, latest = b.MessagesPage(6, 0, 2)
+	if latest != 10 || !more || len(msgs) != 2 || msgs[0].Seq != 7 || msgs[1].Seq != 8 {
+		t.Fatalf("afterSeq page = (len=%d, more=%v, latest=%d), want 7..8 more=true latest=10", len(msgs), more, latest)
+	}
+
+	// Backward pagination: beforeSeq=7, limit=3 -> 4..6 with hasMore=true.
+	msgs, more, latest = b.MessagesPage(0, 7, 3)
+	if latest != 10 || !more || len(msgs) != 3 || msgs[0].Seq != 4 || msgs[2].Seq != 6 {
+		t.Fatalf("beforeSeq page = (len=%d, more=%v, latest=%d), want 4..6 more=true latest=10", len(msgs), more, latest)
+	}
+
+	// First page boundary: beforeSeq=4, limit=5 -> 1..3 with hasMore=false.
+	msgs, more, latest = b.MessagesPage(0, 4, 5)
+	if latest != 10 || more || len(msgs) != 3 || msgs[0].Seq != 1 || msgs[2].Seq != 3 {
+		t.Fatalf("head page = (len=%d, more=%v, latest=%d), want 1..3 more=false latest=10", len(msgs), more, latest)
+	}
+}

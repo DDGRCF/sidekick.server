@@ -416,6 +416,80 @@ func (b *sessionBase) Messages(afterSeq uint64, limit uint32) []*sidekickv1.Mess
 	return out
 }
 
+// MessagesPage mirrors history.Registry.GetMessagesPage semantics over in-memory
+// runtime messages:
+//   - afterSeq == 0 && beforeSeq == 0: newest trailing `limit` messages
+//   - afterSeq > 0: messages strictly newer than afterSeq (capped at `limit`)
+//   - beforeSeq > 0: newest `limit` messages strictly older than beforeSeq
+//
+// It always returns the true latest sequence number (`latestSeq`) so callers do
+// not mistake "caught up" for empty history or trigger spurious resets.
+func (b *sessionBase) MessagesPage(afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if limit == 0 || limit > 500 {
+		limit = 500
+	}
+	n := len(b.messages)
+	if n == 0 {
+		return nil, false, 0
+	}
+	latestSeq := b.messages[n-1].Seq
+
+	cloneSlice := func(items []*sidekickv1.Message) []*sidekickv1.Message {
+		out := make([]*sidekickv1.Message, len(items))
+		for i, m := range items {
+			out[i] = proto.Clone(m).(*sidekickv1.Message)
+		}
+		return out
+	}
+
+	if beforeSeq > 0 {
+		end := n
+		for end > 0 && b.messages[end-1].Seq >= beforeSeq {
+			end--
+		}
+		startBound := 0
+		if afterSeq > 0 {
+			for startBound < end && b.messages[startBound].Seq <= afterSeq {
+				startBound++
+			}
+		}
+		if end <= startBound {
+			return nil, false, latestSeq
+		}
+		start := startBound
+		if end-startBound > int(limit) {
+			start = end - int(limit)
+		}
+		return cloneSlice(b.messages[start:end]), start > startBound, latestSeq
+	}
+
+	if afterSeq > 0 {
+		start := 0
+		for start < n && b.messages[start].Seq <= afterSeq {
+			start++
+		}
+		if start >= n {
+			return nil, false, latestSeq
+		}
+		end := start + int(limit)
+		hasMore := false
+		if end < n {
+			hasMore = true
+		} else {
+			end = n
+		}
+		return cloneSlice(b.messages[start:end]), hasMore, latestSeq
+	}
+
+	start := 0
+	if n > int(limit) {
+		start = n - int(limit)
+	}
+	return cloneSlice(b.messages[start:n]), start > 0, latestSeq
+}
+
 func (b *sessionBase) PendingRequests() []*sidekickv1.RuntimeRequest {
 	b.mu.Lock()
 	defer b.mu.Unlock()

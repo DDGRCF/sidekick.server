@@ -42,6 +42,7 @@ type Session interface {
 	Interrupt(ctx context.Context) error
 	RespondRequest(ctx context.Context, req *sidekickv1.RespondRuntimeRequest) error
 	Messages(afterSeq uint64, limit uint32) []*sidekickv1.Message
+	MessagesPage(afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, uint64)
 	PendingRequests() []*sidekickv1.RuntimeRequest
 	Subscribe(ctx context.Context, afterSeq uint64) <-chan Event
 	Close() error
@@ -105,6 +106,16 @@ func (m *Manager) lockForResume(key string) *sync.Mutex {
 	}
 	m.resumeMu.Unlock()
 	return l
+}
+
+// RegisterForTest registers a pre-built Session into Manager (used by cross-package tests).
+func (m *Manager) RegisterForTest(s Session) {
+	if m == nil || s == nil {
+		return
+	}
+	m.mu.Lock()
+	m.sessions[s.ID()] = s
+	m.mu.Unlock()
 }
 
 // WithCommandFactory sets a custom command factory (intended for tests).

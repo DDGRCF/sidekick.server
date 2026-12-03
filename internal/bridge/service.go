@@ -958,19 +958,14 @@ func (s *Service) GetMessagesPage(ctx context.Context, tool, convID string, afte
 	if !s.Cfg.ValidateTool(tool) {
 		return nil, false, 0, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
 	}
-	if s.Runtime != nil && beforeSeq == 0 {
+	if s.Runtime != nil {
 		if rtSess := s.Runtime.FindByConversation(tool, convID); rtSess != nil {
-			memMsgs := rtSess.Messages(afterSeq, limit)
-			if len(memMsgs) > 0 {
-				if s.Media != nil {
+			memMsgs, more, latestSeq := rtSess.MessagesPage(afterSeq, beforeSeq, limit)
+			if latestSeq > 0 {
+				if s.Media != nil && len(memMsgs) > 0 {
 					memMsgs = s.Media.EnrichMessages(rtSess.Cwd(), memMsgs)
 				}
-				return memMsgs, false, memMsgs[len(memMsgs)-1].Seq, nil
-			}
-			if afterSeq > 0 {
-				if tail := rtSess.Messages(0, 1); len(tail) > 0 && tail[len(tail)-1].Seq >= afterSeq {
-					return nil, false, tail[len(tail)-1].Seq, nil
-				}
+				return memMsgs, more, latestSeq, nil
 			}
 		}
 	}

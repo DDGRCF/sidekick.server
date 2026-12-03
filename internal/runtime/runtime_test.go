@@ -1182,6 +1182,9 @@ func (s *stubRuntimeSession) RespondRequest(context.Context, *sidekickv1.Respond
 	return nil
 }
 func (s *stubRuntimeSession) Messages(uint64, uint32) []*sidekickv1.Message { return nil }
+func (s *stubRuntimeSession) MessagesPage(uint64, uint64, uint32) ([]*sidekickv1.Message, bool, uint64) {
+	return nil, false, 0
+}
 func (s *stubRuntimeSession) PendingRequests() []*sidekickv1.RuntimeRequest { return nil }
 func (s *stubRuntimeSession) Subscribe(_ context.Context, _ uint64) <-chan Event {
 	ch := make(chan Event)

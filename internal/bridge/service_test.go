@@ -14,6 +14,7 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/config"
 	"github.com/DDGRCF/sidekick.server/internal/history"
 	"github.com/DDGRCF/sidekick.server/internal/mux"
+	"github.com/DDGRCF/sidekick.server/internal/runtime"
 	"github.com/DDGRCF/sidekick.server/internal/sid"
 	"github.com/DDGRCF/sidekick.server/internal/state"
 )
@@ -523,5 +524,156 @@ func TestListSessionsCacheAndInvalidation(t *testing.T) {
 	_, _ = svc.ListSessions(context.Background())
 	if mm.listCalls != 2 {
 		t.Fatalf("expected invalidation to trigger fresh mux scan, got %d", mm.listCalls)
+	}
+}
+
+type fakeRuntimePagedSess struct {
+	id   string
+	tool string
+	cwd  string
+	conv string
+	msgs []*sidekickv1.Message
+}
+
+func (s *fakeRuntimePagedSess) ID() string                               { return s.id }
+func (s *fakeRuntimePagedSess) Tool() string                             { return s.tool }
+func (s *fakeRuntimePagedSess) Cwd() string                              { return s.cwd }
+func (s *fakeRuntimePagedSess) Config() *sidekickv1.SessionConfig        { return nil }
+func (s *fakeRuntimePagedSess) SendPrompt(context.Context, string) error { return nil }
+func (s *fakeRuntimePagedSess) Interrupt(context.Context) error          { return nil }
+func (s *fakeRuntimePagedSess) Close() error                             { return nil }
+func (s *fakeRuntimePagedSess) PendingRequests() []*sidekickv1.RuntimeRequest {
+	return nil
+}
+func (s *fakeRuntimePagedSess) SetConfig(context.Context, *sidekickv1.SetSessionConfigRequest) (*sidekickv1.SessionConfig, error) {
+	return nil, nil
+}
+func (s *fakeRuntimePagedSess) RespondRequest(context.Context, *sidekickv1.RespondRuntimeRequest) error {
+	return nil
+}
+func (s *fakeRuntimePagedSess) Subscribe(context.Context, uint64) <-chan runtime.Event {
+	ch := make(chan runtime.Event)
+	close(ch)
+	return ch
+}
+func (s *fakeRuntimePagedSess) ProtoSession() *sidekickv1.Session {
+	return &sidekickv1.Session{
+		Id:           s.id,
+		Tool:         s.tool,
+		Cwd:          s.cwd,
+		Conversation: &sidekickv1.Conversation{Id: s.conv, Provider: s.tool, Resumable: true},
+		Live:         true,
+	}
+}
+func (s *fakeRuntimePagedSess) Messages(afterSeq uint64, limit uint32) []*sidekickv1.Message {
+	msgs, _, _ := s.MessagesPage(afterSeq, 0, limit)
+	return msgs
+}
+func (s *fakeRuntimePagedSess) MessagesPage(afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, uint64) {
+	n := len(s.msgs)
+	if n == 0 {
+		return nil, false, 0
+	}
+	latest := s.msgs[n-1].Seq
+	if limit == 0 || limit > 500 {
+		limit = 500
+	}
+	if beforeSeq > 0 {
+		end := n
+		for end > 0 && s.msgs[end-1].Seq >= beforeSeq {
+			end--
+		}
+		if end == 0 {
+			return nil, false, latest
+		}
+		start := max(0, end-int(limit))
+		return s.msgs[start:end], start > 0, latest
+	}
+	if afterSeq > 0 {
+		start := 0
+		for start < n && s.msgs[start].Seq <= afterSeq {
+			start++
+		}
+		if start >= n {
+			return nil, false, latest
+		}
+		end := min(n, start+int(limit))
+		return s.msgs[start:end], end < n, latest
+	}
+	start := max(0, n-int(limit))
+	return s.msgs[start:n], start > 0, latest
+}
+
+func TestGetMessagesPageAvoidsPiFalseResetAndTruncatedTail(t *testing.T) {
+	// Disk transcript only has 3 compact messages (seq 1..3), while live pi RPC
+	// memory splits tool steps into 12 messages (seq 1..12).
+	piRoot := t.TempDir()
+	ws := t.TempDir()
+	convID := "pi-conv-1"
+	jsonl := strings.Join([]string{
+		`{"type":"session","id":"` + convID + `","cwd":"` + ws + `","timestamp":"2026-12-03T01:00:00Z"}`,
+		`{"type":"message","id":"m1","parentId":"","timestamp":"2026-12-03T01:00:01Z","message":{"role":"user","content":"hi"}}`,
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-03T01:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"working"},{"type":"toolCall","id":"c1","name":"bash","arguments":{}}]}}`,
+		`{"type":"message","id":"m3","parentId":"m2","timestamp":"2026-12-03T01:00:03Z","message":{"role":"toolResult","toolCallId":"c1","content":"ok"}}`,
+	}, "\n") + "\n"
+	sessFile := filepath.Join(piRoot, "sess.jsonl")
+	if err := os.WriteFile(sessFile, []byte(jsonl), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hist := history.NewRegistry(map[string]history.ToolCfg{"pi": {Root: piRoot}})
+	rtMgr := runtime.NewManager(t.TempDir(), hist)
+	var memMsgs []*sidekickv1.Message
+	for i := uint64(1); i <= 12; i++ {
+		memMsgs = append(memMsgs, &sidekickv1.Message{
+			Seq:  i,
+			Role: sidekickv1.Role_ROLE_ASSISTANT,
+			Parts: []*sidekickv1.Part{{
+				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "msg-" + strconv.FormatUint(i, 10)}},
+			}},
+		})
+	}
+	rtMgr.RegisterForTest(&fakeRuntimePagedSess{
+		id:   "pi abc123",
+		tool: "pi",
+		cwd:  ws,
+		conv: convID,
+		msgs: memMsgs,
+	})
+
+	svc := &Service{
+		StateDir: t.TempDir(),
+		Cfg:      config.BridgeConfig{Tools: []string{"pi"}},
+		History:  hist,
+		Runtime:  rtMgr,
+	}
+
+	// Re-entering with cached max seq=12 must NOT fall back to disk (latest=3) or trigger reset.
+	msgs, more, latestSeq, err := svc.GetMessagesPage(context.Background(), "pi", convID, 12, 0, 500)
+	if err != nil {
+		t.Fatalf("caught-up GetMessagesPage error = %v", err)
+	}
+	if len(msgs) != 0 || more || latestSeq != 12 {
+		t.Fatalf("caught-up page = (len=%d, more=%v, latest=%d), want 0/false/12", len(msgs), more, latestSeq)
+	}
+
+	// Initial tail fetch with limit=5 must return newest 8..12 with hasMore=true, NOT oldest 1..5.
+	msgs, more, latestSeq, err = svc.GetMessagesPage(context.Background(), "pi", convID, 0, 0, 5)
+	if err != nil {
+		t.Fatalf("tail GetMessagesPage error = %v", err)
+	}
+	if !more || latestSeq != 12 || len(msgs) != 5 || msgs[0].Seq != 8 || msgs[4].Seq != 12 {
+		t.Fatalf("tail page = (len=%d, first=%d, last=%d, more=%v, latest=%d), want 8..12 more=true latest=12",
+			len(msgs), msgs[0].Seq, msgs[len(msgs)-1].Seq, more, latestSeq)
+	}
+
+	// Scrolling up (beforeSeq=8) must stay inside runtime session seq space.
+	msgs, more, latestSeq, err = svc.GetMessagesPage(context.Background(), "pi", convID, 0, 8, 4)
+	if err != nil {
+		t.Fatalf("beforeSeq GetMessagesPage error = %v", err)
+	}
+	if !more || latestSeq != 12 || len(msgs) != 4 || msgs[0].Seq != 4 || msgs[3].Seq != 7 {
+		t.Fatalf("beforeSeq page = (len=%d, first=%d, last=%d, more=%v, latest=%d), want 4..7 more=true latest=12",
+			len(msgs), msgs[0].Seq, msgs[len(msgs)-1].Seq, more, latestSeq)
 	}
 }
