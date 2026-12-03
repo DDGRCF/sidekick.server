@@ -69,8 +69,20 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 
 		ticker := time.NewTicker(80 * time.Millisecond)
 		defer ticker.Stop()
+		var debounceTimer *time.Timer
+		var debounceC <-chan time.Time
+		defer func() {
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+			}
+		}()
 
 		check := func() {
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+				debounceTimer = nil
+				debounceC = nil
+			}
 			cur := statSig(path)
 			if !cur.exist {
 				return
@@ -90,7 +102,8 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 				}
 				return
 			}
-			if truncated || len(msgs) < prevCount {
+			reset := truncated || len(msgs) < prevCount
+			if reset {
 				clear(sentDigests)
 				select {
 				case ch <- Event{Reset: true}:
@@ -98,7 +111,12 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 					return
 				}
 			}
-			for _, m := range msgs {
+			startIdx := 0
+			if !reset && len(msgs) > 24 && prevCount > 16 {
+				startIdx = prevCount - 16
+			}
+			for i := startIdx; i < len(msgs); i++ {
+				m := msgs[i]
 				d := messageDigest(m)
 				if prev, ok := sentDigests[m.Seq]; !ok || prev != d {
 					select {
@@ -124,7 +142,18 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 					if ev.Has(fsnotify.Create) {
 						_ = watcher.Add(path)
 					}
-					check()
+					if debounceTimer == nil {
+						debounceTimer = time.NewTimer(25 * time.Millisecond)
+						debounceC = debounceTimer.C
+					} else {
+						if !debounceTimer.Stop() {
+							select {
+							case <-debounceTimer.C:
+							default:
+							}
+						}
+						debounceTimer.Reset(25 * time.Millisecond)
+					}
 				}
 			case err, ok := <-watcher.Errors:
 				if !ok {
@@ -135,6 +164,8 @@ func watchJSONLFile(ctx context.Context, path string, readMsgs func() ([]*sideki
 				case <-ctx.Done():
 					return
 				}
+			case <-debounceC:
+				check()
 			case <-ticker.C:
 				check()
 			}

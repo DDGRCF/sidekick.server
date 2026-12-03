@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -98,5 +99,57 @@ func TestACPAutoApprovesPermissionUnderFullAccess(t *testing.T) {
 	}
 	if !bytes.Contains(out.Bytes(), []byte(`"optionId":"allow-1"`)) {
 		t.Fatalf("expected auto-approve write to stdin, got %q", out.String())
+	}
+}
+
+func TestACPAcceptForSessionCachesAndAutoApprovesQueuedAndFutureRequests(t *testing.T) {
+	var out nopWriteCloser
+	proc := &stdioProc{stdin: &out}
+	spec := StartSpec{
+		SID:  "antigravity 5678",
+		Tool: "antigravity",
+		Cwd:  "/repo",
+	}
+	sess := &acpRPCSession{
+		sessionBase: newSessionBase(spec, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+		proc:        proc,
+		pending:     make(map[string]*acpPendingCall),
+		srvReqs:     make(map[string]acpServerReq),
+	}
+
+	// Two concurrent command permission requests arrive before the user taps "本会话允许".
+	p1 := json.RawMessage(`{"toolCall":{"title":"Run git status","kind":"command","rawInput":{"cmd":"git status"}},"options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"allow-sess","name":"Allow session","kind":"allow_session"}]}`)
+	p2 := json.RawMessage(`{"toolCall":{"title":"Run go test","kind":"command","rawInput":{"cmd":"go test"}},"options":[{"optionId":"allow-once-2","name":"Allow once","kind":"allow_once"}]}`)
+	sess.handleServerRequest(jsonRPCResponse{ID: json.RawMessage(`101`), Method: "session/request_permission", Params: p1})
+	sess.handleServerRequest(jsonRPCResponse{ID: json.RawMessage(`102`), Method: "session/request_permission", Params: p2})
+
+	pending := sess.PendingRequests()
+	if len(pending) != 2 {
+		t.Fatalf("expected 2 pending requests, got %d", len(pending))
+	}
+
+	// Approve the first with acceptForSession: must resolve #101 with allow-sess AND auto-approve queued #102.
+	if err := sess.RespondRequest(context.Background(), &sidekickv1.RespondRuntimeRequest{
+		RequestId: pending[0].RequestId,
+		Decision:  "acceptForSession",
+	}); err != nil {
+		t.Fatalf("RespondRequest failed: %v", err)
+	}
+	if len(sess.PendingRequests()) != 0 {
+		t.Fatalf("expected queued same-tool request to be auto-approved, remaining=%d", len(sess.PendingRequests()))
+	}
+	written := out.String()
+	if !bytes.Contains([]byte(written), []byte(`"optionId":"allow-sess"`)) || !bytes.Contains([]byte(written), []byte(`"optionId":"allow-once-2"`)) {
+		t.Fatalf("expected both #101 and queued #102 to be written to stdin, got %q", written)
+	}
+
+	// Subsequent same-tool permission request must auto-approve without prompting again.
+	p3 := json.RawMessage(`{"toolCall":{"title":"Run ls","kind":"command","rawInput":{"cmd":"ls"}},"options":[{"optionId":"allow-once-3","name":"Allow once","kind":"allow_once"}]}`)
+	sess.handleServerRequest(jsonRPCResponse{ID: json.RawMessage(`103`), Method: "session/request_permission", Params: p3})
+	if len(sess.PendingRequests()) != 0 {
+		t.Fatalf("expected future same-tool request to auto-approve, got %d pending", len(sess.PendingRequests()))
+	}
+	if !bytes.Contains(out.Bytes(), []byte(`"optionId":"allow-once-3"`)) {
+		t.Fatalf("expected #103 auto-approve write to stdin, got %q", out.String())
 	}
 }

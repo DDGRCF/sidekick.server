@@ -75,7 +75,8 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]Session
 
-	resumeMu sync.Mutex
+	resumeMu   sync.Mutex
+	resumeLock map[string]*sync.Mutex
 }
 
 // NewManager creates a Manager using stateDir for ephemeral helper assets (such
@@ -85,10 +86,25 @@ func NewManager(stateDir string, hist *history.Registry) *Manager {
 		hist = history.NewRegistry(nil)
 	}
 	return &Manager{
-		stateDir: stateDir,
-		history:  hist,
-		sessions: make(map[string]Session),
+		stateDir:   stateDir,
+		history:    hist,
+		sessions:   make(map[string]Session),
+		resumeLock: make(map[string]*sync.Mutex),
 	}
+}
+
+func (m *Manager) lockForResume(key string) *sync.Mutex {
+	m.resumeMu.Lock()
+	if m.resumeLock == nil {
+		m.resumeLock = make(map[string]*sync.Mutex)
+	}
+	l := m.resumeLock[key]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.resumeLock[key] = l
+	}
+	m.resumeMu.Unlock()
+	return l
 }
 
 // WithCommandFactory sets a custom command factory (intended for tests).
@@ -181,8 +197,9 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	}
 	resumeConvID = strings.TrimSpace(resumeConvID)
 	if resumeConvID != "" {
-		m.resumeMu.Lock()
-		defer m.resumeMu.Unlock()
+		lk := m.lockForResume(canonical + "\x00" + resumeConvID)
+		lk.Lock()
+		defer lk.Unlock()
 		if existing := m.FindByConversation(canonical, resumeConvID); existing != nil {
 			return existing, nil
 		}

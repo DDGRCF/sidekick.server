@@ -216,6 +216,31 @@ func (s *Session) finishHandshake(cs1, cs2 *flynnnoise.CipherState) {
 	s.hs = nil
 }
 
+// ChunkFrame allocates a transport msgID and splits frameBytes into plaintext L2 chunks
+// without acquiring sendCS encryption yet, allowing callers to interleave per-chunk encryption
+// and socket writes across frames of different priorities.
+func (s *Session) ChunkFrame(frameBytes []byte) ([][]byte, error) {
+	s.mu.Lock()
+	if s.sendCS == nil {
+		s.mu.Unlock()
+		return nil, ErrHandshakeIncomplete
+	}
+	s.nextMsgID++
+	msgID := s.nextMsgID
+	s.mu.Unlock()
+	return Chunk(msgID, frameBytes)
+}
+
+// EncryptChunk encrypts a single plaintext L2 chunk produced by ChunkFrame.
+func (s *Session) EncryptChunk(plainChunk []byte) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sendCS == nil {
+		return nil, ErrHandshakeIncomplete
+	}
+	return s.sendCS.Encrypt([]byte{PacketTransport}, nil, plainChunk)
+}
+
 // EncryptFrame chunks and encrypts frameBytes into L2 transport packets (prefixed with PacketTransport).
 func (s *Session) EncryptFrame(frameBytes []byte) ([][]byte, error) {
 	s.mu.Lock()

@@ -94,18 +94,12 @@ func frameOrderKey(f *sidekickv1.Frame) string {
 		return "sess" + sep + body.Subscribe.GetSessionId()
 	case *sidekickv1.Frame_Unsubscribe:
 		return "sess" + sep + body.Unsubscribe.GetSessionId()
-	case *sidekickv1.Frame_GetSessionConfig:
-		return "sess" + sep + body.GetSessionConfig.GetSessionId()
 	case *sidekickv1.Frame_SetSessionConfig:
 		return "sess" + sep + body.SetSessionConfig.GetSessionId()
-	case *sidekickv1.Frame_RespondRuntimeRequest:
-		return "sess" + sep + body.RespondRuntimeRequest.GetSessionId()
 	case *sidekickv1.Frame_InterruptTurn:
 		return "sess" + sep + body.InterruptTurn.GetSessionId()
 	case *sidekickv1.Frame_Presence:
 		return "sess" + sep + body.Presence.GetSessionId()
-	case *sidekickv1.Frame_OpenInNvim:
-		return "sess" + sep + body.OpenInNvim.GetSessionId()
 	case *sidekickv1.Frame_HandoverSession:
 		return "sess" + sep + body.HandoverSession.GetSourceSessionId()
 	case *sidekickv1.Frame_StartSession:

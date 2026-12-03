@@ -400,3 +400,46 @@ func TestServiceUploadMediaAllowlist(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestMediaStoreImageStatCacheReuse(t *testing.T) {
+	ws := t.TempDir()
+	imgPath := filepath.Join(ws, "cached.png")
+	// Write a tiny valid 1x1 PNG.
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+		0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54,
+		0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+		0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00,
+		0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	if err := os.WriteFile(imgPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ms := NewMediaStore([]string{ws})
+	msg := &sidekickv1.Message{
+		Id:   "m1",
+		Role: sidekickv1.Role_ROLE_ASSISTANT,
+		Parts: []*sidekickv1.Part{
+			{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "look: " + imgPath}}},
+		},
+	}
+	out1 := ms.EnrichMessages(ws, []*sidekickv1.Message{msg})
+	if len(out1) != 1 || len(out1[0].Parts) != 2 || out1[0].Parts[1].GetMedia() == nil {
+		t.Fatalf("expected enriched image part, got %+v", out1)
+	}
+	ms.mu.RLock()
+	_, statCached := ms.statHashes[imgPath]
+	ms.mu.RUnlock()
+	if !statCached {
+		t.Fatal("expected image stat hash to be cached after first EnrichMessages")
+	}
+
+	out2 := ms.EnrichMessages(ws, []*sidekickv1.Message{msg})
+	if len(out2) != 1 || len(out2[0].Parts) != 2 ||
+		out2[0].Parts[1].GetMedia().GetMediaId() != out1[0].Parts[1].GetMedia().GetMediaId() {
+		t.Fatalf("expected cached second EnrichMessages to match first: %+v", out2)
+	}
+}

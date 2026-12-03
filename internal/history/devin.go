@@ -7,10 +7,25 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	_ "modernc.org/sqlite" // register sqlite driver
+)
+
+type cachedDevinSummary struct {
+	ino         uint64
+	cwd         string
+	title       string
+	updatedAt   int64
+	mainChainID int64
+	entry       *sidekickv1.HistoryEntry
+}
+
+var (
+	devinSummaryMu    sync.Mutex
+	devinSummaryCache = make(map[string]cachedDevinSummary)
 )
 
 // DevinParser parses Devin CLI sessions stored in ~/.local/share/devin/cli/sessions.db.
@@ -107,10 +122,20 @@ func (p DevinParser) List(ctx context.Context, root string) ([]*sidekickv1.Histo
 		return nil, err
 	}
 
+	rootSig := statSig(root)
 	entries := make([]*sidekickv1.HistoryEntry, 0, len(list))
 	for _, r := range list {
+		cacheKey := root + "\x00" + r.id
+		devinSummaryMu.Lock()
+		cached, hit := devinSummaryCache[cacheKey]
+		devinSummaryMu.Unlock()
+		if hit && cached.ino == rootSig.ino && cached.mainChainID == r.mainChainID &&
+			cached.updatedAt == r.updatedAt && cached.title == r.title && cached.cwd == r.cwd {
+			entries = append(entries, cached.entry)
+			continue
+		}
 		msgs, _, _ := loadDevinChainTx(ctx, tx, r.id, r.model, r.mainChainID)
-		entries = append(entries, &sidekickv1.HistoryEntry{
+		entry := &sidekickv1.HistoryEntry{
 			Conversation: &sidekickv1.Conversation{
 				Id:        r.id,
 				Provider:  p.Provider(),
@@ -123,7 +148,18 @@ func (p DevinParser) List(ctx context.Context, root string) ([]*sidekickv1.Histo
 			UpdatedUnixMs: ParseTimestamp(r.updatedAt),
 			MessageCount:  uint32(len(msgs)),
 			Preview:       lastPreview(msgs),
-		})
+		}
+		devinSummaryMu.Lock()
+		devinSummaryCache[cacheKey] = cachedDevinSummary{
+			ino:         rootSig.ino,
+			cwd:         r.cwd,
+			title:       r.title,
+			updatedAt:   r.updatedAt,
+			mainChainID: r.mainChainID,
+			entry:       entry,
+		}
+		devinSummaryMu.Unlock()
+		entries = append(entries, entry)
 	}
 	return entries, nil
 }
@@ -160,6 +196,10 @@ func loadDevinChain(ctx context.Context, dbPath, convID string) ([]*sidekickv1.M
 	defer func() {
 		_ = db.Close()
 	}()
+	return loadDevinChainWithDB(ctx, db, dbPath, convID)
+}
+
+func loadDevinChainWithDB(ctx context.Context, db *sql.DB, dbPath, convID string) ([]*sidekickv1.Message, int64, int64, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, 0, 0, err
@@ -170,7 +210,13 @@ func loadDevinChain(ctx context.Context, dbPath, convID string) ([]*sidekickv1.M
 
 	var model string
 	var mainChainID sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT model, main_chain_id FROM sessions WHERE id = ?`, convID).Scan(&model, &mainChainID)
+	var maxRowProbe int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT
+			s.model,
+			s.main_chain_id,
+			COALESCE((SELECT MAX(row_id) FROM message_nodes WHERE session_id = ?), 0)
+		FROM sessions s WHERE s.id = ?`, convID, convID).Scan(&model, &mainChainID, &maxRowProbe)
 	if err == sql.ErrNoRows {
 		return nil, 0, 0, ErrNotFound
 	}
@@ -180,7 +226,15 @@ func loadDevinChain(ctx context.Context, dbPath, convID string) ([]*sidekickv1.M
 	if !mainChainID.Valid {
 		return nil, 0, 0, nil
 	}
+	sig := statSig(dbPath)
+	cacheKey := fmt.Sprintf("devin\x00%s\x00%d\x00%s", dbPath, sig.ino, convID)
+	if msgs, _, hit := parsedTranscriptCache.get(cacheKey, maxRowProbe, mainChainID.Int64); hit {
+		return msgs, mainChainID.Int64, maxRowProbe, nil
+	}
 	msgs, maxRowID, err := loadDevinChainTx(ctx, tx, convID, model, mainChainID.Int64)
+	if err == nil {
+		parsedTranscriptCache.put(cacheKey, maxRowID, mainChainID.Int64, msgs, nil)
+	}
 	return msgs, mainChainID.Int64, maxRowID, err
 }
 
@@ -341,17 +395,7 @@ func (DevinParser) Messages(ctx context.Context, h Handle, afterSeq, beforeSeq u
 	return out, more, nil
 }
 
-// devinProbe is the cheap change signal for one session: newest row written
-// plus the main chain head. Both fit in one indexed round-trip (~1ms) instead
-// of the full chain reload, so the 120ms cadence costs nothing while idle.
-func devinProbe(ctx context.Context, dbPath, convID string) (maxRow int64, chainID int64, err error) {
-	db, err := openDevinRO(dbPath)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+func devinProbeDB(ctx context.Context, db *sql.DB, convID string) (maxRow int64, chainID int64, err error) {
 	err = db.QueryRowContext(ctx, `
 		SELECT
 			COALESCE((SELECT MAX(row_id) FROM message_nodes WHERE session_id = ?), 0),
@@ -362,14 +406,17 @@ func devinProbe(ctx context.Context, dbPath, convID string) (maxRow int64, chain
 
 // Watch polls Devin's WAL SQLite DB for new main-chain nodes or main_chain_id switches.
 func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
+	db, err := openDevinRO(h.Path)
+	if err != nil {
+		return nil, err
+	}
 	// The probe baseline must be captured BEFORE the initial chain load: any
 	// write landing between the two is then still visible as a probe mismatch
-	// on the first tick. Seeding the baseline afterwards would silently swallow
-	// exactly those writes (the reload would already contain them, so no probe
-	// difference ever appears).
-	probeRow, probeChain, _ := devinProbe(ctx, h.Path, h.ConversationID)
-	msgs, _, lastRowID, err := loadDevinChain(ctx, h.Path, h.ConversationID)
+	// on the first tick.
+	probeRow, probeChain, _ := devinProbeDB(ctx, db, h.ConversationID)
+	msgs, _, lastRowID, err := loadDevinChainWithDB(ctx, db, h.Path, h.ConversationID)
 	if err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	prevIDs := make([]string, len(msgs))
@@ -382,6 +429,11 @@ func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 	ch := make(chan Event, 32)
 	go func() {
 		defer close(ch)
+		defer func() {
+			if db != nil {
+				_ = db.Close()
+			}
+		}()
 		ticker := time.NewTicker(120 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -390,10 +442,19 @@ func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if db == nil {
+					reopened, oerr := openDevinRO(h.Path)
+					if oerr != nil {
+						continue
+					}
+					db = reopened
+				}
 				// Cheap probe first: the full reload below is expensive even with
 				// the recursive chain walk, and most ticks see no writes at all.
-				curProbeRow, curProbeChain, perr := devinProbe(ctx, h.Path, h.ConversationID)
+				curProbeRow, curProbeChain, perr := devinProbeDB(ctx, db, h.ConversationID)
 				if perr != nil {
+					_ = db.Close()
+					db = nil
 					continue
 				}
 				if curProbeRow == probeRow && curProbeChain == probeChain {
@@ -401,7 +462,7 @@ func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 				}
 				probeRow, probeChain = curProbeRow, curProbeChain
 
-				curMsgs, _, curMaxRow, err := loadDevinChain(ctx, h.Path, h.ConversationID)
+				curMsgs, _, curMaxRow, err := loadDevinChainWithDB(ctx, db, h.Path, h.ConversationID)
 				if err != nil {
 					continue
 				}
@@ -427,7 +488,12 @@ func (DevinParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 						return
 					}
 				}
-				for _, m := range curMsgs {
+				startIdx := 0
+				if prefixMatches && len(curMsgs) > 24 && len(prevIDs) > 16 {
+					startIdx = len(prevIDs) - 16
+				}
+				for i := startIdx; i < len(curMsgs); i++ {
+					m := curMsgs[i]
 					d := messageDigest(m)
 					if prev, ok := sentDigests[m.Seq]; !ok || prev != d {
 						select {

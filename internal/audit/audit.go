@@ -26,13 +26,30 @@ type Record struct {
 
 // Logger writes audit records to a 0600 JSONL file.
 type Logger struct {
-	mu   sync.Mutex
-	path string
+	mu      sync.Mutex
+	path    string
+	dirMade bool
+	file    *os.File
 }
 
 // New creates an audit Logger targeting path (no-op if path is empty).
 func New(path string) *Logger {
 	return &Logger{path: path}
+}
+
+// Close flushes and closes the underlying audit log file handle.
+func (l *Logger) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file != nil {
+		err := l.file.Close()
+		l.file = nil
+		return err
+	}
+	return nil
 }
 
 // HashDetail returns the lowercase SHA-256 hex digest of s.
@@ -58,16 +75,23 @@ func (l *Logger) Append(rec Record) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+	if l.file == nil {
+		if !l.dirMade {
+			if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+				return err
+			}
+			l.dirMade = true
+		}
+		f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		l.file = f
+	}
+	if _, err := l.file.Write(line); err != nil {
+		_ = l.file.Close()
+		l.file = nil
 		return err
 	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-	_, err = f.Write(line)
-	return err
+	return nil
 }

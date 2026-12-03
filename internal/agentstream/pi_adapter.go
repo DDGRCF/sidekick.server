@@ -360,6 +360,21 @@ func watchPiSidebandFile(ctx context.Context, path string, initialOffset int64, 
 
 	acc := newPiStreamAccumulator()
 	var partial string
+	const draftMinInterval = 45 * time.Millisecond
+	var lastEmitAt time.Time
+	var pendingSnap *piDraftSnapshot
+
+	emitSnap := func(snap piDraftSnapshot, force bool) {
+		now := time.Now()
+		if force || !snap.active || snap.status != acc.lastEmitted.status || lastEmitAt.IsZero() || now.Sub(lastEmitAt) >= draftMinInterval {
+			lastEmitAt = now
+			pendingSnap = nil
+			onSnapshot(snap)
+		} else {
+			cp := snap
+			pendingSnap = &cp
+		}
+	}
 
 	readNew := func() {
 		f, err := os.Open(path)
@@ -403,7 +418,7 @@ func watchPiSidebandFile(ctx context.Context, path string, initialOffset int64, 
 							// so a turn end is never merged away by a subsequent event.
 							if wasActive && !acc.active {
 								if snap, ok := acc.takeIfChanged(); ok {
-									onSnapshot(snap)
+									emitSnap(snap, true)
 								}
 								batchDirty = false
 							}
@@ -420,8 +435,10 @@ func watchPiSidebandFile(ctx context.Context, path string, initialOffset int64, 
 		}
 		if batchDirty {
 			if snap, ok := acc.takeIfChanged(); ok {
-				onSnapshot(snap)
+				emitSnap(snap, false)
 			}
+		} else if pendingSnap != nil && time.Since(lastEmitAt) >= draftMinInterval {
+			emitSnap(*pendingSnap, true)
 		}
 	}
 
@@ -456,6 +473,9 @@ func watchPiSidebandFile(ctx context.Context, path string, initialOffset int64, 
 			}
 		case <-ticker.C:
 			readNew()
+			if pendingSnap != nil && time.Since(lastEmitAt) >= draftMinInterval {
+				emitSnap(*pendingSnap, true)
+			}
 		}
 	}
 }

@@ -19,9 +19,10 @@ type acpPendingCall struct {
 }
 
 type acpServerReq struct {
-	rpcID   json.RawMessage
-	method  string
-	options map[string]string // option label/id -> ACP optionId
+	rpcID    json.RawMessage
+	method   string
+	toolName string
+	options  map[string]string // normalized decision -> ACP optionId
 }
 
 type acpConfigOpt struct {
@@ -644,6 +645,10 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 	}
 
 	var result any
+	var autoApproveOthers []struct {
+		reqID string
+		sr    acpServerReq
+	}
 	if sr.method == "session/request_permission" {
 		if req.Cancelled || strings.EqualFold(req.Decision, "decline") || strings.EqualFold(req.Decision, "cancel") {
 			if oid, ok := sr.options["decline"]; ok {
@@ -652,6 +657,20 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 				result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
 			}
 		} else {
+			if strings.EqualFold(req.Decision, "acceptForSession") {
+				s.markToolApprovedForSession(sr.toolName)
+				s.srvMu.Lock()
+				for otherID, other := range s.srvReqs {
+					if other.method == "session/request_permission" && s.isToolApprovedForSession(other.toolName) {
+						delete(s.srvReqs, otherID)
+						autoApproveOthers = append(autoApproveOthers, struct {
+							reqID string
+							sr    acpServerReq
+						}{reqID: otherID, sr: other})
+					}
+				}
+				s.srvMu.Unlock()
+			}
 			oid := sr.options[req.Decision]
 			if oid == "" {
 				oid = sr.options["accept"]
@@ -690,11 +709,35 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 	s.resolveRequest(req.RequestId)
 	var rawID any
 	_ = json.Unmarshal(sr.rpcID, &rawID)
-	return s.proc.writeLine(map[string]any{
+	err := s.proc.writeLine(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      rawID,
 		"result":  result,
 	})
+	for _, other := range autoApproveOthers {
+		otherOid := chooseNonEmpty(other.sr.options["acceptForSession"], other.sr.options["accept"])
+		if otherOid == "" {
+			for _, v := range other.sr.options {
+				otherOid = v
+				break
+			}
+		}
+		s.resolveRequest(other.reqID)
+		var oRawID any
+		_ = json.Unmarshal(other.sr.rpcID, &oRawID)
+		var oRes any
+		if otherOid != "" {
+			oRes = map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": otherOid}}
+		} else {
+			oRes = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+		}
+		_ = s.proc.writeLine(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      oRawID,
+			"result":  oRes,
+		})
+	}
+	return err
 }
 
 func (s *acpRPCSession) handleLine(raw []byte) {
@@ -979,14 +1022,29 @@ func (s *acpRPCSession) handleServerRequest(msg jsonRPCResponse) {
 		optMap := make(map[string]string)
 		var uiOpts []*sidekickv1.RuntimeRequestOption
 		for _, o := range p.Options {
+			kindLow := strings.ToLower(strings.TrimSpace(o.Kind))
 			decID := "accept"
-			switch o.Kind {
-			case "allow_always":
+			switch kindLow {
+			case "allow_always", "allow_session", "accept_for_session":
 				decID = "acceptForSession"
-			case "reject_once", "reject_always":
+			case "allow_once", "allow":
+				decID = "accept"
+			case "reject_once", "reject_always", "reject", "deny":
 				decID = "decline"
+			default:
+				if strings.Contains(kindLow, "session") || strings.Contains(kindLow, "always") {
+					if strings.Contains(kindLow, "reject") || strings.Contains(kindLow, "deny") {
+						decID = "decline"
+					} else {
+						decID = "acceptForSession"
+					}
+				} else if strings.Contains(kindLow, "reject") || strings.Contains(kindLow, "deny") {
+					decID = "decline"
+				}
 			}
-			optMap[decID] = o.OptionID
+			if _, exists := optMap[decID]; !exists || kindLow == "allow_once" || kindLow == "allow_always" || kindLow == "reject_once" {
+				optMap[decID] = o.OptionID
+			}
 			uiOpts = append(uiOpts, &sidekickv1.RuntimeRequestOption{
 				Id:    decID,
 				Label: chooseNonEmpty(o.Name, decID),
@@ -1015,7 +1073,7 @@ func (s *acpRPCSession) handleServerRequest(msg jsonRPCResponse) {
 			return
 		}
 		s.srvMu.Lock()
-		s.srvReqs[reqID] = acpServerReq{rpcID: msg.ID, method: msg.Method, options: optMap}
+		s.srvReqs[reqID] = acpServerReq{rpcID: msg.ID, method: msg.Method, toolName: toolName, options: optMap}
 		s.srvMu.Unlock()
 		s.openRequest(&sidekickv1.RuntimeRequest{
 			RequestId:       reqID,

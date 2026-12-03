@@ -204,12 +204,17 @@ func (t *Tmux) Start(ctx context.Context, spec StartSpec) (Session, error) {
 
 // Capture captures the session's first pane including ANSI SGR sequences.
 func (t *Tmux) Capture(ctx context.Context, id string, lines int) (ScreenCapture, error) {
-	if lines <= 0 {
-		lines = 2000
-	}
 	paneID, err := t.firstPaneID(ctx, id)
 	if err != nil {
 		return ScreenCapture{}, err
+	}
+	return t.CapturePane(ctx, paneID, lines, true)
+}
+
+// CapturePane captures a known paneID directly without re-querying session panes.
+func (t *Tmux) CapturePane(ctx context.Context, paneID string, lines int, includeSize bool) (ScreenCapture, error) {
+	if lines <= 0 {
+		lines = 2000
 	}
 	ansi, stderr, err := t.run(ctx, nil, "capture-pane", "-p", "-t", paneID, "-S", fmt.Sprintf("-%d", lines), "-E", "-", "-e")
 	if err != nil {
@@ -221,6 +226,9 @@ func (t *Tmux) Capture(ctx context.Context, id string, lines int) (ScreenCapture
 
 	var sc ScreenCapture
 	sc.ANSI = ansi
+	if !includeSize {
+		return sc, nil
+	}
 
 	metaOut, _, metaErr := t.run(ctx, nil, "display-message", "-p", "-t", paneID, "#{pane_width}\t#{pane_height}\t#{cursor_y}\t#{cursor_x}")
 	if metaErr == nil {

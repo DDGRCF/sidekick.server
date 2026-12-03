@@ -204,3 +204,66 @@ func TestRelayHubL1PingPong(t *testing.T) {
 		t.Fatalf("expected pong json reply, got typ=%v raw=%q err=%v", typ, string(raw), err)
 	}
 }
+
+func TestRelayHubRouteBinaryFastPathAndIsolation(t *testing.T) {
+	srv, hub, st, ts := setupTestRelay(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	u1, _ := st.UpsertGitHubUser(ctx, uuid.NewString(), 21, "user1", "U1", "")
+	u2, _ := st.UpsertGitHubUser(ctx, uuid.NewString(), 22, "user2", "U2", "")
+	p1ID := uuid.NewString()
+	b1ID := uuid.NewString()
+	b2ID := uuid.NewString()
+	_, _ = st.CreateDevice(ctx, store.Device{ID: p1ID, UserID: u1.ID, Kind: "phone", Name: "p1", Pubkey: "pk-p1"})
+	_, _ = st.CreateDevice(ctx, store.Device{ID: b1ID, UserID: u1.ID, Kind: "bridge", Name: "b1", Pubkey: "pk-b1"})
+	_, _ = st.CreateDevice(ctx, store.Device{ID: b2ID, UserID: u2.ID, Kind: "bridge", Name: "b2", Pubkey: "pk-b2"})
+
+	p1Tok, _, _ := auth.IssueAccessToken(srv.PrivKey, u1.ID, p1ID, time.Hour)
+	b1Tok, _, _ := auth.IssueAccessToken(srv.PrivKey, u1.ID, b1ID, time.Hour)
+	b2Tok, _, _ := auth.IssueAccessToken(srv.PrivKey, u2.ID, b2ID, time.Hour)
+
+	p1Conn := dialWS(t, ts.URL, p1Tok, p1ID, "phone")
+	defer func() { _ = p1Conn.CloseNow() }()
+	b1Conn := dialWS(t, ts.URL, b1Tok, b1ID, "bridge")
+	defer func() { _ = b1Conn.CloseNow() }()
+	b2Conn := dialWS(t, ts.URL, b2Tok, b2ID, "bridge")
+	defer func() { _ = b2Conn.CloseNow() }()
+
+	// Online fast-path: p1 -> b1 rewrites header to sender UUID without SQLite lookup.
+	b1UUID, _ := uuid.Parse(b1ID)
+	p1UUID, _ := uuid.Parse(p1ID)
+	pkt := append(append([]byte(nil), b1UUID[:]...), []byte("hello-fast-route")...)
+	if err := p1Conn.Write(ctx, websocket.MessageBinary, pkt); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		typ, msg, err := b1Conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("b1 read failed: %v", err)
+		}
+		if typ == websocket.MessageBinary {
+			if string(msg[:16]) != string(p1UUID[:]) || string(msg[16:]) != "hello-fast-route" {
+				t.Fatalf("unexpected forwarded frame: got=%x payload=%q", msg[:16], string(msg[16:]))
+			}
+			break
+		}
+	}
+
+	// Cross-user online route must still be rejected by fast-path check.
+	b2UUID, _ := uuid.Parse(b2ID)
+	badPkt := append(append([]byte(nil), b2UUID[:]...), []byte("cross-user")...)
+	_ = p1Conn.Write(ctx, websocket.MessageBinary, badPkt)
+	for {
+		_, _, err := p1Conn.Read(ctx)
+		if err != nil {
+			break
+		}
+	}
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && hub.IsOnline(p1ID); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if hub.IsOnline(p1ID) {
+		t.Fatal("expected p1 connection to close after unauthorized online cross-user route")
+	}
+}

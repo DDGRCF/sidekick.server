@@ -149,6 +149,7 @@ func (s *Service) handoverSession(ctx context.Context, deviceID string, req *sid
 		return nil, err
 	}
 
+	s.invalidateSessionsCache()
 	s.auditAction(deviceID, "handover", targetSess.GetId(), len(prompt), sourceSID+"->"+targetTool, true, "")
 	return &sidekickv1.HandoverSessionResponse{
 		TargetSession:    targetSess,

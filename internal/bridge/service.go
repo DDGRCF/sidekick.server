@@ -45,23 +45,34 @@ func newErr(code sidekickv1.ErrorCode, msg string, err error) error {
 	return &Error{Code: code, Message: msg, Err: err}
 }
 
+type sessionsFetchCall struct {
+	done chan struct{}
+	res  []*sidekickv1.Session
+}
+
 // Service implements all local and remote bridge operations.
 type Service struct {
-	Cfg         config.BridgeConfig
-	Tmux        mux.Backend
-	Zellij      mux.Backend
-	Launcher    *launch.Launcher
-	Audit       *audit.Logger
-	History     *history.Registry
-	Runtime     *runtime.Manager
-	Media       *MediaStore
-	files       *fileIndexCache
-	StateDir    string
-	ops         *opRegistry
-	convCacheMu sync.RWMutex
+	Cfg          config.BridgeConfig
+	Tmux         mux.Backend
+	Zellij       mux.Backend
+	Launcher     *launch.Launcher
+	Audit        *audit.Logger
+	History      *history.Registry
+	Runtime      *runtime.Manager
+	Media        *MediaStore
+	files        *fileIndexCache
+	StateDir     string
+	ops          *opRegistry
+	convCacheMu  sync.RWMutex
 	resolvedConv map[string]string
-	probeNvimFn func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
-	openNvimFn  func(ctx context.Context, srv string, payload nvimOpenPayload) error
+	sessCacheMu  sync.Mutex
+	sessCache    []*sidekickv1.Session
+	sessCacheAt  time.Time
+	sessFlight   *sessionsFetchCall
+	wsCtxMu      sync.Mutex
+	wsCtxCache   map[string]cachedWorkspaceCtx
+	probeNvimFn  func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
+	openNvimFn   func(ctx context.Context, srv string, payload nvimOpenPayload) error
 }
 
 // NewService constructs a bridge Service from cfg.
@@ -78,14 +89,14 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 	rtMgr := runtime.NewManager(stateDir, hist)
 	rtMgr.WithDefaultRuntimeModes(cfg.DefaultRuntimeMode, cfg.ToolRuntimeModes)
 	return &Service{
-		Cfg:      cfg,
-		Tmux:     mux.NewTmux(cfg.TmuxSocket),
-		Zellij:   mux.NewZellij(),
-		Launcher: launch.New(cfg.NvimRepo, stateDir),
-		Audit:    audit.New(cfg.AuditLog),
-		History:  hist,
-		Runtime:  rtMgr,
-		Media:    NewMediaStore(cfg.Workspaces),
+		Cfg:          cfg,
+		Tmux:         mux.NewTmux(cfg.TmuxSocket),
+		Zellij:       mux.NewZellij(),
+		Launcher:     launch.New(cfg.NvimRepo, stateDir),
+		Audit:        audit.New(cfg.AuditLog),
+		History:      hist,
+		Runtime:      rtMgr,
+		Media:        NewMediaStore(cfg.Workspaces),
 		files:        newFileIndexCache(),
 		StateDir:     stateDir,
 		ops:          newOpRegistry(),
@@ -105,6 +116,19 @@ func (s *Service) RememberSessionConversation(sid, convID string) {
 	}
 	s.resolvedConv[sid] = convID
 	s.convCacheMu.Unlock()
+	s.invalidateSessionsCache()
+}
+
+const sessionsListCacheTTL = 500 * time.Millisecond
+
+func (s *Service) invalidateSessionsCache() {
+	if s == nil {
+		return
+	}
+	s.sessCacheMu.Lock()
+	s.sessCache = nil
+	s.sessCacheAt = time.Time{}
+	s.sessCacheMu.Unlock()
 }
 
 func (s *Service) rememberedSessionConversation(sid string) string {
@@ -182,6 +206,44 @@ func (s *Service) ListSessions(ctx context.Context) ([]*sidekickv1.Session, erro
 // RPC runtime session, including non-owner duplicates hidden from remote
 // clients. Input routing needs it to redirect stray writes onto the owner.
 func (s *Service) listSessionsRaw(ctx context.Context) []*sidekickv1.Session {
+	now := time.Now()
+	s.sessCacheMu.Lock()
+	if s.sessCache != nil && now.Sub(s.sessCacheAt) < sessionsListCacheTTL {
+		cached := append([]*sidekickv1.Session(nil), s.sessCache...)
+		s.sessCacheMu.Unlock()
+		return cached
+	}
+	if call := s.sessFlight; call != nil {
+		s.sessCacheMu.Unlock()
+		select {
+		case <-call.done:
+			return append([]*sidekickv1.Session(nil), call.res...)
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	call := &sessionsFetchCall{done: make(chan struct{})}
+	s.sessFlight = call
+	s.sessCacheMu.Unlock()
+
+	res := s.scanSessionsRaw(ctx)
+
+	s.sessCacheMu.Lock()
+	if s.sessFlight == call {
+		s.sessFlight = nil
+	}
+	// Only populate cache when context wasn't canceled mid-scan.
+	if ctx.Err() == nil {
+		s.sessCache = append([]*sidekickv1.Session(nil), res...)
+		s.sessCacheAt = time.Now()
+	}
+	s.sessCacheMu.Unlock()
+	call.res = res
+	close(call.done)
+	return append([]*sidekickv1.Session(nil), res...)
+}
+
+func (s *Service) scanSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 	var out []*sidekickv1.Session
 	seen := make(map[string]bool)
 	if s.Runtime != nil {
@@ -403,6 +465,9 @@ func activityFromLastMessage(m *sidekickv1.Message, now time.Time) (sidekickv1.S
 // session list) can still address a hidden duplicate; writing into it would
 // land keystrokes in the instance nobody watches.
 func (s *Service) resolveInputTarget(ctx context.Context, sessionID string) string {
+	if s.Runtime != nil && s.Runtime.Get(sessionID) != nil {
+		return sessionID
+	}
 	raw := s.listSessionsRaw(ctx)
 	var target *sidekickv1.Session
 	for _, sess := range raw {
@@ -572,6 +637,10 @@ func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		if err != nil {
 			return nil, err
 		}
+		s.invalidateSessionsCache()
+		if s.History != nil {
+			s.History.InvalidateListCache()
+		}
 		return &sessionResultHolder{id: sess.GetId(), value: sess}, nil
 	})
 	if err != nil {
@@ -677,18 +746,58 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 
 // Capture grabs a full terminal screen snapshot for sessionID.
 func (s *Service) Capture(ctx context.Context, sessionID string, lines int) (mux.ScreenCapture, error) {
-	b, _, err := s.findSessionBackend(ctx, sessionID)
+	b, ms, err := s.findSessionBackend(ctx, sessionID)
 	if err != nil {
 		return mux.ScreenCapture{}, err
 	}
 	if lines <= 0 {
 		lines = s.Cfg.MuxDumpLines
 	}
+	if tm, ok := b.(*mux.Tmux); ok && ms != nil && ms.PaneID != "" {
+		capture, err := tm.CapturePane(ctx, ms.PaneID, lines, true)
+		if err != nil {
+			return mux.ScreenCapture{}, mapMuxErr(err)
+		}
+		return capture, nil
+	}
 	capture, err := b.Capture(ctx, sessionID, lines)
 	if err != nil {
 		return mux.ScreenCapture{}, mapMuxErr(err)
 	}
 	return capture, nil
+}
+
+// CaptureStreamFast grabs a terminal screen snapshot using a previously resolved
+// tmux paneID when available to avoid spawning 5 subprocesses per poll tick.
+func (s *Service) CaptureStreamFast(ctx context.Context, sessionID string, lines int, includeSize bool, cachedPaneID string) (mux.ScreenCapture, string, error) {
+	if lines <= 0 {
+		lines = s.Cfg.MuxDumpLines
+	}
+	if cachedPaneID != "" {
+		if tm, ok := s.Tmux.(*mux.Tmux); ok {
+			capture, err := tm.CapturePane(ctx, cachedPaneID, lines, includeSize)
+			if err == nil {
+				return capture, cachedPaneID, nil
+			}
+			// Pane ID may have rotated or session exited; fall back to full lookup once.
+		}
+	}
+	b, ms, err := s.findSessionBackend(ctx, sessionID)
+	if err != nil {
+		return mux.ScreenCapture{}, "", err
+	}
+	if tm, ok := b.(*mux.Tmux); ok && ms != nil && ms.PaneID != "" {
+		capture, cerr := tm.CapturePane(ctx, ms.PaneID, lines, includeSize)
+		if cerr != nil {
+			return mux.ScreenCapture{}, "", mapMuxErr(cerr)
+		}
+		return capture, ms.PaneID, nil
+	}
+	capture, cerr := b.Capture(ctx, sessionID, lines)
+	if cerr != nil {
+		return mux.ScreenCapture{}, "", mapMuxErr(cerr)
+	}
+	return capture, "", nil
 }
 
 // Input pastes text (and optional Enter) into sessionID.
@@ -776,6 +885,10 @@ func (s *Service) StopSession(ctx context.Context, deviceID, sessionID string) e
 		}
 		s.auditAction(deviceID, "stop", sessionID, 0, "", true, "")
 		s.ops.invalidateSession(sessionID)
+		s.invalidateSessionsCache()
+		if s.History != nil {
+			s.History.InvalidateListCache()
+		}
 		return nil
 	}
 	b, _, err := s.findSessionBackend(ctx, sessionID)
@@ -789,6 +902,10 @@ func (s *Service) StopSession(ctx context.Context, deviceID, sessionID string) e
 	}
 	s.auditAction(deviceID, "stop", sessionID, 0, "", true, "")
 	s.ops.invalidateSession(sessionID)
+	s.invalidateSessionsCache()
+	if s.History != nil {
+		s.History.InvalidateListCache()
+	}
 	return nil
 }
 

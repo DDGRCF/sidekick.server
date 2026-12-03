@@ -352,3 +352,74 @@ func TestInteropVectorConsistency(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNoiseChunkFrameInterleavedReassembly(t *testing.T) {
+	initStatic := dhFromHex(t, "1111111111111111111111111111111111111111111111111111111111111111")
+	respStatic := dhFromHex(t, "2222222222222222222222222222222222222222222222222222222222222222")
+	psk := bytes.Repeat([]byte{0x42}, 32)
+	sInit, err := NewXXpsk3(true, initStatic, psk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sResp, err := NewXXpsk3(false, respStatic, psk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, _, err := sInit.WriteHandshake(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sResp.ReadHandshake(m1); err != nil {
+		t.Fatal(err)
+	}
+	m2, _, err := sResp.WriteHandshake(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sInit.ReadHandshake(m2); err != nil {
+		t.Fatal(err)
+	}
+	m3, _, err := sInit.WriteHandshake(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sResp.ReadHandshake(m3); err != nil {
+		t.Fatal(err)
+	}
+
+	bulkPlain := bytes.Repeat([]byte("A"), MaxChunkPayload+1234)
+	fastPlain := []byte("urgent-input-ack")
+
+	bulkChunks, err := sInit.ChunkFrame(bulkPlain)
+	if err != nil || len(bulkChunks) != 2 {
+		t.Fatalf("unexpected bulk chunks: len=%d err=%v", len(bulkChunks), err)
+	}
+	fastChunks, err := sInit.ChunkFrame(fastPlain)
+	if err != nil || len(fastChunks) != 1 {
+		t.Fatalf("unexpected fast chunks: len=%d err=%v", len(fastChunks), err)
+	}
+
+	// Send chunk 0 of bulk, preempt with urgent fast packet, then send chunk 1 of bulk.
+	pktBulk0, err := sInit.EncryptChunk(bulkChunks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pktFast, err := sInit.EncryptChunk(fastChunks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pktBulk1, err := sInit.EncryptChunk(bulkChunks[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, done, err := sResp.DecryptChunk(pktBulk0); err != nil || done || got != nil {
+		t.Fatalf("bulk0 unexpected: done=%v err=%v", done, err)
+	}
+	if got, done, err := sResp.DecryptChunk(pktFast); err != nil || !done || !bytes.Equal(got, fastPlain) {
+		t.Fatalf("fast unexpected: done=%v len=%d err=%v", done, len(got), err)
+	}
+	if got, done, err := sResp.DecryptChunk(pktBulk1); err != nil || !done || !bytes.Equal(got, bulkPlain) {
+		t.Fatalf("bulk1 unexpected: done=%v len=%d err=%v", done, len(got), err)
+	}
+}

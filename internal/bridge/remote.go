@@ -523,9 +523,22 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 		}
 	}
 
+	var cachedPaneID string
+	captureLines := h.Svc.Cfg.MuxDumpLines
+	pollDur := h.screenIdleDur
+	if !emitScreen {
+		if captureLines <= 0 || captureLines > 120 {
+			captureLines = 120
+		}
+		if pollDur < 280*time.Millisecond {
+			pollDur = 280 * time.Millisecond
+		}
+	}
+
 	emitOnce := func() bool {
-		capRes, err := h.Svc.Capture(ctx, sid, h.Svc.Cfg.MuxDumpLines)
+		capRes, nextPaneID, err := h.Svc.CaptureStreamFast(ctx, sid, captureLines, emitScreen, cachedPaneID)
 		if err != nil {
+			cachedPaneID = ""
 			if errors.Is(err, mux.ErrNotFound) {
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 					SessionId: sid,
@@ -535,6 +548,7 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 			}
 			return true
 		}
+		cachedPaneID = nextPaneID
 		sum := fnv64(capRes.ANSI)
 		if havePrev && sum == lastHash {
 			return true
@@ -600,7 +614,7 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 	if !emitOnce() {
 		return
 	}
-	ticker := time.NewTicker(h.screenIdleDur)
+	ticker := time.NewTicker(pollDur)
 	defer ticker.Stop()
 	for {
 		select {

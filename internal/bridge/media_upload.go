@@ -46,6 +46,25 @@ type uploadSession struct {
 	inUse     bool
 }
 
+// UploadWorkspace returns the validated workspace path for an active upload session.
+func (m *MediaStore) UploadWorkspace(peerID, uploadID, sessionID string) (string, bool) {
+	uid := strings.TrimSpace(uploadID)
+	if m == nil || uid == "" {
+		return "", false
+	}
+	key := peerID + ":" + uid
+	m.mu.Lock()
+	sess, ok := m.uploads[key]
+	var cwd string
+	if ok && sess != nil && sess.sessionID == sessionID {
+		cwd = sess.cwd
+	} else {
+		ok = false
+	}
+	m.mu.Unlock()
+	return cwd, ok && cwd != ""
+}
+
 // ReceiveUploadChunk verifies framing, bounds, workspace containment, and SHA-256
 // integrity for a phone->bridge chunked media upload, committing the file under
 // <cwd>/.sidekick/attachments/<sha12>_<safeName> once eof=true arrives.
@@ -523,15 +542,24 @@ func (s *Service) UploadMedia(ctx context.Context, deviceID string, req *sidekic
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "session_id is required", nil)
 	}
 	sid := req.GetSessionId()
-	cwd, err := s.resolveSessionCwd(ctx, sid)
-	if err != nil {
-		s.auditAction(deviceID, "upload_media", sid, len(req.GetData()), req.GetFilename(), false, err.Error())
-		return nil, err
+	var resolvedCwd string
+	if req.GetOffset() > 0 {
+		if cachedCwd, ok := s.Media.UploadWorkspace(deviceID, req.GetUploadId(), sid); ok {
+			resolvedCwd = cachedCwd
+		}
 	}
-	resolvedCwd, err := s.Cfg.ValidateWorkspace(cwd)
-	if err != nil {
-		s.auditAction(deviceID, "upload_media", sid, len(req.GetData()), cwd, false, err.Error())
-		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "workspace is not allowlisted", err)
+	if resolvedCwd == "" {
+		cwd, err := s.resolveSessionCwd(ctx, sid)
+		if err != nil {
+			s.auditAction(deviceID, "upload_media", sid, len(req.GetData()), req.GetFilename(), false, err.Error())
+			return nil, err
+		}
+		var verr error
+		resolvedCwd, verr = s.Cfg.ValidateWorkspace(cwd)
+		if verr != nil {
+			s.auditAction(deviceID, "upload_media", sid, len(req.GetData()), cwd, false, verr.Error())
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "workspace is not allowlisted", verr)
+		}
 	}
 	resp, err := s.Media.ReceiveUploadChunk(deviceID, resolvedCwd, req)
 	if err != nil {

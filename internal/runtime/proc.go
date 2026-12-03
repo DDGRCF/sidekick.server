@@ -659,8 +659,12 @@ func (b *sessionBase) resolveRequest(reqID string) {
 	delete(b.requests, reqID)
 	b.activitySinceMs = time.Now().UnixMilli()
 	b.emitLocked(Event{Request: req})
-	if len(b.requests) == 0 && b.draft != nil && b.draft.Active &&
-		(b.draft.Status == "等待输入…" || b.draft.Status == "等待审批…") {
+	if len(b.requests) == 0 && ((b.draft != nil && b.draft.Active) || (b.cfg != nil && b.cfg.IsRunning)) {
+		if b.draft == nil {
+			b.draft = &sidekickv1.StreamingDraft{Active: true, Model: b.cfg.GetModel()}
+		} else if !b.draft.Active {
+			b.draft.Active = true
+		}
 		b.draft.Status = "继续执行…"
 		b.emitLocked(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
 	}

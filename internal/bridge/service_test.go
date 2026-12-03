@@ -483,3 +483,42 @@ func TestEnrichActivityClearsPostInvocationWhenFinalProseReplyExists(t *testing.
 		t.Fatalf("newer PreInvocation after old prose = (%v, %q), want WORKING", ps.Activity, ps.StatusText)
 	}
 }
+
+type countingMockMux struct {
+	*fakeMux
+	listCalls int
+}
+
+func (c *countingMockMux) List(ctx context.Context) ([]mux.Session, error) {
+	c.listCalls++
+	return c.fakeMux.List(ctx)
+}
+
+func TestListSessionsCacheAndInvalidation(t *testing.T) {
+	mm := &countingMockMux{
+		fakeMux: &fakeMux{
+			sessions: map[string]mux.Session{
+				"codex_1": {ID: "codex_1", Tool: "codex", InstanceID: "1", Backend: sidekickv1.Backend_BACKEND_TMUX},
+			},
+		},
+	}
+	svc := &Service{
+		StateDir: t.TempDir(),
+		Tmux:     mm,
+		ops:      newOpRegistry(),
+	}
+	for i := 0; i < 4; i++ {
+		got, err := svc.ListSessions(context.Background())
+		if err != nil || len(got) != 1 {
+			t.Fatalf("ListSessions #%d failed: len=%d err=%v", i, len(got), err)
+		}
+	}
+	if mm.listCalls != 1 {
+		t.Fatalf("expected 500ms cache to coalesce 4 ListSessions into 1 mux scan, got %d", mm.listCalls)
+	}
+	svc.invalidateSessionsCache()
+	_, _ = svc.ListSessions(context.Background())
+	if mm.listCalls != 2 {
+		t.Fatalf("expected invalidation to trigger fresh mux scan, got %d", mm.listCalls)
+	}
+}

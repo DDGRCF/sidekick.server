@@ -377,7 +377,7 @@ func parsePiBorderedDialog(lines []string) *sidekickv1.InteractiveDialog {
 	}
 
 	if len(options) == 0 {
-		if hintIdx < 0 && !hasCursorRow && !(searchable && (noMatches || query != "")) {
+		if hintIdx < 0 && !hasCursorRow && (!searchable || (!noMatches && query == "")) {
 			return nil
 		}
 		if searchable && (noMatches || query != "") {

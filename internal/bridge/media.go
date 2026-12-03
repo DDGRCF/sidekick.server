@@ -104,6 +104,24 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 	if msg == nil {
 		return nil
 	}
+	needsWork := false
+	for _, p := range msg.Parts {
+		if mp := p.GetMedia(); mp != nil && len(mp.Thumbnail) > 0 {
+			needsWork = true
+			break
+		}
+		if tp := p.GetText(); tp != nil && len(extractImageCandidates(tp.Text)) > 0 {
+			needsWork = true
+			break
+		}
+		if tr := p.GetToolResult(); tr != nil && len(extractImageCandidates(tr.Output)) > 0 {
+			needsWork = true
+			break
+		}
+	}
+	if !needsWork {
+		return msg
+	}
 	cloned := proto.Clone(msg).(*sidekickv1.Message)
 	seen := make(map[string]bool)
 
@@ -137,6 +155,32 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 			if sizeBytes > MaxInlineMediaBytes {
 				return nil
 			}
+			m.mu.RLock()
+			if cached, ok := m.statHashes[resolved]; ok && cached.size == sizeBytes && cached.modNano == modNano && len(cached.sha256) > 0 {
+				cid := entryShaID(cached.sha256)
+				if entry, itemOk := m.items[cid]; itemOk {
+					m.mu.RUnlock()
+					if seen[cid] {
+						return nil
+					}
+					seen[cid] = true
+					return &sidekickv1.Part{
+						Kind: &sidekickv1.Part_Media{Media: &sidekickv1.MediaPart{
+							MediaId:     cid,
+							Kind:        sidekickv1.MediaKind_MEDIA_KIND_IMAGE,
+							MimeType:    entry.mimeType,
+							Filename:    entry.filename,
+							SizeBytes:   uint64(len(entry.data)),
+							Width:       entry.width,
+							Height:      entry.height,
+							Sha256Plain: entry.sha256,
+							Thumbnail:   entry.thumb,
+						}},
+					}
+				}
+			}
+			m.mu.RUnlock()
+
 			raw, err := readFileCapped(resolved, MaxInlineMediaBytes)
 			if err != nil || len(raw) == 0 || len(raw) > MaxInlineMediaBytes {
 				return nil
@@ -144,6 +188,16 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 			mime := detectImageMime(resolved, raw)
 			entry := m.registerBytes(raw, mime, baseName)
 			id := entryShaID(entry.sha256)
+			m.mu.Lock()
+			if len(m.statHashes) >= maxCachedMedia*4 {
+				clear(m.statHashes)
+			}
+			m.statHashes[resolved] = cachedFileHash{
+				size:    sizeBytes,
+				modNano: modNano,
+				sha256:  append([]byte(nil), entry.sha256...),
+			}
+			m.mu.Unlock()
 			if seen[id] {
 				return nil
 			}
@@ -340,7 +394,7 @@ func readFileCapped(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return io.ReadAll(io.LimitReader(f, maxBytes+1))
 }
 

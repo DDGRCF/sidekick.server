@@ -609,7 +609,8 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 					}
 				}
 			}
-			if truncated || !prefixMatches {
+			reset := truncated || !prefixMatches
+			if reset {
 				clear(sentDigests)
 				select {
 				case ch <- Event{Reset: true}:
@@ -617,7 +618,12 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 					return
 				}
 			}
-			for _, m := range msgs {
+			startIdx := 0
+			if !reset && len(msgs) > 24 && len(sentDigests) > 16 && len(msgs) >= len(sentDigests) {
+				startIdx = len(sentDigests) - 16
+			}
+			for i := startIdx; i < len(msgs); i++ {
+				m := msgs[i]
 				d := messageDigest(m)
 				if prev, ok := sentDigests[m.Seq]; !ok || prev != d {
 					select {

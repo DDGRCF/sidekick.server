@@ -63,16 +63,29 @@ func (s *Service) resolveSessionOrWorkspace(ctx context.Context, sessionID, reqC
 		if parsed, ok := sid.Parse(sessionID); ok {
 			tool = parsed.Tool
 		}
-		if sessions, lerr := s.ListSessions(ctx); lerr == nil {
-			for _, sess := range sessions {
-				if sess.GetId() == sessionID {
-					if sess.GetTool() != "" {
-						tool = sess.GetTool()
+		if (cwd == "" || tool == "") && s.Runtime != nil {
+			if rtSess := s.Runtime.Get(sessionID); rtSess != nil {
+				ps := rtSess.ProtoSession()
+				if cwd == "" && ps.GetCwd() != "" {
+					cwd = ps.GetCwd()
+				}
+				if tool == "" && ps.GetTool() != "" {
+					tool = ps.GetTool()
+				}
+			}
+		}
+		if cwd == "" || tool == "" {
+			if sessions, lerr := s.ListSessions(ctx); lerr == nil {
+				for _, sess := range sessions {
+					if sess.GetId() == sessionID {
+						if sess.GetTool() != "" {
+							tool = sess.GetTool()
+						}
+						if sess.GetCwd() != "" {
+							cwd = sess.GetCwd()
+						}
+						break
 					}
-					if sess.GetCwd() != "" {
-						cwd = sess.GetCwd()
-					}
-					break
 				}
 			}
 		}

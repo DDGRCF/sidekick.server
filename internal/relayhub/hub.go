@@ -52,12 +52,13 @@ type L1HandshakeAck struct {
 }
 
 type peerConn struct {
-	deviceID string
-	userID   string
-	kind     string
-	conn     *websocket.Conn
-	sendCh   chan outMsg
-	cancel   context.CancelFunc
+	deviceID   string
+	deviceUUID [16]byte
+	userID     string
+	kind       string
+	conn       *websocket.Conn
+	sendCh     chan outMsg
+	cancel     context.CancelFunc
 }
 
 type outMsg struct {
@@ -168,13 +169,19 @@ func (h *Hub) ServeGin(c *gin.Context) {
 		return
 	}
 
+	devUUID, err := uuid.Parse(dev.ID)
+	if err != nil {
+		_ = wsConn.Close(websocket.StatusInternalError, "invalid device uuid")
+		return
+	}
 	pc := &peerConn{
-		deviceID: dev.ID,
-		userID:   dev.UserID,
-		kind:     dev.Kind,
-		conn:     wsConn,
-		sendCh:   make(chan outMsg, 512),
-		cancel:   cancel,
+		deviceID:   dev.ID,
+		deviceUUID: devUUID,
+		userID:     dev.UserID,
+		kind:       dev.Kind,
+		conn:       wsConn,
+		sendCh:     make(chan outMsg, 512),
+		cancel:     cancel,
 	}
 
 	// Send L1 ack before registering in h.conns so peer binary frames cannot beat L1 JSON ack on the wire.
@@ -409,30 +416,30 @@ func (h *Hub) routeBinary(ctx context.Context, sender *peerConn, data []byte) er
 	}
 	targetID := targetUUID.String()
 
+	h.mu.RLock()
+	targetConn, online := h.conns[targetID]
+	h.mu.RUnlock()
+	if online {
+		// Online target connections are already verified and synchronously evicted on RevokeDevice/DisableUser,
+		// so forward directly without hitting the single-connection SQLite store per chunk.
+		if targetConn.userID != sender.userID || targetConn.kind == sender.kind {
+			return &closeErr{code: CloseCodeForbiddenRoute, msg: "unauthorized target device"}
+		}
+		fwd := make([]byte, len(data))
+		copy(fwd[:16], sender.deviceUUID[:])
+		copy(fwd[16:], data[16:])
+		targetConn.send(outMsg{typ: websocket.MessageBinary, data: fwd})
+		return nil
+	}
+
 	targetDev, err := h.Store.GetDevice(ctx, targetID)
 	if err != nil || targetDev.RevokedAt != nil || targetDev.UserID != sender.userID || targetDev.Kind == sender.kind {
 		return &closeErr{code: CloseCodeForbiddenRoute, msg: "unauthorized target device"}
 	}
-
-	h.mu.RLock()
-	targetConn, online := h.conns[targetID]
-	h.mu.RUnlock()
-	if !online {
-		errBytes, _ := json.Marshal(map[string]string{
-			"error":        "peer_offline",
-			"to_device_id": targetID,
-		})
-		sender.send(outMsg{typ: websocket.MessageText, data: errBytes})
-		return nil
-	}
-
-	fromUUID, err := uuid.Parse(sender.deviceID)
-	if err != nil {
-		return &closeErr{code: CloseCodeForbiddenRoute, msg: "invalid sender uuid"}
-	}
-	fwd := make([]byte, len(data))
-	copy(fwd[:16], fromUUID[:])
-	copy(fwd[16:], data[16:])
-	targetConn.send(outMsg{typ: websocket.MessageBinary, data: fwd})
+	errBytes, _ := json.Marshal(map[string]string{
+		"error":        "peer_offline",
+		"to_device_id": targetID,
+	})
+	sender.send(outMsg{typ: websocket.MessageText, data: errBytes})
 	return nil
 }

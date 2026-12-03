@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -173,17 +175,55 @@ func synthesizeUntrackedDiff(cwd, relPath string, maxBytes int) (int32, string) 
 }
 
 func collectGitWorkspace(ctx context.Context, cwd string, includeDiff bool) (branch string, files []*sidekickv1.ChangedFile, diffStr string) {
-	statusOut, err := runGitCommand(ctx, cwd, "status", "--porcelain=v1", "--branch", "-z")
-	if err != nil {
+	var (
+		statusOut  []byte
+		statusErr  error
+		unstagedN  []byte
+		unstagedE  error
+		stagedN    []byte
+		stagedE    error
+		unstagedD  []byte
+		unstagedDE error
+		stagedD    []byte
+		stagedDE   error
+	)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		statusOut, statusErr = runGitCommand(ctx, cwd, "status", "--porcelain=v1", "--branch", "-z")
+	}()
+	go func() {
+		defer wg.Done()
+		unstagedN, unstagedE = runGitCommand(ctx, cwd, "diff", "--numstat")
+	}()
+	go func() {
+		defer wg.Done()
+		stagedN, stagedE = runGitCommand(ctx, cwd, "diff", "--cached", "--numstat")
+	}()
+	if includeDiff {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			unstagedD, unstagedDE = runGitCommand(ctx, cwd, "diff", "--no-ext-diff")
+		}()
+		go func() {
+			defer wg.Done()
+			stagedD, stagedDE = runGitCommand(ctx, cwd, "diff", "--cached", "--no-ext-diff")
+		}()
+	}
+	wg.Wait()
+
+	if statusErr != nil {
 		return "", nil, ""
 	}
 	branch, files = parseGitPorcelainZ(statusOut)
 	numstat := make(map[string][2]int32)
-	if unstaged, err := runGitCommand(ctx, cwd, "diff", "--numstat"); err == nil {
-		parseGitNumstat(unstaged, numstat)
+	if unstagedE == nil {
+		parseGitNumstat(unstagedN, numstat)
 	}
-	if staged, err := runGitCommand(ctx, cwd, "diff", "--cached", "--numstat"); err == nil {
-		parseGitNumstat(staged, numstat)
+	if stagedE == nil {
+		parseGitNumstat(stagedN, numstat)
 	}
 	var untrackedDiffs []string
 	for _, f := range files {
@@ -200,14 +240,14 @@ func collectGitWorkspace(ctx context.Context, cwd string, includeDiff bool) (bra
 	}
 	if includeDiff {
 		var db strings.Builder
-		if unstaged, err := runGitCommand(ctx, cwd, "diff", "--no-ext-diff"); err == nil && len(bytes.TrimSpace(unstaged)) > 0 {
-			db.Write(unstaged)
+		if unstagedDE == nil && len(bytes.TrimSpace(unstagedD)) > 0 {
+			db.Write(unstagedD)
 		}
-		if staged, err := runGitCommand(ctx, cwd, "diff", "--cached", "--no-ext-diff"); err == nil && len(bytes.TrimSpace(staged)) > 0 {
+		if stagedDE == nil && len(bytes.TrimSpace(stagedD)) > 0 {
 			if db.Len() > 0 {
 				db.WriteString("\n")
 			}
-			db.Write(staged)
+			db.Write(stagedD)
 		}
 		for _, ud := range untrackedDiffs {
 			if db.Len() >= maxWorkspaceDiffBytes {
@@ -284,6 +324,12 @@ const nvimSnapshotLuaTemplate = `luaeval('(function(cwd) local ok, rb = pcall(re
 const nvimOpenLuaTemplate = `luaeval('(function(raw) local opts = vim.json.decode(raw) or {}; local ok_rb, rb = pcall(require, "sidekick.cli.remote_bridge"); if ok_rb and type(rb) == "table" and type(rb.open_conversation) == "function" then return vim.json.encode(rb.open_conversation(opts)) end; local ok_cli, cli = pcall(require, "sidekick.cli"); if ok_cli and type(cli) == "table" and type(cli.show) == "function" then local tool_name = type(opts.tool) == "string" and opts.tool or ""; if tool_name == "" then return vim.json.encode({ ok = false, error = "missing tool" }) end; local cwd = (type(opts.cwd) == "string" and opts.cwd ~= "") and opts.cwd or nil; vim.schedule(function() cli.show({ name = tool_name, cwd = cwd, focus = true }) end); return vim.json.encode({ ok = true, mode = "show" }) end; return vim.json.encode({ ok = false, error = "sidekick.nvim not loaded" }) end)(_A)', %s)`
 
 func defaultProbeNvim(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error) {
+	// Fast socket liveness check before spawning `nvim --headless` (avoids 1.5s timeout on stale sockets).
+	conn, derr := net.DialTimeout("unix", srv, 120*time.Millisecond)
+	if derr != nil {
+		return nil, derr
+	}
+	_ = conn.Close()
 	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	expr := fmt.Sprintf(nvimSnapshotLuaTemplate, vimSingleQuote(cwd))
@@ -320,6 +366,13 @@ func defaultOpenNvim(ctx context.Context, srv string, payload nvimOpenPayload) e
 	return nil
 }
 
+const workspaceContextCacheTTL = 1500 * time.Millisecond
+
+type cachedWorkspaceCtx struct {
+	resp *sidekickv1.WorkspaceContext
+	at   time.Time
+}
+
 // GetWorkspaceContext returns live Git branch/status/diff and active Neovim editor snapshot
 // (active file, line, open buffers, LSP diagnostics) for the workspace associated with req.
 func (s *Service) GetWorkspaceContext(ctx context.Context, req *sidekickv1.GetWorkspaceContextRequest) (*sidekickv1.WorkspaceContext, error) {
@@ -330,37 +383,92 @@ func (s *Service) GetWorkspaceContext(ctx context.Context, req *sidekickv1.GetWo
 	if err != nil {
 		return nil, err
 	}
-	branch, files, diff := collectGitWorkspace(ctx, resolvedCwd, req.GetIncludeDiff())
+	useCache := s.probeNvimFn == nil
+	cacheKey := fmt.Sprintf("%s\x00%t", resolvedCwd, req.GetIncludeDiff())
+	if useCache {
+		s.wsCtxMu.Lock()
+		if ent, ok := s.wsCtxCache[cacheKey]; ok && time.Since(ent.at) < workspaceContextCacheTTL && ent.resp != nil {
+			s.wsCtxMu.Unlock()
+			return ent.resp, nil
+		}
+		s.wsCtxMu.Unlock()
+	}
+
+	var (
+		branch   string
+		files    []*sidekickv1.ChangedFile
+		diff     string
+		bestSnap *nvimSnapshotPayload
+		bestSrv  string
+	)
+	var topWG sync.WaitGroup
+	topWG.Add(2)
+	go func() {
+		defer topWG.Done()
+		branch, files, diff = collectGitWorkspace(ctx, resolvedCwd, req.GetIncludeDiff())
+	}()
+	go func() {
+		defer topWG.Done()
+		probe := s.probeNvimFn
+		if probe == nil {
+			probe = defaultProbeNvim
+		}
+		candidates := matchNvimServers(s.StateDir, resolvedCwd)
+		if len(candidates) == 0 {
+			return
+		}
+		snaps := make([]*nvimSnapshotPayload, len(candidates))
+		var pwg sync.WaitGroup
+		for idx, srv := range candidates {
+			pwg.Add(1)
+			go func(i int, target string) {
+				defer pwg.Done()
+				if snap, perr := probe(ctx, target, resolvedCwd); perr == nil && snap != nil {
+					snaps[i] = snap
+				}
+			}(idx, srv)
+		}
+		pwg.Wait()
+		for i, snap := range snaps {
+			if snap != nil {
+				bestSnap = snap
+				bestSrv = candidates[i]
+				break
+			}
+		}
+	}()
+	topWG.Wait()
+
 	resp := &sidekickv1.WorkspaceContext{
 		Cwd:          resolvedCwd,
 		GitBranch:    branch,
 		ChangedFiles: files,
 		GitDiff:      diff,
 	}
-
-	probe := s.probeNvimFn
-	if probe == nil {
-		probe = defaultProbeNvim
-	}
-	for _, srv := range matchNvimServers(s.StateDir, resolvedCwd) {
-		if snap, perr := probe(ctx, srv, resolvedCwd); perr == nil && snap != nil {
-			resp.NvimConnected = true
-			resp.NvimServer = chooseStr(snap.Server, srv)
-			resp.NvimFile = snap.File
-			resp.NvimLine = snap.Line
-			resp.OpenBuffers = snap.OpenBuffers
-			for _, d := range snap.Diagnostics {
-				resp.Diagnostics = append(resp.Diagnostics, &sidekickv1.DiagnosticItem{
-					File:     d.File,
-					Line:     d.Line,
-					Col:      d.Col,
-					Severity: d.Severity,
-					Message:  d.Message,
-					Source:   d.Source,
-				})
-			}
-			break
+	if bestSnap != nil {
+		resp.NvimConnected = true
+		resp.NvimServer = chooseStr(bestSnap.Server, bestSrv)
+		resp.NvimFile = bestSnap.File
+		resp.NvimLine = bestSnap.Line
+		resp.OpenBuffers = bestSnap.OpenBuffers
+		for _, d := range bestSnap.Diagnostics {
+			resp.Diagnostics = append(resp.Diagnostics, &sidekickv1.DiagnosticItem{
+				File:     d.File,
+				Line:     d.Line,
+				Col:      d.Col,
+				Severity: d.Severity,
+				Message:  d.Message,
+				Source:   d.Source,
+			})
 		}
+	}
+	if useCache && ctx.Err() == nil {
+		s.wsCtxMu.Lock()
+		if s.wsCtxCache == nil {
+			s.wsCtxCache = make(map[string]cachedWorkspaceCtx)
+		}
+		s.wsCtxCache[cacheKey] = cachedWorkspaceCtx{resp: resp, at: time.Now()}
+		s.wsCtxMu.Unlock()
 	}
 	return resp, nil
 }

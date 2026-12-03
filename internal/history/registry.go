@@ -7,14 +7,24 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 )
 
+const historyListCacheTTL = 2 * time.Second
+
+type cachedHistoryList struct {
+	entries []*sidekickv1.HistoryEntry
+	at      time.Time
+}
+
 // Registry manages all supported structured-history parsers.
 type Registry struct {
-	parsers map[string]Parser
-	cfgs    map[string]ToolCfg
+	parsers     map[string]Parser
+	cfgs        map[string]ToolCfg
+	listCacheMu sync.Mutex
+	listCache   map[string]cachedHistoryList
 }
 
 // NewRegistry builds a Registry with codex, claude, pi, devin, and antigravity parsers.
@@ -27,9 +37,20 @@ func NewRegistry(cfgs map[string]ToolCfg) *Registry {
 		"antigravity": AntigravityParser{},
 	}
 	return &Registry{
-		parsers: parsers,
-		cfgs:    cfgs,
+		parsers:   parsers,
+		cfgs:      cfgs,
+		listCache: make(map[string]cachedHistoryList),
 	}
+}
+
+// InvalidateListCache clears the short-lived aggregated history list cache.
+func (r *Registry) InvalidateListCache() {
+	if r == nil {
+		return
+	}
+	r.listCacheMu.Lock()
+	clear(r.listCache)
+	r.listCacheMu.Unlock()
 }
 
 func normalizeHistoryTool(tool string) string {
@@ -61,51 +82,71 @@ func (r *Registry) ListHistory(ctx context.Context, tool, cwd string, limit uint
 		limit = 200
 	}
 
-	type providerTask struct {
-		name string
-		p    Parser
-		cfg  ToolCfg
-	}
-	tasks := make([]providerTask, 0, len(r.parsers))
-	for name, p := range r.parsers {
-		if tool != "" && name != tool {
-			continue
+	cacheKey := tool + "\x00" + cwd
+	var all []*sidekickv1.HistoryEntry
+	r.listCacheMu.Lock()
+	if r.listCache != nil {
+		if ent, ok := r.listCache[cacheKey]; ok && time.Since(ent.at) < historyListCacheTTL {
+			all = ent.entries
 		}
-		tasks = append(tasks, providerTask{name: name, p: p, cfg: r.cfgs[name]})
 	}
+	r.listCacheMu.Unlock()
 
-	results := make([][]*sidekickv1.HistoryEntry, len(tasks))
-	var wg sync.WaitGroup
-	for idx, tk := range tasks {
-		wg.Add(1)
-		go func(i int, t providerTask) {
-			defer wg.Done()
-			var local []*sidekickv1.HistoryEntry
-			for _, root := range t.p.Roots(t.cfg) {
-				entries, err := t.p.List(ctx, root)
-				if err != nil {
-					continue
-				}
-				for _, e := range entries {
-					if cwd != "" && e.Cwd != cwd {
+	if all == nil {
+		type providerTask struct {
+			name string
+			p    Parser
+			cfg  ToolCfg
+		}
+		tasks := make([]providerTask, 0, len(r.parsers))
+		for name, p := range r.parsers {
+			if tool != "" && name != tool {
+				continue
+			}
+			tasks = append(tasks, providerTask{name: name, p: p, cfg: r.cfgs[name]})
+		}
+
+		results := make([][]*sidekickv1.HistoryEntry, len(tasks))
+		var wg sync.WaitGroup
+		for idx, tk := range tasks {
+			wg.Add(1)
+			go func(i int, t providerTask) {
+				defer wg.Done()
+				var local []*sidekickv1.HistoryEntry
+				for _, root := range t.p.Roots(t.cfg) {
+					entries, err := t.p.List(ctx, root)
+					if err != nil {
 						continue
 					}
-					local = append(local, e)
+					for _, e := range entries {
+						if cwd != "" && e.Cwd != cwd {
+							continue
+						}
+						local = append(local, e)
+					}
 				}
+				results[i] = local
+			}(idx, tk)
+		}
+		wg.Wait()
+
+		for _, list := range results {
+			all = append(all, list...)
+		}
+
+		sort.Slice(all, func(i, j int) bool {
+			return all[i].UpdatedUnixMs > all[j].UpdatedUnixMs
+		})
+
+		if ctx.Err() == nil {
+			r.listCacheMu.Lock()
+			if r.listCache == nil {
+				r.listCache = make(map[string]cachedHistoryList)
 			}
-			results[i] = local
-		}(idx, tk)
+			r.listCache[cacheKey] = cachedHistoryList{entries: all, at: time.Now()}
+			r.listCacheMu.Unlock()
+		}
 	}
-	wg.Wait()
-
-	var all []*sidekickv1.HistoryEntry
-	for _, list := range results {
-		all = append(all, list...)
-	}
-
-	sort.Slice(all, func(i, j int) bool {
-		return all[i].UpdatedUnixMs > all[j].UpdatedUnixMs
-	})
 
 	offset := 0
 	if pageToken != "" {
@@ -125,7 +166,8 @@ func (r *Registry) ListHistory(ctx context.Context, tool, cwd string, limit uint
 	} else {
 		end = len(all)
 	}
-	return all[offset:end], next, nil
+	page := append([]*sidekickv1.HistoryEntry(nil), all[offset:end]...)
+	return page, next, nil
 }
 
 // Find locates convID for tool across configured roots.

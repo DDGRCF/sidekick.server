@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -54,8 +55,21 @@ func (z *Zellij) run(ctx context.Context, args ...string) ([]byte, []byte, error
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
+var (
+	zellijLookOnce sync.Once
+	zellijLookErr  error
+)
+
 // List lists active sidekick zellij sessions.
 func (z *Zellij) List(ctx context.Context) ([]Session, error) {
+	if z.bin() == "zellij" {
+		zellijLookOnce.Do(func() {
+			_, zellijLookErr = exec.LookPath("zellij")
+		})
+		if zellijLookErr != nil {
+			return nil, nil
+		}
+	}
 	out, stderr, err := z.run(ctx, "list-sessions", "-ns")
 	if err != nil {
 		// zellij exits non-zero when no sessions exist or binary missing;

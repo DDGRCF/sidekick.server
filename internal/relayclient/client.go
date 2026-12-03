@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -63,7 +65,8 @@ type Client struct {
 	// dead (replay/revoked): retries cannot help and would spam the audit log.
 	authDeadUntil time.Time
 
-	writeMu sync.Mutex
+	writeMu         sync.Mutex
+	highPrioWaiters atomic.Int32
 	// writeConnFn overrides the low-level websocket write in tests.
 	writeConnFn func(ctx context.Context, conn *websocket.Conn, peerID string, payload []byte) error
 }
@@ -508,10 +511,10 @@ func (c *Client) handleTransport(ctx context.Context, peerID string, pkt []byte)
 	}
 }
 
-// SendFrame marshals, encrypts, and sends frame to peerID over the WSS connection.
-// EncryptFrame and the chunk writes happen atomically under writeMu: Noise is an
-// ordered AEAD stream, so ciphertext must hit the wire in the exact order the
-// sender's nonce counter produced it. Concurrent callers are serialized here.
+// SendFrame marshals, chunks, and sends frame to peerID over the WSS connection.
+// Chunk encryption and socket writes happen per-chunk under writeMu so nonce
+// allocation order always equals wire order while allowing high-priority
+// single-chunk frames (input, acks, drafts) to preempt multi-chunk bulk frames.
 func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1.Frame) error {
 	raw, err := MarshalFrameWire(frame)
 	if err != nil {
@@ -523,29 +526,42 @@ func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1
 	if sess == nil || !sess.IsReady() {
 		return noise.ErrHandshakeIncomplete
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	pkts, err := sess.EncryptFrame(raw)
+	chunks, err := sess.ChunkFrame(raw)
 	if err != nil {
 		return err
 	}
-	for i, p := range pkts {
-		if err := c.writePeerBinaryLocked(ctx, peerID, p); err != nil {
-			if i > 0 {
-				// Some ciphertext chunks were transmitted but the rest were not:
-				// the peer's reassembly is now stuck mid-frame and the Noise nonce
-				// streams have diverged. Tear down the connection so both sides
-				// re-handshake instead of streaming garbage into a zombie session.
-				c.mu.Lock()
-				delete(c.sessions, peerID)
-				conn := c.conn
-				c.mu.Unlock()
-				c.audit("noise_desync", peerID, false, "partial frame write")
-				if conn != nil {
-					_ = conn.Close(websocket.StatusGoingAway, "noise partial write")
-				}
+	highPrio := len(chunks) <= 1
+	for i, ch := range chunks {
+		if !highPrio && i > 0 && c.highPrioWaiters.Load() > 0 {
+			goruntime.Gosched()
+			time.Sleep(time.Millisecond)
+		}
+		if highPrio {
+			c.highPrioWaiters.Add(1)
+		}
+		c.writeMu.Lock()
+		if highPrio {
+			c.highPrioWaiters.Add(-1)
+		}
+		pkt, encErr := sess.EncryptChunk(ch)
+		if encErr != nil {
+			c.writeMu.Unlock()
+			return encErr
+		}
+		writeErr := c.writePeerBinaryLocked(ctx, peerID, pkt)
+		c.writeMu.Unlock()
+		if writeErr != nil {
+			// Ciphertext consumed a sendCS nonce without reaching the peer cleanly:
+			// tear down the Noise session & connection so both ends re-handshake.
+			c.mu.Lock()
+			delete(c.sessions, peerID)
+			conn := c.conn
+			c.mu.Unlock()
+			c.audit("noise_desync", peerID, false, "chunk write failure")
+			if conn != nil {
+				_ = conn.Close(websocket.StatusGoingAway, "noise partial write")
 			}
-			return err
+			return writeErr
 		}
 	}
 	return nil

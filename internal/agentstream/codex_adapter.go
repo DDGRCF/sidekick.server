@@ -135,6 +135,29 @@ func watchCodexEventMsgs(ctx context.Context, path string, initialOffset int64, 
 	var partial string
 	var curModel string
 	var curThinking strings.Builder
+	const draftMinInterval = 45 * time.Millisecond
+	var lastEmitAt time.Time
+	var lastStatus string
+	type codexDraft struct {
+		active   bool
+		text     string
+		thinking string
+		status   string
+		model    string
+	}
+	var pendingDraft *codexDraft
+
+	emitLifecycle := func(active bool, text, thinking, status, model string, force bool) {
+		now := time.Now()
+		if force || !active || status != lastStatus || lastEmitAt.IsZero() || now.Sub(lastEmitAt) >= draftMinInterval {
+			lastEmitAt = now
+			lastStatus = status
+			pendingDraft = nil
+			onLifecycle(active, text, thinking, status, model)
+		} else {
+			pendingDraft = &codexDraft{active: active, text: text, thinking: thinking, status: status, model: model}
+		}
+	}
 
 	readNew := func() {
 		f, err := os.Open(path)
@@ -185,7 +208,7 @@ func watchCodexEventMsgs(ctx context.Context, path string, initialOffset int64, 
 									switch ev.Type {
 									case "task_started", "user_message":
 										curThinking.Reset()
-										onLifecycle(true, "", "", "思考中…", curModel)
+										emitLifecycle(true, "", "", "思考中…", curModel, true)
 									case "agent_reasoning":
 										delta := strings.TrimSpace(ev.Text)
 										if delta == "" {
@@ -197,20 +220,20 @@ func watchCodexEventMsgs(ctx context.Context, path string, initialOffset int64, 
 											}
 											curThinking.WriteString(delta)
 										}
-										onLifecycle(true, "", curThinking.String(), "思考中…", curModel)
+										emitLifecycle(true, "", curThinking.String(), "思考中…", curModel, false)
 									case "exec_command_begin":
-										onLifecycle(true, "", curThinking.String(), "正在运行命令…", curModel)
+										emitLifecycle(true, "", curThinking.String(), "正在运行命令…", curModel, true)
 									case "agent_message":
 										txt := strings.TrimSpace(ev.Message)
 										if txt == "" {
 											txt = strings.TrimSpace(ev.Text)
 										}
 										if txt != "" {
-											onLifecycle(true, txt, curThinking.String(), "正在生成回复…", curModel)
+											emitLifecycle(true, txt, curThinking.String(), "正在生成回复…", curModel, false)
 										}
 									case "task_complete", "turn_aborted":
 										curThinking.Reset()
-										onLifecycle(false, "", "", "", curModel)
+										emitLifecycle(false, "", "", "", curModel, true)
 									}
 								}
 							}
@@ -255,6 +278,9 @@ func watchCodexEventMsgs(ctx context.Context, path string, initialOffset int64, 
 			}
 		case <-ticker.C:
 			readNew()
+			if pendingDraft != nil && time.Since(lastEmitAt) >= draftMinInterval {
+				emitLifecycle(pendingDraft.active, pendingDraft.text, pendingDraft.thinking, pendingDraft.status, pendingDraft.model, true)
+			}
 		}
 	}
 }
