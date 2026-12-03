@@ -8,3 +8,11 @@ _admin/.next/
 _admin/out/
 internal/adminui/dist/*
 !internal/adminui/dist/.gitkeep
+
+# Runtime state and secrets written by the relay when it runs locally.
+# `jwt-ed25519.pem` is an unencrypted signing key: it must never be committed.
+*.pem
+*.db
+*.db-shm
+*.db-wal
+relay.db
