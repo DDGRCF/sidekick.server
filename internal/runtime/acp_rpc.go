@@ -796,7 +796,11 @@ func (s *acpRPCSession) upsertACPToolCall(callID, name, inputJSON string, status
 		}},
 	}
 	if seq > 0 {
-		s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part)
+		if msg := s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil && msg.Seq != seq {
+			s.streamMu.Lock()
+			s.toolCallSeq[callID] = msg.Seq
+			s.streamMu.Unlock()
+		}
 		return
 	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil {
@@ -823,7 +827,11 @@ func (s *acpRPCSession) upsertACPToolResult(callID, output string, isError bool)
 		}},
 	}
 	if seq > 0 {
-		s.updateMessage(seq, sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part)
+		if msg := s.updateMessage(seq, sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part); msg != nil && msg.Seq != seq {
+			s.streamMu.Lock()
+			s.toolResultSeq[callID] = msg.Seq
+			s.streamMu.Unlock()
+		}
 		return
 	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part); msg != nil {

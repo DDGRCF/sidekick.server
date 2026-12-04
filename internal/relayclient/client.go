@@ -502,7 +502,10 @@ func (c *Client) handleTransport(ctx context.Context, peerID string, pkt []byte)
 	if err := UnmarshalFrameWire(frameBytes, &frame); err != nil {
 		return
 	}
-	if frame.Version != sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1 {
+	// V2 only. A V1 peer cannot stamp chat identity fields, and the bridge refuses
+	// to serve it anyway (see chatIdentityCap), so accepting V1 frames here would
+	// only let a stale client burn requests against a bridge that rejects them.
+	if frame.Version != sidekickv1.ProtocolVersion_PROTOCOL_VERSION_2 {
 		slog.Warn("ignoring unsupported frame version", "version", frame.Version, "peer", peerID)
 		return
 	}

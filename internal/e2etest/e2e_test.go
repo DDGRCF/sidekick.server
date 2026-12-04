@@ -409,7 +409,7 @@ func TestFullInProcessE2E(t *testing.T) {
 	}
 	phone.connectXXpsk3(t, psk)
 
-	phone.sendFrame(t, &sidekickv1.Frame{Id: 1, Body: &sidekickv1.Frame_Hello{Hello: &sidekickv1.Hello{Agent: "phone/e2e"}}})
+	phone.sendFrame(t, &sidekickv1.Frame{Id: 1, Body: &sidekickv1.Frame_Hello{Hello: &sidekickv1.Hello{Agent: "phone/e2e", Capabilities: []string{"chat_identity_v2"}}}})
 	helloResp := phone.waitFrame(t, func(f *sidekickv1.Frame) bool { return f.ReplyTo == 1 })
 	if helloResp.GetHello() == nil || len(helloResp.GetHello().Workspaces) != 1 {
 		t.Fatalf("bad hello response: %+v", helloResp)
@@ -502,7 +502,7 @@ func TestFullInProcessE2E(t *testing.T) {
 	phone.close()
 	time.Sleep(60 * time.Millisecond)
 	phone.connectKK(t)
-	phone.sendFrame(t, &sidekickv1.Frame{Id: 8, Body: &sidekickv1.Frame_Hello{Hello: &sidekickv1.Hello{Agent: "phone/kk"}}})
+	phone.sendFrame(t, &sidekickv1.Frame{Id: 8, Body: &sidekickv1.Frame_Hello{Hello: &sidekickv1.Hello{Agent: "phone/kk", Capabilities: []string{"chat_identity_v2"}}}})
 	kkHello := phone.waitFrame(t, func(f *sidekickv1.Frame) bool { return f.ReplyTo == 8 })
 	if kkHello.GetHello() == nil {
 		t.Fatalf("KK hello failed: %+v", kkHello)

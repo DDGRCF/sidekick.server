@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/sid"
 	"github.com/DDGRCF/sidekick.server/internal/state"
 	"github.com/fsnotify/fsnotify"
+	"google.golang.org/protobuf/proto"
 )
 
 // FrameSender sends an L3 protobuf Frame to peerDeviceID.
@@ -32,6 +34,36 @@ type subKey struct {
 type subEntry struct {
 	cancel context.CancelFunc
 	stream *liveStreamState
+	// gen identifies this subscription. A re-subscribe used to cancel the old
+	// context and start the new goroutines immediately, so the old stream could
+	// still be blocked in a send or a parser read while the new one was already
+	// emitting — two generations of the same session writing to the same peer,
+	// which duplicates messages and interleaves drafts with commits.
+	gen  uint64
+	wg   sync.WaitGroup
+	done chan struct{}
+}
+
+// peerHelloState holds what a peer announced in its Hello. `ready` closes once
+// the Hello has been processed, so a Subscribe that the dispatcher scheduled
+// ahead of the Hello waits for the capability to be known instead of racing it.
+// That ordering matters: a phone sends Hello and Subscribe back to back, and the
+// dispatcher runs them on different keys.
+type peerHelloState struct {
+	caps  map[string]bool
+	ready chan struct{}
+	once  sync.Once
+}
+
+// chatSeqState is the per (peer, session) sequencing state. It lives on the
+// handler, not on the subscription, so a re-subscribe continues the same
+// sequence instead of restarting it — otherwise the phone could not treat a
+// lower event_seq as stale without also dropping every event of a new
+// generation.
+type chatSeqState struct {
+	eventSeq uint64
+	draftRev uint64
+	turnID   string
 }
 
 // RemoteHandler dispatches L3 protobuf Frames to Service and manages per-peer stream subscriptions.
@@ -46,9 +78,19 @@ type RemoteHandler struct {
 	lastRemoteIn  map[string]time.Time
 	localTyping   map[string]time.Time
 	nextEventID   atomic.Uint64
+	nextSubGen    atomic.Uint64
 	screenIdleDur time.Duration
 	dispatcher    *frameDispatcher
+	// peerHello records what each peer announced in its Hello. Chat identity
+	// (conversation id, turn id, draft revision, event seq) is mandatory: a peer
+	// that does not announce chatIdentityCap is refused, never served a
+	// transcript it cannot validate.
+	peerHello map[string]*peerHelloState
+	seqState  map[subKey]*chatSeqState
 }
+
+// chatIdentityCap marks a peer that stamps and validates chat identity fields.
+const chatIdentityCap = "chat_identity_v2"
 
 // NewRemoteHandler constructs a RemoteHandler for svc.
 func NewRemoteHandler(svc *Service, agent string, send FrameSender) *RemoteHandler {
@@ -66,18 +108,38 @@ func NewRemoteHandler(svc *Service, agent string, send FrameSender) *RemoteHandl
 		localTyping:   make(map[string]time.Time),
 		screenIdleDur: idle,
 		dispatcher:    newFrameDispatcher(),
+		peerHello:     make(map[string]*peerHelloState),
+		seqState:      make(map[subKey]*chatSeqState),
 	}
 }
 
 // DropPeer cancels all active stream subscriptions for peerID.
 func (h *RemoteHandler) DropPeer(peerID string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	var dropped []*subEntry
 	for k, e := range h.subs {
 		if k.peerID == peerID {
 			e.cancel()
+			dropped = append(dropped, e)
 			delete(h.subs, k)
 		}
+	}
+	for k := range h.seqState {
+		if k.peerID == peerID {
+			delete(h.seqState, k)
+		}
+	}
+	delete(h.peerHello, peerID)
+	h.mu.Unlock()
+	for _, e := range dropped {
+		chatTrace("subscribe.drop", "peer", shortID(peerID), "gen", e.gen)
+		go func(entry *subEntry) {
+			select {
+			case <-entry.done:
+			case <-time.After(2 * time.Second):
+				chatTraceWarn("subscribe.drop.timeout", "peer", shortID(peerID), "gen", entry.gen)
+			}
+		}(e)
 	}
 }
 
@@ -106,6 +168,25 @@ func (h *RemoteHandler) HandleFrame(ctx context.Context, peerID string, f *sidek
 func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *sidekickv1.Frame) {
 	switch body := f.Body.(type) {
 	case *sidekickv1.Frame_Hello:
+		caps := make(map[string]bool, len(body.Hello.GetCapabilities()))
+		for _, c := range body.Hello.GetCapabilities() {
+			caps[c] = true
+		}
+		h.mu.Lock()
+		st := h.peerHello[peerID]
+		if st == nil {
+			st = &peerHelloState{ready: make(chan struct{})}
+			h.peerHello[peerID] = st
+		}
+		st.caps = caps
+		st.once.Do(func() { close(st.ready) })
+		h.mu.Unlock()
+		chatTrace("hello",
+			"peer", shortID(peerID),
+			"agent", body.Hello.GetAgent(),
+			"capabilities", body.Hello.GetCapabilities(),
+			"chatIdentity", caps[chatIdentityCap],
+		)
 		hello := h.Svc.HelloInfo(h.Agent, func(tool string) bool {
 			return h.Svc.History != nil && h.Svc.History.SupportsStructured(tool)
 		})
@@ -161,12 +242,23 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 	case *sidekickv1.Frame_Input:
 		req := body.Input
 		h.markRemoteInput(req.SessionId)
-		if err := h.Svc.Input(ctx, peerID, req.SessionId, req.Text, req.Submit); err != nil {
+		actualSID, err := h.Svc.InputTo(ctx, peerID, req.SessionId, req.Text, req.Submit)
+		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
 		h.replyAck(ctx, peerID, f.Id)
-		if req.Submit && (h.Svc.Runtime == nil || h.Svc.Runtime.Get(req.SessionId) == nil) {
+		chatTrace("input",
+			"peer", shortID(peerID),
+			"requested", shortID(req.SessionId),
+			"actual", shortID(actualSID),
+			"submit", req.Submit,
+			"text", shortText(req.Text, 32),
+		)
+		// The "thinking" draft must reach the peer that is watching the session it
+		// addressed, so it stays on the requested id even when the write was
+		// redirected to the conversation owner.
+		if req.Submit && (h.Svc.Runtime == nil || h.Svc.Runtime.Get(actualSID) == nil) {
 			h.beginPromptStreaming(ctx, req.SessionId, req.Text)
 		}
 
@@ -344,9 +436,21 @@ func (h *RemoteHandler) sendDraftEvent(ctx context.Context, peerID, sid string, 
 	if draft == nil {
 		return
 	}
+	// Stamp turn id + revision here so every producer (screen prose, agentstream,
+	// RPC, beginPrompt) shares one monotonic sequence per (peer, session). The
+	// phone drops a draft whose revision went backwards, which is what a draft
+	// emitted after its own commit looks like.
+	d := proto.Clone(draft).(*sidekickv1.StreamingDraft)
+	h.mu.Lock()
+	if st, ok := h.seqState[subKey{peerID: peerID, sessionID: sid}]; ok {
+		st.draftRev++
+		d.Revision = st.draftRev
+		d.TurnId = st.turnID
+	}
+	h.mu.Unlock()
 	h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 		SessionId: sid,
-		Kind:      &sidekickv1.SessionEvent_Draft{Draft: draft},
+		Kind:      &sidekickv1.SessionEvent_Draft{Draft: d},
 	})
 }
 
@@ -361,7 +465,7 @@ func (h *RemoteHandler) sendDialogEvent(ctx context.Context, peerID, sid string,
 }
 
 func (h *RemoteHandler) reply(ctx context.Context, peerID string, replyTo uint64, f *sidekickv1.Frame) {
-	f.Version = sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1
+	f.Version = sidekickv1.ProtocolVersion_PROTOCOL_VERSION_2
 	f.ReplyTo = replyTo
 	if f.Id == 0 && replyTo == 0 {
 		f.Id = h.nextEventID.Add(1)
@@ -389,8 +493,49 @@ func (h *RemoteHandler) replyErr(ctx context.Context, peerID string, replyTo uin
 }
 
 func (h *RemoteHandler) sendEvent(ctx context.Context, peerID string, ev *sidekickv1.SessionEvent) {
+	if ev == nil {
+		return
+	}
+	h.mu.Lock()
+	ph := h.peerHello[peerID]
+	if ph == nil || !ph.caps[chatIdentityCap] {
+		h.mu.Unlock()
+		chatTraceWarn("event.refused",
+			"peer", shortID(peerID),
+			"sid", shortID(ev.SessionId),
+			"reason", "peer did not announce "+chatIdentityCap,
+		)
+		return
+	}
+	st := h.seqState[subKey{peerID: peerID, sessionID: ev.SessionId}]
+	if st == nil {
+		st = &chatSeqState{}
+		h.seqState[subKey{peerID: peerID, sessionID: ev.SessionId}] = st
+	}
+	st.eventSeq++
+	ev.EventSeq = st.eventSeq
+	if m := ev.GetMessage(); m != nil && m.GetRole() == sidekickv1.Role_ROLE_USER {
+		// A user prompt starts a new turn: drafts before it belong to the
+		// previous turn and must not re-open a bubble under the new prompt.
+		st.turnID = strconv.FormatUint(m.GetSeq(), 10)
+		st.draftRev = 0
+	}
+	if ev.GetReset_() {
+		st.turnID = ""
+		st.draftRev = 0
+	}
+	h.mu.Unlock()
+	if m := ev.GetMessage(); m != nil && m.GetConversationId() == "" {
+		chatTraceWarn("event.unstamped",
+			"peer", shortID(peerID),
+			"sid", shortID(ev.SessionId),
+			"seq", m.GetSeq(),
+			"reason", "message without conversation_id",
+		)
+		return
+	}
 	_ = h.Send(ctx, peerID, &sidekickv1.Frame{
-		Version: sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1,
+		Version: sidekickv1.ProtocolVersion_PROTOCOL_VERSION_2,
 		Id:      0, // 0 indicates asynchronous server-initiated event.
 		Body:    &sidekickv1.Frame_Event{Event: ev},
 	})
@@ -399,11 +544,24 @@ func (h *RemoteHandler) sendEvent(ctx context.Context, peerID string, ev *sideki
 func (h *RemoteHandler) unsubscribe(peerID, sessionID string) {
 	key := subKey{peerID: peerID, sessionID: sessionID}
 	h.mu.Lock()
-	if cur, ok := h.subs[key]; ok {
-		cur.cancel()
+	cur, ok := h.subs[key]
+	if ok {
 		delete(h.subs, key)
 	}
 	h.mu.Unlock()
+	if !ok {
+		return
+	}
+	cur.cancel()
+	// Wait for the old generation to stop before the caller starts a new one;
+	// otherwise both write to the same peer and the phone sees duplicates and
+	// drafts that arrive after their commit.
+	select {
+	case <-cur.done:
+		chatTraceDebug("subscribe.stopped", "peer", shortID(peerID), "sid", shortID(sessionID), "gen", cur.gen)
+	case <-time.After(2 * time.Second):
+		chatTraceWarn("subscribe.stop.timeout", "peer", shortID(peerID), "sid", shortID(sessionID), "gen", cur.gen)
+	}
 }
 
 func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, replyTo uint64, req *sidekickv1.SubscribeRequest) {
@@ -433,6 +591,43 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 	// are requested — the union is just the content stream.
 	notifyOnly := wantNotify && !wantMessages && !wantScreen
 
+	// Resolve the session that actually owns this conversation BEFORE touching
+	// the previous subscription: input routing already redirects to the owner,
+	// and a stream bound to a hidden duplicate produced no messages at all while
+	// the reply showed up on the owner's subscription.
+	canonical, convID, binding := h.Svc.ResolveStreamTarget(ctx, sidStr)
+
+	h.mu.Lock()
+	ph := h.peerHello[peerID]
+	h.mu.Unlock()
+	if ph != nil {
+		// Wait for a Hello that is already in flight: the phone sends it right
+		// before Subscribe and the dispatcher may schedule Subscribe first.
+		select {
+		case <-ph.ready:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	h.mu.Lock()
+	announced := ph != nil && ph.caps[chatIdentityCap]
+	h.mu.Unlock()
+	if !announced {
+		// No fallback: a peer that cannot validate conversation id, turn id, draft
+		// revision and event seq would render another conversation's messages in
+		// this transcript. Refuse loudly instead.
+		chatTraceWarn("subscribe.refused",
+			"peer", shortID(peerID),
+			"requested", shortID(sidStr),
+			"reason", "peer did not announce "+chatIdentityCap,
+		)
+		h.replyErr(ctx, peerID, replyTo, newErr(
+			sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED,
+			"bridge requires "+chatIdentityCap+"; update the app",
+			nil,
+		))
+		return
+	}
+
 	h.unsubscribe(peerID, sidStr)
 	subCtx, cancel := context.WithCancel(ctx)
 	parsedTool := ""
@@ -440,27 +635,61 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 		parsedTool = parsed.Tool
 	}
 	ls := &liveStreamState{wantDraft: wantMessages, tool: parsedTool}
+	gen := h.nextSubGen.Add(1)
+	entry := &subEntry{cancel: cancel, stream: ls, gen: gen, done: make(chan struct{})}
 	h.mu.Lock()
-	h.subs[subKey{peerID: peerID, sessionID: sidStr}] = &subEntry{cancel: cancel, stream: ls}
+	h.subs[subKey{peerID: peerID, sessionID: sidStr}] = entry
+	if _, ok := h.seqState[subKey{peerID: peerID, sessionID: sidStr}]; !ok {
+		h.seqState[subKey{peerID: peerID, sessionID: sidStr}] = &chatSeqState{}
+	}
 	h.mu.Unlock()
+
+	chatTrace("subscribe",
+		"peer", shortID(peerID),
+		"requested", shortID(sidStr),
+		"canonical", shortID(canonical),
+		"conv", shortID(convID),
+		"binding", binding,
+		"gen", gen,
+		"streams", req.Streams,
+		"afterSeq", req.AfterSeq,
+		"notifyOnly", notifyOnly,
+	)
 
 	h.Svc.auditAction(peerID, "subscribe", sidStr, 0, "", true, "")
 	h.replyAck(ctx, peerID, replyTo)
 
+	spawn := func(name string, fn func()) {
+		entry.wg.Add(1)
+		go func() {
+			defer entry.wg.Done()
+			defer chatTraceDebug("stream.exit", "sid", shortID(sidStr), "gen", gen, "stream", name)
+			fn()
+		}()
+	}
+	closeWhenDone := func() {
+		go func() {
+			entry.wg.Wait()
+			close(entry.done)
+		}()
+	}
+
 	if h.Svc.Runtime != nil {
-		if rtSess := h.Svc.Runtime.Get(sidStr); rtSess != nil {
-			go h.streamRPCSession(subCtx, peerID, sidStr, rtSess, req.AfterSeq, notifyOnly)
+		if rtSess := h.Svc.Runtime.Get(canonical); rtSess != nil {
+			spawn("rpc", func() { h.streamRPCSession(subCtx, peerID, sidStr, rtSess, req.AfterSeq, notifyOnly) })
+			closeWhenDone()
 			return
 		}
 	}
 
 	if wantScreen || wantMessages {
-		go h.streamScreen(subCtx, peerID, sidStr, wantScreen, wantMessages, parsedTool, ls)
+		spawn("screen", func() { h.streamScreen(subCtx, peerID, sidStr, wantScreen, wantMessages, parsedTool, ls) })
 	}
 	if wantMessages {
-		go h.streamMessages(subCtx, peerID, sidStr, req.AfterSeq, ls)
+		spawn("messages", func() { h.streamMessages(subCtx, peerID, sidStr, canonical, req.AfterSeq, ls) })
 	}
-	go h.watchSessionMetadata(subCtx, peerID, sidStr)
+	spawn("metadata", func() { h.watchSessionMetadata(subCtx, peerID, sidStr) })
+	closeWhenDone()
 }
 
 func fnv64(b []byte) uint64 {
@@ -502,6 +731,14 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 				draft = &sidekickv1.StreamingDraft{Active: false}
 			}
 			if emit, d := ls.onAgentDraft(draft); emit && d != nil {
+				chatTraceDebug("draft.emit",
+					"sid", shortID(sid),
+					"source", "screen",
+					"tool", tool,
+					"active", d.GetActive(),
+					"textLen", len(d.GetText()),
+					"status", d.GetStatus(),
+				)
 				h.sendDraftEvent(ctx, peerID, sid, d)
 			}
 		case "antigravity", "agy":
@@ -518,6 +755,13 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 				draft = &sidekickv1.StreamingDraft{Active: false}
 			}
 			if emit, d := ls.onAgentDraft(draft); emit && d != nil {
+				chatTraceDebug("draft.emit",
+					"sid", shortID(sid),
+					"source", "screen",
+					"tool", tool,
+					"active", d.GetActive(),
+					"status", d.GetStatus(),
+				)
 				h.sendDraftEvent(ctx, peerID, sid, d)
 			}
 		}
@@ -580,7 +824,7 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 			h.mu.Unlock()
 			if shouldNotify {
 				_ = h.Send(ctx, peerID, &sidekickv1.Frame{
-					Version: sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1,
+					Version: sidekickv1.ProtocolVersion_PROTOCOL_VERSION_2,
 					Body: &sidekickv1.Frame_Presence{Presence: &sidekickv1.Presence{
 						SessionId: sid,
 						Source:    sidekickv1.PresenceSource_PRESENCE_SOURCE_LOCAL,
@@ -628,7 +872,7 @@ func (h *RemoteHandler) streamScreen(ctx context.Context, peerID, sid string, em
 	}
 }
 
-func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, afterSeq uint64, ls *liveStreamState) {
+func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid, canonical string, afterSeq uint64, ls *liveStreamState) {
 	if h.Svc.History == nil {
 		return
 	}
@@ -643,21 +887,29 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 	)
 
 	resolve := func() bool {
-		sessions, err := h.Svc.ListSessions(ctx)
-		if err != nil {
-			return false
-		}
+		// Read the RAW inventory: a session hidden by de-duplication still owns a
+		// pane and a transcript, and resolving through the de-duplicated list made
+		// the stream silently never bind while input was redirected to the owner.
+		sessions := h.Svc.listSessionsRaw(ctx)
 		var sessCwd string
 		var matchedSess *sidekickv1.Session
-		for _, s := range sessions {
-			if s.Id == sid {
-				matchedSess = s
-				tool = s.Tool
-				sessCwd = s.Cwd
-				if s.Conversation != nil && s.Conversation.Id != "" {
-					convID = s.Conversation.Id
+		pick := func(id string) *sidekickv1.Session {
+			for _, s := range sessions {
+				if s.Id == id {
+					return s
 				}
-				break
+			}
+			return nil
+		}
+		matchedSess = pick(canonical)
+		if matchedSess == nil && canonical != sid {
+			matchedSess = pick(sid)
+		}
+		if matchedSess != nil {
+			tool = matchedSess.Tool
+			sessCwd = matchedSess.Cwd
+			if matchedSess.Conversation != nil && matchedSess.Conversation.Id != "" {
+				convID = matchedSess.Conversation.Id
 			}
 		}
 		if tool == "" || !h.Svc.History.SupportsStructured(tool) {
@@ -685,7 +937,19 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 				cand := entries[0]
 				if cand.GetConversation() != nil && cand.GetUpdatedUnixMs() >= subStartedMs-15_000 {
 					convID = cand.GetConversation().GetId()
-					h.Svc.RememberSessionConversation(sid, convID)
+					// Deliberately NOT persisted: a guess that is written into the
+					// sticky session->conversation cache survives reconnects and is
+					// served back through ListSessions as if it were authoritative,
+					// so one wrong guess pins the phone to a foreign conversation
+					// until the user restarts the session.
+					chatTraceWarn("conv.guess",
+						"sid", shortID(sid),
+						"canonical", shortID(canonical),
+						"conv", shortID(convID),
+						"cwd", sessCwd,
+						"tool", tool,
+						"note", "recency fallback, not persisted",
+					)
 					if matchedSess != nil {
 						matchedSess.Conversation = cand.GetConversation()
 						h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
@@ -705,6 +969,14 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 		}
 		handle = hd
 		parser = p
+		chatTrace("conv.bound",
+			"peer", shortID(peerID),
+			"sid", shortID(sid),
+			"canonical", shortID(canonical),
+			"tool", tool,
+			"conv", shortID(convID),
+			"handle", handle.Path,
+		)
 		return true
 	}
 
@@ -749,11 +1021,35 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 				msg = enriched[0]
 			}
 		}
+		// Tell the phone which transcript this belongs to. A session that was
+		// rebound to a new conversation can still receive events from the old
+		// stream, and the client can only reject them if the id travels with the
+		// message.
+		msg = proto.Clone(msg).(*sidekickv1.Message)
+		msg.ConversationId = convID
 		d := messageProtoDigest(msg)
 		if prev, ok := sentDigests[msg.Seq]; ok && prev == d {
+			chatTraceDebug("message.dup", "sid", shortID(sid), "seq", msg.Seq)
 			return
 		}
+		if prev, ok := sentDigests[msg.Seq]; ok && prev != d {
+			chatTraceWarn("message.seq.rewrite",
+				"sid", shortID(sid),
+				"conv", shortID(convID),
+				"seq", msg.Seq,
+				"note", "same seq, different content",
+			)
+		}
 		sentDigests[msg.Seq] = d
+		chatTraceDebug("message.emit",
+			"peer", shortID(peerID),
+			"sid", shortID(sid),
+			"conv", shortID(convID),
+			"seq", msg.Seq,
+			"role", msg.GetRole().String(),
+			"parts", len(msg.GetParts()),
+			"model", msg.GetModel(),
+		)
 		h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 			SessionId: sid,
 			Kind:      &sidekickv1.SessionEvent_Message{Message: msg},
@@ -764,6 +1060,37 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 			}
 		}
 	}
+
+	// Start the live watch BEFORE the replay snapshot. The previous order read the
+	// transcript first and opened the watcher afterwards, so anything appended in
+	// between was in neither: absent from the replay, and already inside the
+	// watcher's initial baseline. That message never reached the phone until the
+	// next GetMessages.
+	streams := h.Streams
+	if streams == nil {
+		streams = agentstream.NewRegistry()
+	}
+	// Resolve optional provider control path (e.g. Pi's SIDEKICK_PI_SESSION_FILE)
+	// so native per-agent adapters can tail sideband token streams alongside transcripts.
+	controlPath := h.resolveSessionControlPath(canonical)
+	ch, werr := streams.Watch(ctx, tool, agentstream.WatchRequest{
+		Handle:      handle,
+		Parser:      parser,
+		StateDir:    h.Svc.StateDir,
+		ControlPath: controlPath,
+	})
+	if werr != nil {
+		chatTraceWarn("watch.failed", "sid", shortID(sid), "conv", shortID(convID), "tool", tool, "err", werr.Error())
+		return
+	}
+	chatTrace("watch.start",
+		"peer", shortID(peerID),
+		"sid", shortID(sid),
+		"conv", shortID(convID),
+		"tool", tool,
+		"controlPath", controlPath,
+		"afterSeq", afterSeq,
+	)
 
 	// Seed already-known messages so committed tail won't duplicate in live draft,
 	// while sending any new items after afterSeq. Cap unbatched replay when afterSeq == 0
@@ -776,6 +1103,7 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 			tailCutoff = len(allMsgs) - maxStreamInitialReplay
 		}
 		var lastAssistant *sidekickv1.Message
+		emitted := 0
 		for idx, m := range allMsgs {
 			if m.Seq <= afterSeq || idx < tailCutoff {
 				sentDigests[m.Seq] = messageProtoDigest(m)
@@ -784,39 +1112,36 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 				}
 			} else {
 				emitMsg(m)
+				emitted++
 			}
 		}
+		chatTrace("replay",
+			"peer", shortID(peerID),
+			"sid", shortID(sid),
+			"conv", shortID(convID),
+			"total", len(allMsgs),
+			"emitted", emitted,
+			"tailCutoff", tailCutoff,
+			"afterSeq", afterSeq,
+			"minSeq", seqOf(allMsgs, true),
+			"maxSeq", seqOf(allMsgs, false),
+		)
 		if ls != nil && lastAssistant != nil && afterSeq > 0 {
 			ls.onCommittedMessage(lastAssistant)
 		}
 	}
 
-	// Resolve optional provider control path (e.g. Pi's SIDEKICK_PI_SESSION_FILE)
-	// so native per-agent adapters can tail sideband token streams alongside transcripts.
-	controlPath := h.resolveSessionControlPath(sid)
-
-	streams := h.Streams
-	if streams == nil {
-		streams = agentstream.NewRegistry()
-	}
-	ch, err := streams.Watch(ctx, tool, agentstream.WatchRequest{
-		Handle:      handle,
-		Parser:      parser,
-		StateDir:    h.Svc.StateDir,
-		ControlPath: controlPath,
-	})
-	if err != nil {
-		return
-	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case ev, ok := <-ch:
 			if !ok {
+				chatTraceDebug("watch.closed", "sid", shortID(sid), "conv", shortID(convID))
 				return
 			}
 			if ev.Reset {
+				chatTrace("watch.reset", "sid", shortID(sid), "conv", shortID(convID))
 				clear(sentDigests)
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 					SessionId: sid,
@@ -829,6 +1154,14 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid string, 
 			}
 			if ev.Draft != nil && ls != nil {
 				if emit, draft := ls.onAgentDraft(ev.Draft); emit && draft != nil {
+					chatTraceDebug("draft.emit",
+						"sid", shortID(sid),
+						"conv", shortID(convID),
+						"source", "agentstream",
+						"active", draft.GetActive(),
+						"textLen", len(draft.GetText()),
+						"status", draft.GetStatus(),
+					)
 					h.sendDraftEvent(ctx, peerID, sid, draft)
 				}
 			}
@@ -1010,6 +1343,7 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 				return
 			}
 			if ev.Reset {
+				chatTrace("rpc.reset", "sid", shortID(sid), "peer", shortID(peerID))
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 					SessionId: sid,
 					Kind:      &sidekickv1.SessionEvent_Reset_{Reset_: true},
@@ -1034,6 +1368,18 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 						msg = enriched[0]
 					}
 				}
+				msg = proto.Clone(msg).(*sidekickv1.Message)
+				if snap := rtSess.ProtoSession(); snap != nil {
+					msg.ConversationId = snap.GetConversation().GetId()
+				}
+				chatTraceDebug("message.emit",
+					"peer", shortID(peerID),
+					"sid", shortID(sid),
+					"source", "rpc",
+					"seq", msg.GetSeq(),
+					"role", msg.GetRole().String(),
+					"parts", len(msg.GetParts()),
+				)
 				h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 					SessionId: sid,
 					Kind:      &sidekickv1.SessionEvent_Message{Message: msg},
@@ -1041,6 +1387,13 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 			}
 			if ev.Draft != nil {
 				if !notifyOnly {
+					chatTraceDebug("draft.emit",
+						"sid", shortID(sid),
+						"source", "rpc",
+						"active", ev.Draft.GetActive(),
+						"textLen", len(ev.Draft.GetText()),
+						"status", ev.Draft.GetStatus(),
+					)
 					h.sendDraftEvent(ctx, peerID, sid, ev.Draft)
 				} else if ev.Draft.Active {
 					st := strings.TrimSpace(ev.Draft.Status)

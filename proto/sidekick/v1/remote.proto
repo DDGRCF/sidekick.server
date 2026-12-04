@@ -13,6 +13,12 @@ option java_package = "dev.ddgrcf.sidekick.proto.v1";
 enum ProtocolVersion {
   PROTOCOL_VERSION_UNSPECIFIED = 0;
   PROTOCOL_VERSION_1 = 1;
+  // Chat identity is mandatory: every Message carries conversation_id, every
+  // StreamingDraft carries turn_id + revision, every SessionEvent carries
+  // event_seq. Both ends must speak V2; there is no unsequenced fallback, so a
+  // peer that cannot stamp these fields is rejected during hello/subscribe
+  // instead of silently producing a transcript that mixes conversations.
+  PROTOCOL_VERSION_2 = 2;
 }
 
 message Frame {
@@ -77,7 +83,6 @@ message Hello {
   // Bridge only: allow-listed working directories.
   repeated Workspace workspaces = 4;
 }
-
 message ToolInfo {
   // sidekick tool name: "codex", "claude", "pi", "devin", "antigravity".
   string name = 1;
@@ -324,6 +329,11 @@ message Message {
   repeated Part parts = 4;
   int64 created_unix_ms = 5;
   string model = 6;
+  // Conversation this message belongs to. SessionEvent carries only a session
+  // id, and one session can be rebound to a new conversation (resume, /clear),
+  // so without this a client cannot tell whether a pushed message belongs to
+  // the transcript it is currently showing. Empty from older bridges.
+  string conversation_id = 7;
 }
 
 message GetMessagesRequest {
@@ -401,6 +411,14 @@ message StreamingDraft {
   string thinking = 4;
   // Short human-readable activity label (e.g. "思考中…", "正在运行工具 bash…").
   string status = 5;
+  // Identifies the turn this draft belongs to. A draft that arrives after the
+  // turn it belongs to has committed must be dropped instead of re-opening a
+  // streaming bubble under already-committed text. Empty from older bridges.
+  string turn_id = 6;
+  // Monotonic per (session, turn). A draft with a lower revision than the last
+  // applied one is stale — it was produced before a commit or by a previous
+  // subscription generation. 0 means "unknown", which clients treat as newest.
+  uint64 revision = 7;
 }
 
 message InteractiveDialogOption {
@@ -427,6 +445,11 @@ message InteractiveDialog {
 
 message SessionEvent {
   string session_id = 1;
+  // Monotonic per (peer, session) counter assigned when the bridge emits the
+  // event. Lets a client detect a gap (missing events -> resync) and a rollback
+  // (events from an older subscription generation -> drop). 0 from older
+  // bridges, which clients must treat as "unsequenced".
+  uint64 event_seq = 2;
   oneof kind {
     Message message = 10;
     Screen screen = 11;

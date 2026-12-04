@@ -53,7 +53,7 @@ func shouldSkipWireCompression(frame *sidekickv1.Frame) bool {
 // auto-detect compressed vs raw frames with zero protocol version bump.
 func MarshalFrameWire(frame *sidekickv1.Frame) ([]byte, error) {
 	if frame.Version == sidekickv1.ProtocolVersion_PROTOCOL_VERSION_UNSPECIFIED {
-		frame.Version = sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1
+		frame.Version = sidekickv1.ProtocolVersion_PROTOCOL_VERSION_2
 	}
 	raw, err := proto.Marshal(frame)
 	if err != nil {

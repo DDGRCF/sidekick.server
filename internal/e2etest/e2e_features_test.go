@@ -417,6 +417,7 @@ func TestE2EChatStreamingDraftOverNoiseWSS(t *testing.T) {
 	phone.connectXXpsk3(t, psk)
 	defer phone.close()
 
+	phone.sendFrame(t, &sidekickv1.Frame{Id: 9000, Body: &sidekickv1.Frame_Hello{Hello: &sidekickv1.Hello{Agent: "phone/e2e-stream", Capabilities: []string{"chat_identity_v2"}}}})
 	phone.sendFrame(t, &sidekickv1.Frame{Id: 1, Body: &sidekickv1.Frame_Subscribe{
 		Subscribe: &sidekickv1.SubscribeRequest{
 			SessionId: srcSID,

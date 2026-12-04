@@ -952,7 +952,13 @@ func (s *piRPCSession) upsertPiToolCall(callID, name, inputJSON string, status s
 		},
 	}
 	if seq > 0 {
-		s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part)
+		if msg := s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil && msg.Seq != seq {
+			// Stale call id from an earlier turn: the update was appended instead of
+			// overwriting history, so re-point the map at the new message.
+			s.streamMu.Lock()
+			s.toolCallSeq[callID] = msg.Seq
+			s.streamMu.Unlock()
+		}
 		return
 	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil {
@@ -981,7 +987,11 @@ func (s *piRPCSession) upsertPiToolResult(callID, output string, isError bool) {
 		},
 	}
 	if seq > 0 {
-		s.updateMessage(seq, sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part)
+		if msg := s.updateMessage(seq, sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part); msg != nil && msg.Seq != seq {
+			s.streamMu.Lock()
+			s.toolResultSeq[callID] = msg.Seq
+			s.streamMu.Unlock()
+		}
 		return
 	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_TOOL, callID+"-res", "", part); msg != nil {

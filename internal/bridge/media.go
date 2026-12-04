@@ -84,7 +84,11 @@ func NewMediaStore(workspaces []string) *MediaStore {
 var (
 	mdImageRe    = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)`)
 	mdFileLinkRe = regexp.MustCompile(`\[[^\]]*\]\((file://[^)\s]+)\)`)
-	pathMediaRe  = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|opus|aac|flac|apk))(?:\b|$)`)
+	// Bare paths in prose and tool output. `.apk` is deliberately absent: a build log, an `ls`
+	// listing or a code review that merely mentions an APK path used to attach it to the phone as
+	// an install card, in every conversation that touched the repo. An APK still ships when the
+	// agent links it explicitly (`[app-release.apk](file:///path/app-release.apk)`).
+	pathMediaRe = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|opus|aac|flac))(?:\b|$)`)
 )
 
 // EnrichMessages clones msgs, downscales inline image thumbnails while caching full

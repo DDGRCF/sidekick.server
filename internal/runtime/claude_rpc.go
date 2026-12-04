@@ -433,7 +433,11 @@ func (s *claudeRPCSession) upsertClaudeToolCall(callID, name, inputJSON string, 
 		}},
 	}
 	if seq > 0 {
-		s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part)
+		if msg := s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil && msg.Seq != seq {
+			s.streamMu.Lock()
+			s.toolCallSeq[callID] = msg.Seq
+			s.streamMu.Unlock()
+		}
 		return
 	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil {

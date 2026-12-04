@@ -31,6 +31,12 @@ type ProtocolVersion int32
 const (
 	ProtocolVersion_PROTOCOL_VERSION_UNSPECIFIED ProtocolVersion = 0
 	ProtocolVersion_PROTOCOL_VERSION_1           ProtocolVersion = 1
+	// Chat identity is mandatory: every Message carries conversation_id, every
+	// StreamingDraft carries turn_id + revision, every SessionEvent carries
+	// event_seq. Both ends must speak V2; there is no unsequenced fallback, so a
+	// peer that cannot stamp these fields is rejected during hello/subscribe
+	// instead of silently producing a transcript that mixes conversations.
+	ProtocolVersion_PROTOCOL_VERSION_2 ProtocolVersion = 2
 )
 
 // Enum value maps for ProtocolVersion.
@@ -38,10 +44,12 @@ var (
 	ProtocolVersion_name = map[int32]string{
 		0: "PROTOCOL_VERSION_UNSPECIFIED",
 		1: "PROTOCOL_VERSION_1",
+		2: "PROTOCOL_VERSION_2",
 	}
 	ProtocolVersion_value = map[string]int32{
 		"PROTOCOL_VERSION_UNSPECIFIED": 0,
 		"PROTOCOL_VERSION_1":           1,
+		"PROTOCOL_VERSION_2":           2,
 	}
 )
 
@@ -3188,8 +3196,13 @@ type Message struct {
 	Parts         []*Part `protobuf:"bytes,4,rep,name=parts,proto3" json:"parts,omitempty"`
 	CreatedUnixMs int64   `protobuf:"varint,5,opt,name=created_unix_ms,json=createdUnixMs,proto3" json:"created_unix_ms,omitempty"`
 	Model         string  `protobuf:"bytes,6,opt,name=model,proto3" json:"model,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Conversation this message belongs to. SessionEvent carries only a session
+	// id, and one session can be rebound to a new conversation (resume, /clear),
+	// so without this a client cannot tell whether a pushed message belongs to
+	// the transcript it is currently showing. Empty from older bridges.
+	ConversationId string `protobuf:"bytes,7,opt,name=conversation_id,json=conversationId,proto3" json:"conversation_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Message) Reset() {
@@ -3260,6 +3273,13 @@ func (x *Message) GetCreatedUnixMs() int64 {
 func (x *Message) GetModel() string {
 	if x != nil {
 		return x.Model
+	}
+	return ""
+}
+
+func (x *Message) GetConversationId() string {
+	if x != nil {
+		return x.ConversationId
 	}
 	return ""
 }
@@ -3657,7 +3677,15 @@ type StreamingDraft struct {
 	// Live incremental reasoning/thinking text while the model is thinking.
 	Thinking string `protobuf:"bytes,4,opt,name=thinking,proto3" json:"thinking,omitempty"`
 	// Short human-readable activity label (e.g. "思考中…", "正在运行工具 bash…").
-	Status        string `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
+	Status string `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
+	// Identifies the turn this draft belongs to. A draft that arrives after the
+	// turn it belongs to has committed must be dropped instead of re-opening a
+	// streaming bubble under already-committed text. Empty from older bridges.
+	TurnId string `protobuf:"bytes,6,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
+	// Monotonic per (session, turn). A draft with a lower revision than the last
+	// applied one is stale — it was produced before a commit or by a previous
+	// subscription generation. 0 means "unknown", which clients treat as newest.
+	Revision      uint64 `protobuf:"varint,7,opt,name=revision,proto3" json:"revision,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3725,6 +3753,20 @@ func (x *StreamingDraft) GetStatus() string {
 		return x.Status
 	}
 	return ""
+}
+
+func (x *StreamingDraft) GetTurnId() string {
+	if x != nil {
+		return x.TurnId
+	}
+	return ""
+}
+
+func (x *StreamingDraft) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
 }
 
 type InteractiveDialogOption struct {
@@ -3909,6 +3951,11 @@ func (x *InteractiveDialog) GetSearchable() bool {
 type SessionEvent struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Monotonic per (peer, session) counter assigned when the bridge emits the
+	// event. Lets a client detect a gap (missing events -> resync) and a rollback
+	// (events from an older subscription generation -> drop). 0 from older
+	// bridges, which clients must treat as "unsequenced".
+	EventSeq uint64 `protobuf:"varint,2,opt,name=event_seq,json=eventSeq,proto3" json:"event_seq,omitempty"`
 	// Types that are valid to be assigned to Kind:
 	//
 	//	*SessionEvent_Message
@@ -3960,6 +4007,13 @@ func (x *SessionEvent) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *SessionEvent) GetEventSeq() uint64 {
+	if x != nil {
+		return x.EventSeq
+	}
+	return 0
 }
 
 func (x *SessionEvent) GetKind() isSessionEvent_Kind {
@@ -6247,14 +6301,15 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x0finclude_context\x18\x06 \x01(\bR\x0eincludeContext\"\x84\x01\n" +
 	"\x17HandoverSessionResponse\x12;\n" +
 	"\x0etarget_session\x18\x01 \x01(\v2\x14.sidekick.v1.SessionR\rtargetSession\x12,\n" +
-	"\x12handed_over_prompt\x18\x02 \x01(\tR\x10handedOverPrompt\"\xb9\x01\n" +
+	"\x12handed_over_prompt\x18\x02 \x01(\tR\x10handedOverPrompt\"\xe2\x01\n" +
 	"\aMessage\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12%\n" +
 	"\x04role\x18\x03 \x01(\x0e2\x11.sidekick.v1.RoleR\x04role\x12'\n" +
 	"\x05parts\x18\x04 \x03(\v2\x11.sidekick.v1.PartR\x05parts\x12&\n" +
 	"\x0fcreated_unix_ms\x18\x05 \x01(\x03R\rcreatedUnixMs\x12\x14\n" +
-	"\x05model\x18\x06 \x01(\tR\x05model\"\xa3\x01\n" +
+	"\x05model\x18\x06 \x01(\tR\x05model\x12'\n" +
+	"\x0fconversation_id\x18\a \x01(\tR\x0econversationId\"\xa3\x01\n" +
 	"\x12GetMessagesRequest\x12\x12\n" +
 	"\x04tool\x18\x01 \x01(\tR\x04tool\x12'\n" +
 	"\x0fconversation_id\x18\x02 \x01(\tR\x0econversationId\x12\x1b\n" +
@@ -6284,13 +6339,15 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\n" +
 	"cursor_col\x18\x06 \x01(\rR\tcursorCol\"'\n" +
 	"\rSessionClosed\x12\x16\n" +
-	"\x06reason\x18\x01 \x01(\tR\x06reason\"\x86\x01\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xbb\x01\n" +
 	"\x0eStreamingDraft\x12\x16\n" +
 	"\x06active\x18\x01 \x01(\bR\x06active\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x14\n" +
 	"\x05model\x18\x03 \x01(\tR\x05model\x12\x1a\n" +
 	"\bthinking\x18\x04 \x01(\tR\bthinking\x12\x16\n" +
-	"\x06status\x18\x05 \x01(\tR\x06status\"\x87\x01\n" +
+	"\x06status\x18\x05 \x01(\tR\x06status\x12\x17\n" +
+	"\aturn_id\x18\x06 \x01(\tR\x06turnId\x12\x1a\n" +
+	"\brevision\x18\a \x01(\x04R\brevision\"\x87\x01\n" +
 	"\x17InteractiveDialogOption\x12\x14\n" +
 	"\x05label\x18\x01 \x01(\tR\x05label\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x1a\n" +
@@ -6307,10 +6364,11 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x04hint\x18\b \x01(\tR\x04hint\x12\x1e\n" +
 	"\n" +
 	"searchable\x18\t \x01(\bR\n" +
-	"searchable\"\x92\x04\n" +
+	"searchable\"\xaf\x04\n" +
 	"\fSessionEvent\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x120\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
+	"\tevent_seq\x18\x02 \x01(\x04R\beventSeq\x120\n" +
 	"\amessage\x18\n" +
 	" \x01(\v2\x14.sidekick.v1.MessageH\x00R\amessage\x12-\n" +
 	"\x06screen\x18\v \x01(\v2\x13.sidekick.v1.ScreenH\x00R\x06screen\x120\n" +
@@ -6488,10 +6546,11 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\vnvim_server\x18\x02 \x01(\tR\n" +
 	"nvimServer\x12%\n" +
 	"\x0eresume_command\x18\x03 \x01(\tR\rresumeCommand\x12\x18\n" +
-	"\amessage\x18\x04 \x01(\tR\amessage*K\n" +
+	"\amessage\x18\x04 \x01(\tR\amessage*c\n" +
 	"\x0fProtocolVersion\x12 \n" +
 	"\x1cPROTOCOL_VERSION_UNSPECIFIED\x10\x00\x12\x16\n" +
-	"\x12PROTOCOL_VERSION_1\x10\x01*\xcd\x01\n" +
+	"\x12PROTOCOL_VERSION_1\x10\x01\x12\x16\n" +
+	"\x12PROTOCOL_VERSION_2\x10\x02*\xcd\x01\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bERROR_CODE_INVALID_ARGUMENT\x10\x01\x12\x18\n" +

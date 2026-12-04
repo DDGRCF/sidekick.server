@@ -136,6 +136,7 @@ for line in sys.stdin:
 	}
 	sid = sess.Id
 
+	announceChatIdentity(ctx, t, rh, "phone-1")
 	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
 		Id:   2,
 		Body: &sidekickv1.Frame_Subscribe{Subscribe: &sidekickv1.SubscribeRequest{SessionId: sid, Streams: []sidekickv1.Stream{sidekickv1.Stream_STREAM_MESSAGES}}},
@@ -163,6 +164,7 @@ for line in sys.stdin:
 	})
 
 	rh.DropPeer("phone-1")
+	announceChatIdentity(ctx, t, rh, "phone-1")
 	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
 		Id:   5,
 		Body: &sidekickv1.Frame_Subscribe{Subscribe: &sidekickv1.SubscribeRequest{SessionId: sid, AfterSeq: 1}},
@@ -359,6 +361,7 @@ for line in sys.stdin:
 	sid := sess.Id
 
 	// Notify-only subscription: lifecycle signals without content streams.
+	announceChatIdentity(ctx, t, rh, "phone-1")
 	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
 		Id: 2,
 		Body: &sidekickv1.Frame_Subscribe{Subscribe: &sidekickv1.SubscribeRequest{

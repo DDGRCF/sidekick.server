@@ -157,8 +157,98 @@ func (p *stdioProc) close() error {
 	return nil
 }
 
+// subscriber owns its delivery order. The previous design snapshotted the
+// backlog under the session lock and drained it from a second goroutine while
+// live events were written to the same channel directly, so a message appended
+// during subscription could overtake the backlog it was supposed to follow.
+// It also blocked the session mutex on a full channel, stalling history reads,
+// appends and draft updates together.
+//
+// Now every event goes through one queue drained by one writer goroutine:
+// order is snapshot-then-live, and nothing blocks while holding b.mu.
 type subscriber struct {
-	ch chan Event
+	ch   chan Event
+	wake chan struct{}
+
+	mu      sync.Mutex
+	queue   []Event
+	closed  bool
+	dropped int
+}
+
+const subscriberQueueSoftLimit = 4096
+
+func (s *subscriber) push(ev Event) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if ev.Draft != nil && len(s.queue) >= subscriberQueueSoftLimit {
+		// A backed-up subscriber does not need every intermediate draft, but it
+		// must not lose the active flip: dropping the terminal draft leaves the
+		// phone with a spinner that never stops.
+		if n := len(s.queue); n > 0 && s.queue[n-1].Draft != nil {
+			if s.queue[n-1].Draft.GetActive() == ev.Draft.GetActive() {
+				s.queue[n-1] = ev
+				s.mu.Unlock()
+				return
+			}
+		}
+		s.dropped++
+		s.mu.Unlock()
+		return
+	}
+	s.queue = append(s.queue, ev)
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *subscriber) close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run drains the queue in order and is the only writer on s.ch. It closes the
+// channel on exit so the consumer sees a clean end after the final event.
+func (s *subscriber) run(ctx context.Context) {
+	defer close(s.ch)
+	for {
+		s.mu.Lock()
+		if len(s.queue) == 0 {
+			done := s.closed
+			s.mu.Unlock()
+			if done {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.wake:
+			}
+			continue
+		}
+		ev := s.queue[0]
+		s.queue = s.queue[1:]
+		s.mu.Unlock()
+		select {
+		case s.ch <- ev:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 type baseHolder interface {
@@ -192,6 +282,7 @@ type sessionBase struct {
 	messages     []*sidekickv1.Message
 	requests     map[string]*sidekickv1.RuntimeRequest
 	requestOrder []string
+	trace        traceFn
 	approvedKeys map[string]bool
 	subs         map[*subscriber]struct{}
 
@@ -303,6 +394,7 @@ func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *session
 		requests:        make(map[string]*sidekickv1.RuntimeRequest),
 		approvedKeys:    make(map[string]bool),
 		subs:            make(map[*subscriber]struct{}),
+		trace:           newTrace(spec.SID, spec.Tool),
 		cfg: &sidekickv1.SessionConfig{
 			SessionId:   spec.SID,
 			RuntimeMode: defaultMode,
@@ -504,7 +596,7 @@ func (b *sessionBase) PendingRequests() []*sidekickv1.RuntimeRequest {
 
 func (b *sessionBase) Subscribe(ctx context.Context, afterSeq uint64) <-chan Event {
 	out := make(chan Event, 128)
-	sub := &subscriber{ch: out}
+	sub := &subscriber{ch: out, wake: make(chan struct{}, 1)}
 
 	b.mu.Lock()
 	if b.closed {
@@ -513,22 +605,22 @@ func (b *sessionBase) Subscribe(ctx context.Context, afterSeq uint64) <-chan Eve
 		return out
 	}
 	b.subs[sub] = struct{}{}
-	// Snapshot backlog + current live state synchronously under lock.
-	var initial []Event
+	// Snapshot backlog + current live state synchronously under lock, then queue
+	// it: live events appended from here on land behind it in the same queue.
 	if b.cfg != nil {
-		initial = append(initial, Event{Config: proto.Clone(b.cfg).(*sidekickv1.SessionConfig)})
+		sub.push(Event{Config: proto.Clone(b.cfg).(*sidekickv1.SessionConfig)})
 	}
 	for _, m := range b.messages {
 		if m.Seq > afterSeq {
-			initial = append(initial, Event{Message: proto.Clone(m).(*sidekickv1.Message)})
+			sub.push(Event{Message: proto.Clone(m).(*sidekickv1.Message)})
 		}
 	}
 	if b.draft != nil && b.draft.Active {
-		initial = append(initial, Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+		sub.push(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
 	}
 	for _, id := range b.requestOrder {
 		if req, ok := b.requests[id]; ok && !req.Resolved {
-			initial = append(initial, Event{Request: proto.Clone(req).(*sidekickv1.RuntimeRequest)})
+			sub.push(Event{Request: proto.Clone(req).(*sidekickv1.RuntimeRequest)})
 		}
 	}
 	b.mu.Unlock()
@@ -539,34 +631,24 @@ func (b *sessionBase) Subscribe(ctx context.Context, afterSeq uint64) <-chan Eve
 			delete(b.subs, sub)
 			b.mu.Unlock()
 		}()
-		for _, ev := range initial {
-			select {
-			case out <- ev:
-			case <-ctx.Done():
-				return
-			}
-		}
-		<-ctx.Done()
+		sub.run(ctx)
 	}()
 	return out
 }
 
 func (b *sessionBase) emitLocked(ev Event) {
 	for sub := range b.subs {
-		select {
-		case sub.ch <- ev:
-		default:
-			// Drop oldest queued draft if subscriber is backed up, preserving messages/requests.
-			if ev.Draft == nil {
-				sub.ch <- ev
-			}
-		}
+		sub.push(ev)
 	}
 }
 
 func (b *sessionBase) appendMessage(role sidekickv1.Role, id, model string, parts ...*sidekickv1.Part) *sidekickv1.Message {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.appendMessageLocked(role, id, model, parts...)
+}
+
+func (b *sessionBase) appendMessageLocked(role sidekickv1.Role, id, model string, parts ...*sidekickv1.Part) *sidekickv1.Message {
 	if len(parts) == 0 {
 		return nil
 	}
@@ -585,10 +667,20 @@ func (b *sessionBase) appendMessage(role sidekickv1.Role, id, model string, part
 	}
 	b.messages = append(b.messages, msg)
 	b.updateReplyPreviewLocked(msg)
+	b.flushPendingDraftBeforeCommitLocked()
 	b.emitLocked(Event{Message: proto.Clone(msg).(*sidekickv1.Message)})
 	return msg
 }
 
+// updateMessage rewrites the message at seq in place.
+//
+// Callers address a message through a cached call id -> seq map. Providers
+// reuse call ids across turns (and reset their id space on resume), so a stale
+// entry points at a message that belongs to an earlier turn. Overwriting it
+// rewrote history: an old bubble changed its content and the new turn lost its
+// own message. When the target's id does not match the id the caller is
+// updating, a new message is appended instead and returned — the caller sees a
+// different Seq and re-points its map.
 func (b *sessionBase) updateMessage(seq uint64, role sidekickv1.Role, id, model string, parts ...*sidekickv1.Part) *sidekickv1.Message {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -596,6 +688,18 @@ func (b *sessionBase) updateMessage(seq uint64, role sidekickv1.Role, id, model 
 		return nil
 	}
 	cur := b.messages[seq-1]
+	if id != "" && cur.Id != "" && cur.Id != id {
+		appended := b.appendMessageLocked(role, id, model, parts...)
+		if b.trace != nil {
+			b.trace("message.update.conflict",
+				"seq", seq,
+				"targetId", cur.Id,
+				"updateId", id,
+				"appendedSeq", appended.GetSeq(),
+			)
+		}
+		return appended
+	}
 	b.lastActivityMs = time.Now().UnixMilli()
 	if id != "" {
 		cur.Id = id
@@ -608,6 +712,7 @@ func (b *sessionBase) updateMessage(seq uint64, role sidekickv1.Role, id, model 
 	}
 	cur.Parts = parts
 	b.updateReplyPreviewLocked(cur)
+	b.flushPendingDraftBeforeCommitLocked()
 	b.emitLocked(Event{Message: proto.Clone(cur).(*sidekickv1.Message)})
 	return cur
 }
@@ -742,6 +847,24 @@ func (b *sessionBase) flushDraftNow() {
 	}
 }
 
+// flushPendingDraftBeforeCommitLocked keeps a coalesced draft from overtaking the
+// message that commits it. The 40ms flush timer fires on its own schedule, so a
+// commit landing inside that window used to emit the message first and the stale
+// draft afterwards — the phone then re-opened a streaming bubble under text that
+// was already committed. Emitting the pending draft first restores "draft, then
+// commit" for every subscriber.
+func (b *sessionBase) flushPendingDraftBeforeCommitLocked() {
+	if b.draftFlushTimer != nil {
+		b.draftFlushTimer.Stop()
+		b.draftFlushTimer = nil
+	}
+	if !b.draftDirty || b.draft == nil {
+		return
+	}
+	b.draftDirty = false
+	b.emitLocked(Event{Draft: proto.Clone(b.draft).(*sidekickv1.StreamingDraft)})
+}
+
 func (b *sessionBase) hasOpenRequests() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -839,7 +962,9 @@ func (b *sessionBase) markClosed(reason string) {
 	}
 	b.emitLocked(Event{Closed: &sidekickv1.SessionClosed{Reason: reason}})
 	for sub := range b.subs {
-		close(sub.ch)
+		// The writer owns the channel: it flushes what is already queued (including
+		// the Closed event above) and then closes it.
+		sub.close()
 		delete(b.subs, sub)
 	}
 	b.mu.Unlock()

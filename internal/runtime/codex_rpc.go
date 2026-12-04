@@ -581,7 +581,11 @@ func (s *codexRPCSession) upsertCodexToolCall(itemID, name, inputJSON string, st
 		}},
 	}
 	if seq > 0 {
-		s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, itemID+"-call", model, part)
+		if msg := s.updateMessage(seq, sidekickv1.Role_ROLE_ASSISTANT, itemID+"-call", model, part); msg != nil && msg.Seq != seq {
+			s.streamMu.Lock()
+			s.itemCallSeq[itemID] = msg.Seq
+			s.streamMu.Unlock()
+		}
 		return
 	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, itemID+"-call", model, part); msg != nil {
@@ -608,7 +612,11 @@ func (s *codexRPCSession) upsertCodexToolResult(itemID, output string, isError b
 		}},
 	}
 	if seq > 0 {
-		s.updateMessage(seq, sidekickv1.Role_ROLE_TOOL, itemID+"-res", "", part)
+		if msg := s.updateMessage(seq, sidekickv1.Role_ROLE_TOOL, itemID+"-res", "", part); msg != nil && msg.Seq != seq {
+			s.streamMu.Lock()
+			s.itemResultSeq[itemID] = msg.Seq
+			s.streamMu.Unlock()
+		}
 		return
 	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_TOOL, itemID+"-res", "", part); msg != nil {

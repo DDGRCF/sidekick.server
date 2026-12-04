@@ -187,7 +187,7 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 	}
 	return &sidekickv1.Hello{
 		Agent:        agent,
-		Capabilities: []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references"},
+		Capabilities: []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references", chatIdentityCap},
 		Tools:        tools,
 		Workspaces:   workspaces,
 	}
@@ -460,6 +460,58 @@ func activityFromLastMessage(m *sidekickv1.Message, now time.Time) (sidekickv1.S
 	default:
 		return sidekickv1.SessionActivity_SESSION_ACTIVITY_UNSPECIFIED, ""
 	}
+}
+
+// ResolveStreamTarget maps an addressed session onto the session that actually
+// owns its conversation, plus the conversation id and how the binding was
+// obtained.
+//
+// Subscribe, message replay, live watch, input and presence must all agree on
+// this target. Before it existed, Subscribe resolved through the de-duplicated
+// list (where a hidden duplicate simply does not exist, so the stream never
+// bound) while Input resolved through the raw list and redirected to the owner:
+// the phone typed into session A and the reply arrived on session B.
+//
+// Callers keep addressing events with the session id the client asked for — the
+// phone drops events whose session_id differs from the one it subscribed to —
+// and use the canonical id only to pick the runtime session / transcript.
+func (s *Service) ResolveStreamTarget(ctx context.Context, sessionID string) (canonical string, convID string, source string) {
+	if s == nil || sessionID == "" {
+		return sessionID, "", "invalid"
+	}
+	if s.Runtime != nil && s.Runtime.Get(sessionID) != nil {
+		convID := ""
+		if snap := s.Runtime.Get(sessionID).ProtoSession(); snap != nil {
+			convID = snap.GetConversation().GetId()
+		}
+		return sessionID, convID, "rpc"
+	}
+	raw := s.listSessionsRaw(ctx)
+	var target *sidekickv1.Session
+	for _, sess := range raw {
+		if sess.GetId() == sessionID {
+			target = sess
+			break
+		}
+	}
+	if target == nil {
+		return sessionID, "", "unknown-session"
+	}
+	owner := s.resolveInputTarget(ctx, sessionID)
+	if owner != sessionID {
+		for _, sess := range raw {
+			if sess.GetId() == owner {
+				return owner, sess.GetConversation().GetId(), "dedupe-owner"
+			}
+		}
+	}
+	if conv := target.GetConversation(); conv != nil {
+		return sessionID, conv.GetId(), "session-record"
+	}
+	if cid := s.rememberedSessionConversation(sessionID); cid != "" {
+		return sessionID, cid, "sticky-cache"
+	}
+	return sessionID, "", "unbound"
 }
 
 // resolveInputTarget maps an addressed session onto its conversation owner when
@@ -805,13 +857,26 @@ func (s *Service) CaptureStreamFast(ctx context.Context, sessionID string, lines
 
 // Input pastes text (and optional Enter) into sessionID.
 func (s *Service) Input(ctx context.Context, deviceID, sessionID, text string, submit bool) error {
+	_, err := s.InputTo(ctx, deviceID, sessionID, text, submit)
+	return err
+}
+
+// InputTo is Input that also reports the session the text actually went to.
+// The caller needs it for logging and for anything that must follow the write
+// (presence, "thinking" draft) instead of the addressed session.
+func (s *Service) InputTo(ctx context.Context, deviceID, sessionID, text string, submit bool) (string, error) {
 	if owner := s.resolveInputTarget(ctx, sessionID); owner != sessionID {
 		s.auditAction(deviceID, "input", sessionID, 0, "rerouted to owner "+owner, true, "")
+		chatTrace("input.redirect",
+			"requested", shortID(sessionID),
+			"owner", shortID(owner),
+			"submit", submit,
+		)
 		sessionID = owner
 	}
 	if len(text) > s.Cfg.MaxInputBytes {
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, "max_input_bytes exceeded")
-		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "input exceeds max_input_bytes", nil)
+		return sessionID, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "input exceeds max_input_bytes", nil)
 	}
 	// Normalize bare slash commands with accidental trailing spaces (e.g. "/model " -> "/model")
 	// when submitting, so TUIs like Pi open their interactive dialog instead of triggering
@@ -825,34 +890,34 @@ func (s *Service) Input(ctx context.Context, deviceID, sessionID, text string, s
 		if rtSess := s.Runtime.Get(sessionID); rtSess != nil {
 			if !s.Cfg.ValidateTool(rtSess.Tool()) {
 				s.auditAction(deviceID, "input", sessionID, len(text), text, false, "tool not allowed")
-				return newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+				return sessionID, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
 			}
 			if submit {
 				if err := rtSess.SendPrompt(ctx, text); err != nil {
 					s.auditAction(deviceID, "input", sessionID, len(text), text, false, err.Error())
-					return newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+					return sessionID, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
 				}
 			}
 			s.auditAction(deviceID, "input", sessionID, len(text), text, true, "")
-			return nil
+			return sessionID, nil
 		}
 	}
 	b, ms, err := s.findSessionBackend(ctx, sessionID)
 	if err != nil {
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, err.Error())
-		return err
+		return sessionID, err
 	}
 	if !s.Cfg.ValidateTool(ms.Tool) {
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, "tool not allowed")
-		return newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
+		return sessionID, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
 	}
 	muxFocus := ms.Tool == "gemini"
 	if err := b.Input(ctx, sessionID, text, submit, muxFocus); err != nil {
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, err.Error())
-		return mapMuxErr(err)
+		return sessionID, mapMuxErr(err)
 	}
 	s.auditAction(deviceID, "input", sessionID, len(text), text, true, "")
-	return nil
+	return sessionID, nil
 }
 
 // Keys sends allowlisted special keys to sessionID.
@@ -965,7 +1030,7 @@ func (s *Service) GetMessagesPage(ctx context.Context, tool, convID string, afte
 				if s.Media != nil && len(memMsgs) > 0 {
 					memMsgs = s.Media.EnrichMessages(rtSess.Cwd(), memMsgs)
 				}
-				return memMsgs, more, latestSeq, nil
+				return stampConversation(memMsgs, convID), more, latestSeq, nil
 			}
 		}
 	}
@@ -988,7 +1053,19 @@ func (s *Service) GetMessagesPage(ctx context.Context, tool, convID string, afte
 		}
 		msgs = s.Media.EnrichMessages(convCwd, msgs)
 	}
-	return msgs, more, latestSeq, nil
+	return stampConversation(msgs, convID), more, latestSeq, nil
+}
+
+// stampConversation tags every returned message with the conversation it was
+// fetched for. The phone caches rows per conversation and can otherwise not
+// tell a late page from the right transcript.
+func stampConversation(msgs []*sidekickv1.Message, convID string) []*sidekickv1.Message {
+	for _, m := range msgs {
+		if m != nil && m.ConversationId == "" {
+			m.ConversationId = convID
+		}
+	}
+	return msgs
 }
 
 // GetMedia returns one chunk of cached image bytes for mediaID.
