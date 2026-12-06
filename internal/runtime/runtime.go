@@ -327,6 +327,20 @@ func (m *Manager) FindByConversation(tool, convID string) Session {
 	return nil
 }
 
+// Sessions returns a snapshot slice of all active runtime sessions.
+func (m *Manager) Sessions() []Session {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	list := make([]Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.RUnlock()
+	return list
+}
+
 // List returns proto Session descriptors for all active RPC sessions.
 func (m *Manager) List() []*sidekickv1.Session {
 	if m == nil {

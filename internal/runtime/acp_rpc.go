@@ -542,6 +542,9 @@ func (s *acpRPCSession) SendPrompt(ctx context.Context, text string) error {
 	if trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ") {
 		return s.Compact(ctx, strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact")))
 	}
+	if s.isClosed() || !s.proc.alive() {
+		return errors.New("agent session process has exited")
+	}
 	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
 		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
 	})

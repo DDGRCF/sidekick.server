@@ -159,3 +159,45 @@ func TestReusedCallIDDoesNotOverwriteHistory(t *testing.T) {
 		t.Fatalf("history was rewritten: %q", b.messages[0].Parts[0].GetText().GetText())
 	}
 }
+
+func TestDeadProcSendPromptDoesNotAppendUserMessage(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	deadProc := &stdioProc{done: done}
+	if deadProc.alive() {
+		t.Fatal("expected exited stdioProc to report alive=false")
+	}
+
+	b := newTestBase(t)
+	claude := &claudeRPCSession{sessionBase: b, proc: deadProc}
+	if err := claude.SendPrompt(t.Context(), "hello after crash"); err == nil {
+		t.Fatal("expected SendPrompt on dead claude proc to fail")
+	}
+	if len(b.messages) != 0 {
+		t.Fatalf("expected 0 appended messages on dead proc, got %d", len(b.messages))
+	}
+
+	codex := &codexRPCSession{sessionBase: newTestBase(t), proc: deadProc}
+	if err := codex.SendPrompt(t.Context(), "hello after crash"); err == nil {
+		t.Fatal("expected SendPrompt on dead codex proc to fail")
+	}
+	if len(codex.messages) != 0 {
+		t.Fatalf("expected 0 appended messages on dead codex proc, got %d", len(codex.messages))
+	}
+
+	acp := &acpRPCSession{sessionBase: newTestBase(t), proc: deadProc}
+	if err := acp.SendPrompt(t.Context(), "hello after crash"); err == nil {
+		t.Fatal("expected SendPrompt on dead acp proc to fail")
+	}
+	if len(acp.messages) != 0 {
+		t.Fatalf("expected 0 appended messages on dead acp proc, got %d", len(acp.messages))
+	}
+
+	pi := &piRPCSession{sessionBase: newTestBase(t), proc: deadProc}
+	if err := pi.SendPrompt(t.Context(), "hello after crash"); err == nil {
+		t.Fatal("expected SendPrompt on dead pi proc to fail")
+	}
+	if len(pi.messages) != 0 {
+		t.Fatalf("expected 0 appended messages on dead pi proc, got %d", len(pi.messages))
+	}
+}

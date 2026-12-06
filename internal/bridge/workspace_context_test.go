@@ -163,4 +163,28 @@ func TestGetWorkspaceContextAndOpenInNvim(t *testing.T) {
 	if !resFallback.Opened || resFallback.NvimServer != secondSock {
 		t.Fatalf("expected OpenInNvim fallback to %s, got %+v", secondSock, resFallback)
 	}
+
+	// Verify active_writer transient lock triggers backoff retry and succeeds once released.
+	attempts := 0
+	svc.openNvimFn = func(_ context.Context, srv string, _ nvimOpenPayload) error {
+		if srv != fakeSock {
+			return errors.New("unexpected secondary")
+		}
+		attempts++
+		if attempts < 2 {
+			return errors.New("active_writer: lock still releasing")
+		}
+		return nil
+	}
+	resRetry, err := svc.OpenInNvim(context.Background(), "phone-1", &sidekickv1.OpenInNvimRequest{
+		Tool:           "codex",
+		Cwd:            ws,
+		ConversationId: "thr-retry",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resRetry.Opened || attempts != 2 || resRetry.NvimServer != fakeSock {
+		t.Fatalf("expected active_writer retry to succeed on attempt 2, got res=%+v attempts=%d", resRetry, attempts)
+	}
 }

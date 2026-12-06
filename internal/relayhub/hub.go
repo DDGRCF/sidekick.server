@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DDGRCF/sidekick.server/internal/auth"
+	"github.com/DDGRCF/sidekick.server/internal/push"
 	"github.com/DDGRCF/sidekick.server/internal/store"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -69,6 +70,7 @@ type outMsg struct {
 // Hub manages active /ws/device WebSocket connections and forwards L2 ciphertext frames.
 type Hub struct {
 	Store        *store.Store
+	PushSender   *push.Sender
 	PingInterval time.Duration
 	PongTimeout  time.Duration
 
@@ -266,10 +268,18 @@ func (h *Hub) ServeGin(c *gin.Context) {
 		}
 		if msgTyp == websocket.MessageText {
 			var ctrl struct {
-				Ping bool `json:"ping"`
+				Ping bool   `json:"ping"`
+				Type string `json:"type"`
+				Kind string `json:"kind"`
+				SID  string `json:"sid"`
+				Tool string `json:"tool"`
 			}
-			if json.Unmarshal(data, &ctrl) == nil && ctrl.Ping {
-				pc.send(outMsg{typ: websocket.MessageText, data: []byte(`{"pong":true}`)})
+			if json.Unmarshal(data, &ctrl) == nil {
+				if ctrl.Ping {
+					pc.send(outMsg{typ: websocket.MessageText, data: []byte(`{"pong":true}`)})
+				} else if ctrl.Type == "push_notify" && dev.Kind == "bridge" {
+					h.dispatchOfflinePush(dev, ctrl.Kind, ctrl.SID, ctrl.Tool)
+				}
 			}
 			continue
 		}
@@ -442,4 +452,40 @@ func (h *Hub) routeBinary(ctx context.Context, sender *peerConn, data []byte) er
 	})
 	sender.send(outMsg{typ: websocket.MessageText, data: errBytes})
 	return nil
+}
+
+func (h *Hub) dispatchOfflinePush(bridgeDev store.Device, rawKind, sid, tool string) {
+	if h == nil || h.PushSender == nil || h.Store == nil {
+		return
+	}
+	kind, ok := push.NormalizeEventKind(rawKind)
+	if !ok {
+		return
+	}
+	note := push.Notification{
+		Version:    1,
+		Kind:       kind,
+		BridgeID:   bridgeDev.ID,
+		BridgeName: bridgeDev.Name,
+		SessionID:  sid,
+		Tool:       tool,
+		Timestamp:  time.Now().UnixMilli(),
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		targets, err := h.Store.ListPushTargetsForUser(ctx, bridgeDev.UserID)
+		if err != nil {
+			slog.Warn("list offline push targets failed", "bridge", bridgeDev.ID, "err", err)
+			return
+		}
+		for _, phone := range targets {
+			if h.IsOnline(phone.ID) {
+				continue
+			}
+			if err := h.PushSender.Send(ctx, phone.ID, phone.PushEndpoint, phone.PushKind, note); err != nil {
+				slog.Warn("offline push delivery failed", "phone", phone.ID, "kind", phone.PushKind, "err", err)
+			}
+		}
+	}()
 }

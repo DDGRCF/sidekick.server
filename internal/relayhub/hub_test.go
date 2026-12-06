@@ -1,17 +1,21 @@
 package relayhub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/DDGRCF/sidekick.server/internal/auth"
 	"github.com/DDGRCF/sidekick.server/internal/config"
+	"github.com/DDGRCF/sidekick.server/internal/push"
 	"github.com/DDGRCF/sidekick.server/internal/store"
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
@@ -266,4 +270,144 @@ func TestRelayHubRouteBinaryFastPathAndIsolation(t *testing.T) {
 	if hub.IsOnline(p1ID) {
 		t.Fatal("expected p1 connection to close after unauthorized online cross-user route")
 	}
+}
+
+func TestRelayHubOfflinePushEndpointsAndDispatch(t *testing.T) {
+	srv, hub, st, ts := setupTestRelay(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	var received []push.Notification
+	pushSink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var n push.Notification
+		if err := json.Unmarshal(body, &n); err == nil {
+			mu.Lock()
+			received = append(received, n)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pushSink.Close()
+
+	sender := push.NewSender()
+	sender.AllowPrivate = true
+	sender.Cooldown = time.Millisecond
+	srv.PushSender = sender
+	hub.PushSender = sender
+
+	u1, err := st.UpsertGitHubUser(ctx, uuid.NewString(), 31, "pusher", "Pusher", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bID := uuid.NewString()
+	pID := uuid.NewString()
+	_, _ = st.CreateDevice(ctx, store.Device{ID: bID, UserID: u1.ID, Kind: "bridge", Name: "workstation", Pubkey: "pk-b"})
+	_, _ = st.CreateDevice(ctx, store.Device{ID: pID, UserID: u1.ID, Kind: "phone", Name: "pixel", Pubkey: "pk-p"})
+
+	bTok, _, _ := auth.IssueAccessToken(srv.PrivKey, u1.ID, bID, time.Hour)
+	pTok, _, _ := auth.IssueAccessToken(srv.PrivKey, u1.ID, pID, time.Hour)
+
+	httpReq := func(method, path, token string, body any) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, ts.URL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Register push endpoint on phone device.
+	putResp := httpReq(http.MethodPut, "/devices/"+pID+"/push", pTok, map[string]string{
+		"endpoint": pushSink.URL + "/up",
+		"kind":     push.KindUnifiedPush,
+	})
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /devices/:id/push = %d, want 200", putResp.StatusCode)
+	}
+
+	// Send test push via HTTP endpoint.
+	testResp := httpReq(http.MethodPost, "/devices/"+pID+"/push/test", pTok, nil)
+	_ = testResp.Body.Close()
+	if testResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /devices/:id/push/test = %d, want 200", testResp.StatusCode)
+	}
+
+	// Connect bridge while phone is offline -> push_notify dispatches to offline phone.
+	bConn := dialWS(t, ts.URL, bTok, bID, "bridge")
+	defer func() { _ = bConn.CloseNow() }()
+
+	if err := bConn.Write(ctx, websocket.MessageText, []byte(`{"type":"push_notify","kind":"approval","sid":"codex:42","tool":"codex"}`)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(received)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(received) != 2 {
+		t.Fatalf("expected 2 pushes (test + approval), got %d: %+v", len(received), received)
+	}
+	if received[0].Kind != "test" {
+		t.Fatalf("first push kind = %q, want test", received[0].Kind)
+	}
+	if received[1].Kind != "approval" || received[1].BridgeID != bID || received[1].BridgeName != "workstation" || received[1].SessionID != "codex:42" || received[1].Tool != "codex" {
+		t.Fatalf("unexpected offline push metadata: %+v", received[1])
+	}
+	mu.Unlock()
+
+	// Connect phone -> bridge push_notify must skip online phone (no duplicate alerts).
+	pConn := dialWS(t, ts.URL, pTok, pID, "phone")
+	defer func() { _ = pConn.CloseNow() }()
+
+	if err := bConn.Write(ctx, websocket.MessageText, []byte(`{"type":"push_notify","kind":"turn_completed","sid":"codex:42","tool":"codex"}`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if len(received) != 2 {
+		t.Fatalf("expected online phone to skip push, got %d pushes", len(received))
+	}
+	mu.Unlock()
+
+	// Disconnect phone and delete push config -> subsequent push_notify must not fire.
+	_ = pConn.CloseNow()
+	for d := time.Now().Add(time.Second); time.Now().Before(d) && hub.IsOnline(pID); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	delResp := httpReq(http.MethodDelete, "/devices/"+pID+"/push", pTok, nil)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /devices/:id/push = %d, want 200", delResp.StatusCode)
+	}
+	if err := bConn.Write(ctx, websocket.MessageText, []byte(`{"type":"push_notify","kind":"error","sid":"codex:42","tool":"codex"}`)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if len(received) != 2 {
+		t.Fatalf("expected cleared push config to suppress push, got %d pushes", len(received))
+	}
+	mu.Unlock()
 }

@@ -574,6 +574,20 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 	}
 
 	srvs := matchNvimServers(s.StateDir, resolvedCwd)
+	openFn := s.openNvimFn
+	if openFn == nil {
+		// Verify unix socket liveness BEFORE stopping any active RPC session so a
+		// stale dead socket never tears down the user's running phone session.
+		live := make([]string, 0, len(srvs))
+		for _, srv := range srvs {
+			if conn, derr := net.DialTimeout("unix", srv, 120*time.Millisecond); derr == nil {
+				_ = conn.Close()
+				live = append(live, srv)
+			}
+		}
+		srvs = live
+		openFn = defaultOpenNvim
+	}
 	if len(srvs) == 0 {
 		s.auditAction(deviceID, "open_in_nvim", sidStr, 0, tool+":no_nvim", true, "")
 		return &sidekickv1.OpenInNvimResponse{
@@ -587,20 +601,32 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 		_ = s.Runtime.Stop(ctx, sidStr)
 	}
 
-	openFn := s.openNvimFn
-	if openFn == nil {
-		openFn = defaultOpenNvim
-	}
 	var openedSrv string
 	var lastErr error
 	for _, srv := range srvs {
-		if err := openFn(ctx, srv, nvimOpenPayload{
-			Tool:           tool,
-			Cwd:            resolvedCwd,
-			ConversationID: convID,
-			SID:            sidStr,
-		}); err != nil {
-			lastErr = err
+		var callErr error
+		// Brief backoff retry when the just-stopped writer's flock is still releasing.
+		for attempt := 0; attempt < 4; attempt++ {
+			callErr = openFn(ctx, srv, nvimOpenPayload{
+				Tool:           tool,
+				Cwd:            resolvedCwd,
+				ConversationID: convID,
+				SID:            sidStr,
+			})
+			if callErr == nil {
+				break
+			}
+			if !strings.Contains(callErr.Error(), "active_writer") || attempt == 3 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				callErr = ctx.Err()
+			case <-time.After(350 * time.Millisecond):
+			}
+		}
+		if callErr != nil {
+			lastErr = callErr
 			continue
 		}
 		openedSrv = srv

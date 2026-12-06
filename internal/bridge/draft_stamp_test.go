@@ -32,7 +32,7 @@ type recordingSender struct {
 	sent []*sidekickv1.Frame
 }
 
-func (r *recordingSender) send(ctx context.Context, peerID string, frame *sidekickv1.Frame) error {
+func (r *recordingSender) send(_ context.Context, _ string, frame *sidekickv1.Frame) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sent = append(r.sent, frame)

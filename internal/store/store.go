@@ -133,15 +133,17 @@ type User struct {
 
 // Device represents a paired phone or bridge device.
 type Device struct {
-	ID          string `json:"id"`
-	UserID      string `json:"user_id,omitempty"`
-	Kind        string `json:"kind"`
-	Name        string `json:"name"`
-	Pubkey      string `json:"pubkey"`
-	EnrollState string `json:"enroll_state"`
-	CreatedAt   int64  `json:"created_at"`
-	LastSeenAt  int64  `json:"last_seen_at"`
-	RevokedAt   *int64 `json:"revoked_at,omitempty"`
+	ID           string `json:"id"`
+	UserID       string `json:"user_id,omitempty"`
+	Kind         string `json:"kind"`
+	Name         string `json:"name"`
+	Pubkey       string `json:"pubkey"`
+	EnrollState  string `json:"enroll_state"`
+	PushEndpoint string `json:"push_endpoint,omitempty"`
+	PushKind     string `json:"push_kind,omitempty"`
+	CreatedAt    int64  `json:"created_at"`
+	LastSeenAt   int64  `json:"last_seen_at"`
+	RevokedAt    *int64 `json:"revoked_at,omitempty"`
 }
 
 // Enrollment represents a pending or approved phone-to-bridge pairing request.
@@ -652,8 +654,10 @@ func (s *Store) CreateDevice(ctx context.Context, d Device) (Device, error) {
 func scanDevice(row interface{ Scan(dest ...any) error }) (Device, error) {
 	var d Device
 	var userID sql.NullString
+	var pushEndpoint sql.NullString
+	var pushKind sql.NullString
 	var revokedAt sql.NullInt64
-	err := row.Scan(&d.ID, &userID, &d.Kind, &d.Name, &d.Pubkey, &d.EnrollState, &d.CreatedAt, &d.LastSeenAt, &revokedAt)
+	err := row.Scan(&d.ID, &userID, &d.Kind, &d.Name, &d.Pubkey, &d.EnrollState, &pushEndpoint, &pushKind, &d.CreatedAt, &d.LastSeenAt, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Device{}, ErrNotFound
 	}
@@ -661,6 +665,8 @@ func scanDevice(row interface{ Scan(dest ...any) error }) (Device, error) {
 		return Device{}, err
 	}
 	d.UserID = userID.String
+	d.PushEndpoint = pushEndpoint.String
+	d.PushKind = pushKind.String
 	if revokedAt.Valid {
 		v := revokedAt.Int64
 		d.RevokedAt = &v
@@ -671,7 +677,7 @@ func scanDevice(row interface{ Scan(dest ...any) error }) (Device, error) {
 // GetDevice fetches a device by id.
 func (s *Store) GetDevice(ctx context.Context, id string) (Device, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, user_id, kind, name, pubkey, enroll_state, created_at, last_seen_at, revoked_at
+		SELECT id, user_id, kind, name, pubkey, enroll_state, push_endpoint, push_kind, created_at, last_seen_at, revoked_at
 		FROM devices WHERE id = ?`, id)
 	return scanDevice(row)
 }
@@ -679,8 +685,63 @@ func (s *Store) GetDevice(ctx context.Context, id string) (Device, error) {
 // ListDevicesByUser lists non-revoked devices belonging to userID.
 func (s *Store) ListDevicesByUser(ctx context.Context, userID string) ([]Device, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, user_id, kind, name, pubkey, enroll_state, created_at, last_seen_at, revoked_at
+		SELECT id, user_id, kind, name, pubkey, enroll_state, push_endpoint, push_kind, created_at, last_seen_at, revoked_at
 		FROM devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+	var out []Device
+	for rows.Next() {
+		d, err := scanDevice(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// SetDevicePush stores the offline push endpoint and kind for a user's phone device.
+func (s *Store) SetDevicePush(ctx context.Context, userID, deviceID, endpoint, kind string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE devices
+		SET push_endpoint = ?, push_kind = ?
+		WHERE id = ? AND user_id = ? AND kind = 'phone' AND revoked_at IS NULL`,
+		endpoint, kind, deviceID, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClearDevicePush clears offline push registration for a user's device.
+func (s *Store) ClearDevicePush(ctx context.Context, userID, deviceID string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE devices
+		SET push_endpoint = '', push_kind = ''
+		WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+		deviceID, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListPushTargetsForUser returns non-revoked phone devices with configured push endpoints.
+func (s *Store) ListPushTargetsForUser(ctx context.Context, userID string) ([]Device, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, user_id, kind, name, pubkey, enroll_state, push_endpoint, push_kind, created_at, last_seen_at, revoked_at
+		FROM devices
+		WHERE user_id = ? AND kind = 'phone' AND revoked_at IS NULL AND push_endpoint != ''`, userID)
 	if err != nil {
 		return nil, err
 	}

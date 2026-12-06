@@ -21,6 +21,7 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/adminui"
 	"github.com/DDGRCF/sidekick.server/internal/config"
 	"github.com/DDGRCF/sidekick.server/internal/logging"
+	"github.com/DDGRCF/sidekick.server/internal/push"
 	"github.com/DDGRCF/sidekick.server/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -45,6 +46,7 @@ type Server struct {
 	Limiter         *RateLimiter
 	OnDeviceRevoked func(deviceID string)
 	IsDeviceOnline  func(deviceID string) bool
+	PushSender      *push.Sender
 	WSHandler       gin.HandlerFunc
 
 	totpMu       sync.Mutex
@@ -115,6 +117,9 @@ func (s *Server) Router() *gin.Engine {
 		devGroup.POST("/enroll", s.rateLimitMiddleware(), s.handleEnrollCreate)
 		devGroup.GET("/enroll/poll", s.handleEnrollPoll)
 		devGroup.POST("/enroll/approve", s.rateLimitMiddleware(), s.handleEnrollApprove)
+		devGroup.PUT("/:id/push", s.handleSetDevicePush)
+		devGroup.DELETE("/:id/push", s.handleClearDevicePush)
+		devGroup.POST("/:id/push/test", s.rateLimitMiddleware(), s.handleTestDevicePush)
 		devGroup.DELETE("/:id", s.handleRevokeDevice)
 	}
 
@@ -1611,6 +1616,89 @@ func (s *Server) handleRevokeDevice(c *gin.Context) {
 	_ = s.Store.AddAuditEvent(ctx, u.ID, devID, "device_revoked", "", c.ClientIP())
 	if s.OnDeviceRevoked != nil {
 		s.OnDeviceRevoked(devID)
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) handleSetDevicePush(c *gin.Context) {
+	u := c.MustGet(ctxUserKey).(store.User)
+	devID := c.Param("id")
+	var req struct {
+		Endpoint string `json:"endpoint"`
+		Kind     string `json:"kind"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		jsonErr(c, http.StatusBadRequest, "invalid_request", "invalid json body")
+		return
+	}
+	allowPrivate := s.PushSender != nil && s.PushSender.AllowPrivate
+	cleanURL, err := push.ValidateEndpoint(req.Endpoint, allowPrivate)
+	if err != nil {
+		jsonErr(c, http.StatusBadRequest, "invalid_push_endpoint", err.Error())
+		return
+	}
+	kind, err := push.NormalizeKind(req.Kind)
+	if err != nil {
+		jsonErr(c, http.StatusBadRequest, "invalid_push_kind", err.Error())
+		return
+	}
+	ctx := c.Request.Context()
+	if err := s.Store.SetDevicePush(ctx, u.ID, devID, cleanURL, kind); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			jsonErr(c, http.StatusNotFound, "not_found", "phone device not found")
+			return
+		}
+		jsonErr(c, http.StatusInternalServerError, "internal", "failed to save push endpoint")
+		return
+	}
+	_ = s.Store.AddAuditEvent(ctx, u.ID, devID, "device_push_updated", kind, c.ClientIP())
+	c.JSON(http.StatusOK, gin.H{
+		"ok":            true,
+		"push_endpoint": cleanURL,
+		"push_kind":     kind,
+	})
+}
+
+func (s *Server) handleClearDevicePush(c *gin.Context) {
+	u := c.MustGet(ctxUserKey).(store.User)
+	devID := c.Param("id")
+	ctx := c.Request.Context()
+	if err := s.Store.ClearDevicePush(ctx, u.ID, devID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			jsonErr(c, http.StatusNotFound, "not_found", "device not found")
+			return
+		}
+		jsonErr(c, http.StatusInternalServerError, "internal", "failed to clear push endpoint")
+		return
+	}
+	_ = s.Store.AddAuditEvent(ctx, u.ID, devID, "device_push_cleared", "", c.ClientIP())
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) handleTestDevicePush(c *gin.Context) {
+	u := c.MustGet(ctxUserKey).(store.User)
+	devID := c.Param("id")
+	ctx := c.Request.Context()
+	dev, err := s.Store.GetDevice(ctx, devID)
+	if err != nil || dev.RevokedAt != nil || dev.UserID != u.ID || dev.Kind != "phone" {
+		jsonErr(c, http.StatusNotFound, "not_found", "phone device not found")
+		return
+	}
+	if strings.TrimSpace(dev.PushEndpoint) == "" {
+		jsonErr(c, http.StatusBadRequest, "push_not_configured", "push endpoint is not configured for this device")
+		return
+	}
+	sender := s.PushSender
+	if sender == nil {
+		sender = push.NewSender()
+	}
+	if err := sender.Send(ctx, dev.ID, dev.PushEndpoint, dev.PushKind, push.Notification{
+		Version:   1,
+		Kind:      "test",
+		Timestamp: time.Now().UnixMilli(),
+	}); err != nil {
+		jsonErr(c, http.StatusBadGateway, "push_delivery_failed", err.Error())
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

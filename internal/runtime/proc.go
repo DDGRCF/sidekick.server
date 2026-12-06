@@ -94,7 +94,26 @@ func startStdioProc(ctx context.Context, spec StartSpec, bin string, args []stri
 	return p, nil
 }
 
+func (p *stdioProc) alive() bool {
+	if p == nil {
+		return false
+	}
+	if p.done != nil {
+		select {
+		case <-p.done:
+			return false
+		default:
+		}
+	}
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	return p.stdin != nil
+}
+
 func (p *stdioProc) writeLine(v any) error {
+	if !p.alive() {
+		return errors.New("agent process has exited")
+	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -663,6 +682,15 @@ func (b *sessionBase) emitLocked(ev Event) {
 	for sub := range b.subs {
 		sub.push(ev)
 	}
+}
+
+func (b *sessionBase) isClosed() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
 }
 
 func (b *sessionBase) appendMessage(role sidekickv1.Role, id, model string, parts ...*sidekickv1.Part) *sidekickv1.Message {

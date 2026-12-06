@@ -166,6 +166,9 @@ func runServe(args []string) error {
 						return bridge.ControlResponse{OK: true}, true
 					}
 
+					pushWatcher := bridge.NewPushWatcher(svc.Runtime, rc.SendPushNotify)
+					go pushWatcher.Run(ctx)
+
 					go func() {
 						if rerr := rc.Run(ctx); rerr != nil && ctx.Err() == nil {
 							slog.Error("relayclient stopped", "err", rerr)

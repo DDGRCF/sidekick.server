@@ -507,6 +507,9 @@ func (s *codexRPCSession) SendPrompt(ctx context.Context, text string) error {
 	if trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ") {
 		return s.Compact(ctx, strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact")))
 	}
+	if s.isClosed() || !s.proc.alive() {
+		return errors.New("agent session process has exited")
+	}
 
 	s.turnMu.Lock()
 	activeTurn := s.turnID

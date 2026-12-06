@@ -175,7 +175,7 @@ func (s *Service) ReadFile(ctx context.Context, sessionID, reqCwd, relPath strin
 	if err != nil {
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, "open file", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	isBinary, err := sniffBinary(f)
 	if err != nil {

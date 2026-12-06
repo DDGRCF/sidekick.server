@@ -424,8 +424,8 @@ for line in sys.stdin:
 
 	// Both InterruptTurn and StopSession must preempt the wedged lane and succeed immediately.
 	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
-		Id:            3,
-		Body:          &sidekickv1.Frame_InterruptTurn{InterruptTurn: &sidekickv1.InterruptTurnRequest{SessionId: sidStr}},
+		Id:   3,
+		Body: &sidekickv1.Frame_InterruptTurn{InterruptTurn: &sidekickv1.InterruptTurnRequest{SessionId: sidStr}},
 	})
 	intReply := waitReply(3)
 	if intReply.GetAck() == nil {

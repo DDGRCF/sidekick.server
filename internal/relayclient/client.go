@@ -570,6 +570,31 @@ func (c *Client) SendFrame(ctx context.Context, peerID string, frame *sidekickv1
 	return nil
 }
 
+// SendPushNotify sends a coarse, transcript-free wake-up control message to the
+// relay so offline phones configured with UnifiedPush/ntfy can be notified.
+func (c *Client) SendPushNotify(ctx context.Context, kind, sessionID, tool string) error {
+	payload, err := json.Marshal(map[string]string{
+		"type": "push_notify",
+		"kind": kind,
+		"sid":  sessionID,
+		"tool": tool,
+	})
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return conn.Write(wctx, websocket.MessageText, payload)
+}
+
 // writePeerBinary writes one framed L2 packet to peerID, taking writeMu so it
 // stays ordered with respect to transport chunks (used for handshake replies).
 func (c *Client) writePeerBinary(ctx context.Context, peerID string, payload []byte) error {

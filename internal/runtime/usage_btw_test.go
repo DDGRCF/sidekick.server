@@ -417,13 +417,13 @@ print(json.dumps({"tool": tool, "args": args, "prompt": prompt}, ensure_ascii=Fa
 			}}}},
 		},
 		{
-			Seq:  2,
-			Role: sidekickv1.Role_ROLE_USER,
+			Seq:   2,
+			Role:  sidekickv1.Role_ROLE_USER,
 			Parts: []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: longChinese}}}},
 		},
 		{
-			Seq:  3,
-			Role: sidekickv1.Role_ROLE_ASSISTANT,
+			Seq:   3,
+			Role:  sidekickv1.Role_ROLE_ASSISTANT,
 			Parts: []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "这是最近一条主回复"}}}},
 		},
 	}

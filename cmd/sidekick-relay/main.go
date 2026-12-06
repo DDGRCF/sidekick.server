@@ -17,6 +17,7 @@ import (
 	"github.com/DDGRCF/sidekick.server/internal/auth"
 	"github.com/DDGRCF/sidekick.server/internal/config"
 	"github.com/DDGRCF/sidekick.server/internal/logging"
+	"github.com/DDGRCF/sidekick.server/internal/push"
 	"github.com/DDGRCF/sidekick.server/internal/relayhub"
 	"github.com/DDGRCF/sidekick.server/internal/store"
 )
@@ -61,8 +62,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	pushSender := push.NewSender()
 	authSrv := auth.NewServer(cfg, st, priv)
 	hub := relayhub.New(st)
+	authSrv.PushSender = pushSender
+	hub.PushSender = pushSender
 	authSrv.WSHandler = hub.ServeGin
 	authSrv.OnDeviceRevoked = hub.RevokeDevice
 	authSrv.IsDeviceOnline = hub.IsOnline
