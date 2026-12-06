@@ -689,10 +689,10 @@ for line in sys.stdin:
                 print(json.dumps({"jsonrpc":"2.0","id":active_prompt_id,"result":{"stopReason":"end_turn"}}), flush=True)
                 active_prompt_id = None
     elif m == "session/cancel":
+        assert "id" not in msg, f"session/cancel must be a notification, got {msg!r}"
         if active_prompt_id is not None:
             print(json.dumps({"jsonrpc":"2.0","id":active_prompt_id,"result":{"stopReason":"cancelled"}}), flush=True)
             active_prompt_id = None
-        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{}}), flush=True)
 `
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "repo")
@@ -1177,6 +1177,7 @@ func (s *stubRuntimeSession) SetConfig(context.Context, *sidekickv1.SetSessionCo
 	return nil, nil
 }
 func (s *stubRuntimeSession) SendPrompt(context.Context, string) error { return nil }
+func (s *stubRuntimeSession) Compact(context.Context, string) error    { return nil }
 func (s *stubRuntimeSession) Interrupt(context.Context) error          { return nil }
 func (s *stubRuntimeSession) RespondRequest(context.Context, *sidekickv1.RespondRuntimeRequest) error {
 	return nil
@@ -1266,5 +1267,324 @@ func TestSessionBaseProtoSessionActivity(t *testing.T) {
 	b.setRunning(false)
 	if ps := b.ProtoSession(); ps.Activity != sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE {
 		t.Fatalf("after idle = %v, want IDLE", ps.Activity)
+	}
+}
+
+func TestACPInterruptSendsNotificationWithoutBlockingAndCancelsPermission(t *testing.T) {
+	acpScript := `
+import json, sys, os
+
+ws = os.getcwd()
+active_prompt_id = None
+perm_cancelled = False
+cancel_notified = False
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-int-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/prompt":
+        active_prompt_id = msg["id"]
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"analyzing"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":"perm-acp-1","method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc-1","title":"Run bash","kind":"execute","rawInput":{"command":"sleep 5"}},"options":[{"optionId":"opt-allow","kind":"allow_once","name":"Allow"},{"optionId":"opt-deny","kind":"reject_once","name":"Deny"}]}}), flush=True)
+    elif "id" in msg and msg["id"] == "perm-acp-1":
+        outcome = msg.get("result", {}).get("outcome", {}).get("outcome")
+        if outcome == "cancelled":
+            perm_cancelled = True
+    elif m == "session/cancel":
+        # Real ACP notification: no id, no response emitted.
+        assert "id" not in msg, f"session/cancel must be notification without id, got {msg!r}"
+        cancel_notified = True
+    if perm_cancelled and cancel_notified and active_prompt_id is not None:
+        with open(os.path.join(ws, "acp-interrupted"), "w") as f:
+            f.write("yes")
+        print(json.dumps({"jsonrpc":"2.0","id":active_prompt_id,"result":{"stopReason":"cancelled"}}), flush=True)
+        active_prompt_id = None
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"antigravity": acpScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, err := mgr.Start(ctx, "agy", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := sess.Subscribe(ctx, 0)
+
+	if err := sess.SendPrompt(ctx, "do slow task"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, ch, 3*time.Second, func(e Event) bool {
+		return e.Request != nil && e.Request.RequestId != ""
+	})
+
+	intDone := make(chan error, 1)
+	go func() {
+		// Unbounded background ctx intentionally verifies Interrupt does not hang waiting for JSON-RPC reply.
+		intDone <- sess.Interrupt(context.Background())
+	}()
+	select {
+	case err := <-intDone:
+		if err != nil {
+			t.Fatalf("Interrupt failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ACP Interrupt blocked waiting for a response to session/cancel")
+	}
+
+	if pending := sess.PendingRequests(); len(pending) != 0 {
+		t.Fatalf("expected 0 pending requests after Interrupt, got %d", len(pending))
+	}
+
+	var sawFailedMsg bool
+	waitRuntimeEvent(t, ch, 3*time.Second, func(e Event) bool {
+		if e.Message != nil {
+			for _, p := range e.Message.Parts {
+				if strings.Contains(p.GetText().GetText(), "[发送失败]") {
+					sawFailedMsg = true
+				}
+			}
+		}
+		return e.Config != nil && !e.Config.IsRunning
+	})
+	if sawFailedMsg {
+		t.Fatal("unexpected [发送失败] message emitted on cancelled ACP prompt")
+	}
+	if _, err := os.Stat(filepath.Join(ws, "acp-interrupted")); err != nil {
+		t.Fatalf("expected both perm cancellation and cancel notification on subprocess: %v", err)
+	}
+}
+
+func TestCodexInterruptDuringStartupRaceAndPendingApproval(t *testing.T) {
+	codexScript := `
+import json, sys, time, os
+
+ws = os.getcwd()
+turn_idx = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"data":[{"id":"gpt-5.4","model":"gpt-5.4","isDefault":True,"supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"thread":{"id":"th-race"},"model":"gpt-5.4","reasoningEffort":"medium","approvalPolicy":"on-request"}}), flush=True)
+    elif m == "turn/start":
+        turn_idx += 1
+        tid = f"turn-race-{turn_idx}"
+        if turn_idx == 1:
+            # Delay turn/start reply so Interrupt runs while turnID == "".
+            time.sleep(0.25)
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"turn":{"id":tid}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":tid}}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"turn":{"id":tid}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":tid}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":"codex-perm-1","method":"item/commandExecution/requestApproval","params":{"itemId":"item-1","command":"ls"}}), flush=True)
+    elif "id" in msg and msg["id"] == "codex-perm-1":
+        if msg.get("result", {}).get("decision") == "cancel":
+            with open(os.path.join(ws, "codex-perm-cancelled"), "w") as f:
+                f.write("yes")
+    elif m == "turn/interrupt":
+        tid = msg.get("params", {}).get("turnId", "")
+        with open(os.path.join(ws, f"interrupt-{tid}"), "w") as f:
+            f.write("yes")
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"interrupted"}}}), flush=True)
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"codex": codexScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, err := mgr.Start(ctx, "codex", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := sess.Subscribe(ctx, 0)
+
+	// Case 1: Interrupt while turn/start hasn't returned turnID yet.
+	sendErr := make(chan error, 1)
+	go func() {
+		sendErr <- sess.SendPrompt(ctx, "race prompt")
+	}()
+	waitRuntimeEvent(t, ch, 2*time.Second, func(e Event) bool {
+		return e.Draft != nil && e.Draft.Active
+	})
+	if err := sess.Interrupt(ctx); err != nil {
+		t.Fatalf("Interrupt during turn/start race failed: %v", err)
+	}
+	if err := <-sendErr; err != nil {
+		t.Fatalf("SendPrompt failed: %v", err)
+	}
+	waitRuntimeEvent(t, ch, 3*time.Second, func(e Event) bool {
+		return e.Config != nil && !e.Config.IsRunning
+	})
+	if _, err := os.Stat(filepath.Join(ws, "interrupt-turn-race-1")); err != nil {
+		t.Fatalf("deferred turn/interrupt never fired once turnID arrived: %v", err)
+	}
+
+	// Case 2: Interrupt cancels pending approval before sending turn/interrupt.
+	if err := sess.SendPrompt(ctx, "approval prompt"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, ch, 3*time.Second, func(e Event) bool {
+		return e.Request != nil && e.Request.RequestId != ""
+	})
+	if err := sess.Interrupt(ctx); err != nil {
+		t.Fatalf("Interrupt with pending approval failed: %v", err)
+	}
+	if pending := sess.PendingRequests(); len(pending) != 0 {
+		t.Fatalf("expected 0 pending requests after Codex Interrupt, got %d", len(pending))
+	}
+	waitRuntimeEvent(t, ch, 3*time.Second, func(e Event) bool {
+		return e.Config != nil && !e.Config.IsRunning
+	})
+	if _, err := os.Stat(filepath.Join(ws, "codex-perm-cancelled")); err != nil {
+		t.Fatalf("expected Codex approval cancellation response: %v", err)
+	}
+}
+
+func TestClaudeAndPiInterruptCancelPendingRequests(t *testing.T) {
+	claudeScript := `
+import json, sys, os
+
+ws = os.getcwd()
+denied_perm = False
+got_interrupt = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "control_request":
+        req = msg.get("request", {})
+        sub = req.get("subtype")
+        if sub == "initialize":
+            print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{"models":[]}}}), flush=True)
+        elif sub == "interrupt":
+            got_interrupt = True
+            print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{}}}), flush=True)
+            print(json.dumps({"type":"result","subtype":"success","result":""}), flush=True)
+    elif t == "user":
+        print(json.dumps({"type":"control_request","request_id":"cl-perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"pwd"}}}), flush=True)
+    elif t == "control_response":
+        resp = msg.get("response", {})
+        if resp.get("request_id") == "cl-perm-1" and resp.get("response", {}).get("behavior") == "deny":
+            denied_perm = True
+    if denied_perm and got_interrupt:
+        with open(os.path.join(ws, "claude-ok"), "w") as f:
+            f.write("yes")
+`
+	piScript := `
+import json, sys, os
+
+ws = os.getcwd()
+ui_cancelled = False
+got_abort = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "get_available_thinking_levels":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"levels":["off","high"]}}), flush=True)
+    elif t == "get_available_models":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"models":[]}}), flush=True)
+    elif t == "get_state":
+        print(json.dumps({"id":msg["id"],"type":"response","command":t,"success":True,"data":{"thinkingLevel":"high","isStreaming":False,"sessionId":"pi-int-1"}}), flush=True)
+    elif t == "prompt" and msg.get("message") == "hi":
+        print(json.dumps({"type":"agent_start"}), flush=True)
+        print(json.dumps({"type":"extension_ui_request","id":"pi-ui-1","method":"confirm","title":"Run?","message":"pwd"}), flush=True)
+    elif t == "extension_ui_response" and msg.get("id") == "pi-ui-1" and msg.get("cancelled") is True:
+        ui_cancelled = True
+    elif t == "abort":
+        got_abort = True
+        print(json.dumps({"type":"agent_end"}), flush=True)
+    if ui_cancelled and got_abort:
+        with open(os.path.join(ws, "pi-ok"), "w") as f:
+            f.write("yes")
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{
+		"claude": claudeScript,
+		"pi":     piScript,
+	}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Claude
+	cs, err := mgr.Start(ctx, "claude", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCh := cs.Subscribe(ctx, 0)
+	if err := cs.SendPrompt(ctx, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, cCh, 3*time.Second, func(e Event) bool { return e.Request != nil })
+	if err := cs.Interrupt(ctx); err != nil {
+		t.Fatalf("Claude Interrupt failed: %v", err)
+	}
+	if len(cs.PendingRequests()) != 0 {
+		t.Fatalf("Claude pending requests not cleared")
+	}
+	waitRuntimeEvent(t, cCh, 3*time.Second, func(e Event) bool { return e.Config != nil && !e.Config.IsRunning })
+	if _, err := os.Stat(filepath.Join(ws, "claude-ok")); err != nil {
+		t.Fatalf("expected claude-ok marker: %v", err)
+	}
+
+	// 2. Pi
+	ps, err := mgr.Start(ctx, "pi", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.SetConfig(ctx, &sidekickv1.SetSessionConfigRequest{
+		RuntimeMode: sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pCh := ps.Subscribe(ctx, 0)
+	if err := ps.SendPrompt(ctx, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, pCh, 3*time.Second, func(e Event) bool { return e.Request != nil })
+	if err := ps.Interrupt(ctx); err != nil {
+		t.Fatalf("Pi Interrupt failed: %v", err)
+	}
+	if len(ps.PendingRequests()) != 0 {
+		t.Fatalf("Pi pending requests not cleared")
+	}
+	waitRuntimeEvent(t, pCh, 3*time.Second, func(e Event) bool { return e.Config != nil && !e.Config.IsRunning })
+	if _, err := os.Stat(filepath.Join(ws, "pi-ok")); err != nil {
+		t.Fatalf("expected pi-ok marker: %v", err)
 	}
 }

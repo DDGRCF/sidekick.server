@@ -540,10 +540,12 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 			}
 		}
 	}
-	if cwd == "" && len(s.Cfg.Workspaces) == 1 {
-		cwd = s.Cfg.Workspaces[0]
+	if cwd == "" {
+		if single, ok := s.singleWorkspace(); ok {
+			cwd = single
+		}
 	}
-	resolvedCwd, err := s.Cfg.ValidateWorkspace(cwd)
+	resolvedCwd, err := s.validateWorkspace(cwd)
 	if err != nil {
 		s.auditAction(deviceID, "open_in_nvim", sidStr, 0, cwd, false, err.Error())
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, err.Error(), err)

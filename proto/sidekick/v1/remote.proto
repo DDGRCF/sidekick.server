@@ -70,6 +70,18 @@ message Frame {
     WorkspaceContext workspace_context = 67;
     OpenInNvimRequest open_in_nvim = 68;
     OpenInNvimResponse open_in_nvim_resp = 69;
+    ListDirRequest list_dir = 70;
+    ListDirResponse list_dir_resp = 71;
+    ReadFileRequest read_file = 72;
+    ReadFileResponse read_file_resp = 73;
+    BtwQueryRequest btw_query = 74;
+    BtwQueryResponse btw_query_resp = 75;
+    CompactSessionRequest compact_session = 76;
+    CompactSessionResponse compact_session_resp = 77;
+    BrowseHostDirsRequest browse_host_dirs = 78;
+    BrowseHostDirsResponse browse_host_dirs_resp = 79;
+    AddWorkspaceRequest add_workspace = 80;
+    AddWorkspaceResponse add_workspace_resp = 81;
   }
 }
 
@@ -90,6 +102,8 @@ message ToolInfo {
   // True when GetMessages can return structured messages for this tool.
   // False means only the SCREEN stream is available.
   bool structured_history = 3;
+  // Optional latest observed provider quota snapshot (when available).
+  QuotaInfo quota = 4;
 }
 
 message Workspace {
@@ -164,6 +178,8 @@ message ListSessionsRequest {}
 
 message ListSessionsResponse {
   repeated Session sessions = 1;
+  // Optional latest observed provider quota snapshots keyed by canonical tool name.
+  map<string, QuotaInfo> tool_quotas = 2;
 }
 
 // A stored provider conversation, live or not.
@@ -257,6 +273,16 @@ message MediaPart {
   bytes thumbnail = 10;
 }
 
+message SystemEventPart {
+  // Machine-readable kind: "compact_started", "compact_completed", "compact_failed", ...
+  string kind = 1;
+  // Concise headline displayed centered in the timeline (e.g. "上下文已压缩").
+  string title = 2;
+  // Optional secondary detail (e.g. "84k → 18k · 关键状态已保留" or error detail).
+  string detail = 3;
+  bool is_error = 4;
+}
+
 message Part {
   oneof kind {
     TextPart text = 1;
@@ -264,6 +290,7 @@ message Part {
     ToolCallPart tool_call = 3;
     ToolResultPart tool_result = 4;
     MediaPart media = 5;
+    SystemEventPart system_event = 6;
   }
 }
 
@@ -595,6 +622,48 @@ enum RuntimeMode {
   RUNTIME_MODE_FULL_ACCESS = 4;
 }
 
+// Token & context-window occupancy for the active session.
+message ContextUsage {
+  // Tokens currently occupying the active context window.
+  uint64 used_tokens = 1;
+  // Model context window size in tokens (0 when unknown).
+  uint64 max_tokens = 2;
+  // Percentage [0..100] of context window used (-1 when unknown).
+  int32 percent = 3;
+  // Cumulative session token breakdown (0 when unavailable).
+  uint64 input_tokens = 4;
+  uint64 output_tokens = 5;
+  uint64 cache_read_tokens = 6;
+  uint64 cache_write_tokens = 7;
+  // Cumulative session cost in USD (0 when unavailable or included in plan).
+  double cost_usd = 8;
+  // True when cost_usd carries a provider-reported cost.
+  bool has_cost = 9;
+}
+
+// One provider quota / rate-limit window (e.g. Codex 5h / 7d window, Claude rate limit).
+message QuotaWindow {
+  // Short human label such as "5h", "7d", or provider bucket name.
+  string label = 1;
+  // Percentage [0..100] of quota consumed in this window.
+  int32 used_percent = 2;
+  // Window length in minutes (0 when unknown).
+  uint64 window_minutes = 3;
+  // Unix timestamp in seconds when this window resets (0 when unknown).
+  int64 resets_at_unix_sec = 4;
+}
+
+// Provider/account quota snapshot when reported by the active runtime.
+message QuotaInfo {
+  // Optional plan badge (e.g. "plus", "pro", "team", "max").
+  string plan = 1;
+  repeated QuotaWindow windows = 2;
+  // Optional human-readable balance or status note (e.g. "Unlimited" or "$12.50").
+  string summary = 3;
+  // Unix timestamp in milliseconds when this snapshot was observed.
+  int64 updated_unix_ms = 4;
+}
+
 message SessionConfig {
   string session_id = 1;
   string model = 2;
@@ -607,6 +676,8 @@ message SessionConfig {
   bool supports_steer = 9;
   bool supports_interrupt = 10;
   bool is_running = 11;
+  ContextUsage context_usage = 12;
+  QuotaInfo quota = 13;
 }
 
 message GetSessionConfigRequest {
@@ -721,4 +792,131 @@ message OpenInNvimResponse {
   string nvim_server = 2;
   string resume_command = 3;
   string message = 4;
+}
+
+// --- Workspace browsing (read-only) ---------------------------------------
+// Directory listing and file reads for the phone's workspace file browser.
+// Both stay inside the allow-listed workspace that owns the session cwd and
+// never follow a symlink out of it.
+
+message ListDirRequest {
+  // Preferred: resolve the workspace root from the session. If empty, cwd must
+  // fall inside the allow-listed workspaces.
+  string session_id = 1;
+  string cwd = 2;
+  // Directory to list, relative to the workspace root. Empty means the root.
+  string rel_path = 3;
+}
+
+message DirEntry {
+  // Base name only; never contains a separator.
+  string name = 1;
+  bool is_dir = 2;
+  uint64 size_bytes = 3;
+  // Modification time, milliseconds since the Unix epoch. 0 when unknown.
+  int64 mod_unix_ms = 4;
+}
+
+message ListDirResponse {
+  string root_cwd = 1;
+  // Echo of the listed directory, relative to root_cwd. Empty means the root.
+  string rel_path = 2;
+  // Directories first, then files, each sorted by name.
+  repeated DirEntry entries = 3;
+  // True when the directory had more entries than the cap.
+  bool truncated = 4;
+}
+
+message ReadFileRequest {
+  string session_id = 1;
+  string cwd = 2;
+  // File to read, relative to the workspace root.
+  string rel_path = 3;
+  uint64 offset = 4;
+  // Bytes to read. 0 means the bridge default chunk.
+  uint32 limit = 5;
+}
+
+message ReadFileResponse {
+  string rel_path = 1;
+  // Size of the whole file on disk, even when only a chunk is returned.
+  uint64 total_size = 2;
+  bytes data = 3;
+  uint64 next_offset = 4;
+  bool eof = 5;
+  // True when the first bytes of the file contain NUL (not text).
+  bool is_binary = 6;
+  // True when the file is larger than the bridge's read cap; data then stops
+  // at the cap and eof stays false.
+  bool truncated = 7;
+}
+
+// --- Out-of-band /btw side questions & session compaction -----------------
+
+message BtwMessage {
+  // "user" or "assistant"
+  string role = 1;
+  string text = 2;
+}
+
+message BtwQueryRequest {
+  string session_id = 1;
+  // Optional fallback metadata when session_id is a PTY or non-live history session.
+  string tool = 2;
+  string cwd = 3;
+  string conversation_id = 4;
+  string question = 5;
+  string quote_author = 6;
+  string quote_excerpt = 7;
+  repeated BtwMessage history = 8;
+}
+
+message BtwQueryResponse {
+  string answer = 1;
+  string model = 2;
+  string tool = 3;
+}
+
+message CompactSessionRequest {
+  string session_id = 1;
+  string instructions = 2;
+}
+
+message CompactSessionResponse {
+  bool started = 1;
+  string status = 2;
+}
+
+message BrowseHostDirsRequest {
+  string path = 1;
+  bool include_hidden = 2;
+}
+
+message HostDirEntry {
+  string name = 1;
+  string path = 2;
+  bool is_workspace = 3;
+  bool is_git_repo = 4;
+}
+
+message BrowseHostDirsResponse {
+  string current_path = 1;
+  string parent_path = 2;
+  string home_path = 3;
+  repeated HostDirEntry dirs = 4;
+  repeated string workspace_paths = 5;
+}
+
+message AddWorkspaceRequest {
+  string parent_path = 1;
+  string folder_name = 2;
+  string path = 3;
+  bool register_workspace = 4;
+}
+
+message AddWorkspaceResponse {
+  string path = 1;
+  repeated Workspace workspaces = 2;
+  bool added = 3;
+  bool created_dir = 4;
 }

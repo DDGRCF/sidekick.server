@@ -42,6 +42,9 @@ func startStdioProc(ctx context.Context, spec StartSpec, bin string, args []stri
 			return nil, err
 		}
 	} else {
+		if resolved, rerr := ResolveToolBinary(bin); rerr == nil {
+			bin = resolved
+		}
 		// Use context.Background for long-lived child lifecycle; Close() terminates its process group.
 		cmd = exec.Command(bin, args...)
 		cmd.Dir = spec.Cwd
@@ -268,8 +271,10 @@ type sessionBase struct {
 	cwd        string
 	instanceID string
 	stateDir   string
+	cmdFactory CommandFactory
 
 	mu               sync.Mutex
+	onQuota          func(tool string, q *sidekickv1.QuotaInfo)
 	convID           string
 	title            string
 	lastReplyPreview string
@@ -289,6 +294,12 @@ type sessionBase struct {
 	draftFlushTimer *time.Timer
 	draftDirty      bool
 	reqSeq          atomic.Uint64
+
+	compactActive       bool
+	compactSeq          uint64
+	compactID           string
+	compactBeforeTokens uint64
+	compactInstructions string
 }
 
 var (
@@ -387,6 +398,7 @@ func newSessionBase(spec StartSpec, defaultMode sidekickv1.RuntimeMode) *session
 		cwd:             spec.Cwd,
 		instanceID:      spec.InstanceID,
 		stateDir:        spec.StateDir,
+		cmdFactory:      spec.CmdFactory,
 		convID:          spec.ResumeConvID,
 		title:           defaultTitle(spec.Tool, spec.Cwd),
 		lastActivityMs:  now,
@@ -580,6 +592,17 @@ func (b *sessionBase) MessagesPage(afterSeq, beforeSeq uint64, limit uint32) ([]
 		start = n - int(limit)
 	}
 	return cloneSlice(b.messages[start:n]), start > 0, latestSeq
+}
+
+func (b *sessionBase) LatestUserSeq() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := len(b.messages) - 1; i >= 0; i-- {
+		if b.messages[i].GetRole() == sidekickv1.Role_ROLE_USER {
+			return b.messages[i].GetSeq()
+		}
+	}
+	return 0
 }
 
 func (b *sessionBase) PendingRequests() []*sidekickv1.RuntimeRequest {
@@ -972,6 +995,145 @@ func (b *sessionBase) markClosed(reason string) {
 
 func (b *sessionBase) nextID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, b.reqSeq.Add(1))
+}
+
+func formatCompactTokenCount(n uint64) string {
+	switch {
+	case n >= 1_000_000:
+		tenths := (n * 10) / 1_000_000
+		if tenths%10 == 0 {
+			return fmt.Sprintf("%dM", tenths/10)
+		}
+		return fmt.Sprintf("%.1fM", float64(tenths)/10.0)
+	case n >= 1_000:
+		tenths := (n * 10) / 1_000
+		if tenths%10 == 0 {
+			return fmt.Sprintf("%dk", tenths/10)
+		}
+		return fmt.Sprintf("%.1fk", float64(tenths)/10.0)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
+func (b *sessionBase) beginCompact(model, instructions string) (uint64, string) {
+	trimmedInstr := strings.TrimSpace(instructions)
+	b.mu.Lock()
+	if b.compactActive && b.compactSeq > 0 {
+		seq, id := b.compactSeq, b.compactID
+		b.mu.Unlock()
+		return seq, id
+	}
+	before := b.cfg.GetContextUsage().GetUsedTokens()
+	cid := b.nextID("compact")
+	b.compactActive = true
+	b.compactID = cid
+	b.compactBeforeTokens = before
+	b.compactInstructions = trimmedInstr
+	b.mu.Unlock()
+
+	msg := b.appendMessage(sidekickv1.Role_ROLE_SYSTEM, cid, model, &sidekickv1.Part{
+		Kind: &sidekickv1.Part_SystemEvent{SystemEvent: &sidekickv1.SystemEventPart{
+			Kind:   "compact_started",
+			Title:  "正在压缩上下文…",
+			Detail: truncateRunes(trimmedInstr, 48),
+		}},
+	})
+	var seq uint64
+	if msg != nil {
+		seq = msg.Seq
+	}
+	b.mu.Lock()
+	if b.compactID == cid {
+		b.compactSeq = seq
+	}
+	b.mu.Unlock()
+	b.setRunning(true)
+	return seq, cid
+}
+
+func (b *sessionBase) isCompactActive() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.compactActive
+}
+
+func (b *sessionBase) setCompactBeforeTokens(tokens uint64) {
+	if tokens == 0 {
+		return
+	}
+	b.mu.Lock()
+	if b.compactActive && b.compactBeforeTokens == 0 {
+		b.compactBeforeTokens = tokens
+	}
+	b.mu.Unlock()
+}
+
+func (b *sessionBase) finishCompact(model, errMsg string, afterTokens uint64) {
+	b.mu.Lock()
+	if !b.compactActive {
+		b.mu.Unlock()
+		return
+	}
+	seq := b.compactSeq
+	cid := b.compactID
+	before := b.compactBeforeTokens
+	instr := b.compactInstructions
+	b.compactActive = false
+	b.compactSeq = 0
+	b.compactID = ""
+	b.compactBeforeTokens = 0
+	b.compactInstructions = ""
+	b.mu.Unlock()
+
+	var ev *sidekickv1.SystemEventPart
+	if strings.TrimSpace(errMsg) != "" {
+		ev = &sidekickv1.SystemEventPart{
+			Kind:    "compact_failed",
+			Title:   "上下文压缩失败",
+			Detail:  strings.TrimSpace(errMsg),
+			IsError: true,
+		}
+	} else {
+		detail := "关键状态已保留"
+		switch {
+		case before > 0 && afterTokens > 0 && afterTokens != before:
+			detail = fmt.Sprintf("%s → %s · 关键状态已保留", formatCompactTokenCount(before), formatCompactTokenCount(afterTokens))
+		case instr != "":
+			detail = fmt.Sprintf("已按要求压缩（%s）", truncateRunes(instr, 48))
+		}
+		ev = &sidekickv1.SystemEventPart{
+			Kind:   "compact_completed",
+			Title:  "上下文已压缩",
+			Detail: detail,
+		}
+	}
+	part := &sidekickv1.Part{
+		Kind: &sidekickv1.Part_SystemEvent{SystemEvent: ev},
+	}
+	if seq > 0 {
+		b.updateMessage(seq, sidekickv1.Role_ROLE_SYSTEM, cid, model, part)
+	} else {
+		b.appendMessage(sidekickv1.Role_ROLE_SYSTEM, cid, model, part)
+	}
+	b.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: model})
+	b.flushDraftNow()
+	b.setRunning(false)
 }
 
 func shouldAutoApproveForMode(mode sidekickv1.RuntimeMode, toolName string) bool {

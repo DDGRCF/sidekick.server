@@ -88,20 +88,23 @@ func frameOrderKey(f *sidekickv1.Frame) string {
 		return "sess" + sep + body.Input.GetSessionId()
 	case *sidekickv1.Frame_Keys:
 		return "sess" + sep + body.Keys.GetSessionId()
-	case *sidekickv1.Frame_StopSession:
-		return "sess" + sep + body.StopSession.GetSessionId()
 	case *sidekickv1.Frame_Subscribe:
 		return "sess" + sep + body.Subscribe.GetSessionId()
 	case *sidekickv1.Frame_Unsubscribe:
 		return "sess" + sep + body.Unsubscribe.GetSessionId()
 	case *sidekickv1.Frame_SetSessionConfig:
 		return "sess" + sep + body.SetSessionConfig.GetSessionId()
-	case *sidekickv1.Frame_InterruptTurn:
-		return "sess" + sep + body.InterruptTurn.GetSessionId()
 	case *sidekickv1.Frame_Presence:
 		return "sess" + sep + body.Presence.GetSessionId()
 	case *sidekickv1.Frame_HandoverSession:
 		return "sess" + sep + body.HandoverSession.GetSourceSessionId()
+	case *sidekickv1.Frame_CompactSession:
+		return "sess" + sep + body.CompactSession.GetSessionId()
+	// Frame_StopSession and Frame_InterruptTurn are intentionally unordered (empty key):
+	// stopping a wedged session or aborting an active turn is an emergency control signal
+	// and must preempt queued per-session RPCs rather than blocking behind a stuck call.
+	// Frame_BtwQuery is intentionally left unordered (empty key): /btw is a read-only
+	// out-of-band side question and must run concurrently with active turns, approvals, or inputs.
 	case *sidekickv1.Frame_StartSession:
 		req := body.StartSession
 		return "start" + sep + req.GetTool() + sep + req.GetCwd() + sep + req.GetResumeConversationId()

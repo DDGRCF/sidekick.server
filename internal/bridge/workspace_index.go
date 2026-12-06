@@ -91,13 +91,13 @@ func (s *Service) resolveSessionOrWorkspace(ctx context.Context, sessionID, reqC
 		}
 	}
 	if cwd == "" {
-		if len(s.Cfg.Workspaces) == 1 {
-			cwd = s.Cfg.Workspaces[0]
+		if single, ok := s.singleWorkspace(); ok {
+			cwd = single
 		} else {
 			return "", tool, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "cwd or active session required", nil)
 		}
 	}
-	resolved, verr := s.Cfg.ValidateWorkspace(cwd)
+	resolved, verr := s.validateWorkspace(cwd)
 	if verr != nil {
 		return "", tool, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, verr.Error(), verr)
 	}
@@ -235,6 +235,8 @@ func DiscoverCommands(homeDir, tool, cwd string) []*sidekickv1.SlashCommand {
 			filepath.Join(homeDir, ".claude", "skills"),
 			filepath.Join(homeDir, ".codex", "skills"),
 			filepath.Join(homeDir, ".pi", "agent", "skills"),
+			filepath.Join(homeDir, ".omp", "agent", "skills"),
+			filepath.Join(homeDir, ".grok", "skills"),
 		} {
 			for _, c := range scanSkillsDir(skillDir) {
 				add(c)
@@ -243,6 +245,7 @@ func DiscoverCommands(homeDir, tool, cwd string) []*sidekickv1.SlashCommand {
 		for _, pluginRoot := range []string{
 			filepath.Join(homeDir, ".claude", "plugins"),
 			filepath.Join(homeDir, ".pi", "agent", "extensions"),
+			filepath.Join(homeDir, ".omp", "agent", "extensions"),
 		} {
 			for _, c := range scanPluginCommands(pluginRoot) {
 				add(c)
@@ -268,6 +271,7 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 	case "claude":
 		return []*sidekickv1.SlashCommand{
 			b("compact", "压缩会话上下文（可选重点说明）", "[focus]"),
+			b("btw", "旁白追问（不写入主对话上下文）", "<question>"),
 			b("clear", "清空当前对话上下文", ""),
 			b("model", "切换当前对话模型", ""),
 			b("context", "查看上下文窗口占用情况", ""),
@@ -277,6 +281,7 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 	case "codex":
 		return []*sidekickv1.SlashCommand{
 			b("compact", "压缩会话上下文摘要", "[focus]"),
+			b("btw", "旁白追问（不写入主对话上下文）", "<question>"),
 			b("model", "切换模型或推理强度", ""),
 			b("diff", "查看工作区 Git diff", ""),
 			b("approvals", "调整审批与权限策略", ""),
@@ -294,10 +299,32 @@ func CoreBuiltinCommands(tool string) []*sidekickv1.SlashCommand {
 			b("tree", "浏览对话分支树", ""),
 			b("reload", "重载扩展与技能配置", ""),
 		}
+	case "omp":
+		return []*sidekickv1.SlashCommand{
+			b("btw", "旁白追问（不写入主对话上下文）", "<question>"),
+			b("model", "打开模型选择弹窗", ""),
+			b("thinking", "调整思考强度", ""),
+			b("compact", "压缩上下文并保留关键状态", "[focus]"),
+			b("clear", "开启新会话 / 清空上下文", ""),
+			b("tree", "浏览对话分支树", ""),
+			b("status", "查看会话状态", ""),
+		}
+	case "grok":
+		return []*sidekickv1.SlashCommand{
+			b("compact", "压缩对话历史释放上下文", "[focus]"),
+			b("btw", "旁白追问（不写入主对话上下文）", "<question>"),
+			b("context", "查看上下文窗口与会话统计", ""),
+			b("model", "切换当前对话模型", ""),
+			b("always-approve", "切换自动审批模式", "[on|off]"),
+			b("session-info", "查看会话详情", ""),
+			b("goal", "设置或查看自主目标", "[objective]"),
+			b("help", "显示内置命令帮助", ""),
+		}
 	case "devin", "antigravity", "agy":
 		return []*sidekickv1.SlashCommand{
 			b("model", "切换当前对话模型", ""),
 			b("compact", "压缩上下文摘要", "[focus]"),
+			b("btw", "旁白追问（不写入主对话上下文）", "<question>"),
 			b("clear", "清空当前会话上下文", ""),
 			b("status", "查看会话状态", ""),
 			b("help", "显示内置命令帮助", ""),

@@ -30,7 +30,11 @@ type piModelRecord struct {
 	Name             string             `json:"name"`
 	Provider         string             `json:"provider"`
 	Reasoning        bool               `json:"reasoning"`
+	ContextWindow    uint64             `json:"contextWindow"`
 	ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
+	Thinking         *struct {
+		Efforts []string `json:"efforts"`
+	} `json:"thinking"`
 }
 
 type piRPCEnvelope struct {
@@ -134,28 +138,52 @@ func materializePiExtension(stateDir string) (string, error) {
 	return target, nil
 }
 
+func mapOmpApprovalMode(mode sidekickv1.RuntimeMode) string {
+	switch mode {
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS:
+		return "yolo"
+	case sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO_ACCEPT_EDITS, sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO:
+		return "write"
+	default:
+		return "always-ask-cached"
+	}
+}
+
 func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
-	extPath, err := materializePiExtension(spec.StateDir)
-	if err != nil {
-		return nil, fmt.Errorf("pi materialize extension: %w", err)
-	}
-
-	args := []string{"--mode", "rpc", "--extension", extPath}
-	if spec.ResumePath != "" {
-		args = append(args, "--session", spec.ResumePath)
-	} else if spec.ResumeConvID != "" {
-		args = append(args, "--session", spec.ResumeConvID)
-	}
-
+	isOMP := CanonicalTool(spec.Tool) == "omp"
 	initialMode := spec.DefaultRuntimeMode
 	if initialMode == sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
 		initialMode = sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS
 	}
 
-	extraEnv := map[string]string{
-		"SIDEKICK_RUNTIME_MODE": runtimeModeToString(initialMode),
+	bin := "pi"
+	var args []string
+	var extraEnv map[string]string
+	if isOMP {
+		bin = "omp"
+		args = []string{"--mode", "rpc", "--approval-mode", mapOmpApprovalMode(initialMode)}
+		if spec.ResumePath != "" {
+			args = append(args, "--resume", spec.ResumePath)
+		} else if spec.ResumeConvID != "" {
+			args = append(args, "--resume", spec.ResumeConvID)
+		}
+	} else {
+		extPath, err := materializePiExtension(spec.StateDir)
+		if err != nil {
+			return nil, fmt.Errorf("pi materialize extension: %w", err)
+		}
+		args = []string{"--mode", "rpc", "--extension", extPath}
+		if spec.ResumePath != "" {
+			args = append(args, "--session", spec.ResumePath)
+		} else if spec.ResumeConvID != "" {
+			args = append(args, "--session", spec.ResumeConvID)
+		}
+		extraEnv = map[string]string{
+			"SIDEKICK_RUNTIME_MODE": runtimeModeToString(initialMode),
+		}
 	}
-	proc, err := startStdioProc(ctx, spec, "pi", args, extraEnv)
+
+	proc, err := startStdioProc(ctx, spec, bin, args, extraEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +210,7 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 		proc.readLines(runCtx, s.handleLine)
 		s.cancelIdleSettle()
 		s.failPendingRPCs()
-		s.markClosed("pi rpc exited")
+		s.markClosed(bin + " rpc exited")
 	}()
 
 	// Initial handshake: query active state, available models, and thinking levels.
@@ -192,9 +220,105 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 	return s, nil
 }
 
+func (s *piRPCSession) RefreshUsage(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !s.inAgentTurn.Load() && len(s.PendingRequests()) == 0 {
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		s.refreshStats(qctx)
+		cancel()
+	}
+	if CanonicalTool(s.tool) == "omp" {
+		if q := fetchOmpQuota(ctx, s.cmdFactory, s.cwd, s.Config().GetModel(), 15*time.Second); q != nil {
+			s.setQuota(q)
+		}
+	}
+}
+
+func (s *piRPCSession) refreshStatsAsync() {
+	qctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	s.refreshStats(qctx)
+}
+
+func (s *piRPCSession) refreshStats(ctx context.Context) {
+	env, err := s.callRPC(ctx, map[string]any{"type": "get_session_stats"})
+	if err != nil || !env.Success || len(env.Data) == 0 {
+		return
+	}
+	var st struct {
+		Tokens *struct {
+			Input      uint64 `json:"input"`
+			Output     uint64 `json:"output"`
+			CacheRead  uint64 `json:"cacheRead"`
+			CacheWrite uint64 `json:"cacheWrite"`
+			Total      uint64 `json:"total"`
+		} `json:"tokens"`
+		Cost         *float64 `json:"cost"`
+		ContextUsage *struct {
+			Tokens        *uint64  `json:"tokens"`
+			ContextWindow uint64   `json:"contextWindow"`
+			Percent       *float64 `json:"percent"`
+		} `json:"contextUsage"`
+	}
+	if json.Unmarshal(env.Data, &st) != nil {
+		return
+	}
+	usage := &sidekickv1.ContextUsage{Percent: -1}
+	hasAny := false
+	if st.Tokens != nil {
+		usage.InputTokens = st.Tokens.Input
+		usage.OutputTokens = st.Tokens.Output
+		usage.CacheReadTokens = st.Tokens.CacheRead
+		usage.CacheWriteTokens = st.Tokens.CacheWrite
+		if st.Tokens.Total > 0 || st.Tokens.Input > 0 || st.Tokens.Output > 0 {
+			hasAny = true
+		}
+	}
+	if st.Cost != nil && *st.Cost > 0 {
+		usage.CostUsd = *st.Cost
+		usage.HasCost = true
+		hasAny = true
+	}
+	if st.ContextUsage != nil {
+		usage.MaxTokens = st.ContextUsage.ContextWindow
+		if st.ContextUsage.Tokens != nil {
+			usage.UsedTokens = *st.ContextUsage.Tokens
+			hasAny = true
+		}
+		if st.ContextUsage.Percent != nil {
+			usage.Percent = roundPercent(*st.ContextUsage.Percent)
+			hasAny = true
+		} else if usage.MaxTokens > 0 && st.ContextUsage.Tokens != nil {
+			usage.Percent = computeContextPercent(usage.UsedTokens, usage.MaxTokens)
+			hasAny = true
+		}
+	}
+	if hasAny {
+		s.setContextUsage(usage)
+	}
+}
+
+func (s *piRPCSession) activeModelContextWindow(modelSlug string) uint64 {
+	s.modelsMu.Lock()
+	defer s.modelsMu.Unlock()
+	for _, m := range s.models {
+		if m.ContextWindow == 0 {
+			continue
+		}
+		if piModelSlug(m.Provider, m.ID) == modelSlug || m.ID == modelSlug {
+			return m.ContextWindow
+		}
+	}
+	return 0
+}
+
 func (s *piRPCSession) Close() error {
 	s.cancelIdleSettle()
 	s.cancel()
+	s.cancelPendingUIRequests()
+	s.failPendingRPCs()
 	err := s.proc.close()
 	s.markClosed("session stopped")
 	return err
@@ -366,6 +490,19 @@ func computePiModelLevels(base []string, m piModelRecord, isCurrent bool, active
 	if isCurrent && len(activeLevels) > 0 {
 		return append([]string(nil), activeLevels...)
 	}
+	if m.Thinking != nil && len(m.Thinking.Efforts) > 0 {
+		out := []string{"off"}
+		seen := map[string]bool{"off": true}
+		for _, eff := range m.Thinking.Efforts {
+			e := strings.TrimSpace(eff)
+			if e == "" || seen[e] {
+				continue
+			}
+			out = append(out, e)
+			seen[e] = true
+		}
+		return out
+	}
 	out := make([]string, 0, len(base))
 	seen := make(map[string]bool)
 	for _, l := range base {
@@ -479,9 +616,11 @@ func chooseNonEmpty(a, b string) string {
 }
 
 func (s *piRPCSession) applyConfigLive(ctx context.Context, applyModel bool, model string, applyThinking bool, thinking string, applyMode bool, mode sidekickv1.RuntimeMode) error {
+	cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
+	defer cancel()
 	if applyModel && model != "" {
 		if prov, mid, ok := s.resolvePiModel(model); ok && prov != "" && mid != "" {
-			if _, err := s.callRPC(ctx, map[string]any{
+			if _, err := s.callRPC(cctx, map[string]any{
 				"type":     "set_model",
 				"provider": prov,
 				"modelId":  mid,
@@ -489,7 +628,7 @@ func (s *piRPCSession) applyConfigLive(ctx context.Context, applyModel bool, mod
 				return err
 			}
 		}
-		if levelsEnv, err := s.callRPC(ctx, map[string]any{"type": "get_available_thinking_levels"}); err == nil {
+		if levelsEnv, err := s.callRPC(cctx, map[string]any{"type": "get_available_thinking_levels"}); err == nil {
 			var ld struct {
 				Levels []string `json:"levels"`
 			}
@@ -504,7 +643,7 @@ func (s *piRPCSession) applyConfigLive(ctx context.Context, applyModel bool, mod
 		}
 	}
 	if applyThinking && thinking != "" {
-		if _, err := s.callRPC(ctx, map[string]any{
+		if _, err := s.callRPC(cctx, map[string]any{
 			"type":  "set_thinking_level",
 			"level": thinking,
 		}); err != nil {
@@ -512,11 +651,11 @@ func (s *piRPCSession) applyConfigLive(ctx context.Context, applyModel bool, mod
 		}
 	}
 	if applyModel && model != "" {
-		if stateEnv, err := s.callRPC(ctx, map[string]any{"type": "get_state"}); err == nil {
+		if stateEnv, err := s.callRPC(cctx, map[string]any{"type": "get_state"}); err == nil {
 			s.applyPiStateData(stateEnv.Data)
 		}
 	}
-	if applyMode && mode != sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+	if applyMode && mode != sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED && CanonicalTool(s.tool) != "omp" {
 		// Ignore response errors if custom command isn't active in tests.
 		_ = s.proc.writeLine(map[string]any{
 			"type":              "prompt",
@@ -590,7 +729,11 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 		model = cfg.Model
 	}
 
-	if trimmed == "/btw" || strings.HasPrefix(trimmed, "/btw ") {
+	if q, ok := isBtwCommand(trimmed); ok {
+		if CanonicalTool(s.tool) == "omp" {
+			s.handleOutOfBandBtw(trimmed, q)
+			return nil
+		}
 		s.cancelIdleSettle()
 		s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
 			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
@@ -601,7 +744,6 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 			Model:  model,
 			Status: "旁白思考中…",
 		})
-		q := strings.TrimSpace(strings.TrimPrefix(trimmed, "/btw"))
 		msg := "/sidekick-btw"
 		if q != "" {
 			msg = "/sidekick-btw " + q
@@ -614,22 +756,7 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 	}
 
 	if trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ") {
-		s.cancelIdleSettle()
-		instructions := strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact"))
-		s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
-			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
-		})
-		s.setRunning(true)
-		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
-			Active: true,
-			Model:  model,
-			Status: "正在压缩上下文…",
-		})
-		cmd := map[string]any{"type": "compact"}
-		if instructions != "" {
-			cmd["customInstructions"] = instructions
-		}
-		return s.proc.writeLine(cmd)
+		return s.Compact(ctx, strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact")))
 	}
 
 	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
@@ -670,10 +797,72 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 	return nil
 }
 
+func (s *piRPCSession) Compact(_ context.Context, instructions string) error {
+	s.cancelIdleSettle()
+	model := s.Config().GetModel()
+	trimmed := strings.TrimSpace(instructions)
+	s.beginCompact(model, trimmed)
+	cmd := map[string]any{"type": "compact"}
+	if trimmed != "" {
+		cmd["customInstructions"] = trimmed
+	}
+	if err := s.proc.writeLine(cmd); err != nil {
+		s.finishCompact(model, err.Error(), 0)
+		return err
+	}
+	return nil
+}
+
+func (s *piRPCSession) cancelPendingUIRequests() {
+	s.uiMu.Lock()
+	if len(s.uiMethod) == 0 {
+		s.uiMu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(s.uiMethod))
+	for id := range s.uiMethod {
+		ids = append(ids, id)
+		delete(s.uiMethod, id)
+		delete(s.uiTool, id)
+		delete(s.uiMultiSelect, id)
+	}
+	s.uiMu.Unlock()
+
+	for _, reqID := range ids {
+		s.resolveRequest(reqID)
+		_ = s.proc.writeLine(map[string]any{
+			"type":      "extension_ui_response",
+			"id":        reqID,
+			"cancelled": true,
+		})
+	}
+}
+
 func (s *piRPCSession) Interrupt(_ context.Context) error {
 	s.cancelIdleSettle()
+	s.cancelPendingUIRequests()
+	if s.Config().GetIsRunning() {
+		s.streamMu.Lock()
+		s.curStatus = "正在停止…"
+		thinking := strings.TrimSpace(s.curThinking.String())
+		text := s.curText.String()
+		model := chooseNonEmpty(s.curModel, s.Config().GetModel())
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: thinking,
+			Text:     text,
+			Status:   "正在停止…",
+			Model:    model,
+		})
+		s.flushDraftNow()
+	}
 	_ = s.proc.writeLine(map[string]any{"type": "clear_queue"})
-	return s.proc.writeLine(map[string]any{"type": "abort"})
+	err := s.proc.writeLine(map[string]any{"type": "abort"})
+	if !s.inAgentTurn.Load() && s.Config().GetIsRunning() {
+		s.scheduleIdleSettle(2500 * time.Millisecond)
+	}
+	return err
 }
 
 func (s *piRPCSession) RespondRequest(_ context.Context, req *sidekickv1.RespondRuntimeRequest) error {
@@ -781,16 +970,23 @@ func (s *piRPCSession) handleLine(raw []byte) {
 		}
 		if env.Command == "compact" {
 			s.cancelIdleSettle()
-			s.settleIdleTurn()
+			model := s.Config().GetModel()
 			if !env.Success && env.Error != "" {
-				s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
-					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[上下文压缩失败] " + env.Error}},
-				})
-			} else {
-				s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
-					Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "上下文已完成压缩，关键状态已保留。"}},
-				})
+				s.finishCompact(model, env.Error, 0)
+				return
 			}
+			var compactRes struct {
+				TokensBefore uint64 `json:"tokensBefore"`
+			}
+			if len(env.Data) > 0 && json.Unmarshal(env.Data, &compactRes) == nil && compactRes.TokensBefore > 0 {
+				s.setCompactBeforeTokens(compactRes.TokensBefore)
+			}
+			go func() {
+				qctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+				s.refreshStats(qctx)
+				cancel()
+				s.finishCompact(s.Config().GetModel(), "", s.Config().GetContextUsage().GetUsedTokens())
+			}()
 			return
 		}
 		if !env.Success && env.Error != "" {
@@ -919,6 +1115,7 @@ func (s *piRPCSession) handleLine(raw []byte) {
 		s.inAgentTurn.Store(false)
 		s.cancelIdleSettle()
 		s.settleIdleTurn()
+		go s.refreshStatsAsync()
 	}
 }
 
@@ -1081,6 +1278,16 @@ func (s *piRPCSession) handleMessageEnd(raw []byte) {
 			StopReason   string          `json:"stopReason"`
 			ErrorMessage string          `json:"errorMessage"`
 			Content      json.RawMessage `json:"content"`
+			Usage        *struct {
+				Input       uint64 `json:"input"`
+				Output      uint64 `json:"output"`
+				CacheRead   uint64 `json:"cacheRead"`
+				CacheWrite  uint64 `json:"cacheWrite"`
+				TotalTokens uint64 `json:"totalTokens"`
+				Cost        *struct {
+					Total float64 `json:"total"`
+				} `json:"cost"`
+			} `json:"usage"`
 		} `json:"message"`
 	}
 	if json.Unmarshal(raw, &msgEnv) != nil || msgEnv.Message.Role != "assistant" {
@@ -1088,6 +1295,44 @@ func (s *piRPCSession) handleMessageEnd(raw []byte) {
 	}
 	parts := parsePiContentParts(msgEnv.Message.Content)
 	model := chooseNonEmpty(msgEnv.Message.Model, s.Config().GetModel())
+	if u := msgEnv.Message.Usage; u != nil {
+		used := u.TotalTokens
+		if used == 0 {
+			used = u.Input + u.CacheRead + u.CacheWrite + u.Output
+		}
+		if used > 0 {
+			maxWin := s.activeModelContextWindow(model)
+			if maxWin == 0 {
+				if prev := s.Config().GetContextUsage(); prev != nil {
+					maxWin = prev.GetMaxTokens()
+				}
+			}
+			cu := &sidekickv1.ContextUsage{
+				UsedTokens:       used,
+				MaxTokens:        maxWin,
+				Percent:          computeContextPercent(used, maxWin),
+				InputTokens:      u.Input,
+				OutputTokens:     u.Output,
+				CacheReadTokens:  u.CacheRead,
+				CacheWriteTokens: u.CacheWrite,
+			}
+			if prev := s.Config().GetContextUsage(); prev != nil {
+				cu.InputTokens += prev.GetInputTokens()
+				cu.OutputTokens += prev.GetOutputTokens()
+				cu.CacheReadTokens += prev.GetCacheReadTokens()
+				cu.CacheWriteTokens += prev.GetCacheWriteTokens()
+				if prev.GetHasCost() {
+					cu.CostUsd = prev.GetCostUsd()
+					cu.HasCost = true
+				}
+			}
+			if u.Cost != nil && u.Cost.Total > 0 {
+				cu.CostUsd += u.Cost.Total
+				cu.HasCost = true
+			}
+			s.setContextUsage(cu)
+		}
+	}
 
 	var nonToolParts []*sidekickv1.Part
 	var toolParts []*sidekickv1.ToolCallPart

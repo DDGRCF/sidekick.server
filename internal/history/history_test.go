@@ -328,10 +328,12 @@ func TestRegistryAndAntigravity(t *testing.T) {
 		"codex":       {Root: filepath.Join("testdata", "codex")},
 		"claude":      {Root: filepath.Join(empty, "claude")},
 		"pi":          {Root: filepath.Join("testdata", "pi")},
+		"omp":         {Root: filepath.Join(empty, "omp")},
 		"devin":       {Root: filepath.Join(empty, "devin.db")},
 		"antigravity": {Root: filepath.Join(empty, "agy")},
+		"grok":        {Root: filepath.Join(empty, "grok")},
 	})
-	if !reg.SupportsStructured("codex") || !reg.SupportsStructured("antigravity") || !reg.SupportsStructured("agy") {
+	if !reg.SupportsStructured("codex") || !reg.SupportsStructured("antigravity") || !reg.SupportsStructured("agy") || !reg.SupportsStructured("omp") || !reg.SupportsStructured("grok") {
 		t.Fatalf("unexpected structured support flags")
 	}
 	entries, _, err := reg.ListHistory(context.Background(), "", "", 50, "")
@@ -355,8 +357,10 @@ func TestRegistryAndAntigravity(t *testing.T) {
 		"codex":       {Root: filepath.Join(empty, "codex")},
 		"claude":      {Root: filepath.Join(empty, "claude")},
 		"pi":          {Root: filepath.Join(empty, "pi")},
+		"omp":         {Root: filepath.Join(empty, "omp")},
 		"devin":       {Root: filepath.Join(empty, "devin.db")},
 		"antigravity": {Root: agyRoot},
+		"grok":        {Root: filepath.Join(empty, "grok")},
 	})
 	agyMsgs, _, err := agyReg.GetMessages(context.Background(), "agy", "agy-conv-1", 0, 10)
 	if err != nil || len(agyMsgs) != 4 {

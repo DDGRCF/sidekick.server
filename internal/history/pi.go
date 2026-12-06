@@ -47,6 +47,7 @@ type piNode struct {
 	ID        string `json:"id"`
 	ParentID  string `json:"parentId"`
 	Cwd       string `json:"cwd"`
+	Title     string `json:"title"`
 	Timestamp string `json:"timestamp"`
 	Message   *struct {
 		Role       string          `json:"role"`
@@ -108,6 +109,12 @@ func parsePiFile(path string) (piParsed, error) {
 			}
 			if n.Cwd != "" {
 				res.cwd = n.Cwd
+			}
+			continue
+		}
+		if n.Type == "title" {
+			if t := Preview(n.Title); t != "" {
+				res.title = t
 			}
 			continue
 		}
@@ -353,8 +360,8 @@ func readPiHeaderMeta(path string) (id, cwd string) {
 	return "", ""
 }
 
-func parsePiSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, string, error) {
-	cacheKey := "pi\x00" + meta.path
+func parseTreeJSONLSummary(provider string, meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, string, error) {
+	cacheKey := provider + "\x00" + meta.path
 	if v, ok := historySummaryCache.Load(cacheKey); ok {
 		c := v.(cachedHistorySummary)
 		if c.size == meta.size && c.modNano == meta.modNano {
@@ -373,10 +380,10 @@ func parsePiSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, strin
 			entry = &sidekickv1.HistoryEntry{
 				Conversation: &sidekickv1.Conversation{
 					Id:        parsed.id,
-					Provider:  "pi",
+					Provider:  provider,
 					Resumable: true,
 				},
-				Tool:          "pi",
+				Tool:          provider,
 				Cwd:           parsed.cwd,
 				Title:         parsed.title,
 				CreatedUnixMs: parsed.createdMs,
@@ -407,24 +414,31 @@ func parsePiSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, strin
 						updatedMs = ts
 					}
 				}
-				if n.Type == "session" {
+				switch n.Type {
+				case "session":
 					if n.ID != "" {
 						id = n.ID
 					}
 					if n.Cwd != "" {
 						cwd = n.Cwd
 					}
-				} else if n.Type == "message" && n.Message != nil {
-					if msg := convertPiNode(n); msg != nil {
-						if captureTitle && title == "" && msg.Role == sidekickv1.Role_ROLE_USER {
-							for _, pt := range msg.Parts {
-								if tp := pt.GetText(); tp != nil && tp.Text != "" {
-									title = Preview(tp.Text)
-									break
+				case "title":
+					if t := Preview(n.Title); t != "" {
+						title = t
+					}
+				case "message":
+					if n.Message != nil {
+						if msg := convertPiNode(n); msg != nil {
+							if captureTitle && title == "" && msg.Role == sidekickv1.Role_ROLE_USER {
+								for _, pt := range msg.Parts {
+									if tp := pt.GetText(); tp != nil && tp.Text != "" {
+										title = Preview(tp.Text)
+										break
+									}
 								}
 							}
+							previewMsgs = append(previewMsgs, msg)
 						}
-						previewMsgs = append(previewMsgs, msg)
 					}
 				}
 			}
@@ -448,10 +462,10 @@ func parsePiSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, strin
 			entry = &sidekickv1.HistoryEntry{
 				Conversation: &sidekickv1.Conversation{
 					Id:        id,
-					Provider:  "pi",
+					Provider:  provider,
 					Resumable: true,
 				},
-				Tool:          "pi",
+				Tool:          provider,
 				Cwd:           cwd,
 				Title:         title,
 				CreatedUnixMs: createdMs,
@@ -473,6 +487,10 @@ func parsePiSummary(meta jsonlFileMeta) (*sidekickv1.HistoryEntry, string, strin
 
 // List enumerates recent pi conversations under root using cached head/tail summaries.
 func (p PiParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
+	return listTreeJSONL(ctx, p.Provider(), root)
+}
+
+func listTreeJSONL(ctx context.Context, provider, root string) ([]*sidekickv1.HistoryEntry, error) {
 	files, err := collectRecentJSONLFiles(ctx, root, fastListMaxScanFiles)
 	if err != nil {
 		return nil, err
@@ -482,7 +500,7 @@ func (p PiParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryE
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		e, _, _, perr := parsePiSummary(f)
+		e, _, _, perr := parseTreeJSONLSummary(provider, f)
 		if perr != nil || e == nil {
 			continue
 		}
@@ -496,6 +514,10 @@ func (p PiParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryE
 
 // Find locates the pi JSONL transcript for convID under root via header-only lookup.
 func (p PiParser) Find(ctx context.Context, root, convID string) (Handle, error) {
+	return findTreeJSONL(ctx, p.Provider(), root, convID)
+}
+
+func findTreeJSONL(ctx context.Context, provider, root, convID string) (Handle, error) {
 	files, err := collectRecentJSONLFiles(ctx, root, 0)
 	if err != nil {
 		return Handle{}, err
@@ -506,7 +528,7 @@ func (p PiParser) Find(ctx context.Context, root, convID string) (Handle, error)
 		}
 		if strings.Contains(f.name, convID) {
 			if id, cwd := readPiHeaderMeta(f.path); id == convID {
-				return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
+				return Handle{Provider: provider, ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
 			}
 		}
 	}
@@ -514,25 +536,25 @@ func (p PiParser) Find(ctx context.Context, root, convID string) (Handle, error)
 		if ctx.Err() != nil {
 			return Handle{}, ctx.Err()
 		}
-		cacheKey := "pi\x00" + f.path
+		cacheKey := provider + "\x00" + f.path
 		if v, ok := historySummaryCache.Load(cacheKey); ok {
 			c := v.(cachedHistorySummary)
 			if c.id == convID {
-				return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: c.cwd, Resumable: true}, nil
+				return Handle{Provider: provider, ConversationID: convID, Path: f.path, Cwd: c.cwd, Resumable: true}, nil
 			}
 			if c.size == f.size && c.modNano == f.modNano && c.id != "" {
 				continue
 			}
 		}
 		if id, cwd := readPiHeaderMeta(f.path); id == convID {
-			return Handle{Provider: p.Provider(), ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
+			return Handle{Provider: provider, ConversationID: convID, Path: f.path, Cwd: cwd, Resumable: true}, nil
 		}
 	}
 	return Handle{}, ErrNotFound
 }
 
-func loadPiMessagesCached(path string) ([]*sidekickv1.Message, []string, error) {
-	return loadOrParseTranscript("pi", path, func() ([]*sidekickv1.Message, []string, error) {
+func loadTreeJSONLMessagesCached(provider, path string) ([]*sidekickv1.Message, []string, error) {
+	return loadOrParseTranscript(provider, path, func() ([]*sidekickv1.Message, []string, error) {
 		parsed, err := parsePiFile(path)
 		if err != nil {
 			return nil, nil, err
@@ -543,7 +565,11 @@ func loadPiMessagesCached(path string) ([]*sidekickv1.Message, []string, error) 
 
 // Messages returns normalized messages on the flattened main chain.
 func (PiParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
-	msgs, _, err := loadPiMessagesCached(h.Path)
+	return messagesTreeJSONL("pi", h, afterSeq, beforeSeq, limit)
+}
+
+func messagesTreeJSONL(provider string, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
+	msgs, _, err := loadTreeJSONLMessagesCached(provider, h.Path)
 	if err != nil {
 		return nil, false, err
 	}
@@ -553,6 +579,10 @@ func (PiParser) Messages(_ context.Context, h Handle, afterSeq, beforeSeq uint64
 
 // Watch watches the pi JSONL transcript, emitting Reset when truncated or switched to a forked branch.
 func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
+	return watchTreeJSONL(ctx, "pi", h)
+}
+
+func watchTreeJSONL(ctx context.Context, provider string, h Handle) (<-chan Event, error) {
 	ch := make(chan Event, 32)
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -562,7 +592,7 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 	_ = watcher.Add(h.Path)
 
 	prevSig := statSig(h.Path)
-	initMsgs, prevChain, err := loadPiMessagesCached(h.Path)
+	initMsgs, prevChain, err := loadTreeJSONLMessagesCached(provider, h.Path)
 	if err != nil {
 		_ = watcher.Close()
 		return nil, err
@@ -592,7 +622,7 @@ func (PiParser) Watch(ctx context.Context, h Handle) (<-chan Event, error) {
 			}
 			prevSig = cur
 
-			msgs, chainIDs, err := loadPiMessagesCached(h.Path)
+			msgs, chainIDs, err := loadTreeJSONLMessagesCached(provider, h.Path)
 			if err != nil {
 				select {
 				case ch <- Event{Err: err}:

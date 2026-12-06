@@ -540,6 +540,7 @@ func (s *fakeRuntimePagedSess) Tool() string                             { retur
 func (s *fakeRuntimePagedSess) Cwd() string                              { return s.cwd }
 func (s *fakeRuntimePagedSess) Config() *sidekickv1.SessionConfig        { return nil }
 func (s *fakeRuntimePagedSess) SendPrompt(context.Context, string) error { return nil }
+func (s *fakeRuntimePagedSess) Compact(context.Context, string) error    { return nil }
 func (s *fakeRuntimePagedSess) Interrupt(context.Context) error          { return nil }
 func (s *fakeRuntimePagedSess) Close() error                             { return nil }
 func (s *fakeRuntimePagedSess) PendingRequests() []*sidekickv1.RuntimeRequest {

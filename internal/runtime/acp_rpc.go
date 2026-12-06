@@ -82,14 +82,24 @@ type acpRPCSession struct {
 	replayMessages  map[string]*acpReplayMessageState
 	replayAnonRole  string
 	replayAnonIndex int
+
+	usageMu      sync.Mutex
+	ctxUsage     *sidekickv1.ContextUsage
+	modelCtxWins map[string]uint64
+	seenCostIDs  map[string]bool
 }
 
 func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 	bin := "agy"
-	if spec.Tool == "devin" {
+	args := []string{"acp"}
+	switch spec.Tool {
+	case "devin":
 		bin = "devin"
+	case "grok":
+		bin = "grok"
+		args = []string{"agent", "stdio"}
 	}
-	proc, err := startStdioProc(ctx, spec, bin, []string{"acp"}, nil)
+	proc, err := startStdioProc(ctx, spec, bin, args, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +120,8 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 		toolResultSeq: make(map[string]uint64),
 		toolMeta:      make(map[string]acpToolMeta),
 		toolLastEmit:  make(map[string]time.Time),
+		modelCtxWins:  make(map[string]uint64),
+		seenCostIDs:   make(map[string]bool),
 	}
 	s.cfg.SupportsSteer = true
 	s.cfg.SupportsMidTurnConfig = true
@@ -133,6 +145,13 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 	}); err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("%s acp initialize: %w", bin, err)
+	}
+
+	if spec.Tool == "grok" {
+		if _, err := s.call(initCtx, "authenticate", map[string]any{"methodId": "cached_token"}); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("%s acp authenticate: %w", bin, err)
+		}
 	}
 
 	if spec.ResumeConvID != "" {
@@ -165,9 +184,19 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 
 func (s *acpRPCSession) Close() error {
 	s.cancel()
+	s.cancelPendingRequests()
+	s.failPending()
 	err := s.proc.close()
 	s.markClosed("session stopped")
 	return err
+}
+
+func (s *acpRPCSession) notify(method string, params any) error {
+	return s.proc.writeLine(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
 }
 
 func (s *acpRPCSession) call(ctx context.Context, method string, params any) (jsonRPCResponse, error) {
@@ -319,6 +348,9 @@ func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawM
 				ModelID string `json:"modelId"`
 				ID      string `json:"id"`
 				Name    string `json:"name"`
+				Meta    *struct {
+					TotalContextTokens uint64 `json:"totalContextTokens"`
+				} `json:"_meta"`
 			} `json:"availableModels"`
 		} `json:"models"`
 		ConfigOptions []struct {
@@ -371,6 +403,9 @@ func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawM
 		}
 	}
 
+	if parsed.Models != nil {
+		s.recordACPModelContextWindows(parsed.Models.AvailableModels)
+	}
 	if len(models) == 0 && parsed.Models != nil {
 		curModel = chooseNonEmpty(curModel, parsed.Models.CurrentModelID)
 		for _, m := range parsed.Models.AvailableModels {
@@ -458,22 +493,34 @@ func (s *acpRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSessio
 	s.mu.Unlock()
 
 	if modelChanged && s.sessionID != "" {
+		cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
+		defer cancel()
 		if cid := s.findConfigID("model"); cid != "" {
-			_, _ = s.call(ctx, "session/set_config_option", map[string]any{
+			_, _ = s.call(cctx, "session/set_config_option", map[string]any{
 				"sessionId": s.sessionID,
 				"configId":  cid,
 				"value":     nextModel,
 			})
 		} else {
-			_, _ = s.call(ctx, "session/set_model", map[string]any{
+			_, _ = s.call(cctx, "session/set_model", map[string]any{
 				"sessionId": s.sessionID,
 				"modelId":   nextModel,
 			})
 		}
-	}
-	if thinkingChanged && s.sessionID != "" {
+		if thinkingChanged {
+			if cid := s.findConfigID("thought_level", "thinking"); cid != "" {
+				_, _ = s.call(cctx, "session/set_config_option", map[string]any{
+					"sessionId": s.sessionID,
+					"configId":  cid,
+					"value":     nextThinking,
+				})
+			}
+		}
+	} else if thinkingChanged && s.sessionID != "" {
 		if cid := s.findConfigID("thought_level", "thinking"); cid != "" {
-			_, _ = s.call(ctx, "session/set_config_option", map[string]any{
+			cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, _ = s.call(cctx, "session/set_config_option", map[string]any{
 				"sessionId": s.sessionID,
 				"configId":  cid,
 				"value":     nextThinking,
@@ -483,10 +530,17 @@ func (s *acpRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSessio
 	return s.Config(), nil
 }
 
-func (s *acpRPCSession) SendPrompt(_ context.Context, text string) error {
+func (s *acpRPCSession) SendPrompt(ctx context.Context, text string) error {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
+	}
+	if q, ok := isBtwCommand(trimmed); ok {
+		s.handleOutOfBandBtw(trimmed, q)
+		return nil
+	}
+	if trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ") {
+		return s.Compact(ctx, strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact")))
 	}
 	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
 		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
@@ -530,11 +584,250 @@ func (s *acpRPCSession) SendPrompt(_ context.Context, text string) error {
 	return nil
 }
 
+func (s *acpRPCSession) Compact(_ context.Context, instructions string) error {
+	model := s.Config().GetModel()
+	trimmed := strings.TrimSpace(instructions)
+	s.beginCompact(model, trimmed)
+	cmd := "/compact"
+	if trimmed != "" {
+		cmd = "/compact " + trimmed
+	}
+	s.turnMu.Lock()
+	s.inFlight++
+	s.turnMu.Unlock()
+	go s.runPrompt(cmd)
+	return nil
+}
+
+func (s *acpRPCSession) RefreshUsage(ctx context.Context) {
+	if s.tool != "antigravity" {
+		return
+	}
+	q := fetchAntigravityQuota(ctx, s.cmdFactory, s.cwd, s.Config().GetModel(), 15*time.Second)
+	if q != nil {
+		s.setQuota(q)
+	}
+}
+
+func (s *acpRPCSession) applyContextUsageUpdate(used, size uint64) {
+	if used == 0 && size == 0 {
+		return
+	}
+	s.usageMu.Lock()
+	cur := &sidekickv1.ContextUsage{Percent: -1}
+	if s.ctxUsage != nil {
+		cur.InputTokens = s.ctxUsage.InputTokens
+		cur.OutputTokens = s.ctxUsage.OutputTokens
+		cur.CacheReadTokens = s.ctxUsage.CacheReadTokens
+		cur.CacheWriteTokens = s.ctxUsage.CacheWriteTokens
+		cur.MaxTokens = s.ctxUsage.MaxTokens
+	}
+	cur.UsedTokens = used
+	if size > 0 {
+		cur.MaxTokens = size
+	}
+	cur.Percent = computeContextPercent(cur.UsedTokens, cur.MaxTokens)
+	s.ctxUsage = cur
+	s.usageMu.Unlock()
+	s.setContextUsage(cur)
+}
+
+type grokUsagePayload struct {
+	InputTokens         uint64 `json:"inputTokens"`
+	OutputTokens        uint64 `json:"outputTokens"`
+	CachedReadTokens    uint64 `json:"cachedReadTokens"`
+	CacheCreationTokens uint64 `json:"cacheCreationTokens"`
+	TotalTokens         uint64 `json:"totalTokens"`
+	CostUsdTicks        uint64 `json:"costUsdTicks"`
+}
+
+func (s *acpRPCSession) recordACPModelContextWindows(models []struct {
+	ModelID string `json:"modelId"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Meta    *struct {
+		TotalContextTokens uint64 `json:"totalContextTokens"`
+	} `json:"_meta"`
+}) {
+	if len(models) == 0 {
+		return
+	}
+	s.usageMu.Lock()
+	if s.modelCtxWins == nil {
+		s.modelCtxWins = make(map[string]uint64)
+	}
+	for _, m := range models {
+		id := chooseNonEmpty(m.ModelID, m.ID)
+		if id != "" && m.Meta != nil && m.Meta.TotalContextTokens > 0 {
+			s.modelCtxWins[id] = m.Meta.TotalContextTokens
+		}
+	}
+	s.usageMu.Unlock()
+}
+
+func (s *acpRPCSession) lookupModelContextWindowLocked(modelID string) uint64 {
+	if w := s.modelCtxWins[strings.TrimSpace(modelID)]; w > 0 {
+		return w
+	}
+	for _, w := range s.modelCtxWins {
+		if w > 0 {
+			return w
+		}
+	}
+	if s.tool == "grok" {
+		return 256_000
+	}
+	return 0
+}
+
+func (s *acpRPCSession) applyGrokUsage(promptID string, totalHint uint64, u *grokUsagePayload) {
+	if u == nil && totalHint == 0 {
+		return
+	}
+	var in, out, cacheRead, cacheWrite, total, costTicks uint64
+	if u != nil {
+		in = u.InputTokens
+		out = u.OutputTokens
+		cacheRead = u.CachedReadTokens
+		cacheWrite = u.CacheCreationTokens
+		total = u.TotalTokens
+		costTicks = u.CostUsdTicks
+	}
+	if total == 0 {
+		total = totalHint
+	}
+	if total == 0 {
+		total = in + out
+	}
+	if total == 0 && in == 0 && out == 0 {
+		return
+	}
+	modelID := s.Config().GetModel()
+	s.usageMu.Lock()
+	cur := &sidekickv1.ContextUsage{Percent: -1}
+	if s.ctxUsage != nil {
+		cur.MaxTokens = s.ctxUsage.MaxTokens
+		cur.CostUsd = s.ctxUsage.CostUsd
+		cur.HasCost = s.ctxUsage.HasCost
+	}
+	cur.UsedTokens = total
+	cur.InputTokens = in
+	cur.OutputTokens = out
+	cur.CacheReadTokens = cacheRead
+	cur.CacheWriteTokens = cacheWrite
+	if cur.MaxTokens == 0 {
+		cur.MaxTokens = s.lookupModelContextWindowLocked(modelID)
+	}
+	if costTicks > 0 {
+		key := strings.TrimSpace(promptID)
+		alreadySeen := key != "" && s.seenCostIDs[key]
+		if !alreadySeen {
+			if key != "" {
+				if s.seenCostIDs == nil {
+					s.seenCostIDs = make(map[string]bool)
+				}
+				s.seenCostIDs[key] = true
+			}
+			cur.CostUsd += float64(costTicks) / 1e10
+			cur.HasCost = true
+		}
+	}
+	cur.Percent = computeContextPercent(cur.UsedTokens, cur.MaxTokens)
+	s.ctxUsage = cur
+	s.usageMu.Unlock()
+	s.setContextUsage(cur)
+}
+
+func (s *acpRPCSession) applyPromptUsage(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var res struct {
+		Usage *struct {
+			InputTokens       uint64 `json:"inputTokens"`
+			OutputTokens      uint64 `json:"outputTokens"`
+			CachedReadTokens  uint64 `json:"cachedReadTokens"`
+			CachedWriteTokens uint64 `json:"cachedWriteTokens"`
+			TotalTokens       uint64 `json:"totalTokens"`
+		} `json:"usage"`
+		Meta *struct {
+			PromptID    string            `json:"promptId"`
+			TotalTokens uint64            `json:"totalTokens"`
+			Usage       *grokUsagePayload `json:"usage"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(raw, &res) != nil {
+		return
+	}
+	if res.Meta != nil && (res.Meta.Usage != nil || res.Meta.TotalTokens > 0) {
+		s.applyGrokUsage(res.Meta.PromptID, res.Meta.TotalTokens, res.Meta.Usage)
+		return
+	}
+	if res.Usage == nil {
+		return
+	}
+	u := res.Usage
+	total := u.TotalTokens
+	if total == 0 {
+		total = u.InputTokens + u.OutputTokens
+	}
+	if total == 0 && u.InputTokens == 0 && u.OutputTokens == 0 {
+		return
+	}
+	modelID := s.Config().GetModel()
+	s.usageMu.Lock()
+	cur := &sidekickv1.ContextUsage{Percent: -1}
+	if s.ctxUsage != nil {
+		cur.UsedTokens = s.ctxUsage.UsedTokens
+		cur.MaxTokens = s.ctxUsage.MaxTokens
+		cur.CostUsd = s.ctxUsage.CostUsd
+		cur.HasCost = s.ctxUsage.HasCost
+	}
+	cur.InputTokens = u.InputTokens
+	cur.OutputTokens = u.OutputTokens
+	cur.CacheReadTokens = u.CachedReadTokens
+	cur.CacheWriteTokens = u.CachedWriteTokens
+	if cur.UsedTokens == 0 {
+		cur.UsedTokens = total
+	}
+	if cur.MaxTokens == 0 {
+		cur.MaxTokens = s.lookupModelContextWindowLocked(modelID)
+	}
+	cur.Percent = computeContextPercent(cur.UsedTokens, cur.MaxTokens)
+	s.ctxUsage = cur
+	s.usageMu.Unlock()
+	s.setContextUsage(cur)
+}
+
 func (s *acpRPCSession) runPrompt(text string) {
-	_, err := s.call(context.Background(), "session/prompt", map[string]any{
+	resp, err := s.call(context.Background(), "session/prompt", map[string]any{
 		"sessionId": s.sessionID,
 		"prompt":    []map[string]any{{"type": "text", "text": text}},
 	})
+	if err == nil {
+		s.applyPromptUsage(resp.Result)
+	}
+	if s.isCompactActive() {
+		if err != nil && isACPBusyError(err) {
+			s.turnMu.Lock()
+			s.queuedPrompts = append(s.queuedPrompts, text)
+			s.turnMu.Unlock()
+			s.finishOnePrompt()
+			return
+		}
+		s.streamMu.Lock()
+		s.curThinking.Reset()
+		s.curText.Reset()
+		s.curStatus = ""
+		s.streamMu.Unlock()
+		var compactErr string
+		if err != nil {
+			compactErr = err.Error()
+		}
+		s.finishCompact(s.Config().GetModel(), compactErr, s.Config().GetContextUsage().GetUsedTokens())
+		s.finishOnePrompt()
+		return
+	}
 	if err != nil {
 		if isACPBusyError(err) {
 			// Agent cannot accept concurrent prompts: hold the message locally and
@@ -543,7 +836,7 @@ func (s *acpRPCSession) runPrompt(text string) {
 			s.turnMu.Lock()
 			s.queuedPrompts = append(s.queuedPrompts, text)
 			s.turnMu.Unlock()
-		} else {
+		} else if !isACPCancelledError(err) {
 			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", &sidekickv1.Part{
 				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "[发送失败] " + err.Error()}},
 			})
@@ -561,6 +854,16 @@ func isACPBusyError(err error) bool {
 		strings.Contains(msg, "busy") ||
 		strings.Contains(msg, "already active") ||
 		strings.Contains(msg, "concurrent")
+}
+
+func isACPCancelledError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "cancel") ||
+		strings.Contains(msg, "-32800") ||
+		strings.Contains(msg, "abort")
 }
 
 func (s *acpRPCSession) finishOnePrompt() {
@@ -619,17 +922,71 @@ func (s *acpRPCSession) finalizePromptTurn() {
 	s.setRunning(false)
 }
 
-func (s *acpRPCSession) Interrupt(ctx context.Context) error {
+func (s *acpRPCSession) cancelPendingRequests() {
+	s.srvMu.Lock()
+	if len(s.srvReqs) == 0 {
+		s.srvMu.Unlock()
+		return
+	}
+	reqs := make(map[string]acpServerReq, len(s.srvReqs))
+	for id, sr := range s.srvReqs {
+		reqs[id] = sr
+		delete(s.srvReqs, id)
+	}
+	s.srvMu.Unlock()
+
+	for reqID, sr := range reqs {
+		s.resolveRequest(reqID)
+		var rawID any
+		_ = json.Unmarshal(sr.rpcID, &rawID)
+		var result any
+		if sr.method == "session/request_permission" {
+			result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+		} else {
+			result = map[string]any{"action": "cancel"}
+		}
+		_ = s.proc.writeLine(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rawID,
+			"result":  result,
+		})
+	}
+}
+
+func (s *acpRPCSession) Interrupt(_ context.Context) error {
 	// A user-initiated stop also discards locally queued fallback prompts:
 	// interrupt means "stop everything", not "finish this turn then keep going".
 	s.turnMu.Lock()
 	s.queuedPrompts = nil
+	inFlight := s.inFlight
 	s.turnMu.Unlock()
-	if s.sessionID == "" {
-		return nil
+
+	s.cancelPendingRequests()
+
+	var notifyErr error
+	if s.sessionID != "" {
+		// ACP defines session/cancel as a JSON-RPC notification (no id, no response).
+		notifyErr = s.notify("session/cancel", map[string]any{"sessionId": s.sessionID})
 	}
-	_, err := s.call(ctx, "session/cancel", map[string]any{"sessionId": s.sessionID})
-	return err
+
+	if inFlight > 0 {
+		s.streamMu.Lock()
+		s.curStatus = "正在停止…"
+		thinking := strings.TrimSpace(s.curThinking.String())
+		text := s.curText.String()
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: thinking,
+			Text:     text,
+			Status:   "正在停止…",
+			Model:    s.Config().GetModel(),
+		})
+		s.flushDraftNow()
+	} else if s.Config().GetIsRunning() {
+		s.finalizePromptTurn()
+	}
+	return notifyErr
 }
 
 func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.RespondRuntimeRequest) error {
@@ -763,8 +1120,35 @@ func (s *acpRPCSession) handleLine(raw []byte) {
 		s.handleServerRequest(msg)
 		return
 	}
-	if msg.Method == "session/update" {
+	switch msg.Method {
+	case "session/update":
 		s.handleSessionUpdate(msg.Params)
+	case "_x.ai/models/update":
+		var mp struct {
+			AvailableModels []struct {
+				ModelID string `json:"modelId"`
+				ID      string `json:"id"`
+				Name    string `json:"name"`
+				Meta    *struct {
+					TotalContextTokens uint64 `json:"totalContextTokens"`
+				} `json:"_meta"`
+			} `json:"availableModels"`
+		}
+		if json.Unmarshal(msg.Params, &mp) == nil {
+			s.recordACPModelContextWindows(mp.AvailableModels)
+		}
+	case "_x.ai/session_notification":
+		var np struct {
+			Update struct {
+				SessionUpdate string            `json:"sessionUpdate"`
+				PromptID      string            `json:"prompt_id"`
+				PromptIDCamel string            `json:"promptId"`
+				Usage         *grokUsagePayload `json:"usage"`
+			} `json:"update"`
+		}
+		if json.Unmarshal(msg.Params, &np) == nil && np.Update.SessionUpdate == "turn_completed" && np.Update.Usage != nil {
+			s.applyGrokUsage(chooseNonEmpty(np.Update.PromptID, np.Update.PromptIDCamel), 0, np.Update.Usage)
+		}
 	}
 }
 
@@ -884,7 +1268,8 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 			SessionUpdate string `json:"sessionUpdate"`
 			MessageID     string `json:"messageId"`
 			Meta          struct {
-				ClientMessageID string `json:"cognition.ai/clientMessageId"`
+				ClientMessageID string          `json:"cognition.ai/clientMessageId"`
+				SubagentContext json.RawMessage `json:"cognition.ai/subagent_context"`
 			} `json:"_meta"`
 			Content    json.RawMessage `json:"content"`
 			ToolCallID string          `json:"toolCallId"`
@@ -893,6 +1278,8 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 			Status     string          `json:"status"`
 			RawInput   json.RawMessage `json:"rawInput"`
 			RawOutput  json.RawMessage `json:"rawOutput"`
+			Used       uint64          `json:"used"`
+			Size       uint64          `json:"size"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &env) != nil {
@@ -914,7 +1301,7 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 		txt := extractACPOutputText(nil, u.Content)
 		if replaying {
 			s.recordReplayText(u.SessionUpdate, replayMessageID, txt)
-		} else if txt != "" {
+		} else if txt != "" && !s.isCompactActive() {
 			s.streamMu.Lock()
 			s.curThinking.WriteString(txt)
 			s.curStatus = "思考中…"
@@ -932,7 +1319,7 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 		txt := extractACPOutputText(nil, u.Content)
 		if replaying {
 			s.recordReplayText(u.SessionUpdate, replayMessageID, txt)
-		} else if txt != "" {
+		} else if txt != "" && !s.isCompactActive() {
 			s.streamMu.Lock()
 			s.curText.WriteString(txt)
 			s.curStatus = "正在生成回复…"
@@ -1008,6 +1395,11 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 		}
 	case "config_option_update":
 		s.applySessionSetupResult(s.sessionID, params)
+	case "usage_update":
+		if sub := strings.TrimSpace(string(u.Meta.SubagentContext)); sub != "" && sub != "null" {
+			return
+		}
+		s.applyContextUsageUpdate(u.Used, u.Size)
 	}
 }
 

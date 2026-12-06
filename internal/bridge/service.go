@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -53,6 +52,7 @@ type sessionsFetchCall struct {
 // Service implements all local and remote bridge operations.
 type Service struct {
 	Cfg          config.BridgeConfig
+	ConfigPath   string
 	Tmux         mux.Backend
 	Zellij       mux.Backend
 	Launcher     *launch.Launcher
@@ -63,6 +63,8 @@ type Service struct {
 	files        *fileIndexCache
 	StateDir     string
 	ops          *opRegistry
+	cfgMu        sync.RWMutex
+	wsWriteMu    sync.Mutex
 	convCacheMu  sync.RWMutex
 	resolvedConv map[string]string
 	sessCacheMu  sync.Mutex
@@ -73,6 +75,7 @@ type Service struct {
 	wsCtxCache   map[string]cachedWorkspaceCtx
 	probeNvimFn  func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
 	openNvimFn   func(ctx context.Context, srv string, payload nvimOpenPayload) error
+	homeDirFn    func() (string, error)
 }
 
 // NewService constructs a bridge Service from cfg.
@@ -102,6 +105,48 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 		ops:          newOpRegistry(),
 		resolvedConv: make(map[string]string),
 	}, nil
+}
+
+// Workspaces returns a thread-safe snapshot of the configured workspace allowlist.
+func (s *Service) Workspaces() []string {
+	if s == nil {
+		return nil
+	}
+	s.cfgMu.RLock()
+	cp := append([]string(nil), s.Cfg.Workspaces...)
+	s.cfgMu.RUnlock()
+	return cp
+}
+
+func (s *Service) singleWorkspace() (string, bool) {
+	ws := s.Workspaces()
+	if len(ws) != 1 {
+		return "", false
+	}
+	return ws[0], true
+}
+
+func (s *Service) validateWorkspace(cwd string) (string, error) {
+	if s == nil {
+		return "", errors.New("service is nil")
+	}
+	s.cfgMu.RLock()
+	cfg := s.Cfg
+	cfg.Workspaces = append([]string(nil), s.Cfg.Workspaces...)
+	s.cfgMu.RUnlock()
+	return cfg.ValidateWorkspace(cwd)
+}
+
+func (s *Service) protoWorkspaces() []*sidekickv1.Workspace {
+	wsList := s.Workspaces()
+	workspaces := make([]*sidekickv1.Workspace, 0, len(wsList))
+	for _, ws := range wsList {
+		workspaces = append(workspaces, &sidekickv1.Workspace{
+			Cwd:  ws,
+			Name: filepath.Base(ws),
+		})
+	}
+	return workspaces
 }
 
 // RememberSessionConversation caches a resolved conversation ID for a live session
@@ -161,13 +206,13 @@ func (s *Service) backends() []mux.Backend {
 
 // HelloInfo builds the bridge's Hello message describing tools and workspaces.
 func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool) *sidekickv1.Hello {
+	var quotas map[string]*sidekickv1.QuotaInfo
+	if s.Runtime != nil {
+		quotas = s.Runtime.ToolQuotas()
+	}
 	tools := make([]*sidekickv1.ToolInfo, 0, len(s.Cfg.Tools))
 	for _, t := range s.Cfg.Tools {
-		bin := t
-		if t == "antigravity" {
-			bin = "agy"
-		}
-		_, err := exec.LookPath(bin)
+		_, err := runtime.ResolveToolBinary(t)
 		structured := false
 		if structuredHistoryFn != nil {
 			structured = structuredHistoryFn(t)
@@ -176,18 +221,13 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 			Name:              t,
 			Installed:         err == nil,
 			StructuredHistory: structured,
+			Quota:             quotas[runtime.CanonicalTool(t)],
 		})
 	}
-	workspaces := make([]*sidekickv1.Workspace, 0, len(s.Cfg.Workspaces))
-	for _, ws := range s.Cfg.Workspaces {
-		workspaces = append(workspaces, &sidekickv1.Workspace{
-			Cwd:  ws,
-			Name: filepath.Base(ws),
-		})
-	}
+	workspaces := s.protoWorkspaces()
 	return &sidekickv1.Hello{
 		Agent:        agent,
-		Capabilities: []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references", chatIdentityCap},
+		Capabilities: []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references", "workspace_manage", chatIdentityCap},
 		Tools:        tools,
 		Workspaces:   workspaces,
 	}
@@ -709,7 +749,7 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		s.auditAction(deviceID, "start", "", 0, tool, false, "tool not allowed")
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
 	}
-	resolvedCwd, err := s.Cfg.ValidateWorkspace(cwd)
+	resolvedCwd, err := s.validateWorkspace(cwd)
 	if err != nil {
 		s.auditAction(deviceID, "start", "", 0, cwd, false, err.Error())
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, err.Error(), err)

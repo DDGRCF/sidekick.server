@@ -206,6 +206,16 @@ func TestFrameOrderKey(t *testing.T) {
 			frame: &sidekickv1.Frame{Body: &sidekickv1.Frame_GetMessages{GetMessages: &sidekickv1.GetMessagesRequest{ConversationId: "c"}}},
 			want:  "",
 		},
+		{
+			name:  "stop session unkeyed to preempt wedged lane",
+			frame: &sidekickv1.Frame{Body: &sidekickv1.Frame_StopSession{StopSession: &sidekickv1.StopSessionRequest{SessionId: "s1"}}},
+			want:  "",
+		},
+		{
+			name:  "interrupt turn unkeyed to preempt wedged lane",
+			frame: &sidekickv1.Frame{Body: &sidekickv1.Frame_InterruptTurn{InterruptTurn: &sidekickv1.InterruptTurnRequest{SessionId: "s1"}}},
+			want:  "",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -293,5 +303,160 @@ time.sleep(30)
 		case <-timer.C:
 			t.Fatal("hello was blocked behind the slow StartSession")
 		}
+	}
+}
+
+func TestRemoteHandlerStopAndInterruptPreemptWedgedSessionLane(t *testing.T) {
+	acpWedgedScript := `
+import json, sys, os
+
+ws = os.getcwd()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-wedge-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/set_model":
+        # Intentionally hang without responding to wedge the per-session RPC lane.
+        with open(os.path.join(ws, "set-model-entered"), "w") as f:
+            f.write("yes")
+    elif m == "session/cancel":
+        assert "id" not in msg, f"session/cancel must be a notification, got id={msg.get('id')}"
+        with open(os.path.join(ws, "cancel-notified"), "w") as f:
+            f.write("yes")
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(ws, 0o755)
+	cfg := config.DefaultBridgeConfig()
+	cfg.Workspaces = []string{ws}
+	cfg.Tools = []string{"antigravity"}
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	exe, _ := os.Executable()
+	svc.Runtime.WithCommandFactory(func(ctx context.Context, _, cwd string, _ []string, extraEnv map[string]string) (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestHelperBridgeAgentProcess$")
+		cmd.Dir = cwd
+		env := append(os.Environ(), "GO_WANT_BRIDGE_AGENT=1", "SIDEKICK_BRIDGE_SCRIPT="+acpWedgedScript)
+		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+		return cmd, nil
+	})
+
+	sent := make(chan *sidekickv1.Frame, 32)
+	var sendMu sync.Mutex
+	rh := NewRemoteHandler(svc, "bridge-test", func(_ context.Context, _ string, f *sidekickv1.Frame) error {
+		sendMu.Lock()
+		sent <- f
+		sendMu.Unlock()
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id:   1,
+		Body: &sidekickv1.Frame_StartSession{StartSession: &sidekickv1.StartSessionRequest{Tool: "antigravity", Cwd: ws}},
+	})
+
+	replies := make(map[uint64]*sidekickv1.Frame)
+	waitReply := func(id uint64) *sidekickv1.Frame {
+		if f, ok := replies[id]; ok {
+			delete(replies, id)
+			return f
+		}
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		for {
+			select {
+			case f := <-sent:
+				if f.ReplyTo == id {
+					return f
+				}
+				if f.ReplyTo != 0 {
+					replies[f.ReplyTo] = f
+				}
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for reply to frame id=%d", id)
+			}
+		}
+	}
+
+	started := waitReply(1)
+	sidStr := started.GetSessionStarted().GetSession().GetId()
+	if sidStr == "" {
+		t.Fatalf("expected non-empty sid, got %+v", started.Body)
+	}
+
+	// Trigger a wedged SetSessionConfig that blocks inside session/set_model on the per-session lane.
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id: 2,
+		Body: &sidekickv1.Frame_SetSessionConfig{
+			SetSessionConfig: &sidekickv1.SetSessionConfigRequest{SessionId: sidStr, Model: "gemini-next"},
+		},
+	})
+
+	enterDeadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(ws, "set-model-entered")); err == nil {
+			break
+		}
+		if time.Now().After(enterDeadline) {
+			t.Fatal("SetSessionConfig never reached session/set_model")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Both InterruptTurn and StopSession must preempt the wedged lane and succeed immediately.
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id:            3,
+		Body:          &sidekickv1.Frame_InterruptTurn{InterruptTurn: &sidekickv1.InterruptTurnRequest{SessionId: sidStr}},
+	})
+	intReply := waitReply(3)
+	if intReply.GetAck() == nil {
+		t.Fatalf("expected Ack for InterruptTurn, got %+v", intReply.Body)
+	}
+
+	cancelDeadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(ws, "cancel-notified")); err == nil {
+			break
+		}
+		if time.Now().After(cancelDeadline) {
+			t.Fatal("agy subprocess never received session/cancel notification")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	rh.HandleFrame(ctx, "phone-1", &sidekickv1.Frame{
+		Id:   4,
+		Body: &sidekickv1.Frame_StopSession{StopSession: &sidekickv1.StopSessionRequest{SessionId: sidStr}},
+	})
+	stopReply := waitReply(4)
+	if stopReply.GetAck() == nil {
+		t.Fatalf("expected Ack for StopSession, got %+v", stopReply.Body)
+	}
+	if svc.Runtime.Get(sidStr) != nil {
+		t.Fatalf("session %q still present in Runtime after StopSession", sidStr)
+	}
+	// Closing the session must fail pending RPC calls so SetSessionConfig also unblocks cleanly.
+	cfgReply := waitReply(2)
+	if cfgReply.GetSessionConfig_() == nil {
+		t.Fatalf("expected unblocked SetSessionConfig reply, got %+v", cfgReply.Body)
 	}
 }

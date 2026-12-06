@@ -67,7 +67,7 @@ func (s *Service) handoverSession(ctx context.Context, deviceID string, req *sid
 		s.auditAction(deviceID, "handover", sourceSID, len(note), targetTool, false, "source workspace not found")
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "source session workspace not found", nil)
 	}
-	resolvedCwd, err := s.Cfg.ValidateWorkspace(rawCwd)
+	resolvedCwd, err := s.validateWorkspace(rawCwd)
 	if err != nil {
 		s.auditAction(deviceID, "handover", sourceSID, len(note), rawCwd, false, err.Error())
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "source workspace is not allowlisted", err)
@@ -89,7 +89,7 @@ func (s *Service) handoverSession(ctx context.Context, deviceID string, req *sid
 			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "target session not live", nil)
 		}
 		if targetSess.GetCwd() != "" {
-			if _, cerr := s.Cfg.ValidateWorkspace(targetSess.GetCwd()); cerr != nil {
+			if _, cerr := s.validateWorkspace(targetSess.GetCwd()); cerr != nil {
 				s.auditAction(deviceID, "handover", targetSID, len(note), targetSess.GetCwd(), false, cerr.Error())
 				return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "target workspace is not allowlisted", cerr)
 			}
@@ -249,8 +249,10 @@ func (s *Service) resolveHandoverSource(ctx context.Context, sourceSID, fallback
 	if cwd == "" {
 		cwd = fallbackCwd
 	}
-	if cwd == "" && len(s.Cfg.Workspaces) == 1 {
-		cwd = s.Cfg.Workspaces[0]
+	if cwd == "" {
+		if single, ok := s.singleWorkspace(); ok {
+			cwd = single
+		}
 	}
 	return tool, convID, cwd, sessions
 }

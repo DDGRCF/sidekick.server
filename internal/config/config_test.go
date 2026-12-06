@@ -72,3 +72,45 @@ func TestLoadRelayEnvOverrides(t *testing.T) {
 		t.Fatalf("unexpected relay config: %+v", cfg)
 	}
 }
+
+func TestSaveBridgeWorkspacesPreservesFields(t *testing.T) {
+	tmp := t.TempDir()
+	ws1 := filepath.Join(tmp, "ws1")
+	ws2 := filepath.Join(tmp, "ws2")
+	cfgPath := filepath.Join(tmp, "nested", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial := `relay_url = "wss://relay.example.com"
+workspaces = ["` + ws1 + `"]
+tools = ["codex", "claude"]
+log_level = "debug"
+
+[tool_runtime_modes]
+codex = "rpc"
+`
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SaveBridgeWorkspaces(cfgPath, []string{ws1, ws2, ws1}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadBridge(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RelayURL != "wss://relay.example.com" || cfg.LogLevel != "debug" {
+		t.Fatalf("lost existing fields: %+v", cfg)
+	}
+	if len(cfg.Tools) != 2 || cfg.ToolRuntimeModes["codex"] != "rpc" {
+		t.Fatalf("lost tools or runtime modes: %+v", cfg)
+	}
+	if len(cfg.Workspaces) != 2 || cfg.Workspaces[0] != ws1 || cfg.Workspaces[1] != ws2 {
+		t.Fatalf("unexpected saved workspaces: %v", cfg.Workspaces)
+	}
+	if err := SaveBridgeWorkspaces("", []string{ws1}); err == nil {
+		t.Fatal("expected error for empty config path")
+	}
+}

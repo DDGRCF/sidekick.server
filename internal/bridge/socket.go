@@ -243,7 +243,7 @@ func (s *SocketServer) dispatch(ctx context.Context, req ControlRequest) Control
 			Status: map[string]any{
 				"pid":        os.Getpid(),
 				"socket":     s.sockPath,
-				"workspaces": s.svc.Cfg.Workspaces,
+				"workspaces": s.svc.Workspaces(),
 				"tools":      s.svc.Cfg.Tools,
 			},
 		}

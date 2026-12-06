@@ -76,7 +76,7 @@ func isInteractiveSlashCommand(text string) bool {
 	case "/model", "/models", "/thinking", "/settings", "/config", "/theme",
 		"/resume", "/session", "/sessions", "/tree", "/login", "/logout",
 		"/permissions", "/approvals", "/mcp", "/skills", "/agents",
-		"/help", "/clear", "/compact", "/status", "/cost", "/fork", "/quit", "/exit":
+		"/help", "/clear", "/compact", "/btw", "/status", "/cost", "/fork", "/quit", "/exit":
 		return true
 	}
 	return false

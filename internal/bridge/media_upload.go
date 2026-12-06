@@ -555,7 +555,7 @@ func (s *Service) UploadMedia(ctx context.Context, deviceID string, req *sidekic
 			return nil, err
 		}
 		var verr error
-		resolvedCwd, verr = s.Cfg.ValidateWorkspace(cwd)
+		resolvedCwd, verr = s.validateWorkspace(cwd)
 		if verr != nil {
 			s.auditAction(deviceID, "upload_media", sid, len(req.GetData()), cwd, false, verr.Error())
 			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "workspace is not allowlisted", verr)
@@ -594,8 +594,8 @@ func (s *Service) resolveSessionCwd(ctx context.Context, sessionID string) (stri
 			return cwd, nil
 		}
 	}
-	if len(s.Cfg.Workspaces) == 1 {
-		return s.Cfg.Workspaces[0], nil
+	if single, ok := s.singleWorkspace(); ok {
+		return single, nil
 	}
 	return "", newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "session workspace not found", nil)
 }

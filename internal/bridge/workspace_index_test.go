@@ -13,7 +13,7 @@ import (
 )
 
 func TestCoreBuiltinCommandsContainCompactForAllListedAgents(t *testing.T) {
-	agents := []string{"claude", "codex", "pi", "devin", "antigravity", "agy", ""}
+	agents := []string{"claude", "codex", "pi", "omp", "devin", "antigravity", "agy", "grok", ""}
 	for _, agent := range agents {
 		cmds := CoreBuiltinCommands(agent)
 		if len(cmds) == 0 || len(cmds) > 8 {

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/runtime"
 	"github.com/DDGRCF/sidekick.server/internal/sid"
 	"github.com/DDGRCF/sidekick.server/internal/state"
 )
@@ -42,6 +43,9 @@ func siblingControlFile(controlPath, suffix string) string {
 func (s *Service) GetSessionConfig(ctx context.Context, sessionID string) (*sidekickv1.SessionConfig, error) {
 	if s.Runtime != nil {
 		if rtSess := s.Runtime.Get(sessionID); rtSess != nil {
+			if refresher, ok := rtSess.(runtime.UsageRefresher); ok {
+				go refresher.RefreshUsage(context.Background())
+			}
 			return rtSess.Config(), nil
 		}
 	}

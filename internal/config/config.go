@@ -64,7 +64,7 @@ type RelayConfig struct {
 // DefaultBridgeConfig returns sensible defaults for sidekick-bridge.
 func DefaultBridgeConfig() BridgeConfig {
 	return BridgeConfig{
-		Tools:         []string{"codex", "claude", "pi", "devin", "antigravity"},
+		Tools:         []string{"codex", "claude", "pi", "omp", "devin", "antigravity", "grok"},
 		AuditLog:      "~/.local/state/sidekick-bridge/audit.jsonl",
 		ScreenIdleMs:  DefaultScreenIdleMs,
 		MuxDumpLines:  DefaultMuxDumpLines,
@@ -170,6 +170,91 @@ func LoadBridge(path string) (BridgeConfig, error) {
 		cfg.NvimRepo = exp
 	}
 	return cfg, nil
+}
+
+// SaveBridgeWorkspaces atomically updates the workspaces array in the bridge
+// config TOML file at path while preserving all other fields.
+func SaveBridgeWorkspaces(path string, workspaces []string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("empty config path")
+	}
+	expanded, err := ExpandHome(path)
+	if err != nil {
+		return err
+	}
+
+	cleaned := make([]string, 0, len(workspaces))
+	seen := make(map[string]struct{}, len(workspaces))
+	for _, ws := range workspaces {
+		trimmed := strings.TrimSpace(ws)
+		if trimmed == "" {
+			continue
+		}
+		expWs, err := ExpandHome(trimmed)
+		if err != nil {
+			return err
+		}
+		expWs = filepath.Clean(expWs)
+		if _, ok := seen[expWs]; ok {
+			continue
+		}
+		seen[expWs] = struct{}{}
+		cleaned = append(cleaned, expWs)
+	}
+
+	doc := make(map[string]any)
+	data, err := os.ReadFile(expanded)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read bridge config: %w", err)
+		}
+	} else if len(strings.TrimSpace(string(data))) > 0 {
+		if err := toml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("parse bridge config: %w", err)
+		}
+	}
+	doc["workspaces"] = cleaned
+
+	encoded, err := toml.Marshal(doc)
+	if err != nil {
+		return fmt.Errorf("encode bridge config: %w", err)
+	}
+
+	dir := filepath.Dir(expanded)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmpPath, expanded); err != nil {
+		return fmt.Errorf("replace bridge config: %w", err)
+	}
+	cleanupTmp = false
+	return nil
 }
 
 // ValidateTool returns true if tool is present in the allowlist.

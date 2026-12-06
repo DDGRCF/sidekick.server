@@ -113,6 +113,8 @@ func startClaudeRPC(ctx context.Context, spec StartSpec) (*claudeRPCSession, err
 
 func (s *claudeRPCSession) Close() error {
 	s.cancel()
+	s.cancelPendingRequests()
+	s.failCtrl()
 	err := s.proc.close()
 	s.markClosed("session stopped")
 	return err
@@ -262,34 +264,45 @@ func (s *claudeRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSes
 	s.emitConfigLocked()
 	s.mu.Unlock()
 
-	if modelChanged {
-		_, _ = s.sendControl(ctx, map[string]any{
-			"subtype": "set_model",
-			"model":   nextModel,
-		})
-	}
-	if thinkingChanged {
-		_, _ = s.sendControl(ctx, map[string]any{
-			"subtype": "apply_flag_settings",
-			"settings": map[string]any{
-				"effortLevel":           nextThinking,
-				"alwaysThinkingEnabled": nextThinking != "off",
-			},
-		})
-	}
-	if modeChanged {
-		_, _ = s.sendControl(ctx, map[string]any{
-			"subtype": "set_permission_mode",
-			"mode":    mapClaudePermissionMode(nextMode),
-		})
+	if modelChanged || thinkingChanged || modeChanged {
+		cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if modelChanged {
+			_, _ = s.sendControl(cctx, map[string]any{
+				"subtype": "set_model",
+				"model":   nextModel,
+			})
+		}
+		if thinkingChanged {
+			_, _ = s.sendControl(cctx, map[string]any{
+				"subtype": "apply_flag_settings",
+				"settings": map[string]any{
+					"effortLevel":           nextThinking,
+					"alwaysThinkingEnabled": nextThinking != "off",
+				},
+			})
+		}
+		if modeChanged {
+			_, _ = s.sendControl(cctx, map[string]any{
+				"subtype": "set_permission_mode",
+				"mode":    mapClaudePermissionMode(nextMode),
+			})
+		}
 	}
 	return s.Config(), nil
 }
 
-func (s *claudeRPCSession) SendPrompt(_ context.Context, text string) error {
+func (s *claudeRPCSession) SendPrompt(ctx context.Context, text string) error {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
+	}
+	if q, ok := isBtwCommand(trimmed); ok {
+		s.handleOutOfBandBtw(trimmed, q)
+		return nil
+	}
+	if trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ") {
+		return s.Compact(ctx, strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact")))
 	}
 	wasRunning := s.Config().GetIsRunning()
 	s.appendMessage(sidekickv1.Role_ROLE_USER, "", "", &sidekickv1.Part{
@@ -325,8 +338,74 @@ func (s *claudeRPCSession) SendPrompt(_ context.Context, text string) error {
 	})
 }
 
+func (s *claudeRPCSession) Compact(_ context.Context, instructions string) error {
+	model := s.Config().GetModel()
+	trimmed := strings.TrimSpace(instructions)
+	s.beginCompact(model, trimmed)
+	cmd := "/compact"
+	if trimmed != "" {
+		cmd = "/compact " + trimmed
+	}
+	if err := s.proc.writeLine(map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": cmd,
+		},
+	}); err != nil {
+		s.finishCompact(model, err.Error(), 0)
+		return err
+	}
+	return nil
+}
+
+func (s *claudeRPCSession) cancelPendingRequests() {
+	s.permMu.Lock()
+	if len(s.permReqs) == 0 {
+		s.permMu.Unlock()
+		return
+	}
+	reqs := make(map[string]claudeCtrlReq, len(s.permReqs))
+	for id, pr := range s.permReqs {
+		reqs[id] = pr
+		delete(s.permReqs, id)
+	}
+	s.permMu.Unlock()
+
+	for reqID, pr := range reqs {
+		s.resolveRequest(reqID)
+		_ = s.proc.writeLine(map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype":    "success",
+				"request_id": pr.reqID,
+				"response":   map[string]any{"behavior": "deny", "message": "Interrupted by user"},
+			},
+		})
+	}
+}
+
 func (s *claudeRPCSession) Interrupt(ctx context.Context) error {
-	_, err := s.sendControl(ctx, map[string]any{"subtype": "interrupt"})
+	s.cancelPendingRequests()
+	if s.Config().GetIsRunning() {
+		s.streamMu.Lock()
+		s.curStatus = "正在停止…"
+		thinking := strings.TrimSpace(s.curThinking.String())
+		text := s.curText.String()
+		model := chooseNonEmpty(s.curModel, s.Config().GetModel())
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: thinking,
+			Text:     text,
+			Status:   "正在停止…",
+			Model:    model,
+		})
+		s.flushDraftNow()
+	}
+	ictx, cancel := withBoundedTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.sendControl(ictx, map[string]any{"subtype": "interrupt"})
 	return err
 }
 
@@ -449,24 +528,54 @@ func (s *claudeRPCSession) upsertClaudeToolCall(callID, name, inputJSON string, 
 
 func (s *claudeRPCSession) handleLine(raw []byte) {
 	var header struct {
-		Type      string          `json:"type"`
-		Subtype   string          `json:"subtype"`
-		SessionID string          `json:"session_id"`
-		Model     string          `json:"model"`
-		UUID      string          `json:"uuid"`
-		RequestID string          `json:"request_id"`
-		IsError   bool            `json:"is_error"`
-		Result    string          `json:"result"`
-		Event     json.RawMessage `json:"event"`
-		Request   json.RawMessage `json:"request"`
-		Message   *struct {
+		Type         string          `json:"type"`
+		Subtype      string          `json:"subtype"`
+		SessionID    string          `json:"session_id"`
+		Model        string          `json:"model"`
+		UUID         string          `json:"uuid"`
+		RequestID    string          `json:"request_id"`
+		IsError      bool            `json:"is_error"`
+		Result       string          `json:"result"`
+		TotalCostUSD *float64        `json:"total_cost_usd"`
+		Event        json.RawMessage `json:"event"`
+		Request      json.RawMessage `json:"request"`
+		Usage        *struct {
+			InputTokens              uint64 `json:"input_tokens"`
+			CacheCreationInputTokens uint64 `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     uint64 `json:"cache_read_input_tokens"`
+			OutputTokens             uint64 `json:"output_tokens"`
+		} `json:"usage"`
+		ModelUsage map[string]struct {
+			InputTokens              uint64  `json:"inputTokens"`
+			OutputTokens             uint64  `json:"outputTokens"`
+			CacheReadInputTokens     uint64  `json:"cacheReadInputTokens"`
+			CacheCreationInputTokens uint64  `json:"cacheCreationInputTokens"`
+			ContextWindow            uint64  `json:"contextWindow"`
+			CostUSD                  float64 `json:"costUSD"`
+		} `json:"modelUsage"`
+		RateLimitInfo *struct {
+			Status        string   `json:"status"`
+			ResetsAt      int64    `json:"resetsAt"`
+			RateLimitType string   `json:"rateLimitType"`
+			Utilization   *float64 `json:"utilization"`
+		} `json:"rate_limit_info"`
+		Message *struct {
 			Role    string          `json:"role"`
 			Model   string          `json:"model"`
 			Content json.RawMessage `json:"content"`
+			Usage   *struct {
+				InputTokens              uint64 `json:"input_tokens"`
+				CacheCreationInputTokens uint64 `json:"cache_creation_input_tokens"`
+				CacheReadInputTokens     uint64 `json:"cache_read_input_tokens"`
+				OutputTokens             uint64 `json:"output_tokens"`
+			} `json:"usage"`
 		} `json:"message"`
 		Response *struct {
 			RequestID string `json:"request_id"`
 		} `json:"response"`
+		CompactMetadata *struct {
+			PreTokens uint64 `json:"pre_tokens"`
+		} `json:"compact_metadata"`
 	}
 	if json.Unmarshal(raw, &header) != nil {
 		return
@@ -478,6 +587,9 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 
 	switch header.Type {
 	case "system":
+		if header.Subtype == "compact_boundary" && header.CompactMetadata != nil && header.CompactMetadata.PreTokens > 0 {
+			s.setCompactBeforeTokens(header.CompactMetadata.PreTokens)
+		}
 		if header.Model != "" {
 			s.mu.Lock()
 			s.cfg.Model = header.Model
@@ -513,6 +625,28 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 			return
 		}
 		model := chooseNonEmpty(header.Message.Model, s.Config().GetModel())
+		if u := header.Message.Usage; u != nil {
+			used := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens + u.OutputTokens
+			if used > 0 {
+				prev := s.Config().GetContextUsage()
+				maxWin := prev.GetMaxTokens()
+				if maxWin == 0 {
+					maxWin = inferClaudeContextWindow(model)
+				}
+				cu := &sidekickv1.ContextUsage{
+					UsedTokens:       used,
+					MaxTokens:        maxWin,
+					Percent:          computeContextPercent(used, maxWin),
+					InputTokens:      prev.GetInputTokens() + u.InputTokens,
+					OutputTokens:     prev.GetOutputTokens() + u.OutputTokens,
+					CacheReadTokens:  prev.GetCacheReadTokens() + u.CacheReadInputTokens,
+					CacheWriteTokens: prev.GetCacheWriteTokens() + u.CacheCreationInputTokens,
+					CostUsd:          prev.GetCostUsd(),
+					HasCost:          prev.GetHasCost(),
+				}
+				s.setContextUsage(cu)
+			}
+		}
 		var nonToolParts []*sidekickv1.Part
 		var toolParts []*sidekickv1.ToolCallPart
 		for _, p := range parts {
@@ -600,7 +734,133 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 			s.updateDraftCoalesced(draft)
 		}
 
+	case "rate_limit_event":
+		if rl := header.RateLimitInfo; rl != nil {
+			prev := s.Config().GetQuota()
+			var windows []*sidekickv1.QuotaWindow
+			if prev != nil {
+				windows = append(windows, prev.GetWindows()...)
+			}
+			label := "限额"
+			var mins uint64
+			switch strings.ToLower(strings.TrimSpace(rl.RateLimitType)) {
+			case "five_hour", "5h":
+				label = "5h"
+				mins = 300
+			case "seven_day", "7d", "seven_day_sonnet", "seven_day_opus":
+				label = "7d"
+				mins = 10080
+			default:
+				if rl.RateLimitType != "" {
+					label = rl.RateLimitType
+				}
+			}
+			if rl.Utilization != nil {
+				pct := *rl.Utilization
+				if pct <= 1.0 && pct >= 0 {
+					pct *= 100.0
+				}
+				win := &sidekickv1.QuotaWindow{
+					Label:           label,
+					UsedPercent:     roundPercent(pct),
+					WindowMinutes:   mins,
+					ResetsAtUnixSec: rl.ResetsAt,
+				}
+				replaced := false
+				for i, w := range windows {
+					if w.GetLabel() == label {
+						windows[i] = win
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					windows = append(windows, win)
+				}
+			}
+			if len(windows) > 0 {
+				s.setQuota(&sidekickv1.QuotaInfo{
+					Plan:          prev.GetPlan(),
+					Windows:       windows,
+					Summary:       prev.GetSummary(),
+					UpdatedUnixMs: time.Now().UnixMilli(),
+				})
+			}
+		}
+
 	case "result":
+		{
+			prev := s.Config().GetContextUsage()
+			cu := &sidekickv1.ContextUsage{
+				UsedTokens:       prev.GetUsedTokens(),
+				MaxTokens:        prev.GetMaxTokens(),
+				Percent:          -1,
+				InputTokens:      prev.GetInputTokens(),
+				OutputTokens:     prev.GetOutputTokens(),
+				CacheReadTokens:  prev.GetCacheReadTokens(),
+				CacheWriteTokens: prev.GetCacheWriteTokens(),
+				CostUsd:          prev.GetCostUsd(),
+				HasCost:          prev.GetHasCost(),
+			}
+			changed := false
+			if header.TotalCostUSD != nil && *header.TotalCostUSD > 0 {
+				cu.CostUsd = *header.TotalCostUSD
+				cu.HasCost = true
+				changed = true
+			}
+			if len(header.ModelUsage) > 0 {
+				var sumIn, sumOut, sumCR, sumCW uint64
+				var maxWin uint64
+				var sumCost float64
+				for _, mu := range header.ModelUsage {
+					sumIn += mu.InputTokens
+					sumOut += mu.OutputTokens
+					sumCR += mu.CacheReadInputTokens
+					sumCW += mu.CacheCreationInputTokens
+					if mu.ContextWindow > maxWin {
+						maxWin = mu.ContextWindow
+					}
+					sumCost += mu.CostUSD
+				}
+				if maxWin > 0 {
+					cu.MaxTokens = maxWin
+					changed = true
+				}
+				if sumIn+sumOut+sumCR+sumCW > 0 {
+					cu.InputTokens = sumIn
+					cu.OutputTokens = sumOut
+					cu.CacheReadTokens = sumCR
+					cu.CacheWriteTokens = sumCW
+					changed = true
+				}
+				if !cu.HasCost && sumCost > 0 {
+					cu.CostUsd = sumCost
+					cu.HasCost = true
+					changed = true
+				}
+			}
+			if cu.MaxTokens == 0 {
+				cu.MaxTokens = inferClaudeContextWindow(s.Config().GetModel())
+			}
+			cu.Percent = computeContextPercent(cu.UsedTokens, cu.MaxTokens)
+			if changed || cu.UsedTokens > 0 {
+				s.setContextUsage(cu)
+			}
+		}
+		if s.isCompactActive() {
+			var compactErr string
+			if header.IsError {
+				compactErr = chooseNonEmpty(strings.TrimSpace(header.Result), "上下文压缩失败")
+			}
+			s.streamMu.Lock()
+			s.curThinking.Reset()
+			s.curText.Reset()
+			s.curStatus = ""
+			clear(s.blockToolID)
+			s.streamMu.Unlock()
+			s.finishCompact(s.Config().GetModel(), compactErr, s.Config().GetContextUsage().GetUsedTokens())
+			return
+		}
 		if header.IsError && strings.TrimSpace(header.Result) != "" {
 			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, header.UUID, s.Config().GetModel(), &sidekickv1.Part{
 				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "⚠️ " + strings.TrimSpace(header.Result)}},
@@ -619,7 +879,7 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 }
 
 func (s *claudeRPCSession) handleStreamEvent(raw json.RawMessage) {
-	if len(raw) == 0 {
+	if len(raw) == 0 || s.isCompactActive() {
 		return
 	}
 	var ev struct {

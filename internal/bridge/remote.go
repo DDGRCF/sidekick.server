@@ -164,8 +164,43 @@ func (h *RemoteHandler) HandleFrame(ctx context.Context, peerID string, f *sidek
 	})
 }
 
+func frameTimeout(f *sidekickv1.Frame) time.Duration {
+	if f == nil {
+		return 0
+	}
+	switch f.Body.(type) {
+	case *sidekickv1.Frame_Subscribe:
+		return 0
+	case *sidekickv1.Frame_StartSession,
+		*sidekickv1.Frame_HandoverSession,
+		*sidekickv1.Frame_CompactSession,
+		*sidekickv1.Frame_BtwQuery:
+		return 120 * time.Second
+	case *sidekickv1.Frame_StopSession,
+		*sidekickv1.Frame_InterruptTurn,
+		*sidekickv1.Frame_SetSessionConfig,
+		*sidekickv1.Frame_GetSessionConfig,
+		*sidekickv1.Frame_RespondRuntimeRequest,
+		*sidekickv1.Frame_Keys,
+		*sidekickv1.Frame_Presence,
+		*sidekickv1.Frame_Unsubscribe,
+		*sidekickv1.Frame_BrowseHostDirs,
+		*sidekickv1.Frame_AddWorkspace:
+		return 15 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
 // processFrame executes one incoming L3 Frame from peerID.
 func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *sidekickv1.Frame) {
+	reqCtx := ctx
+	if timeout := frameTimeout(f); timeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
 	switch body := f.Body.(type) {
 	case *sidekickv1.Frame_Hello:
 		caps := make(map[string]bool, len(body.Hello.GetCapabilities()))
@@ -193,18 +228,25 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{Body: &sidekickv1.Frame_Hello{Hello: hello}})
 
 	case *sidekickv1.Frame_ListSessions:
-		sessions, err := h.Svc.ListSessions(ctx)
+		sessions, err := h.Svc.ListSessions(reqCtx)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
+		var quotas map[string]*sidekickv1.QuotaInfo
+		if h.Svc.Runtime != nil {
+			quotas = h.Svc.Runtime.ToolQuotas()
+		}
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
-			Body: &sidekickv1.Frame_Sessions{Sessions: &sidekickv1.ListSessionsResponse{Sessions: sessions}},
+			Body: &sidekickv1.Frame_Sessions{Sessions: &sidekickv1.ListSessionsResponse{
+				Sessions:   sessions,
+				ToolQuotas: quotas,
+			}},
 		})
 
 	case *sidekickv1.Frame_ListHistory:
 		req := body.ListHistory
-		entries, next, err := h.Svc.ListHistory(ctx, req.Tool, req.Cwd, req.Limit, req.PageToken)
+		entries, next, err := h.Svc.ListHistory(reqCtx, req.Tool, req.Cwd, req.Limit, req.PageToken)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -218,7 +260,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 
 	case *sidekickv1.Frame_GetMessages:
 		req := body.GetMessages
-		msgs, more, latestSeq, err := h.Svc.GetMessagesPage(ctx, req.Tool, req.ConversationId, req.AfterSeq, req.BeforeSeq, req.Limit)
+		msgs, more, latestSeq, err := h.Svc.GetMessagesPage(reqCtx, req.Tool, req.ConversationId, req.AfterSeq, req.BeforeSeq, req.Limit)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -242,7 +284,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 	case *sidekickv1.Frame_Input:
 		req := body.Input
 		h.markRemoteInput(req.SessionId)
-		actualSID, err := h.Svc.InputTo(ctx, peerID, req.SessionId, req.Text, req.Submit)
+		actualSID, err := h.Svc.InputTo(reqCtx, peerID, req.SessionId, req.Text, req.Submit)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -259,13 +301,13 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		// addressed, so it stays on the requested id even when the write was
 		// redirected to the conversation owner.
 		if req.Submit && (h.Svc.Runtime == nil || h.Svc.Runtime.Get(actualSID) == nil) {
-			h.beginPromptStreaming(ctx, req.SessionId, req.Text)
+			h.beginPromptStreaming(reqCtx, req.SessionId, req.Text)
 		}
 
 	case *sidekickv1.Frame_Keys:
 		req := body.Keys
 		h.markRemoteInput(req.SessionId)
-		if err := h.Svc.Keys(ctx, peerID, req.SessionId, req.Keys); err != nil {
+		if err := h.Svc.Keys(reqCtx, peerID, req.SessionId, req.Keys); err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
@@ -273,7 +315,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 
 	case *sidekickv1.Frame_StartSession:
 		req := body.StartSession
-		sess, err := h.Svc.StartSession(ctx, peerID, req.Tool, req.Cwd, req.ResumeConversationId, "", req.GetAttachExisting())
+		sess, err := h.Svc.StartSession(reqCtx, peerID, req.Tool, req.Cwd, req.ResumeConversationId, "", req.GetAttachExisting())
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -283,7 +325,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		})
 
 	case *sidekickv1.Frame_StopSession:
-		if err := h.Svc.StopSession(ctx, peerID, body.StopSession.GetSessionId()); err != nil {
+		if err := h.Svc.StopSession(reqCtx, peerID, body.StopSession.GetSessionId()); err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
@@ -309,7 +351,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		})
 	case *sidekickv1.Frame_UploadMedia:
 		req := body.UploadMedia
-		resp, err := h.Svc.UploadMedia(ctx, peerID, req)
+		resp, err := h.Svc.UploadMedia(reqCtx, peerID, req)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -319,7 +361,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		})
 	case *sidekickv1.Frame_HandoverSession:
 		req := body.HandoverSession
-		resp, err := h.Svc.HandoverSession(ctx, peerID, req)
+		resp, err := h.Svc.HandoverSession(reqCtx, peerID, req)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -330,7 +372,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 
 	case *sidekickv1.Frame_ListFiles:
 		req := body.ListFiles
-		resp, err := h.Svc.ListFiles(ctx, req.GetSessionId(), req.GetCwd(), req.GetQuery(), req.GetLimit())
+		resp, err := h.Svc.ListFiles(reqCtx, req.GetSessionId(), req.GetCwd(), req.GetQuery(), req.GetLimit())
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -339,9 +381,31 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 			Body: &sidekickv1.Frame_Files{Files: resp},
 		})
 
+	case *sidekickv1.Frame_ListDir:
+		req := body.ListDir
+		resp, err := h.Svc.ListDir(reqCtx, req.GetSessionId(), req.GetCwd(), req.GetRelPath())
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_ListDirResp{ListDirResp: resp},
+		})
+
+	case *sidekickv1.Frame_ReadFile:
+		req := body.ReadFile
+		resp, err := h.Svc.ReadFile(reqCtx, req.GetSessionId(), req.GetCwd(), req.GetRelPath(), req.GetOffset(), req.GetLimit())
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_ReadFileResp{ReadFileResp: resp},
+		})
+
 	case *sidekickv1.Frame_ListCommands:
 		req := body.ListCommands
-		resp, err := h.Svc.ListCommands(ctx, req.GetSessionId(), req.GetTool(), req.GetCwd())
+		resp, err := h.Svc.ListCommands(reqCtx, req.GetSessionId(), req.GetTool(), req.GetCwd())
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -351,7 +415,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		})
 
 	case *sidekickv1.Frame_GetSessionConfig:
-		cfg, err := h.Svc.GetSessionConfig(ctx, body.GetSessionConfig.GetSessionId())
+		cfg, err := h.Svc.GetSessionConfig(reqCtx, body.GetSessionConfig.GetSessionId())
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -361,7 +425,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		})
 
 	case *sidekickv1.Frame_SetSessionConfig:
-		cfg, err := h.Svc.SetSessionConfig(ctx, peerID, body.SetSessionConfig)
+		cfg, err := h.Svc.SetSessionConfig(reqCtx, peerID, body.SetSessionConfig)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -371,21 +435,21 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		})
 
 	case *sidekickv1.Frame_RespondRuntimeRequest:
-		if err := h.Svc.RespondRuntimeRequest(ctx, peerID, body.RespondRuntimeRequest); err != nil {
+		if err := h.Svc.RespondRuntimeRequest(reqCtx, peerID, body.RespondRuntimeRequest); err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
 		h.replyAck(ctx, peerID, f.Id)
 
 	case *sidekickv1.Frame_InterruptTurn:
-		if err := h.Svc.InterruptTurn(ctx, peerID, body.InterruptTurn.GetSessionId()); err != nil {
+		if err := h.Svc.InterruptTurn(reqCtx, peerID, body.InterruptTurn.GetSessionId()); err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
 		h.replyAck(ctx, peerID, f.Id)
 
 	case *sidekickv1.Frame_GetWorkspaceContext:
-		wc, err := h.Svc.GetWorkspaceContext(ctx, body.GetWorkspaceContext)
+		wc, err := h.Svc.GetWorkspaceContext(reqCtx, body.GetWorkspaceContext)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -395,13 +459,54 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		})
 
 	case *sidekickv1.Frame_OpenInNvim:
-		resp, err := h.Svc.OpenInNvim(ctx, peerID, body.OpenInNvim)
+		resp, err := h.Svc.OpenInNvim(reqCtx, peerID, body.OpenInNvim)
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
 			Body: &sidekickv1.Frame_OpenInNvimResp{OpenInNvimResp: resp},
+		})
+
+	case *sidekickv1.Frame_BtwQuery:
+		resp, err := h.Svc.BtwQuery(reqCtx, peerID, body.BtwQuery)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_BtwQueryResp{BtwQueryResp: resp},
+		})
+
+	case *sidekickv1.Frame_CompactSession:
+		resp, err := h.Svc.CompactSession(reqCtx, peerID, body.CompactSession)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_CompactSessionResp{CompactSessionResp: resp},
+		})
+
+	case *sidekickv1.Frame_BrowseHostDirs:
+		req := body.BrowseHostDirs
+		resp, err := h.Svc.BrowseHostDirs(reqCtx, req.GetPath(), req.GetIncludeHidden())
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_BrowseHostDirsResp{BrowseHostDirsResp: resp},
+		})
+
+	case *sidekickv1.Frame_AddWorkspace:
+		resp, err := h.Svc.AddWorkspace(reqCtx, peerID, body.AddWorkspace)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_AddWorkspaceResp{AddWorkspaceResp: resp},
 		})
 	}
 }
@@ -421,6 +526,20 @@ func (h *RemoteHandler) beginPromptStreaming(ctx context.Context, sid, text stri
 	h.mu.Lock()
 	for k, entry := range h.subs {
 		if k.sessionID == sid && entry.stream != nil {
+			// Open the turn before emitting: the user prompt that triggered this draft
+			// has not been committed yet, so turnID would still hold the previous
+			// turn (or be empty) and the phone would drop the draft as stale for the
+			// prompt it belongs to. Reusing the current turn when one is already open
+			// keeps a re-submitted prompt from resetting the revision mid-turn.
+			st := h.seqState[subKey{peerID: k.peerID, sessionID: sid}]
+			if st == nil {
+				st = &chatSeqState{}
+				h.seqState[subKey{peerID: k.peerID, sessionID: sid}] = st
+			}
+			if st.turnID == "" {
+				st.turnID = strconv.FormatUint(st.eventSeq+1, 10)
+				st.draftRev = 0
+			}
 			if emit, d := entry.stream.beginPrompt(text, ""); emit && d != nil {
 				emits = append(emits, pendingDraft{peerID: k.peerID, draft: d})
 			}
@@ -430,6 +549,40 @@ func (h *RemoteHandler) beginPromptStreaming(ctx context.Context, sid, text stri
 	for _, em := range emits {
 		h.sendDraftEvent(ctx, em.peerID, sid, em.draft)
 	}
+}
+
+func (h *RemoteHandler) advanceTurnSeq(peerID, sid string, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.seqState[subKey{peerID: peerID, sessionID: sid}]
+	if st == nil {
+		st = &chatSeqState{}
+		h.seqState[subKey{peerID: peerID, sessionID: sid}] = st
+	}
+	cur, _ := strconv.ParseUint(st.turnID, 10, 64)
+	if seq > cur {
+		st.turnID = strconv.FormatUint(seq, 10)
+		st.draftRev = 0
+	}
+}
+
+func latestRuntimeUserSeq(rtSess runtime.Session) uint64 {
+	if rtSess == nil {
+		return 0
+	}
+	if p, ok := rtSess.(interface{ LatestUserSeq() uint64 }); ok {
+		return p.LatestUserSeq()
+	}
+	msgs, _, _ := rtSess.MessagesPage(0, 0, 500)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].GetRole() == sidekickv1.Role_ROLE_USER {
+			return msgs[i].GetSeq()
+		}
+	}
+	return 0
 }
 
 func (h *RemoteHandler) sendDraftEvent(ctx context.Context, peerID, sid string, draft *sidekickv1.StreamingDraft) {
@@ -442,11 +595,28 @@ func (h *RemoteHandler) sendDraftEvent(ctx context.Context, peerID, sid string, 
 	// emitted after its own commit looks like.
 	d := proto.Clone(draft).(*sidekickv1.StreamingDraft)
 	h.mu.Lock()
-	if st, ok := h.seqState[subKey{peerID: peerID, sessionID: sid}]; ok {
-		st.draftRev++
-		d.Revision = st.draftRev
-		d.TurnId = st.turnID
+	// Lazily create the sequence state. A peer that subscribes and gets a draft
+	// before any message event (the "thinking" draft sent straight from an Input
+	// request, or the first turn after a reconnect/bridge restart) used to fall
+	// into the `!ok` branch, which emitted Revision=0 / TurnId="" — the phone
+	// drops unstamped drafts, so streaming text silently disappeared until some
+	// message event built the state. Creating it here keeps every draft stamped.
+	st := h.seqState[subKey{peerID: peerID, sessionID: sid}]
+	if st == nil {
+		st = &chatSeqState{}
+		h.seqState[subKey{peerID: peerID, sessionID: sid}] = st
 	}
+	if st.turnID == "" {
+		// No turn is open yet (a draft produced before the user message was
+		// committed). Stamp a provisional one instead of leaving the field empty:
+		// the phone drops a draft without a turn id. The commit of the user prompt
+		// replaces it with the real seq and resets the revision.
+		st.turnID = strconv.FormatUint(st.eventSeq+1, 10)
+		st.draftRev = 0
+	}
+	st.draftRev++
+	d.Revision = st.draftRev
+	d.TurnId = st.turnID
 	h.mu.Unlock()
 	h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
 		SessionId: sid,
@@ -682,6 +852,9 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 		}
 	}
 
+	if wantMessages && req.AfterSeq > 0 {
+		h.advanceTurnSeq(peerID, sidStr, req.AfterSeq)
+	}
 	if wantScreen || wantMessages {
 		spawn("screen", func() { h.streamScreen(subCtx, peerID, sidStr, wantScreen, wantMessages, parsedTool, ls) })
 	}
@@ -1330,6 +1503,17 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 	effectiveAfterSeq := afterSeq
 	if notifyOnly {
 		effectiveAfterSeq = ^uint64(0)
+	}
+	if !notifyOnly {
+		// Re-subscribing with afterSeq skips already-synced user messages, so
+		// sendEvent(ROLE_USER) may never run before the active StreamingDraft
+		// snapshot is replayed. Seed turnID from the runtime's latest user seq
+		// so the phone does not drop the live draft as belonging to an older turn.
+		turnSeq := latestRuntimeUserSeq(rtSess)
+		if turnSeq == 0 && afterSeq > 0 {
+			turnSeq = afterSeq
+		}
+		h.advanceTurnSeq(peerID, sid, turnSeq)
 	}
 	ch := rtSess.Subscribe(ctx, effectiveAfterSeq)
 	lastNotifyStatus := ""

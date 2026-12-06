@@ -50,9 +50,10 @@ type codexRPCSession struct {
 	rpcMu   sync.Mutex
 	pending map[string]*codexPendingCall
 
-	threadID string
-	turnMu   sync.Mutex
-	turnID   string
+	threadID         string
+	turnMu           sync.Mutex
+	turnID           string
+	interruptPending bool
 
 	srvReqMu sync.Mutex
 	srvReqs  map[string]codexServerReq
@@ -142,8 +143,119 @@ func startCodexRPC(ctx context.Context, spec StartSpec) (*codexRPCSession, error
 	return s, nil
 }
 
+func (s *codexRPCSession) RefreshUsage(ctx context.Context) {
+	if s.Config().GetIsRunning() || len(s.PendingRequests()) > 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	s.refreshRateLimits(qctx)
+}
+
+func (s *codexRPCSession) refreshRateLimits(ctx context.Context) {
+	res, err := s.call(ctx, "account/rateLimits/read", map[string]any{})
+	if err != nil || len(res.Result) == 0 {
+		return
+	}
+	var payload struct {
+		RateLimits json.RawMessage `json:"rateLimits"`
+	}
+	if json.Unmarshal(res.Result, &payload) != nil || len(payload.RateLimits) == 0 {
+		return
+	}
+	s.applyCodexRateLimits(payload.RateLimits)
+}
+
+func (s *codexRPCSession) applyCodexRateLimits(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var rl struct {
+		PlanType *string `json:"planType"`
+		Primary  *struct {
+			UsedPercent        float64 `json:"usedPercent"`
+			WindowDurationMins *uint64 `json:"windowDurationMins"`
+			ResetsAt           *int64  `json:"resetsAt"`
+		} `json:"primary"`
+		Secondary *struct {
+			UsedPercent        float64 `json:"usedPercent"`
+			WindowDurationMins *uint64 `json:"windowDurationMins"`
+			ResetsAt           *int64  `json:"resetsAt"`
+		} `json:"secondary"`
+		Credits *struct {
+			HasCredits bool    `json:"hasCredits"`
+			Unlimited  bool    `json:"unlimited"`
+			Balance    *string `json:"balance"`
+		} `json:"credits"`
+	}
+	if json.Unmarshal(raw, &rl) != nil {
+		return
+	}
+	prev := s.Config().GetQuota()
+	q := &sidekickv1.QuotaInfo{
+		UpdatedUnixMs: time.Now().UnixMilli(),
+	}
+	if prev != nil {
+		q.Plan = prev.GetPlan()
+		q.Summary = prev.GetSummary()
+	}
+	if rl.PlanType != nil && strings.TrimSpace(*rl.PlanType) != "" {
+		q.Plan = strings.TrimSpace(*rl.PlanType)
+	}
+	if rl.Primary != nil {
+		var mins uint64
+		if rl.Primary.WindowDurationMins != nil {
+			mins = *rl.Primary.WindowDurationMins
+		}
+		var resets int64
+		if rl.Primary.ResetsAt != nil {
+			resets = *rl.Primary.ResetsAt
+		}
+		q.Windows = append(q.Windows, &sidekickv1.QuotaWindow{
+			Label:           formatQuotaWindowLabel(mins, "5h"),
+			UsedPercent:     roundPercent(rl.Primary.UsedPercent),
+			WindowMinutes:   mins,
+			ResetsAtUnixSec: resets,
+		})
+	}
+	if rl.Secondary != nil {
+		var mins uint64
+		if rl.Secondary.WindowDurationMins != nil {
+			mins = *rl.Secondary.WindowDurationMins
+		}
+		var resets int64
+		if rl.Secondary.ResetsAt != nil {
+			resets = *rl.Secondary.ResetsAt
+		}
+		q.Windows = append(q.Windows, &sidekickv1.QuotaWindow{
+			Label:           formatQuotaWindowLabel(mins, "7d"),
+			UsedPercent:     roundPercent(rl.Secondary.UsedPercent),
+			WindowMinutes:   mins,
+			ResetsAtUnixSec: resets,
+		})
+	}
+	if len(q.Windows) == 0 && prev != nil {
+		q.Windows = prev.GetWindows()
+	}
+	if rl.Credits != nil {
+		if rl.Credits.Unlimited {
+			q.Summary = "Unlimited"
+		} else if rl.Credits.HasCredits && rl.Credits.Balance != nil && strings.TrimSpace(*rl.Credits.Balance) != "" {
+			q.Summary = strings.TrimSpace(*rl.Credits.Balance)
+		}
+	}
+	if len(q.Windows) > 0 || q.Summary != "" || q.Plan != "" {
+		s.setQuota(q)
+	}
+}
+
 func (s *codexRPCSession) Close() error {
 	s.cancel()
+	s.cancelPendingRequests()
+	s.failPending()
 	err := s.proc.close()
 	s.markClosed("session stopped")
 	return err
@@ -386,7 +498,15 @@ func (s *codexRPCSession) SendPrompt(ctx context.Context, text string) error {
 	if trimmed == "" {
 		return nil
 	}
+	if q, ok := isBtwCommand(trimmed); ok {
+		s.handleOutOfBandBtw(trimmed, q)
+		return nil
+	}
 	cfg := s.Config()
+
+	if trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ") {
+		return s.Compact(ctx, strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact")))
+	}
 
 	s.turnMu.Lock()
 	activeTurn := s.turnID
@@ -442,6 +562,10 @@ func (s *codexRPCSession) SendPrompt(ctx context.Context, text string) error {
 	}
 	params["approvalPolicy"] = mapCodexApprovalPolicy(cfg.GetRuntimeMode())
 
+	s.turnMu.Lock()
+	s.interruptPending = false
+	s.turnMu.Unlock()
+
 	res, err := s.call(ctx, "turn/start", params)
 	if err != nil {
 		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false})
@@ -454,21 +578,141 @@ func (s *codexRPCSession) SendPrompt(ctx context.Context, text string) error {
 		} `json:"turn"`
 	}
 	if json.Unmarshal(res.Result, &started) == nil && started.Turn.ID != "" {
+		var flushInterrupt bool
 		s.turnMu.Lock()
 		s.turnID = started.Turn.ID
+		if s.interruptPending {
+			s.interruptPending = false
+			flushInterrupt = true
+		}
 		s.turnMu.Unlock()
+		if flushInterrupt {
+			go s.sendTurnInterrupt(started.Turn.ID)
+		}
 	}
 	return nil
 }
 
+func (s *codexRPCSession) Compact(ctx context.Context, instructions string) error {
+	model := s.Config().GetModel()
+	s.beginCompact(model, instructions)
+	_, err := s.call(ctx, "thread/compact/start", map[string]any{
+		"threadId": s.threadID,
+	})
+	if err != nil {
+		s.finishCompact(model, err.Error(), 0)
+		return err
+	}
+	return nil
+}
+
+func (s *codexRPCSession) sendTurnInterrupt(tid string) {
+	if tid == "" {
+		return
+	}
+	ictx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = s.call(ictx, "turn/interrupt", map[string]any{
+		"threadId": s.threadID,
+		"turnId":   tid,
+	})
+}
+
+func (s *codexRPCSession) cancelPendingRequests() {
+	s.srvReqMu.Lock()
+	if len(s.srvReqs) == 0 {
+		s.srvReqMu.Unlock()
+		return
+	}
+	reqs := make(map[string]codexServerReq, len(s.srvReqs))
+	for id, sr := range s.srvReqs {
+		reqs[id] = sr
+		delete(s.srvReqs, id)
+	}
+	s.srvReqMu.Unlock()
+
+	for reqID, sr := range reqs {
+		s.resolveRequest(reqID)
+		var rawID any
+		_ = json.Unmarshal(sr.rpcID, &rawID)
+		var result any
+		switch sr.method {
+		case "item/tool/requestUserInput":
+			answers := make(map[string]map[string]any, len(sr.questionIDs))
+			for _, qid := range sr.questionIDs {
+				answers[qid] = map[string]any{"answers": []string{}}
+			}
+			result = map[string]any{"answers": answers}
+		default:
+			result = map[string]any{"decision": "cancel"}
+		}
+		_ = s.proc.writeLine(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rawID,
+			"result":  result,
+		})
+	}
+}
+
 func (s *codexRPCSession) Interrupt(ctx context.Context) error {
+	s.cancelPendingRequests()
+	isRunning := s.Config().GetIsRunning()
+
 	s.turnMu.Lock()
 	tid := s.turnID
-	s.turnMu.Unlock()
 	if tid == "" {
+		if isRunning {
+			s.interruptPending = true
+		}
+		s.turnMu.Unlock()
+		if isRunning {
+			s.streamMu.Lock()
+			s.curStatus = "正在停止…"
+			thinking := strings.TrimSpace(s.curThinking.String())
+			text := s.curText.String()
+			s.streamMu.Unlock()
+			s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+				Active:   true,
+				Thinking: thinking,
+				Text:     text,
+				Status:   "正在停止…",
+				Model:    s.Config().GetModel(),
+			})
+			s.flushDraftNow()
+		} else {
+			s.streamMu.Lock()
+			s.curThinking.Reset()
+			s.curText.Reset()
+			s.curStatus = ""
+			s.streamMu.Unlock()
+			s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: s.Config().GetModel()})
+			s.flushDraftNow()
+			s.setRunning(false)
+		}
 		return nil
 	}
-	_, err := s.call(ctx, "turn/interrupt", map[string]any{
+	s.interruptPending = false
+	s.turnMu.Unlock()
+
+	if isRunning {
+		s.streamMu.Lock()
+		s.curStatus = "正在停止…"
+		thinking := strings.TrimSpace(s.curThinking.String())
+		text := s.curText.String()
+		s.streamMu.Unlock()
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+			Active:   true,
+			Thinking: thinking,
+			Text:     text,
+			Status:   "正在停止…",
+			Model:    s.Config().GetModel(),
+		})
+		s.flushDraftNow()
+	}
+
+	ictx, cancel := withBoundedTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.call(ictx, "turn/interrupt", map[string]any{
 		"threadId": s.threadID,
 		"turnId":   tid,
 	})
@@ -663,15 +907,25 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 				ID string `json:"id"`
 			} `json:"turn"`
 		}
+		var flushInterrupt bool
+		var tid string
 		if json.Unmarshal(params, &p) == nil && p.Turn.ID != "" {
+			tid = p.Turn.ID
 			s.turnMu.Lock()
-			s.turnID = p.Turn.ID
+			s.turnID = tid
+			if s.interruptPending {
+				s.interruptPending = false
+				flushInterrupt = true
+			}
 			s.turnMu.Unlock()
 		}
 		s.streamMu.Lock()
 		s.lastTurnErr = ""
 		s.streamMu.Unlock()
 		s.setRunning(true)
+		if flushInterrupt {
+			go s.sendTurnInterrupt(tid)
+		}
 
 	case "item/reasoning/summaryPartAdded":
 		s.streamMu.Lock()
@@ -790,6 +1044,59 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 			})
 		}
 
+	case "thread/tokenUsage/updated":
+		var p struct {
+			TokenUsage struct {
+				ModelContextWindow *uint64 `json:"modelContextWindow"`
+				Last               struct {
+					InputTokens           uint64 `json:"inputTokens"`
+					CachedInputTokens     uint64 `json:"cachedInputTokens"`
+					CacheWriteInputTokens uint64 `json:"cacheWriteInputTokens"`
+					OutputTokens          uint64 `json:"outputTokens"`
+					TotalTokens           uint64 `json:"totalTokens"`
+				} `json:"last"`
+				Total struct {
+					InputTokens           uint64 `json:"inputTokens"`
+					CachedInputTokens     uint64 `json:"cachedInputTokens"`
+					CacheWriteInputTokens uint64 `json:"cacheWriteInputTokens"`
+					OutputTokens          uint64 `json:"outputTokens"`
+					TotalTokens           uint64 `json:"totalTokens"`
+				} `json:"total"`
+			} `json:"tokenUsage"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			used := p.TokenUsage.Last.TotalTokens
+			if used == 0 {
+				used = p.TokenUsage.Last.InputTokens + p.TokenUsage.Last.OutputTokens
+			}
+			var maxWin uint64
+			if p.TokenUsage.ModelContextWindow != nil {
+				maxWin = *p.TokenUsage.ModelContextWindow
+			}
+			if used > 0 || maxWin > 0 || p.TokenUsage.Total.TotalTokens > 0 {
+				s.setContextUsage(&sidekickv1.ContextUsage{
+					UsedTokens:       used,
+					MaxTokens:        maxWin,
+					Percent:          computeContextPercent(used, maxWin),
+					InputTokens:      p.TokenUsage.Total.InputTokens,
+					OutputTokens:     p.TokenUsage.Total.OutputTokens,
+					CacheReadTokens:  p.TokenUsage.Total.CachedInputTokens,
+					CacheWriteTokens: p.TokenUsage.Total.CacheWriteInputTokens,
+				})
+			}
+		}
+
+	case "account/rateLimits/updated":
+		var p struct {
+			RateLimits json.RawMessage `json:"rateLimits"`
+		}
+		if json.Unmarshal(params, &p) == nil && len(p.RateLimits) > 0 {
+			s.applyCodexRateLimits(p.RateLimits)
+		}
+
+	case "thread/compacted":
+		s.finishCompact(s.Config().GetModel(), "", s.Config().GetContextUsage().GetUsedTokens())
+
 	case "turn/completed":
 		var p struct {
 			Turn struct {
@@ -813,6 +1120,7 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 		}
 		s.turnMu.Lock()
 		s.turnID = ""
+		s.interruptPending = false
 		s.turnMu.Unlock()
 		s.streamMu.Lock()
 		s.curThinking.Reset()

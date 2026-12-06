@@ -57,6 +57,17 @@ func resolveLocalDefaultRuntimeMode(
 		}
 		// Local interactive `pi` executes tools without confirmation prompts by default.
 		return sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS
+	case "omp":
+		if mode, ok := readJSONModeField(
+			filepath.Join(home, ".omp", "agent", "settings.json"),
+			"runtimeMode", "permissionMode",
+		); ok {
+			return mode
+		}
+		// Local interactive `omp` executes tools without confirmation prompts by default.
+		return sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS
+	case "grok":
+		return sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED
 	case "codex":
 		if mode, ok := readCodexConfigMode(filepath.Join(home, ".codex", "config.toml")); ok {
 			return mode

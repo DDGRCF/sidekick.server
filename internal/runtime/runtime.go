@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/history"
@@ -39,6 +40,7 @@ type Session interface {
 	Config() *sidekickv1.SessionConfig
 	SetConfig(ctx context.Context, req *sidekickv1.SetSessionConfigRequest) (*sidekickv1.SessionConfig, error)
 	SendPrompt(ctx context.Context, text string) error
+	Compact(ctx context.Context, instructions string) error
 	Interrupt(ctx context.Context) error
 	RespondRequest(ctx context.Context, req *sidekickv1.RespondRuntimeRequest) error
 	Messages(afterSeq uint64, limit uint32) []*sidekickv1.Message
@@ -76,6 +78,9 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]Session
 
+	quotaMu sync.RWMutex
+	quotas  map[string]*sidekickv1.QuotaInfo
+
 	resumeMu   sync.Mutex
 	resumeLock map[string]*sync.Mutex
 }
@@ -90,6 +95,7 @@ func NewManager(stateDir string, hist *history.Registry) *Manager {
 		stateDir:   stateDir,
 		history:    hist,
 		sessions:   make(map[string]Session),
+		quotas:     make(map[string]*sidekickv1.QuotaInfo),
 		resumeLock: make(map[string]*sync.Mutex),
 	}
 }
@@ -155,7 +161,7 @@ func (m *Manager) Supports(tool string) bool {
 		return false
 	}
 	switch CanonicalTool(tool) {
-	case "pi", "codex", "claude", "antigravity", "devin":
+	case "pi", "omp", "codex", "claude", "antigravity", "devin", "grok":
 		return true
 	default:
 		return false
@@ -252,13 +258,13 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 
 	var sess Session
 	switch canonical {
-	case "pi":
+	case "pi", "omp":
 		sess, err = startPiRPC(ctx, spec)
 	case "codex":
 		sess, err = startCodexRPC(ctx, spec)
 	case "claude":
 		sess, err = startClaudeRPC(ctx, spec)
-	case "antigravity", "devin":
+	case "antigravity", "devin", "grok":
 		sess, err = startACPRPC(ctx, spec)
 	}
 	if err != nil {
@@ -266,6 +272,13 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	}
 
 	if base := extractSessionBase(sess); base != nil {
+		base.mu.Lock()
+		base.onQuota = m.RecordQuota
+		existingQuota := base.cfg.GetQuota()
+		base.mu.Unlock()
+		if existingQuota != nil {
+			m.RecordQuota(canonical, existingQuota)
+		}
 		base.PersistState()
 	}
 
@@ -370,10 +383,28 @@ func (m *Manager) CloseAll() {
 	}
 }
 
+// ExecuteBtw runs an isolated out-of-band /btw side question using the manager's CommandFactory if configured.
+func (m *Manager) ExecuteBtw(ctx context.Context, req BtwInput) (string, error) {
+	if req.CmdFactory == nil && m != nil {
+		req.CmdFactory = m.cmdFactory
+	}
+	return ExecuteBtw(ctx, req)
+}
+
 func defaultTitle(tool, cwd string) string {
 	base := filepath.Base(cwd)
 	if base == "" || base == "." {
 		return tool
 	}
 	return tool + " · " + base
+}
+
+func withBoundedTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), d)
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= d {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
 }

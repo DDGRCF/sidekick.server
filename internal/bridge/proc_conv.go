@@ -93,13 +93,15 @@ func extractConvIDFromFDPath(tool, target string) string {
 			}
 		}
 	case "pi":
-		if strings.Contains(clean, "/.pi/agent/sessions/") && strings.HasSuffix(clean, ".jsonl") {
-			stem := strings.TrimSuffix(filepath.Base(clean), ".jsonl")
-			if idx := strings.LastIndexByte(stem, '_'); idx >= 0 && idx+1 < len(stem) {
-				stem = stem[idx+1:]
-			}
-			if isSafeConvToken(stem) {
-				return stem
+		return extractUnderscoreJSONLID(clean, "/.pi/agent/sessions/")
+	case "omp":
+		return extractUnderscoreJSONLID(clean, "/.omp/agent/sessions/")
+	case "grok":
+		if idx := strings.Index(clean, "/.grok/sessions/"); idx >= 0 {
+			rel := clean[idx+len("/.grok/sessions/"):]
+			parts := strings.Split(rel, "/")
+			if len(parts) >= 2 && isSafeConvToken(parts[1]) {
+				return parts[1]
 			}
 		}
 	case "claude":
@@ -122,6 +124,19 @@ func extractConvIDFromFDPath(tool, target string) string {
 			if isSafeConvToken(stem) {
 				return stem
 			}
+		}
+	}
+	return ""
+}
+
+func extractUnderscoreJSONLID(clean, dirMarker string) string {
+	if strings.Contains(clean, dirMarker) && strings.HasSuffix(clean, ".jsonl") {
+		stem := strings.TrimSuffix(filepath.Base(clean), ".jsonl")
+		if idx := strings.LastIndexByte(stem, '_'); idx >= 0 && idx+1 < len(stem) {
+			stem = stem[idx+1:]
+		}
+		if isSafeConvToken(stem) {
+			return stem
 		}
 	}
 	return ""

@@ -367,8 +367,10 @@ func TestFullInProcessE2E(t *testing.T) {
 		"codex":       {Root: codexRoot},
 		"claude":      {Root: filepath.Join(tmp, "empty-claude")},
 		"pi":          {Root: filepath.Join(tmp, "empty-pi")},
+		"omp":         {Root: filepath.Join(tmp, "empty-omp")},
 		"devin":       {Root: filepath.Join(tmp, "empty-devin.db")},
 		"antigravity": {Root: filepath.Join(tmp, "empty-antigravity")},
+		"grok":        {Root: filepath.Join(tmp, "empty-grok")},
 	})
 
 	peers, _ := noise.LoadPeerStore(filepath.Join(tmp, "peers.json"))

@@ -83,15 +83,22 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: sidekick-bridge <serve|stop|status|ctl|login|logout|whoami|enroll|version>")
 }
 
-func loadBridgeCfg(cfgFlag string) (config.BridgeConfig, error) {
-	if cfgFlag == "" {
-		var err error
-		cfgFlag, err = config.DefaultBridgeConfigPath()
-		if err != nil {
-			return config.DefaultBridgeConfig(), nil
-		}
+func resolveBridgeCfgPath(cfgFlag string) string {
+	if cfgFlag != "" {
+		return cfgFlag
 	}
-	return config.LoadBridge(cfgFlag)
+	if p, err := config.DefaultBridgeConfigPath(); err == nil {
+		return p
+	}
+	return ""
+}
+
+func loadBridgeCfg(cfgFlag string) (config.BridgeConfig, error) {
+	resolved := resolveBridgeCfgPath(cfgFlag)
+	if resolved == "" {
+		return config.DefaultBridgeConfig(), nil
+	}
+	return config.LoadBridge(resolved)
 }
 
 func runServe(args []string) error {
@@ -110,6 +117,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	svc.ConfigPath = resolveBridgeCfgPath(*cfgPath)
 	defer svc.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

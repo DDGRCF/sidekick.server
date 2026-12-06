@@ -27,14 +27,16 @@ type Registry struct {
 	listCache   map[string]cachedHistoryList
 }
 
-// NewRegistry builds a Registry with codex, claude, pi, devin, and antigravity parsers.
+// NewRegistry builds a Registry with codex, claude, pi, omp, devin, antigravity, and grok parsers.
 func NewRegistry(cfgs map[string]ToolCfg) *Registry {
 	parsers := map[string]Parser{
 		"codex":       CodexParser{},
 		"claude":      ClaudeParser{},
 		"pi":          PiParser{},
+		"omp":         OmpParser{},
 		"devin":       DevinParser{},
 		"antigravity": AntigravityParser{},
+		"grok":        GrokParser{},
 	}
 	return &Registry{
 		parsers:   parsers,

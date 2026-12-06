@@ -61,6 +61,7 @@ type cachedFileHash struct {
 
 // MediaStore resolves workspace-scoped media and serves chunked payloads over GetMedia.
 type MediaStore struct {
+	wsMu       sync.RWMutex
 	workspaces []string
 
 	mu          sync.RWMutex
@@ -74,11 +75,32 @@ type MediaStore struct {
 // NewMediaStore constructs a MediaStore bounded to allowlisted workspaces.
 func NewMediaStore(workspaces []string) *MediaStore {
 	return &MediaStore{
-		workspaces: workspaces,
+		workspaces: append([]string(nil), workspaces...),
 		items:      make(map[string]mediaEntry),
 		statHashes: make(map[string]cachedFileHash),
 		uploads:    make(map[string]*uploadSession),
 	}
+}
+
+// SetWorkspaces updates the allowlisted workspace roots used for media lookup.
+func (m *MediaStore) SetWorkspaces(workspaces []string) {
+	if m == nil {
+		return
+	}
+	cp := append([]string(nil), workspaces...)
+	m.wsMu.Lock()
+	m.workspaces = cp
+	m.wsMu.Unlock()
+}
+
+func (m *MediaStore) workspacesSnapshot() []string {
+	if m == nil {
+		return nil
+	}
+	m.wsMu.RLock()
+	cp := append([]string(nil), m.workspaces...)
+	m.wsMu.RUnlock()
+	return cp
 }
 
 var (
@@ -461,6 +483,7 @@ func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uin
 		return "", 0, 0, false
 	}
 
+	workspaces := m.workspacesSnapshot()
 	var attempts []string
 	if filepath.IsAbs(expanded) {
 		attempts = append(attempts, expanded)
@@ -468,7 +491,7 @@ func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uin
 		if convCwd != "" {
 			attempts = append(attempts, filepath.Join(convCwd, expanded))
 		}
-		for _, ws := range m.workspaces {
+		for _, ws := range workspaces {
 			attempts = append(attempts, filepath.Join(ws, expanded))
 		}
 	}
@@ -485,7 +508,7 @@ func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uin
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxStreamMediaBytes {
 			continue
 		}
-		if !isInsideAllowlistedWorkspace(m.workspaces, resolved) {
+		if !isInsideAllowlistedWorkspace(workspaces, resolved) {
 			continue
 		}
 		return resolved, uint64(info.Size()), info.ModTime().UnixNano(), true
