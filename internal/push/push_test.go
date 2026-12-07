@@ -102,4 +102,14 @@ func TestSenderNtfyHeaders(t *testing.T) {
 	if gotPriority != "4" || gotTitle == "" || gotBody == "" {
 		t.Fatalf("unexpected ntfy delivery: title=%q priority=%q body=%q", gotTitle, gotPriority, gotBody)
 	}
+	// The body must stay machine-readable: the phone recovers the notification
+	// channel and deep link from it, so a human-readable body would silently
+	// downgrade every approval to a "turn completed" alert.
+	var decoded Notification
+	if err := json.Unmarshal([]byte(gotBody), &decoded); err != nil {
+		t.Fatalf("ntfy body is not a JSON envelope: %v (body=%q)", err, gotBody)
+	}
+	if decoded.Kind != "approval" || decoded.BridgeName != "devbox" || decoded.SessionID != "s-1" || decoded.Tool != "claude" {
+		t.Fatalf("unexpected ntfy payload: %+v", decoded)
+	}
 }

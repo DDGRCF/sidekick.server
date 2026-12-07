@@ -225,25 +225,26 @@ func (s *Sender) Send(ctx context.Context, deviceID, endpoint, pushKind string, 
 		return nil
 	}
 
-	var (
-		body        []byte
-		contentType string
-		headers     = map[string]string{}
-	)
+	// Both channels carry the same JSON envelope: the phone parses kind/bridge/sid
+	// from the body, so an ntfy-delivered event and a UnifiedPush one produce the
+	// exact same notification channel and deep link. ntfy additionally gets
+	// human-readable Title/Priority/Tags headers for its own clients.
+	raw, merr := json.Marshal(n)
+	if merr != nil {
+		return merr
+	}
+	body := raw
+	contentType := "application/json"
+	headers := map[string]string{}
 	if kind == KindNtfy {
-		title, msg, prio, tags := formatNtfy(n)
-		body = []byte(msg)
+		title, prio, tags := formatNtfy(n)
+		// text/plain keeps the JSON as the message body; ntfy treats a
+		// application/json publish as a root-level publish and would drop the
+		// topic from the URL.
 		contentType = "text/plain; charset=utf-8"
 		headers["Title"] = title
 		headers["Priority"] = prio
 		headers["Tags"] = tags
-	} else {
-		raw, merr := json.Marshal(n)
-		if merr != nil {
-			return merr
-		}
-		body = raw
-		contentType = "application/json"
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cleanURL, bytes.NewReader(body))
@@ -273,7 +274,7 @@ func (s *Sender) Send(ctx context.Context, deviceID, endpoint, pushKind string, 
 	return nil
 }
 
-func formatNtfy(n Notification) (title, body, priority, tags string) {
+func formatNtfy(n Notification) (title, priority, tags string) {
 	tool := strings.TrimSpace(n.Tool)
 	if tool == "" {
 		tool = "Agent"
@@ -285,14 +286,14 @@ func formatNtfy(n Notification) (title, body, priority, tags string) {
 	}
 	switch n.Kind {
 	case "approval":
-		return prefix + " · Waiting for approval", "An agent action needs your approval in OMS.", "4", "warning"
+		return prefix + " · Waiting for approval", "4", "warning"
 	case "question":
-		return prefix + " · Waiting for input", "An agent asked a question in OMS.", "4", "question"
+		return prefix + " · Waiting for input", "4", "question"
 	case "error":
-		return prefix + " · Session error", "An agent session stopped with an error.", "4", "x"
+		return prefix + " · Session error", "4", "x"
 	case "test":
-		return "OMS · Offline push ready", "Your offline push channel is connected and working.", "3", "white_check_mark"
+		return "OMS · Offline push ready", "3", "white_check_mark"
 	default:
-		return prefix + " · Turn completed", "Your agent finished its current turn.", "3", "sparkles"
+		return prefix + " · Turn completed", "3", "sparkles"
 	}
 }
