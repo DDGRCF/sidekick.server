@@ -554,13 +554,7 @@ func findTreeJSONL(ctx context.Context, provider, root, convID string) (Handle, 
 }
 
 func loadTreeJSONLMessagesCached(provider, path string) ([]*sidekickv1.Message, []string, error) {
-	return loadOrParseTranscript(provider, path, func() ([]*sidekickv1.Message, []string, error) {
-		parsed, err := parsePiFile(path)
-		if err != nil {
-			return nil, nil, err
-		}
-		return parsed.msgs, parsed.chainIDs, nil
-	})
+	return loadOrParseIncremental(provider, path, newPiIncrementalState)
 }
 
 // Messages returns normalized messages on the flattened main chain.

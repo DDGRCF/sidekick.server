@@ -496,13 +496,7 @@ func (p ClaudeParser) Find(ctx context.Context, root, convID string) (Handle, er
 }
 
 func loadClaudeMessagesCached(path string) ([]*sidekickv1.Message, error) {
-	msgs, _, err := loadOrParseTranscript("claude", path, func() ([]*sidekickv1.Message, []string, error) {
-		parsed, err := parseClaudeFile(path)
-		if err != nil {
-			return nil, nil, err
-		}
-		return parsed.msgs, nil, nil
-	})
+	msgs, _, err := loadOrParseIncremental("claude", path, newClaudeIncrementalState)
 	return msgs, err
 }
 

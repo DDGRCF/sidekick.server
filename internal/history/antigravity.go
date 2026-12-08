@@ -545,12 +545,8 @@ func (p AntigravityParser) Find(ctx context.Context, root, convID string) (Handl
 }
 
 func loadAntigravityMessagesCached(path string) ([]*sidekickv1.Message, error) {
-	msgs, _, err := loadOrParseTranscript("antigravity", path, func() ([]*sidekickv1.Message, []string, error) {
-		parsed, _, _, _, err := parseAntigravityTranscript(path)
-		if err != nil {
-			return nil, nil, err
-		}
-		return parsed, nil, nil
+	msgs, _, err := loadOrParseIncremental("antigravity", path, func() incrementalParser {
+		return &antigravityIncrementalState{posByStep: make(map[int]int), path: path}
 	})
 	return msgs, err
 }

@@ -606,13 +606,7 @@ func (p CodexParser) Find(ctx context.Context, root, convID string) (Handle, err
 }
 
 func loadCodexMessagesCached(path string) ([]*sidekickv1.Message, error) {
-	msgs, _, err := loadOrParseTranscript("codex", path, func() ([]*sidekickv1.Message, []string, error) {
-		parsed, err := parseCodexFile(path)
-		if err != nil {
-			return nil, nil, err
-		}
-		return parsed.msgs, nil, nil
-	})
+	msgs, _, err := loadOrParseIncremental("codex", path, newCodexIncrementalState)
 	return msgs, err
 }
 

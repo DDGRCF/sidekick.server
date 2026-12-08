@@ -313,6 +313,7 @@ type sessionBase struct {
 	draftFlushTimer *time.Timer
 	draftDirty      bool
 	reqSeq          atomic.Uint64
+	stopping        atomic.Bool
 
 	compactActive       bool
 	compactSeq          uint64
@@ -505,6 +506,15 @@ func (b *sessionBase) Config() *sidekickv1.SessionConfig {
 		return nil
 	}
 	return proto.Clone(b.cfg).(*sidekickv1.SessionConfig)
+}
+
+func (b *sessionBase) currentModel() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cfg == nil {
+		return ""
+	}
+	return b.cfg.GetModel()
 }
 
 func (b *sessionBase) seedMessages(msgs []*sidekickv1.Message) {
@@ -850,6 +860,9 @@ func (b *sessionBase) setRunning(running bool) {
 
 // updateDraftCoalesced merges streaming draft state and flushes every 40ms (or immediately when active flips).
 func (b *sessionBase) updateDraftCoalesced(draft *sidekickv1.StreamingDraft) {
+	if draft.Active && b.stopping.Load() {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {

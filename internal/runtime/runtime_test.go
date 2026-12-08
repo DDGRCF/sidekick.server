@@ -76,6 +76,20 @@ func waitRuntimeEvent(t *testing.T, ch <-chan Event, timeout time.Duration, pred
 	}
 }
 
+func waitForRuntimeFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestPiRPCLifecycleConfigApprovalsAndUserInput(t *testing.T) {
 	piScript := `
 import json, sys, time
@@ -1270,6 +1284,72 @@ func TestSessionBaseProtoSessionActivity(t *testing.T) {
 	}
 }
 
+func TestACPInterruptCommitsPartialReplyImmediately(t *testing.T) {
+	acpScript := `
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-partial-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial answer"}}}}), flush=True)
+    elif m == "session/cancel":
+        # Deliberately never answer the prompt: the phone must not wait for it.
+        pass
+`
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	mgr := NewManager(filepath.Join(tmp, "state"), nil)
+	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"antigravity": acpScript}))
+	defer mgr.CloseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sess, err := mgr.Start(ctx, "agy", ws, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := sess.Subscribe(ctx, 0)
+	if err := sess.SendPrompt(ctx, "do slow task"); err != nil {
+		t.Fatal(err)
+	}
+	waitRuntimeEvent(t, ch, 3*time.Second, func(e Event) bool {
+		return e.Draft != nil && e.Draft.Active && strings.Contains(e.Draft.Text, "partial answer")
+	})
+
+	if err := sess.Interrupt(context.Background()); err != nil {
+		t.Fatalf("Interrupt failed: %v", err)
+	}
+
+	var committed string
+	waitRuntimeEvent(t, ch, 2*time.Second, func(e Event) bool {
+		if e.Message == nil || e.Message.Role != sidekickv1.Role_ROLE_ASSISTANT {
+			return false
+		}
+		for _, p := range e.Message.Parts {
+			committed += p.GetText().GetText()
+		}
+		return true
+	})
+	if !strings.Contains(committed, "partial answer") {
+		t.Fatalf("partial reply not committed on stop: %q", committed)
+	}
+	waitRuntimeEvent(t, ch, 2*time.Second, func(e Event) bool {
+		return e.Draft != nil && !e.Draft.Active
+	})
+	if sess.Config().GetIsRunning() {
+		t.Fatal("session still running after ACP stop")
+	}
+}
+
 func TestACPInterruptSendsNotificationWithoutBlockingAndCancelsPermission(t *testing.T) {
 	acpScript := `
 import json, sys, os
@@ -1362,9 +1442,7 @@ for line in sys.stdin:
 	if sawFailedMsg {
 		t.Fatal("unexpected [发送失败] message emitted on cancelled ACP prompt")
 	}
-	if _, err := os.Stat(filepath.Join(ws, "acp-interrupted")); err != nil {
-		t.Fatalf("expected both perm cancellation and cancel notification on subprocess: %v", err)
-	}
+	waitForRuntimeFile(t, filepath.Join(ws, "acp-interrupted"), time.Second)
 }
 
 func TestCodexInterruptDuringStartupRaceAndPendingApproval(t *testing.T) {
@@ -1558,9 +1636,7 @@ for line in sys.stdin:
 		t.Fatalf("Claude pending requests not cleared")
 	}
 	waitRuntimeEvent(t, cCh, 3*time.Second, func(e Event) bool { return e.Config != nil && !e.Config.IsRunning })
-	if _, err := os.Stat(filepath.Join(ws, "claude-ok")); err != nil {
-		t.Fatalf("expected claude-ok marker: %v", err)
-	}
+	waitForRuntimeFile(t, filepath.Join(ws, "claude-ok"), time.Second)
 
 	// 2. Pi
 	ps, err := mgr.Start(ctx, "pi", ws, "", "")
@@ -1584,7 +1660,5 @@ for line in sys.stdin:
 		t.Fatalf("Pi pending requests not cleared")
 	}
 	waitRuntimeEvent(t, pCh, 3*time.Second, func(e Event) bool { return e.Config != nil && !e.Config.IsRunning })
-	if _, err := os.Stat(filepath.Join(ws, "pi-ok")); err != nil {
-		t.Fatalf("expected pi-ok marker: %v", err)
-	}
+	waitForRuntimeFile(t, filepath.Join(ws, "pi-ok"), time.Second)
 }

@@ -494,6 +494,7 @@ func (s *codexRPCSession) SetConfig(_ context.Context, req *sidekickv1.SetSessio
 }
 
 func (s *codexRPCSession) SendPrompt(ctx context.Context, text string) error {
+	s.stopping.Store(false)
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
@@ -681,7 +682,7 @@ func (s *codexRPCSession) Interrupt(ctx context.Context) error {
 				Thinking: thinking,
 				Text:     text,
 				Status:   "正在停止…",
-				Model:    s.Config().GetModel(),
+				Model:    s.currentModel(),
 			})
 			s.flushDraftNow()
 		} else {
@@ -710,18 +711,44 @@ func (s *codexRPCSession) Interrupt(ctx context.Context) error {
 			Thinking: thinking,
 			Text:     text,
 			Status:   "正在停止…",
-			Model:    s.Config().GetModel(),
+			Model:    s.currentModel(),
 		})
 		s.flushDraftNow()
 	}
 
 	ictx, cancel := withBoundedTimeout(ctx, 5*time.Second)
 	defer cancel()
+	s.stopping.Store(true)
 	_, err := s.call(ictx, "turn/interrupt", map[string]any{
 		"threadId": s.threadID,
 		"turnId":   tid,
 	})
-	return err
+	if err != nil {
+		s.stopping.Store(false)
+		return err
+	}
+	s.finishInterruptedTurn()
+	return nil
+}
+
+// finishInterruptedTurn clears local streaming state after a successful turn/interrupt so the
+// phone returns to idle immediately instead of waiting for a trailing `turn/completed`.
+func (s *codexRPCSession) finishInterruptedTurn() {
+	s.turnMu.Lock()
+	s.turnID = ""
+	s.interruptPending = false
+	s.turnMu.Unlock()
+	s.streamMu.Lock()
+	s.curThinking.Reset()
+	s.curText.Reset()
+	s.curStatus = ""
+	s.lastTurnErr = ""
+	clear(s.itemLiveOut)
+	clear(s.itemLastEmit)
+	s.streamMu.Unlock()
+	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: s.currentModel()})
+	s.flushDraftNow()
+	s.setRunning(false)
 }
 
 func (s *codexRPCSession) RespondRequest(_ context.Context, req *sidekickv1.RespondRuntimeRequest) error {
@@ -952,7 +979,7 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 				Thinking: strings.TrimSpace(s.curThinking.String()),
 				Text:     s.curText.String(),
 				Status:   s.curStatus,
-				Model:    s.Config().GetModel(),
+				Model:    s.currentModel(),
 			}
 			s.streamMu.Unlock()
 			s.updateDraftCoalesced(draft)
@@ -971,7 +998,7 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 				Thinking: strings.TrimSpace(s.curThinking.String()),
 				Text:     s.curText.String(),
 				Status:   s.curStatus,
-				Model:    s.Config().GetModel(),
+				Model:    s.currentModel(),
 			}
 			s.streamMu.Unlock()
 			s.updateDraftCoalesced(draft)
@@ -1005,7 +1032,7 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 				Thinking: strings.TrimSpace(s.curThinking.String()),
 				Text:     s.curText.String(),
 				Status:   s.curStatus,
-				Model:    s.Config().GetModel(),
+				Model:    s.currentModel(),
 			}
 			s.streamMu.Unlock()
 			s.updateDraftCoalesced(draft)

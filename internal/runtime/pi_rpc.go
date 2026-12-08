@@ -710,6 +710,7 @@ func (s *piRPCSession) settleIdleTurn() {
 }
 
 func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
+	s.stopping.Store(false)
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
@@ -739,7 +740,7 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: trimmed}},
 		})
 		s.setRunning(true)
-		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+		s.updateDraft(&sidekickv1.StreamingDraft{
 			Active: true,
 			Model:  model,
 			Status: "旁白思考中…",
@@ -776,11 +777,11 @@ func (s *piRPCSession) SendPrompt(ctx context.Context, text string) error {
 			Model:    chooseNonEmpty(s.curModel, model),
 		}
 		s.streamMu.Unlock()
-		s.updateDraftCoalesced(draft)
+		s.updateDraft(draft)
 		s.flushDraftNow()
 	} else {
 		s.setRunning(true)
-		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+		s.updateDraft(&sidekickv1.StreamingDraft{
 			Active: true,
 			Model:  model,
 			Status: "思考中…",
@@ -843,6 +844,10 @@ func (s *piRPCSession) cancelPendingUIRequests() {
 	}
 }
 
+func (s *piRPCSession) updateDraft(draft *sidekickv1.StreamingDraft) {
+	s.updateDraftCoalesced(draft)
+}
+
 func (s *piRPCSession) Interrupt(_ context.Context) error {
 	s.cancelIdleSettle()
 	s.cancelPendingUIRequests()
@@ -863,11 +868,17 @@ func (s *piRPCSession) Interrupt(_ context.Context) error {
 		s.flushDraftNow()
 	}
 	_ = s.proc.writeLine(map[string]any{"type": "clear_queue"})
+	s.stopping.Store(true)
 	err := s.proc.writeLine(map[string]any{"type": "abort"})
-	if !s.inAgentTurn.Load() && s.Config().GetIsRunning() {
-		s.scheduleIdleSettle(2500 * time.Millisecond)
+	if err != nil {
+		s.stopping.Store(false)
+		return err
 	}
-	return err
+	// Pi's RPC abort waits for agent_settled before acknowledging. The phone
+	// should reflect the successful stop immediately, not wait for that event.
+	s.inAgentTurn.Store(false)
+	s.settleIdleTurn()
+	return nil
 }
 
 func (s *piRPCSession) RespondRequest(_ context.Context, req *sidekickv1.RespondRuntimeRequest) error {
@@ -1009,6 +1020,10 @@ func (s *piRPCSession) handleLine(raw []byte) {
 
 	switch env.Type {
 	case "agent_start":
+		if s.stopping.Load() {
+			s.stopping.Store(false)
+			return
+		}
 		s.inAgentTurn.Store(true)
 		s.cancelIdleSettle()
 		s.setRunning(true)
@@ -1021,7 +1036,7 @@ func (s *piRPCSession) handleLine(raw []byte) {
 		}
 		m := s.curModel
 		s.streamMu.Unlock()
-		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: true, Model: m, Status: "思考中…"})
+		s.updateDraft(&sidekickv1.StreamingDraft{Active: true, Model: m, Status: "思考中…"})
 
 	case "message_start":
 		var rawMsg struct {
@@ -1063,7 +1078,7 @@ func (s *piRPCSession) handleLine(raw []byte) {
 			Model:    chooseNonEmpty(s.curModel, s.Config().GetModel()),
 		}
 		s.streamMu.Unlock()
-		s.updateDraftCoalesced(draft)
+		s.updateDraft(draft)
 
 	case "tool_execution_update":
 		if env.ToolCallID != "" {
@@ -1100,7 +1115,7 @@ func (s *piRPCSession) handleLine(raw []byte) {
 				Thinking: strings.TrimSpace(s.curThinking.String()),
 				Text:     s.curText.String(),
 				Status:   s.curStatus,
-				Model:    chooseNonEmpty(s.curModel, s.Config().GetModel()),
+				Model:    chooseNonEmpty(s.curModel, s.currentModel()),
 			}
 			s.streamMu.Unlock()
 
@@ -1110,13 +1125,14 @@ func (s *piRPCSession) handleLine(raw []byte) {
 			}
 			s.upsertPiToolCall(env.ToolCallID, env.ToolName, "", st)
 			s.upsertPiToolResult(env.ToolCallID, outStr, env.IsError)
-			s.updateDraftCoalesced(draft)
+			s.updateDraft(draft)
 		}
 
 	case "extension_ui_request":
 		s.handleExtensionUIRequest(env)
 
 	case "agent_settled", "agent_end":
+		s.stopping.Store(false)
 		s.inAgentTurn.Store(false)
 		s.cancelIdleSettle()
 		s.settleIdleTurn()
@@ -1264,14 +1280,14 @@ func (s *piRPCSession) handleMessageUpdate(raw json.RawMessage) {
 		Thinking: strings.TrimSpace(s.curThinking.String()),
 		Text:     s.curText.String(),
 		Status:   s.curStatus,
-		Model:    chooseNonEmpty(s.curModel, s.Config().GetModel()),
+		Model:    chooseNonEmpty(s.curModel, s.currentModel()),
 	}
 	s.streamMu.Unlock()
 
 	if pendingCallID != "" {
 		s.upsertPiToolCall(pendingCallID, pendingToolName, pendingArgs, pendingStatus)
 	}
-	s.updateDraftCoalesced(draft)
+	s.updateDraft(draft)
 }
 
 func (s *piRPCSession) handleMessageEnd(raw []byte) {
@@ -1391,7 +1407,7 @@ func (s *piRPCSession) handleMessageEnd(raw []byte) {
 
 	keepActive := hasNonQuestionTool || len(toolParts) > 0 || msgEnv.Message.StopReason == "toolUse"
 	if keepActive {
-		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
+		s.updateDraft(&sidekickv1.StreamingDraft{
 			Active: true,
 			Model:  model,
 			Status: curStatus,

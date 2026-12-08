@@ -586,6 +586,7 @@ func (s *acpRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSessio
 }
 
 func (s *acpRPCSession) SendPrompt(ctx context.Context, text string) error {
+	s.stopping.Store(false)
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
@@ -1032,6 +1033,14 @@ func (s *acpRPCSession) Interrupt(_ context.Context) error {
 		notifyErr = s.notify("session/cancel", map[string]any{"sessionId": s.sessionID})
 	}
 
+	if notifyErr == nil {
+		// The agent confirms cancellation asynchronously (or not at all). Reflect the
+		// stop immediately so the phone leaves "正在停止…" without waiting for it.
+		s.stopping.Store(true)
+		s.finalizePromptTurn()
+		return nil
+	}
+
 	if inFlight > 0 {
 		s.streamMu.Lock()
 		s.curStatus = "正在停止…"
@@ -1357,7 +1366,7 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 	if replayMessageID == "" {
 		replayMessageID = u.Meta.ClientMessageID
 	}
-	model := s.Config().GetModel()
+	model := s.currentModel()
 	switch u.SessionUpdate {
 	case "user_message_chunk":
 		if replaying {

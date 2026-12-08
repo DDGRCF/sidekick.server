@@ -51,28 +51,28 @@ type sessionsFetchCall struct {
 
 // Service implements all local and remote bridge operations.
 type Service struct {
-	Cfg          config.BridgeConfig
-	ConfigPath   string
-	Tmux         mux.Backend
-	Zellij       mux.Backend
-	Launcher     *launch.Launcher
-	Audit        *audit.Logger
-	History      *history.Registry
-	Runtime      *runtime.Manager
-	Media        *MediaStore
-	files        *fileIndexCache
-	StateDir     string
-	ops          *opRegistry
-	cfgMu        sync.RWMutex
-	wsWriteMu    sync.Mutex
-	convCacheMu  sync.RWMutex
-	resolvedConv map[string]string
-	sessCacheMu  sync.Mutex
-	sessCache    []*sidekickv1.Session
-	sessCacheAt  time.Time
-	sessFlight   *sessionsFetchCall
-	wsCtxMu      sync.Mutex
-	wsCtxCache   map[string]cachedWorkspaceCtx
+	Cfg             config.BridgeConfig
+	ConfigPath      string
+	Tmux            mux.Backend
+	Zellij          mux.Backend
+	Launcher        *launch.Launcher
+	Audit           *audit.Logger
+	History         *history.Registry
+	Runtime         *runtime.Manager
+	Media           *MediaStore
+	files           *fileIndexCache
+	StateDir        string
+	ops             *opRegistry
+	cfgMu           sync.RWMutex
+	wsWriteMu       sync.Mutex
+	convCacheMu     sync.RWMutex
+	resolvedConv    map[string]string
+	sessCacheMu     sync.Mutex
+	sessCache       []*sidekickv1.Session
+	sessCacheAt     time.Time
+	sessFlight      *sessionsFetchCall
+	wsCtxMu         sync.Mutex
+	wsCtxCache      map[string]cachedWorkspaceCtx
 	probeNvimFn     func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
 	openNvimFn      func(ctx context.Context, srv string, payload nvimOpenPayload) error
 	homeDirFn       func() (string, error)

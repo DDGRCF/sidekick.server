@@ -819,7 +819,7 @@ for line in sys.stdin:
 		t.Fatal(err)
 	}
 	mgr := NewManager(dir, nil)
-	mgr.WithCommandFactory(func(ctx context.Context, tool, cwd string, args []string, _ map[string]string) (*exec.Cmd, error) {
+	mgr.WithCommandFactory(func(ctx context.Context, _ string, cwd string, args []string, _ map[string]string) (*exec.Cmd, error) {
 		cmd := exec.CommandContext(ctx, "python3", append([]string{fakeAgy}, args...)...)
 		cmd.Dir = cwd
 		return cmd, nil

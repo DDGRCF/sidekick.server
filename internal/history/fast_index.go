@@ -87,8 +87,12 @@ type cachedParsedTranscript struct {
 	key     string
 	size    int64
 	modNano int64
+	inode   uint64
+	offset  int64
+	anchor  []byte
 	msgs    []*sidekickv1.Message
 	extra   []string
+	state   incrementalParser
 }
 
 type transcriptLRUCache struct {
@@ -144,6 +148,48 @@ func (c *transcriptLRUCache) put(key string, size, modNano int64, msgs []*sideki
 		extra:   extra,
 	}
 	c.items[key] = c.order.PushFront(entry)
+}
+
+func (c *transcriptLRUCache) putIncremental(key string, size, modNano int64, inode uint64, offset int64, anchor []byte, msgs []*sidekickv1.Message, extra []string, state incrementalParser) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		entry := el.Value.(*cachedParsedTranscript)
+		entry.size = size
+		entry.modNano = modNano
+		entry.inode = inode
+		entry.offset = offset
+		entry.anchor = anchor
+		entry.msgs = msgs
+		entry.extra = extra
+		entry.state = state
+		c.order.MoveToFront(el)
+		return
+	}
+	if c.order.Len() >= transcriptCacheCapacity {
+		oldest := c.order.Back()
+		if oldest != nil {
+			c.order.Remove(oldest)
+			delete(c.items, oldest.Value.(*cachedParsedTranscript).key)
+		}
+	}
+	entry := &cachedParsedTranscript{
+		key: key, size: size, modNano: modNano, inode: inode, offset: offset, anchor: anchor,
+		msgs: msgs, extra: extra, state: state,
+	}
+	c.items[key] = c.order.PushFront(entry)
+}
+
+func (c *transcriptLRUCache) entry(key string) (cachedParsedTranscript, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return cachedParsedTranscript{}, false
+	}
+	c.order.MoveToFront(el)
+	entry := el.Value.(*cachedParsedTranscript)
+	return *entry, true
 }
 
 type transcriptFlight struct {

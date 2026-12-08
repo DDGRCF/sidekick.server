@@ -293,6 +293,7 @@ func (s *claudeRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSes
 }
 
 func (s *claudeRPCSession) SendPrompt(ctx context.Context, text string) error {
+	s.stopping.Store(false)
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
@@ -410,8 +411,28 @@ func (s *claudeRPCSession) Interrupt(ctx context.Context) error {
 	}
 	ictx, cancel := withBoundedTimeout(ctx, 5*time.Second)
 	defer cancel()
+	s.stopping.Store(true)
 	_, err := s.sendControl(ictx, map[string]any{"subtype": "interrupt"})
-	return err
+	if err != nil {
+		s.stopping.Store(false)
+		return err
+	}
+	s.finishInterruptedTurn()
+	return nil
+}
+
+// finishInterruptedTurn clears local streaming state after a successful interrupt so the
+// phone returns to idle immediately instead of waiting for a trailing `result` line.
+func (s *claudeRPCSession) finishInterruptedTurn() {
+	s.streamMu.Lock()
+	s.curThinking.Reset()
+	s.curText.Reset()
+	s.curStatus = ""
+	clear(s.blockToolID)
+	s.streamMu.Unlock()
+	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: s.currentModel()})
+	s.flushDraftNow()
+	s.setRunning(false)
 }
 
 func (s *claudeRPCSession) RespondRequest(_ context.Context, req *sidekickv1.RespondRuntimeRequest) error {
@@ -733,7 +754,7 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 			draft := &sidekickv1.StreamingDraft{
 				Active: true,
 				Status: s.curStatus,
-				Model:  chooseNonEmpty(s.curModel, s.Config().GetModel()),
+				Model:  chooseNonEmpty(s.curModel, s.currentModel()),
 			}
 			s.streamMu.Unlock()
 			s.updateDraftCoalesced(draft)
@@ -977,7 +998,7 @@ func (s *claudeRPCSession) handleStreamEvent(raw json.RawMessage) {
 		Thinking: strings.TrimSpace(s.curThinking.String()),
 		Text:     s.curText.String(),
 		Status:   s.curStatus,
-		Model:    chooseNonEmpty(s.curModel, s.Config().GetModel()),
+		Model:    chooseNonEmpty(s.curModel, s.currentModel()),
 	}
 	s.streamMu.Unlock()
 
