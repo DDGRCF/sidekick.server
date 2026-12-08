@@ -79,6 +79,7 @@ type Manager struct {
 	toolRuntimeModes   map[string]string
 	defaultThinking    string
 	toolThinking       map[string]string
+	agentDefault       func(string) AgentDefault
 
 	mu       sync.RWMutex
 	sessions map[string]Session
@@ -166,6 +167,20 @@ func (m *Manager) WithDefaultThinkingLevels(defaultLevel string, perTool map[str
 		m.toolThinking = cp
 	} else {
 		m.toolThinking = nil
+	}
+}
+
+// AgentDefault is a phone-selected model/thinking pair for a tool.
+type AgentDefault struct {
+	Model         string
+	ThinkingLevel string
+}
+
+// WithAgentDefaultProvider sets the source for phone-selected defaults. The provider is called only
+// for fresh sessions, after the agent handshake has advertised its models and thinking levels.
+func (m *Manager) WithAgentDefaultProvider(fn func(string) AgentDefault) {
+	if m != nil {
+		m.agentDefault = fn
 	}
 }
 
@@ -299,6 +314,11 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	}
 
 	applyStartThinkingLevel(ctx, sess, spec)
+	// The explicit phone default is the final say for a fresh session. It runs after the
+	// bridge/agent fallback chain so a remembered pair wins over both.
+	if resumeConvID == "" && m.agentDefault != nil {
+		applyAgentDefault(ctx, sess, m.agentDefault(canonical))
+	}
 
 	if base := extractSessionBase(sess); base != nil {
 		base.mu.Lock()

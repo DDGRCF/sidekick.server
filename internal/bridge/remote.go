@@ -181,6 +181,9 @@ func frameTimeout(f *sidekickv1.Frame) time.Duration {
 		*sidekickv1.Frame_InterruptTurn,
 		*sidekickv1.Frame_SetSessionConfig,
 		*sidekickv1.Frame_GetSessionConfig,
+		*sidekickv1.Frame_GetAgentDefault,
+		*sidekickv1.Frame_SetAgentDefault,
+		*sidekickv1.Frame_ClearAgentDefault,
 		*sidekickv1.Frame_RespondRuntimeRequest,
 		*sidekickv1.Frame_Keys,
 		*sidekickv1.Frame_Presence,
@@ -424,6 +427,30 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
 			Body: &sidekickv1.Frame_SessionConfig_{SessionConfig_: cfg},
 		})
+
+	case *sidekickv1.Frame_GetAgentDefault:
+		resp, err := h.Svc.GetAgentDefault(reqCtx, peerID, body.GetAgentDefault.GetTool())
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{Body: &sidekickv1.Frame_AgentDefaultResp{AgentDefaultResp: resp}})
+
+	case *sidekickv1.Frame_SetAgentDefault:
+		resp, err := h.Svc.SetAgentDefault(reqCtx, peerID, body.SetAgentDefault)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{Body: &sidekickv1.Frame_AgentDefaultResp{AgentDefaultResp: resp}})
+
+	case *sidekickv1.Frame_ClearAgentDefault:
+		resp, err := h.Svc.ClearAgentDefault(reqCtx, peerID, body.ClearAgentDefault)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{Body: &sidekickv1.Frame_AgentDefaultResp{AgentDefaultResp: resp}})
 
 	case *sidekickv1.Frame_SetSessionConfig:
 		cfg, err := h.Svc.SetSessionConfig(reqCtx, peerID, body.SetSessionConfig)

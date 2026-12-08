@@ -8,6 +8,29 @@ import (
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 )
 
+func TestAgentDefaultFrameRoundTrip(t *testing.T) {
+	in := &sidekickv1.Frame{
+		Version: sidekickv1.ProtocolVersion_PROTOCOL_VERSION_2,
+		Id:      77,
+		Body: &sidekickv1.Frame_SetAgentDefault{
+			SetAgentDefault: &sidekickv1.SetAgentDefaultRequest{
+				Tool: "pi", Model: "openai/gpt-5", ThinkingLevel: "xhigh",
+			},
+		},
+	}
+	raw, err := proto.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &sidekickv1.Frame{}
+	if err := proto.Unmarshal(raw, out); err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(in, out) {
+		t.Fatalf("round trip mismatch: in=%v out=%v", in, out)
+	}
+}
+
 func TestFrameRoundTrip(t *testing.T) {
 	in := &sidekickv1.Frame{
 		Version: sidekickv1.ProtocolVersion_PROTOCOL_VERSION_1,

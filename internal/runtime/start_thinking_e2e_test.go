@@ -93,17 +93,20 @@ func TestStartDoesNotRewriteResumedSession(t *testing.T) {
 	mgr := NewManager(filepath.Join(tmp, "state"), nil)
 	mgr.WithCommandFactory(makeFakeCmdFactory(map[string]string{"pi": piThinkingStub}))
 	mgr.WithDefaultThinkingLevels("low", nil)
+	mgr.WithAgentDefaultProvider(func(string) AgentDefault {
+		return AgentDefault{Model: "openai/gpt-5", ThinkingLevel: "xhigh"}
+	})
 	t.Cleanup(mgr.CloseAll)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	// No history registry is wired, so resume resolution fails before any session exists; the
-	// assertion is that no SetConfig reaches a process on that path.
+	// The fake command factory ignores argv, so this exercises the real resume guard without a
+	// history registry: both the bridge fallback and the phone default must leave the value alone.
 	sess, err := mgr.Start(ctx, "pi", ws, "conv-existing", "")
 	if err != nil {
-		return // expected: nothing to resume from in this fixture
+		t.Fatal(err)
 	}
-	if got := sess.Config().GetThinkingLevel(); got == "low" {
-		t.Fatalf("resumed session was rewritten to %q", got)
+	if got := sess.Config().GetThinkingLevel(); got != "medium" {
+		t.Fatalf("resumed level = %q, want untouched medium", got)
 	}
 }

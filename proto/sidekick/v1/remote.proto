@@ -86,6 +86,10 @@ message Frame {
     PtyResizeRequest pty_resize = 83;
     SwitchToTerminalRequest switch_to_terminal = 84;
     SwitchToTerminalResponse switch_to_terminal_resp = 85;
+    GetAgentDefaultRequest get_agent_default = 86;
+    AgentDefaultResponse agent_default_resp = 87;
+    SetAgentDefaultRequest set_agent_default = 88;
+    ClearAgentDefaultRequest clear_agent_default = 89;
   }
 }
 
@@ -703,6 +707,31 @@ message SetSessionConfigRequest {
   string model = 2;
   string thinking_level = 3;
   RuntimeMode runtime_mode = 4;
+}
+
+// A phone-selected default for one agent tool. Model and thinking level are stored as a pair.
+message AgentDefault {
+  string tool = 1;
+  string model = 2;
+  string thinking_level = 3;
+}
+
+message AgentDefaultResponse {
+  AgentDefault default = 1;
+}
+
+message GetAgentDefaultRequest {
+  string tool = 1;
+}
+
+message SetAgentDefaultRequest {
+  string tool = 1;
+  string model = 2;
+  string thinking_level = 3;
+}
+
+message ClearAgentDefaultRequest {
+  string tool = 1;
 }
 
 enum RuntimeRequestKind {

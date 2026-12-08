@@ -94,6 +94,15 @@ func frameOrderKey(f *sidekickv1.Frame) string {
 		return "sess" + sep + body.Unsubscribe.GetSessionId()
 	case *sidekickv1.Frame_SetSessionConfig:
 		return "sess" + sep + body.SetSessionConfig.GetSessionId()
+	case *sidekickv1.Frame_SetAgentDefault, *sidekickv1.Frame_ClearAgentDefault:
+		// Mutations for one tool are serialized so two rapid taps cannot reorder on disk.
+		tool := ""
+		if body := f.GetSetAgentDefault(); body != nil {
+			tool = body.GetTool()
+		} else if body := f.GetClearAgentDefault(); body != nil {
+			tool = body.GetTool()
+		}
+		return "agent-default" + sep + strings.TrimSpace(tool)
 	case *sidekickv1.Frame_Presence:
 		return "sess" + sep + body.Presence.GetSessionId()
 	case *sidekickv1.Frame_HandoverSession:

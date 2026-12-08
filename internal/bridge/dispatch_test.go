@@ -192,6 +192,18 @@ func TestFrameOrderKey(t *testing.T) {
 			want:  "upload\x00u1",
 		},
 		{
+			name: "set default keyed by tool",
+			frame: &sidekickv1.Frame{Body: &sidekickv1.Frame_SetAgentDefault{SetAgentDefault: &sidekickv1.SetAgentDefaultRequest{
+				Tool: "pi", Model: "m", ThinkingLevel: "high",
+			}}},
+			want: "agent-default\x00pi",
+		},
+		{
+			name:  "clear default shares set lane",
+			frame: &sidekickv1.Frame{Body: &sidekickv1.Frame_ClearAgentDefault{ClearAgentDefault: &sidekickv1.ClearAgentDefaultRequest{Tool: "pi"}}},
+			want:  "agent-default\x00pi",
+		},
+		{
 			name:  "hello unkeyed",
 			frame: &sidekickv1.Frame{Body: &sidekickv1.Frame_Hello{Hello: &sidekickv1.Hello{}}},
 			want:  "",

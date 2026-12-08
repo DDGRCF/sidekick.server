@@ -78,6 +78,7 @@ type Service struct {
 	homeDirFn       func() (string, error)
 	ptyAttachMu     sync.Mutex
 	ptyAttachCounts map[string]int
+	agentDefaults   *agentDefaultStore
 }
 
 // NewService constructs a bridge Service from cfg.
@@ -91,22 +92,34 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 		}
 	}
 	hist := history.NewRegistry(nil)
+	defaults, err := newAgentDefaultStore(stateDir)
+	if err != nil {
+		return nil, err
+	}
 	rtMgr := runtime.NewManager(stateDir, hist)
 	rtMgr.WithDefaultRuntimeModes(cfg.DefaultRuntimeMode, cfg.ToolRuntimeModes)
 	rtMgr.WithDefaultThinkingLevels(cfg.DefaultThinkingLevel, cfg.ToolThinkingLevels)
+	rtMgr.WithAgentDefaultProvider(func(tool string) runtime.AgentDefault {
+		d := defaults.get(runtime.CanonicalTool(tool))
+		if d == nil {
+			return runtime.AgentDefault{}
+		}
+		return runtime.AgentDefault{Model: d.GetModel(), ThinkingLevel: d.GetThinkingLevel()}
+	})
 	return &Service{
-		Cfg:          cfg,
-		Tmux:         mux.NewTmux(cfg.TmuxSocket),
-		Zellij:       mux.NewZellij(),
-		Launcher:     launch.New(cfg.NvimRepo, stateDir),
-		Audit:        audit.New(cfg.AuditLog),
-		History:      hist,
-		Runtime:      rtMgr,
-		Media:        NewMediaStore(cfg.Workspaces),
-		files:        newFileIndexCache(),
-		StateDir:     stateDir,
-		ops:          newOpRegistry(),
-		resolvedConv: make(map[string]string),
+		Cfg:           cfg,
+		Tmux:          mux.NewTmux(cfg.TmuxSocket),
+		Zellij:        mux.NewZellij(),
+		Launcher:      launch.New(cfg.NvimRepo, stateDir),
+		Audit:         audit.New(cfg.AuditLog),
+		History:       hist,
+		Runtime:       rtMgr,
+		Media:         NewMediaStore(cfg.Workspaces),
+		files:         newFileIndexCache(),
+		StateDir:      stateDir,
+		ops:           newOpRegistry(),
+		resolvedConv:  make(map[string]string),
+		agentDefaults: defaults,
 	}, nil
 }
 
@@ -228,7 +241,7 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 		})
 	}
 	workspaces := s.protoWorkspaces()
-	caps := []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references", "workspace_manage", chatIdentityCap}
+	caps := []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "agent_defaults", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references", "workspace_manage", chatIdentityCap}
 	if s.Tmux != nil {
 		caps = append(caps, "native_pty_v1")
 	}
