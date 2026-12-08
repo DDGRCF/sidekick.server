@@ -493,3 +493,71 @@ func TestLegacyTmuxPiSetSessionConfigOverlaysStaleSnapshot(t *testing.T) {
 		t.Fatalf("expected set_thinking_level command written to .cmd.jsonl, got err=%v raw=%q", err, string(cmdRaw))
 	}
 }
+
+func TestGetSessionConfigTmuxAntigravityIncludesQuotaAndTranscriptSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	ws := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(ws, 0o755)
+	stateDir := filepath.Join(tmp, "state")
+	convID := "conv-agy-tmux-1"
+	logDir := filepath.Join(tmp, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(logDir, "transcript.jsonl"),
+		[]byte(`{"type":"PLANNER_RESPONSE","step_index":1,"model":"gemini-4-neon-xhigh","input_tokens":50000,"output_tokens":1200,"cache_read_tokens":200000}`+"\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	sessionID, err := sid.SID("antigravity", ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(stateDir, state.Record{
+		Key:          sessionID,
+		Tool:         "antigravity",
+		Cwd:          ws,
+		Conversation: &state.Conversation{ID: convID, Provider: "antigravity"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultBridgeConfig()
+	cfg.Workspaces = []string{ws}
+	cfg.Tools = []string{"antigravity"}
+	cfg.StateDir = stateDir
+	cfg.AuditLog = filepath.Join(tmp, "audit.jsonl")
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	svc.Runtime = runtime.NewManager(filepath.Join(tmp, "rt-state"), nil)
+	svc.Runtime.RecordQuota("antigravity", &sidekickv1.QuotaInfo{
+		Windows: []*sidekickv1.QuotaWindow{{Label: "Gemini 5h", UsedPercent: 86, WindowMinutes: 300}},
+	})
+	svc.Tmux = &fakeMux{
+		sessions: map[string]mux.Session{
+			sessionID: {ID: sessionID, Tool: "antigravity", Backend: sidekickv1.Backend_BACKEND_TMUX},
+		},
+	}
+	svc.Zellij = nil
+
+	got, err := svc.GetSessionConfig(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("GetSessionConfig: %v", err)
+	}
+	if got.GetModel() != "gemini-4-neon" || got.GetThinkingLevel() != "xhigh" {
+		t.Fatalf("expected model=gemini-4-neon thinking=xhigh, got model=%q thinking=%q", got.GetModel(), got.GetThinkingLevel())
+	}
+	if got.GetContextUsage() == nil || got.GetContextUsage().GetUsedTokens() != 250000 || got.GetContextUsage().GetPercent() != 25 {
+		t.Fatalf("unexpected ContextUsage: %+v", got.GetContextUsage())
+	}
+	if got.GetQuota() == nil || len(got.GetQuota().GetWindows()) == 0 || got.GetQuota().GetWindows()[0].GetUsedPercent() != 86 {
+		t.Fatalf("expected recorded Antigravity quota attached, got %+v", got.GetQuota())
+	}
+}

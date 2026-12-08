@@ -73,9 +73,11 @@ type Service struct {
 	sessFlight   *sessionsFetchCall
 	wsCtxMu      sync.Mutex
 	wsCtxCache   map[string]cachedWorkspaceCtx
-	probeNvimFn  func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
-	openNvimFn   func(ctx context.Context, srv string, payload nvimOpenPayload) error
-	homeDirFn    func() (string, error)
+	probeNvimFn     func(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error)
+	openNvimFn      func(ctx context.Context, srv string, payload nvimOpenPayload) error
+	homeDirFn       func() (string, error)
+	ptyAttachMu     sync.Mutex
+	ptyAttachCounts map[string]int
 }
 
 // NewService constructs a bridge Service from cfg.
@@ -225,9 +227,13 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 		})
 	}
 	workspaces := s.protoWorkspaces()
+	caps := []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references", "workspace_manage", chatIdentityCap}
+	if s.Tmux != nil {
+		caps = append(caps, "native_pty_v1")
+	}
 	return &sidekickv1.Hello{
 		Agent:        agent,
-		Capabilities: []string{"terminal", "history", "media", "files", "commands", "rpc_runtime", "session_config", "runtime_requests", "workspace_context", "open_in_nvim", "agent_references", "workspace_manage", chatIdentityCap},
+		Capabilities: caps,
 		Tools:        tools,
 		Workspaces:   workspaces,
 	}
@@ -304,19 +310,26 @@ func (s *Service) scanSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 				continue
 			}
 			seen[ms.ID] = true
+			attachedLocal := ms.AttachedLocally
+			if ms.AttachedCount > 0 {
+				attachedLocal = ms.AttachedCount > s.remotePtyAttachCount(ms.ID)
+			}
 			ps := &sidekickv1.Session{
 				Id:                 ms.ID,
 				Tool:               ms.Tool,
+				Cwd:                ms.Cwd,
 				InstanceId:         ms.InstanceID,
 				Backend:            ms.Backend,
 				Live:               true,
-				AttachedLocally:    ms.AttachedLocally,
+				AttachedLocally:    attachedLocal,
 				LastActivityUnixMs: ms.LastActivityUnixMs,
 				Activity:           sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE,
 			}
 			var extraEventPaths []string
 			if rec, ok := state.Read(s.StateDir, ms.ID); ok {
-				ps.Cwd = rec.Cwd
+				if rec.Cwd != "" {
+					ps.Cwd = rec.Cwd
+				}
 				ps.Title = rec.Title
 				if ps.InstanceId == "" {
 					ps.InstanceId = rec.InstanceID
@@ -333,6 +346,9 @@ func (s *Service) scanSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 						}
 					}
 				}
+			}
+			if ps.Tool == "shell" && ps.Title == "" {
+				ps.Title = fmt.Sprintf("终端 · %s", shortDirLabel(ps.Cwd))
 			}
 			if ps.Conversation == nil || ps.Conversation.Id == "" {
 				cid := resolveConvIDFromPID(ps.Tool, ms.PanePID)
@@ -718,17 +734,39 @@ func (s *Service) auditAction(deviceID, action, sessionID string, nbytes int, de
 // in the same directory remains possible.
 func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string, attachExisting ...bool) (*sidekickv1.Session, error) {
 	attach := len(attachExisting) > 0 && attachExisting[0]
-	resume := strings.TrimSpace(resumeConvID) != ""
+	return s.StartSessionWithOptions(ctx, deviceID, &sidekickv1.StartSessionRequest{
+		Tool:                 tool,
+		Cwd:                  cwd,
+		ResumeConversationId: resumeConvID,
+		AttachExisting:       attach,
+	}, instanceID)
+}
+
+// StartSessionWithOptions launches or resumes a session with optional mux/PTY preference and initial dimensions.
+func (s *Service) StartSessionWithOptions(ctx context.Context, deviceID string, req *sidekickv1.StartSessionRequest, instanceID string) (*sidekickv1.Session, error) {
+	if req == nil {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "start_session request required", nil)
+	}
+	tool := strings.TrimSpace(req.GetTool())
+	cwd := strings.TrimSpace(req.GetCwd())
+	resumeConvID := strings.TrimSpace(req.GetResumeConversationId())
+	attach := req.GetAttachExisting()
+	preferMux := req.GetPreferMux()
+	cols := req.GetCols()
+	rows := req.GetRows()
+	resume := resumeConvID != ""
 	var key string
 	var ttl time.Duration
 	if resume {
-		key = "start-resume\x00" + tool + "\x00" + cwd + "\x00" + strings.TrimSpace(resumeConvID)
-		ttl = 2 * time.Minute
+		key = fmt.Sprintf("start-resume\x00%s\x00%s\x00%s\x00%t\x00%t", tool, cwd, resumeConvID, attach, preferMux)
+		if attach {
+			ttl = 2 * time.Minute
+		}
 	} else {
-		key = "start-new\x00" + tool + "\x00" + cwd
+		key = fmt.Sprintf("start-new\x00%s\x00%s\x00%t", tool, cwd, preferMux)
 	}
 	res, err := s.ops.do(ctx, key, ttl, func(ctx context.Context) (any, error) {
-		sess, err := s.startSession(ctx, deviceID, tool, cwd, resumeConvID, instanceID, attach)
+		sess, err := s.startSession(ctx, deviceID, tool, cwd, resumeConvID, instanceID, attach, preferMux, cols, rows)
 		if err != nil {
 			return nil, err
 		}
@@ -744,7 +782,15 @@ func (s *Service) StartSession(ctx context.Context, deviceID, tool, cwd, resumeC
 	return res.(*sessionResultHolder).value.(*sidekickv1.Session), nil
 }
 
-func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string, attachExisting bool) (*sidekickv1.Session, error) {
+func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string, attachExisting, preferMux bool, cols, rows uint32) (*sidekickv1.Session, error) {
+	if tool == "shell" {
+		resolvedCwd, err := s.validateWorkspace(cwd)
+		if err != nil {
+			s.auditAction(deviceID, "start", "", 0, cwd, false, err.Error())
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, err.Error(), err)
+		}
+		return s.startShellSession(ctx, deviceID, resolvedCwd, cols, rows)
+	}
 	if !s.Cfg.ValidateTool(tool) {
 		s.auditAction(deviceID, "start", "", 0, tool, false, "tool not allowed")
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "tool is not allowlisted", nil)
@@ -780,7 +826,22 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 				"conversation writer state could not be confirmed; not starting a duplicate resume", nil)
 		}
 	}
-	if s.Runtime != nil && s.Runtime.Supports(tool) {
+	if !preferMux && s.Runtime != nil && s.Runtime.Supports(tool) {
+		if !attachExisting && strings.TrimSpace(resumeConvID) != "" {
+			if owner := s.findConversationOwner(ctx, tool, strings.TrimSpace(resumeConvID)); owner != nil {
+				if owner.Backend == sidekickv1.Backend_BACKEND_RPC {
+					// Already running in native RPC mode: return idempotently instead of restarting.
+					return owner.Session, nil
+				}
+				// Switching from tmux/mux back to native RPC: cleanly stop the mux owner and wait
+				// for writer locks to clear, then launch a fresh RPC instance id.
+				_ = s.StopSession(ctx, deviceID, owner.Session.GetId())
+				s.waitWriterLockReleased(ctx, tool, resumeConvID)
+				if instanceID == "" {
+					instanceID = randomInstanceHex()
+				}
+			}
+		}
 		rtSess, rErr := s.Runtime.Start(ctx, tool, resolvedCwd, resumeConvID, instanceID)
 		if rErr != nil {
 			s.auditAction(deviceID, "start", "", 0, tool, false, rErr.Error())
@@ -795,6 +856,10 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		s.auditAction(deviceID, "start", rtSess.ID(), 0, tool+":"+resolvedCwd, true, "")
 		return rtSess.ProtoSession(), nil
 	}
+	return s.startMuxSession(ctx, deviceID, tool, resolvedCwd, resumeConvID, instanceID, cols, rows)
+}
+
+func (s *Service) startMuxSession(ctx context.Context, deviceID, tool, resolvedCwd, resumeConvID, instanceID string, cols, rows uint32) (*sidekickv1.Session, error) {
 	if s.Tmux == nil {
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "tmux backend unavailable", mux.ErrUnsupported)
 	}
@@ -805,12 +870,18 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE, "launch helper failed", err)
 	}
 
+	var initCols, initRows uint32
+	if cols > 0 && rows > 0 {
+		initCols, initRows = clampPtyDimensions(cols, rows)
+	}
 	ms, err := s.Tmux.Start(ctx, mux.StartSpec{
 		SID:      spec.SID,
 		Cwd:      spec.Cwd,
 		Cmd:      spec.Cmd,
 		Env:      spec.Env,
 		MuxFocus: spec.MuxFocus,
+		Cols:     initCols,
+		Rows:     initRows,
 	})
 	if err != nil {
 		_ = s.Launcher.Cleanup(context.Background(), spec.SID)

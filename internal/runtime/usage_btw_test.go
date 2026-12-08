@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -691,5 +693,209 @@ for line in sys.stdin:
 	}
 	if agyEvent == nil {
 		t.Fatalf("expected agy compact_completed event")
+	}
+}
+
+func TestSessionBaseBeginCompactRejectsOverlapAndSettlesOnClose(t *testing.T) {
+	b := newSessionBase(StartSpec{
+		SID:          "acp-test",
+		Tool:         "antigravity",
+		Cwd:          "/tmp",
+		ResumeConvID: "conv-1",
+	}, sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO)
+
+	seq, cid, err := b.beginCompact("test-model", "keep plan")
+	if err != nil {
+		t.Fatalf("first beginCompact unexpected err: %v", err)
+	}
+	if seq == 0 || cid == "" {
+		t.Fatalf("expected non-zero seq and cid, got seq=%d cid=%q", seq, cid)
+	}
+
+	// Second concurrent compact must be rejected atomically without appending another message.
+	if _, _, err := b.beginCompact("test-model", "dup"); !errors.Is(err, ErrCompactBusy) {
+		t.Fatalf("expected ErrCompactBusy on overlapping compact, got %v", err)
+	}
+	if msgs := b.Messages(0, 10); len(msgs) != 1 {
+		t.Fatalf("expected exactly 1 system message, got %d", len(msgs))
+	}
+
+	// Closing mid-compact must settle compact_started into compact_failed so clients never hang.
+	b.markClosed("process exited")
+	msgs := b.Messages(0, 10)
+	if len(msgs) != 1 || len(msgs[0].GetParts()) == 0 {
+		t.Fatalf("expected settled system event message, got %+v", msgs)
+	}
+	se := msgs[0].GetParts()[0].GetSystemEvent()
+	if se == nil || se.GetKind() != "compact_failed" || !se.GetIsError() {
+		t.Fatalf("expected compact_failed after markClosed, got %+v", se)
+	}
+}
+
+func TestACPConfigOptionUpdateUnwrapsUpdateAndClearsUnsupportedThinking(t *testing.T) {
+	b := newSessionBase(StartSpec{
+		SID:  "acp-opt",
+		Tool: "antigravity",
+		Cwd:  "/tmp",
+	}, sidekickv1.RuntimeMode_RUNTIME_MODE_AUTO)
+	s := &acpRPCSession{
+		sessionBase: b,
+		sessionID:   "conv-opt",
+	}
+
+	// Simulate initial session/new setup with thought_level options.
+	s.applySessionSetupResult("conv-opt", []byte(`{
+		"sessionId":"conv-opt",
+		"configOptions":[
+			{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-pro-orchestrator","name":"Orchestrator"}]},
+			{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}
+		]
+	}`))
+	cfg := s.Config()
+	if cfg.GetModel() != "gemini-4-neon" || cfg.GetThinkingLevel() != "high" || !reflect.DeepEqual(cfg.GetAvailableThinkingLevels(), []string{"low", "high", "xhigh"}) {
+		t.Fatalf("unexpected initial cfg: %+v", cfg)
+	}
+
+	// Unwrap {"update": {"sessionUpdate": "config_option_update", ...}} and clear thinking when switching to a model without thought_level.
+	s.handleSessionUpdate([]byte(`{
+		"sessionId":"conv-opt",
+		"update":{
+			"sessionUpdate":"config_option_update",
+			"configOptions":[
+				{"id":"model","category":"model","currentValue":"gemini-pro-orchestrator","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-pro-orchestrator","name":"Orchestrator"}]}
+			]
+		}
+	}`))
+	cfg = s.Config()
+	if cfg.GetModel() != "gemini-pro-orchestrator" {
+		t.Fatalf("expected model updated from config_option_update, got %q", cfg.GetModel())
+	}
+	if cfg.GetThinkingLevel() != "" || len(cfg.GetAvailableThinkingLevels()) != 0 {
+		t.Fatalf("expected thinking cleared for orchestrator without thought_level, got level=%q levels=%v", cfg.GetThinkingLevel(), cfg.GetAvailableThinkingLevels())
+	}
+}
+
+func TestACPSetConfigAppliesResultConfigOptions(t *testing.T) {
+	dir := t.TempDir()
+	fakeAgy := filepath.Join(dir, "fake_agy_cfg.py")
+	script := `#!/usr/bin/env python3
+import sys, json
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0","id":rid,
+            "result":{
+                "sessionId":"agy-cfg-1",
+                "configOptions":[
+                    {"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}]},
+                    {"id":"thought_level","category":"thought_level","currentValue":"xhigh","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}
+                ]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        p = req.get("params", {})
+        val = p.get("value")
+        # Switching to gemini-4-carbon narrows available thinking levels and clamps xhigh -> high.
+        print(json.dumps({
+            "jsonrpc":"2.0","id":rid,
+            "result":{
+                "configOptions":[
+                    {"id":"model","category":"model","currentValue":val if p.get("configId")=="model" else "gemini-4-carbon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}]},
+                    {"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}
+                ]
+            }
+        }), flush=True)
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(dir, nil)
+	mgr.WithCommandFactory(func(ctx context.Context, tool, cwd string, args []string, _ map[string]string) (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, "python3", append([]string{fakeAgy}, args...)...)
+		cmd.Dir = cwd
+		return cmd, nil
+	})
+	sess, err := mgr.Start(context.Background(), "antigravity", dir, "", "agcfg01")
+	if err != nil {
+		t.Fatalf("start agy: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	updated, err := sess.SetConfig(context.Background(), &sidekickv1.SetSessionConfigRequest{
+		Model: "gemini-4-carbon",
+	})
+	if err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+	if updated.GetModel() != "gemini-4-carbon" || updated.GetThinkingLevel() != "high" {
+		t.Fatalf("expected carbon/high from set_config_option result, got model=%q thinking=%q", updated.GetModel(), updated.GetThinkingLevel())
+	}
+	if !reflect.DeepEqual(updated.GetAvailableThinkingLevels(), []string{"low", "medium", "high"}) {
+		t.Fatalf("expected narrowed thinking levels [low medium high], got %v", updated.GetAvailableThinkingLevels())
+	}
+}
+
+func TestReadAntigravityTranscriptSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+	content := strings.Join([]string{
+		`{"type":"USER_INPUT","step_index":1,"content":"hello"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":2,"model":"gemini-4-neon-high","input_tokens":7000,"output_tokens":500,"cache_read_tokens":113000}`,
+		`{"type":"GENERIC","step_index":3,"content":"done"}`,
+	}, "\n")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	model, thinking, cu := readAntigravityTranscriptSnapshotFromPath(path)
+	if model != "gemini-4-neon" || thinking != "high" {
+		t.Fatalf("expected gemini-4-neon/high, got %q/%q", model, thinking)
+	}
+	if cu == nil || cu.GetUsedTokens() != 120000 || cu.GetMaxTokens() != 1000000 || cu.GetPercent() != 12 {
+		t.Fatalf("unexpected context usage: %+v", cu)
+	}
+}
+
+func TestReadCodexAndClaudeTranscriptSnapshot(t *testing.T) {
+	dir := t.TempDir()
+
+	codexPath := filepath.Join(dir, "codex.jsonl")
+	codexLines := strings.Join([]string{
+		`{"type":"turn_context","payload":{"model":"gpt-6.1-terra","effort":"high"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"input_tokens":45604,"cached_input_tokens":43776,"output_tokens":494,"total_tokens":46098}}}}`,
+	}, "\n")
+	if err := os.WriteFile(codexPath, []byte(codexLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cm, ct, ccu := ReadTranscriptSnapshotByPath("codex", codexPath)
+	if cm != "gpt-6.1-terra" || ct != "high" {
+		t.Fatalf("expected codex gpt-6.1-terra/high, got %q/%q", cm, ct)
+	}
+	if ccu == nil || ccu.GetUsedTokens() != 46098 || ccu.GetMaxTokens() != 258400 || ccu.GetPercent() != 18 {
+		t.Fatalf("unexpected codex context usage: %+v", ccu)
+	}
+
+	claudePath := filepath.Join(dir, "claude.jsonl")
+	claudeLines := strings.Join([]string{
+		`{"type":"assistant","message":{"model":"claude-opus-5-5","usage":{"input_tokens":1000,"cache_read_input_tokens":39000,"cache_creation_input_tokens":0,"output_tokens":200}}}`,
+		`{"type":"assistant","message":{"model":"<synthetic>","usage":{"input_tokens":0}}}`,
+	}, "\n")
+	if err := os.WriteFile(claudePath, []byte(claudeLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clm, clt, clcu := ReadTranscriptSnapshotByPath("claude", claudePath)
+	if clm != "claude-opus-5-5" || clt != "" {
+		t.Fatalf("expected claude-opus-5-5/'', got %q/%q", clm, clt)
+	}
+	if clcu == nil || clcu.GetUsedTokens() != 40000 || clcu.GetMaxTokens() != 200000 || clcu.GetPercent() != 20 {
+		t.Fatalf("unexpected claude context usage: %+v", clcu)
 	}
 }

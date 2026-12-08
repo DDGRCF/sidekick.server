@@ -21,8 +21,10 @@ var (
 type Session struct {
 	ID                 string
 	Tool               string
+	Cwd                string
 	InstanceID         string
 	AttachedLocally    bool
+	AttachedCount      int
 	LastActivityUnixMs int64
 	Windows            int
 	PaneID             string
@@ -38,6 +40,8 @@ type StartSpec struct {
 	Cmd      []string
 	Env      map[string]*string
 	MuxFocus bool
+	Cols     uint32
+	Rows     uint32
 }
 
 // ScreenCapture contains a full terminal screen snapshot with ANSI SGR escapes.

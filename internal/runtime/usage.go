@@ -167,7 +167,7 @@ func (m *Manager) ToolQuotas() map[string]*sidekickv1.QuotaInfo {
 		}
 	}
 	if _, ok := out["antigravity"]; !ok {
-		if cached := getCachedAntigravityQuotaOrWarmup(m.cmdFactory); cached != nil {
+		if cached := getCachedAntigravityQuotaOrWarmup(m.cmdFactory, ""); cached != nil {
 			out["antigravity"] = cached
 		}
 	}
@@ -177,6 +177,30 @@ func (m *Manager) ToolQuotas() map[string]*sidekickv1.QuotaInfo {
 		}
 	}
 	return out
+}
+
+// ToolQuotaForModel returns the cached/warmed-up provider quota for tool ordered for activeModel.
+func (m *Manager) ToolQuotaForModel(tool, activeModel string) *sidekickv1.QuotaInfo {
+	if m == nil {
+		return nil
+	}
+	canon := CanonicalTool(tool)
+	if canon == "" {
+		return nil
+	}
+	if canon == "antigravity" {
+		if q := getCachedAntigravityQuotaOrWarmup(m.cmdFactory, activeModel); q != nil {
+			return q
+		}
+		m.quotaMu.RLock()
+		recorded := m.quotas[canon]
+		m.quotaMu.RUnlock()
+		if recorded != nil {
+			return proto.Clone(recorded).(*sidekickv1.QuotaInfo)
+		}
+		return nil
+	}
+	return m.ToolQuotas()[canon]
 }
 
 var (
@@ -329,20 +353,31 @@ func parseCodexRolloutRateLimits(path string, fallbackMs int64) *sidekickv1.Quot
 	return nil
 }
 
+const (
+	agyUsageCmdTimeout        = 25 * time.Second
+	agyQuotaFailureRetryAfter = 15 * time.Second
+)
+
 type agyQuotaCacheEntry struct {
-	mu       sync.Mutex
-	fetched  time.Time
-	raw      []byte
-	inFlight bool
+	mu          sync.Mutex
+	fetched     time.Time
+	lastAttempt time.Time
+	raw         []byte
+	inFlight    bool
 }
 
 var agyQuotaCache agyQuotaCacheEntry
 
-func getCachedAntigravityQuotaOrWarmup(factory CommandFactory) *sidekickv1.QuotaInfo {
+func getCachedAntigravityQuotaOrWarmup(factory CommandFactory, activeModel string) *sidekickv1.QuotaInfo {
 	agyQuotaCache.mu.Lock()
 	raw := agyQuotaCache.raw
 	fetched := agyQuotaCache.fetched
-	stale := fetched.IsZero() || time.Since(fetched) >= 60*time.Second
+	var stale bool
+	if len(raw) == 0 {
+		stale = agyQuotaCache.lastAttempt.IsZero() || time.Since(agyQuotaCache.lastAttempt) >= agyQuotaFailureRetryAfter
+	} else {
+		stale = fetched.IsZero() || time.Since(fetched) >= 60*time.Second
+	}
 	shouldWarmup := stale && !agyQuotaCache.inFlight && factory == nil
 	if shouldWarmup {
 		agyQuotaCache.inFlight = true
@@ -358,17 +393,19 @@ func getCachedAntigravityQuotaOrWarmup(factory CommandFactory) *sidekickv1.Quota
 			}()
 			if _, err := ResolveToolBinary("antigravity"); err != nil {
 				agyQuotaCache.mu.Lock()
-				agyQuotaCache.fetched = time.Now()
+				agyQuotaCache.lastAttempt = time.Now()
 				agyQuotaCache.mu.Unlock()
 				return
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), agyUsageCmdTimeout)
 			defer cancel()
 			out, err := runAntigravityUsageCmd(ctx, nil, "")
+			now := time.Now()
 			agyQuotaCache.mu.Lock()
-			agyQuotaCache.fetched = time.Now()
+			agyQuotaCache.lastAttempt = now
 			if err == nil && len(out) > 0 {
 				agyQuotaCache.raw = out
+				agyQuotaCache.fetched = now
 			}
 			agyQuotaCache.mu.Unlock()
 		}()
@@ -377,7 +414,7 @@ func getCachedAntigravityQuotaOrWarmup(factory CommandFactory) *sidekickv1.Quota
 	if len(raw) == 0 {
 		return nil
 	}
-	return parseAntigravityUsageJSON(raw, "", fetched.UnixMilli())
+	return parseAntigravityUsageJSON(raw, activeModel, fetched.UnixMilli())
 }
 
 func fetchAntigravityQuota(ctx context.Context, factory CommandFactory, cwd, activeModel string, minTTL time.Duration) *sidekickv1.QuotaInfo {
@@ -392,12 +429,13 @@ func fetchAntigravityQuota(ctx context.Context, factory CommandFactory, cwd, act
 		agyQuotaCache.mu.Unlock()
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, agyUsageCmdTimeout)
 	defer cancel()
 	out, err := runAntigravityUsageCmd(runCtx, factory, cwd)
 	if err != nil || len(out) == 0 {
 		if factory == nil {
 			agyQuotaCache.mu.Lock()
+			agyQuotaCache.lastAttempt = time.Now()
 			raw := agyQuotaCache.raw
 			ts := agyQuotaCache.fetched.UnixMilli()
 			agyQuotaCache.mu.Unlock()
@@ -413,6 +451,7 @@ func fetchAntigravityQuota(ctx context.Context, factory CommandFactory, cwd, act
 		agyQuotaCache.mu.Lock()
 		agyQuotaCache.raw = out
 		agyQuotaCache.fetched = now
+		agyQuotaCache.lastAttempt = now
 		agyQuotaCache.mu.Unlock()
 	}
 	return parseAntigravityUsageJSON(out, activeModel, now.UnixMilli())
@@ -563,6 +602,256 @@ func parseAntigravityUsageJSON(raw []byte, activeModel string, updatedUnixMs int
 		q.Windows = append(q.Windows, g.windows...)
 	}
 	return q
+}
+
+func inferAntigravityContextWindow(model string) uint64 {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return 0
+	}
+	if strings.Contains(m, "claude") || strings.Contains(m, "sonnet") || strings.Contains(m, "opus") || strings.Contains(m, "haiku") {
+		if strings.Contains(m, "1m") || strings.Contains(m, "[1m]") {
+			return 1_000_000
+		}
+		return 200_000
+	}
+	if strings.Contains(m, "gemini") {
+		return 1_000_000
+	}
+	return 0
+}
+
+func splitAntigravityModelAndThinking(rawModel string) (model, thinking string) {
+	trimmed := strings.TrimSpace(rawModel)
+	for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low"} {
+		if strings.HasSuffix(trimmed, suffix) {
+			prefix := strings.TrimSpace(strings.TrimSuffix(trimmed, suffix))
+			if prefix != "" {
+				return prefix, strings.TrimPrefix(suffix, "-")
+			}
+		}
+	}
+	return trimmed, ""
+}
+
+// ReadAntigravityTranscriptSnapshot reads the latest model, thinking level, and token usage
+// recorded in an Antigravity CLI conversation's transcript.jsonl tail.
+func ReadAntigravityTranscriptSnapshot(convID string) (model, thinking string, usage *sidekickv1.ContextUsage) {
+	cid := strings.TrimSpace(convID)
+	if cid == "" || strings.ContainsAny(cid, `/\`) || strings.Contains(cid, "..") {
+		return "", "", nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", "", nil
+	}
+	tpath := filepath.Join(home, ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+	return readAntigravityTranscriptSnapshotFromPath(tpath)
+}
+
+func readFileTail(path string, maxTail int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	if maxTail > 0 {
+		if info, err := f.Stat(); err == nil && info.Size() > maxTail {
+			_, _ = f.Seek(info.Size()-maxTail, io.SeekStart)
+		}
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+// ReadTranscriptSnapshotByPath extracts the latest model, thinking level, and context usage
+// from a provider's JSONL transcript tail.
+func ReadTranscriptSnapshotByPath(tool, path string) (model, thinking string, usage *sidekickv1.ContextUsage) {
+	if strings.TrimSpace(path) == "" {
+		return "", "", nil
+	}
+	switch CanonicalTool(tool) {
+	case "antigravity":
+		return readAntigravityTranscriptSnapshotFromPath(path)
+	case "codex":
+		return readCodexTranscriptSnapshotFromPath(path)
+	case "claude":
+		return readClaudeTranscriptSnapshotFromPath(path)
+	default:
+		return "", "", nil
+	}
+}
+
+func readAntigravityTranscriptSnapshotFromPath(path string) (model, thinking string, usage *sidekickv1.ContextUsage) {
+	raw := readFileTail(path, 256*1024)
+	if len(raw) == 0 {
+		return "", "", nil
+	}
+
+	var latestRawModel string
+	lines := strings.Split(string(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || !strings.Contains(line, `"PLANNER_RESPONSE"`) {
+			continue
+		}
+		var rec struct {
+			Type            string `json:"type"`
+			Model           string `json:"model"`
+			InputTokens     uint64 `json:"input_tokens"`
+			OutputTokens    uint64 `json:"output_tokens"`
+			CacheReadTokens uint64 `json:"cache_read_tokens"`
+		}
+		if json.Unmarshal([]byte(line), &rec) != nil || rec.Type != "PLANNER_RESPONSE" {
+			continue
+		}
+		if latestRawModel == "" && strings.TrimSpace(rec.Model) != "" {
+			latestRawModel = strings.TrimSpace(rec.Model)
+		}
+		used := rec.InputTokens + rec.CacheReadTokens
+		if used > 0 {
+			mRef := chooseNonEmpty(strings.TrimSpace(rec.Model), latestRawModel)
+			maxWin := inferAntigravityContextWindow(mRef)
+			usage = &sidekickv1.ContextUsage{
+				UsedTokens:      used,
+				MaxTokens:       maxWin,
+				InputTokens:     rec.InputTokens,
+				OutputTokens:    rec.OutputTokens,
+				CacheReadTokens: rec.CacheReadTokens,
+				Percent:         computeContextPercent(used, maxWin),
+			}
+			break
+		}
+	}
+	model, thinking = splitAntigravityModelAndThinking(latestRawModel)
+	return model, thinking, usage
+}
+
+func readCodexTranscriptSnapshotFromPath(path string) (model, thinking string, usage *sidekickv1.ContextUsage) {
+	raw := readFileTail(path, 256*1024)
+	if len(raw) == 0 {
+		return "", "", nil
+	}
+	lines := strings.Split(string(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if model == "" && strings.Contains(line, `"turn_context"`) {
+			var tc struct {
+				Type    string `json:"type"`
+				Payload struct {
+					Model  string `json:"model"`
+					Effort string `json:"effort"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal([]byte(line), &tc) == nil && tc.Type == "turn_context" {
+				model = strings.TrimSpace(tc.Payload.Model)
+				if thinking == "" {
+					thinking = strings.TrimSpace(tc.Payload.Effort)
+				}
+			}
+		}
+		if usage == nil && strings.Contains(line, `"token_count"`) {
+			var ev struct {
+				Type    string `json:"type"`
+				Payload struct {
+					Type string `json:"type"`
+					Info *struct {
+						ModelContextWindow uint64 `json:"model_context_window"`
+						LastTokenUsage     *struct {
+							InputTokens       uint64 `json:"input_tokens"`
+							CachedInputTokens uint64 `json:"cached_input_tokens"`
+							OutputTokens      uint64 `json:"output_tokens"`
+							TotalTokens       uint64 `json:"total_tokens"`
+						} `json:"last_token_usage"`
+					} `json:"info"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal([]byte(line), &ev) == nil && ev.Type == "event_msg" &&
+				ev.Payload.Type == "token_count" && ev.Payload.Info != nil && ev.Payload.Info.LastTokenUsage != nil {
+				u := ev.Payload.Info.LastTokenUsage
+				used := u.TotalTokens
+				if used == 0 {
+					used = u.InputTokens
+				}
+				if used > 0 {
+					maxWin := ev.Payload.Info.ModelContextWindow
+					usage = &sidekickv1.ContextUsage{
+						UsedTokens:      used,
+						MaxTokens:       maxWin,
+						InputTokens:     u.InputTokens,
+						OutputTokens:    u.OutputTokens,
+						CacheReadTokens: u.CachedInputTokens,
+						Percent:         computeContextPercent(used, maxWin),
+					}
+				}
+			}
+		}
+		if model != "" && usage != nil {
+			break
+		}
+	}
+	return model, thinking, usage
+}
+
+func readClaudeTranscriptSnapshotFromPath(path string) (model, thinking string, usage *sidekickv1.ContextUsage) {
+	raw := readFileTail(path, 256*1024)
+	if len(raw) == 0 {
+		return "", "", nil
+	}
+	lines := strings.Split(string(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || !strings.Contains(line, `"assistant"`) {
+			continue
+		}
+		var row struct {
+			Type    string `json:"type"`
+			Message struct {
+				Model string `json:"model"`
+				Usage *struct {
+					InputTokens              uint64 `json:"input_tokens"`
+					CacheReadInputTokens     uint64 `json:"cache_read_input_tokens"`
+					CacheCreationInputTokens uint64 `json:"cache_creation_input_tokens"`
+					OutputTokens             uint64 `json:"output_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(line), &row) != nil || row.Type != "assistant" {
+			continue
+		}
+		m := strings.TrimSpace(row.Message.Model)
+		if m == "" || m == "<synthetic>" {
+			continue
+		}
+		if model == "" {
+			model = m
+		}
+		if row.Message.Usage != nil {
+			u := row.Message.Usage
+			used := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+			if used > 0 {
+				maxWin := inferClaudeContextWindow(m)
+				usage = &sidekickv1.ContextUsage{
+					UsedTokens:       used,
+					MaxTokens:        maxWin,
+					InputTokens:      u.InputTokens,
+					OutputTokens:     u.OutputTokens,
+					CacheReadTokens:  u.CacheReadInputTokens,
+					CacheWriteTokens: u.CacheCreationInputTokens,
+					Percent:          computeContextPercent(used, maxWin),
+				}
+				break
+			}
+		}
+	}
+	return model, "", usage
 }
 
 var ompQuotaCache agyQuotaCacheEntry

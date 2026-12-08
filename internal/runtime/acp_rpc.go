@@ -167,6 +167,14 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 			return nil, fmt.Errorf("%s acp session/load %q: %w", bin, spec.ResumeConvID, loadErr)
 		}
 		s.applySessionSetupResult(spec.ResumeConvID, resp.Result)
+		if spec.Tool == "antigravity" {
+			if s.Config().GetContextUsage() == nil {
+				if _, _, u := ReadAntigravityTranscriptSnapshot(spec.ResumeConvID); u != nil {
+					s.setContextUsage(u)
+				}
+			}
+			go s.RefreshUsage(context.Background())
+		}
 		return s, nil
 	}
 
@@ -179,6 +187,9 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 		return nil, fmt.Errorf("%s acp session/new: %w", bin, err)
 	}
 	s.applySessionSetupResult("", resp.Result)
+	if spec.Tool == "antigravity" {
+		go s.RefreshUsage(context.Background())
+	}
 	return s, nil
 }
 
@@ -373,6 +384,8 @@ func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawM
 	var curModel, curThought string
 	var thoughtLevels []string
 	var models []*sidekickv1.ModelOption
+	hasConfigOptions := len(parsed.ConfigOptions) > 0
+	hasThoughtOpt := false
 
 	for _, co := range parsed.ConfigOptions {
 		opt := acpConfigOpt{ID: co.ID, Category: strings.ToLower(co.Category), CurrentValue: co.CurrentValue}
@@ -385,6 +398,7 @@ func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawM
 		stored = append(stored, opt)
 		switch opt.Category {
 		case "thought_level", "thinking":
+			hasThoughtOpt = true
 			curThought = co.CurrentValue
 			for _, o := range co.Options {
 				thoughtLevels = append(thoughtLevels, o.Value)
@@ -434,20 +448,55 @@ func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawM
 	if curModel != "" {
 		s.cfg.Model = curModel
 	}
-	if curThought != "" {
-		s.cfg.ThinkingLevel = curThought
+	if hasConfigOptions {
+		if hasThoughtOpt {
+			if curThought != "" {
+				s.cfg.ThinkingLevel = curThought
+			}
+			s.cfg.AvailableThinkingLevels = thoughtLevels
+		} else {
+			s.cfg.ThinkingLevel = ""
+			s.cfg.AvailableThinkingLevels = nil
+		}
+	} else {
+		if curThought != "" {
+			s.cfg.ThinkingLevel = curThought
+		}
+		if len(thoughtLevels) > 0 {
+			s.cfg.AvailableThinkingLevels = thoughtLevels
+		}
 	}
-	if len(thoughtLevels) > 0 {
-		s.cfg.AvailableThinkingLevels = thoughtLevels
+	if len(models) > 0 {
 		for _, m := range models {
-			if len(m.ThinkingLevels) == 0 {
+			isCur := m.Current || (curModel != "" && m.Id == curModel)
+			if isCur {
+				if hasConfigOptions && !hasThoughtOpt {
+					m.Reasoning = false
+					m.ThinkingLevels = nil
+				} else if len(thoughtLevels) > 0 {
+					m.Reasoning = true
+					m.ThinkingLevels = thoughtLevels
+				}
+			} else if len(m.ThinkingLevels) == 0 && len(thoughtLevels) > 0 {
 				m.ThinkingLevels = thoughtLevels
 				m.Reasoning = true
 			}
 		}
-	}
-	if len(models) > 0 {
 		s.cfg.AvailableModels = models
+	} else if len(s.cfg.AvailableModels) > 0 && hasConfigOptions {
+		activeID := chooseNonEmpty(curModel, s.cfg.Model)
+		for _, m := range s.cfg.AvailableModels {
+			m.Current = m.Id == activeID
+			if m.Current {
+				if hasThoughtOpt {
+					m.Reasoning = len(thoughtLevels) > 0
+					m.ThinkingLevels = append([]string(nil), thoughtLevels...)
+				} else {
+					m.Reasoning = false
+					m.ThinkingLevels = nil
+				}
+			}
+		}
 	}
 	s.emitConfigLocked()
 	s.mu.Unlock()
@@ -496,11 +545,13 @@ func (s *acpRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSessio
 		cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
 		defer cancel()
 		if cid := s.findConfigID("model"); cid != "" {
-			_, _ = s.call(cctx, "session/set_config_option", map[string]any{
+			if resp, err := s.call(cctx, "session/set_config_option", map[string]any{
 				"sessionId": s.sessionID,
 				"configId":  cid,
 				"value":     nextModel,
-			})
+			}); err == nil && len(resp.Result) > 0 {
+				s.applySessionSetupResult(s.sessionID, resp.Result)
+			}
 		} else {
 			_, _ = s.call(cctx, "session/set_model", map[string]any{
 				"sessionId": s.sessionID,
@@ -509,22 +560,26 @@ func (s *acpRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSessio
 		}
 		if thinkingChanged {
 			if cid := s.findConfigID("thought_level", "thinking"); cid != "" {
-				_, _ = s.call(cctx, "session/set_config_option", map[string]any{
+				if resp, err := s.call(cctx, "session/set_config_option", map[string]any{
 					"sessionId": s.sessionID,
 					"configId":  cid,
 					"value":     nextThinking,
-				})
+				}); err == nil && len(resp.Result) > 0 {
+					s.applySessionSetupResult(s.sessionID, resp.Result)
+				}
 			}
 		}
 	} else if thinkingChanged && s.sessionID != "" {
 		if cid := s.findConfigID("thought_level", "thinking"); cid != "" {
 			cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
 			defer cancel()
-			_, _ = s.call(cctx, "session/set_config_option", map[string]any{
+			if resp, err := s.call(cctx, "session/set_config_option", map[string]any{
 				"sessionId": s.sessionID,
 				"configId":  cid,
 				"value":     nextThinking,
-			})
+			}); err == nil && len(resp.Result) > 0 {
+				s.applySessionSetupResult(s.sessionID, resp.Result)
+			}
 		}
 	}
 	return s.Config(), nil
@@ -590,7 +645,9 @@ func (s *acpRPCSession) SendPrompt(ctx context.Context, text string) error {
 func (s *acpRPCSession) Compact(_ context.Context, instructions string) error {
 	model := s.Config().GetModel()
 	trimmed := strings.TrimSpace(instructions)
-	s.beginCompact(model, trimmed)
+	if _, _, err := s.beginCompact(model, trimmed); err != nil {
+		return err
+	}
 	cmd := "/compact"
 	if trimmed != "" {
 		cmd = "/compact " + trimmed
@@ -679,6 +736,9 @@ func (s *acpRPCSession) lookupModelContextWindowLocked(modelID string) uint64 {
 	}
 	if s.tool == "grok" {
 		return 256_000
+	}
+	if s.tool == "antigravity" {
+		return inferAntigravityContextWindow(modelID)
 	}
 	return 0
 }
@@ -1266,29 +1326,32 @@ func extractACPOutputText(rawOut, rawContent json.RawMessage) string {
 }
 
 func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
-	var env struct {
-		Update struct {
-			SessionUpdate string `json:"sessionUpdate"`
-			MessageID     string `json:"messageId"`
-			Meta          struct {
-				ClientMessageID string          `json:"cognition.ai/clientMessageId"`
-				SubagentContext json.RawMessage `json:"cognition.ai/subagent_context"`
-			} `json:"_meta"`
-			Content    json.RawMessage `json:"content"`
-			ToolCallID string          `json:"toolCallId"`
-			Title      string          `json:"title"`
-			Kind       string          `json:"kind"`
-			Status     string          `json:"status"`
-			RawInput   json.RawMessage `json:"rawInput"`
-			RawOutput  json.RawMessage `json:"rawOutput"`
-			Used       uint64          `json:"used"`
-			Size       uint64          `json:"size"`
-		} `json:"update"`
+	var rawEnv struct {
+		Update json.RawMessage `json:"update"`
 	}
-	if json.Unmarshal(params, &env) != nil {
+	if json.Unmarshal(params, &rawEnv) != nil || len(rawEnv.Update) == 0 {
 		return
 	}
-	u := env.Update
+	var u struct {
+		SessionUpdate string `json:"sessionUpdate"`
+		MessageID     string `json:"messageId"`
+		Meta          struct {
+			ClientMessageID string          `json:"cognition.ai/clientMessageId"`
+			SubagentContext json.RawMessage `json:"cognition.ai/subagent_context"`
+		} `json:"_meta"`
+		Content    json.RawMessage `json:"content"`
+		ToolCallID string          `json:"toolCallId"`
+		Title      string          `json:"title"`
+		Kind       string          `json:"kind"`
+		Status     string          `json:"status"`
+		RawInput   json.RawMessage `json:"rawInput"`
+		RawOutput  json.RawMessage `json:"rawOutput"`
+		Used       uint64          `json:"used"`
+		Size       uint64          `json:"size"`
+	}
+	if json.Unmarshal(rawEnv.Update, &u) != nil {
+		return
+	}
 	replaying := s.replayInProgress()
 	replayMessageID := u.MessageID
 	if replayMessageID == "" {
@@ -1397,7 +1460,7 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 			}
 		}
 	case "config_option_update":
-		s.applySessionSetupResult(s.sessionID, params)
+		s.applySessionSetupResult(s.sessionID, rawEnv.Update)
 	case "usage_update":
 		if sub := strings.TrimSpace(string(u.Meta.SubagentContext)); sub != "" && sub != "null" {
 			return

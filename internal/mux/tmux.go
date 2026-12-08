@@ -92,9 +92,10 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 	type paneInfo struct {
 		id  string
 		pid int
+		cwd string
 	}
 	panesBySession := make(map[string]paneInfo)
-	if paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}"); paneErr == nil {
+	if paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}"); paneErr == nil {
 		for _, pl := range strings.Split(strings.TrimSpace(string(paneOut)), "\n") {
 			if pl == "" {
 				continue
@@ -111,7 +112,11 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 			if len(pCols) >= 3 {
 				pid, _ = strconv.Atoi(strings.TrimSpace(pCols[2]))
 			}
-			panesBySession[sname] = paneInfo{id: strings.TrimSpace(pCols[1]), pid: pid}
+			cwd := ""
+			if len(pCols) >= 4 {
+				cwd = strings.TrimSpace(pCols[3])
+			}
+			panesBySession[sname] = paneInfo{id: strings.TrimSpace(pCols[1]), pid: pid, cwd: cwd}
 		}
 	}
 
@@ -137,8 +142,10 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 		sessions = append(sessions, Session{
 			ID:                 name,
 			Tool:               parsed.Tool,
+			Cwd:                pi.cwd,
 			InstanceID:         parsed.InstanceID,
 			AttachedLocally:    attached > 0,
+			AttachedCount:      attached,
 			LastActivityUnixMs: activitySec * 1000,
 			Windows:            windows,
 			PaneID:             pi.id,
@@ -155,6 +162,9 @@ func (t *Tmux) Start(ctx context.Context, spec StartSpec) (Session, error) {
 		return Session{}, errors.New("invalid start spec")
 	}
 	args := []string{"new-session", "-d", "-s", spec.SID, "-c", spec.Cwd}
+	if spec.Cols > 0 && spec.Rows > 0 {
+		args = append(args, "-x", strconv.FormatUint(uint64(spec.Cols), 10), "-y", strconv.FormatUint(uint64(spec.Rows), 10))
+	}
 
 	envKeys := make([]string, 0, len(spec.Env))
 	for k := range spec.Env {
@@ -380,6 +390,65 @@ func (t *Tmux) Keys(ctx context.Context, id string, keys []sidekickv1.Key) error
 			return ErrNotFound
 		}
 		return fmt.Errorf("tmux send-keys: %w: %s", err, strings.TrimSpace(string(stderr)))
+	}
+	return nil
+}
+
+// BinaryPath returns the resolved tmux binary path.
+func (t *Tmux) BinaryPath() string {
+	return t.bin()
+}
+
+// AttachArgs returns arguments to attach a PTY client to session id.
+func (t *Tmux) AttachArgs(id string) []string {
+	return append(t.baseArgs(), "attach-session", "-t", exactTarget(id))
+}
+
+// PaneInfo queries the session's active pane width, height, and total attached client count.
+func (t *Tmux) PaneInfo(ctx context.Context, id string) (cols, rows uint32, attachedClients int, err error) {
+	target := exactTarget(id)
+	out, stderr, rerr := t.run(ctx, nil, "display-message", "-p", "-t", target, "#{pane_width}\t#{pane_height}\t#{session_attached}")
+	if rerr != nil {
+		if isMissingSessionErr(stderr) {
+			return 0, 0, 0, ErrNotFound
+		}
+		return 0, 0, 0, fmt.Errorf("tmux display-message: %w: %s", rerr, strings.TrimSpace(string(stderr)))
+	}
+	parts := strings.Split(strings.TrimSpace(string(out)), "\t")
+	if len(parts) >= 2 {
+		if v, perr := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32); perr == nil {
+			cols = uint32(v)
+		}
+		if v, perr := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 32); perr == nil {
+			rows = uint32(v)
+		}
+	}
+	if len(parts) >= 3 {
+		attachedClients, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
+	}
+	return cols, rows, attachedClients, nil
+}
+
+// ResizeWindow resizes the session's active window to cols x rows.
+func (t *Tmux) ResizeWindow(ctx context.Context, id string, cols, rows uint32) error {
+	target := exactTarget(id)
+	if _, stderr, err := t.run(ctx, nil, "resize-window", "-t", target, "-x", strconv.FormatUint(uint64(cols), 10), "-y", strconv.FormatUint(uint64(rows), 10)); err != nil {
+		if isMissingSessionErr(stderr) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("tmux resize-window: %w: %s", err, strings.TrimSpace(string(stderr)))
+	}
+	return nil
+}
+
+// RefreshClient asks tmux to force a full screen redraw for clients attached to session id.
+func (t *Tmux) RefreshClient(ctx context.Context, id string) error {
+	target := exactTarget(id)
+	if _, stderr, err := t.run(ctx, nil, "refresh-client", "-t", target); err != nil {
+		if isMissingSessionErr(stderr) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("tmux refresh-client: %w: %s", err, strings.TrimSpace(string(stderr)))
 	}
 	return nil
 }

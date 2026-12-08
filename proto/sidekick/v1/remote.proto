@@ -82,6 +82,10 @@ message Frame {
     BrowseHostDirsResponse browse_host_dirs_resp = 79;
     AddWorkspaceRequest add_workspace = 80;
     AddWorkspaceResponse add_workspace_resp = 81;
+    PtyWriteRequest pty_write = 82;
+    PtyResizeRequest pty_resize = 83;
+    SwitchToTerminalRequest switch_to_terminal = 84;
+    SwitchToTerminalResponse switch_to_terminal_resp = 85;
   }
 }
 
@@ -398,6 +402,9 @@ enum Stream {
   // metadata updates and close events — no message bodies or streaming drafts,
   // which are far too chatty to keep flowing while the phone is asleep in a pocket.
   STREAM_NOTIFY = 3;
+  // Raw live VT100/xterm PTY byte stream (tmux attach-session over a real PTY)
+  // for native terminal rendering without ANSI capture artifacts or line-wrap corruption.
+  STREAM_PTY = 4;
 }
 
 message SubscribeRequest {
@@ -493,6 +500,8 @@ message SessionEvent {
     SessionConfig config_updated = 17;
     // Blocking interactive request (tool approval or structured user input) from native RPC runtime.
     RuntimeRequest runtime_request = 18;
+    // Live VT100/xterm byte stream chunk from STREAM_PTY.
+    PtyOutput pty_output = 19;
   }
 }
 
@@ -536,6 +545,11 @@ message StartSessionRequest {
   // a duplicate runtime. Takeover flows deliberately leave this false so they
   // can force a fresh native runtime alongside the mux owner.
   bool attach_existing = 4;
+  // When true (or when tool == "shell"), bypass native RPC and start a tmux PTY session.
+  bool prefer_mux = 5;
+  // Optional initial terminal dimensions when launching a mux/PTY session.
+  uint32 cols = 6;
+  uint32 rows = 7;
 }
 
 message StartSessionResponse {
@@ -919,4 +933,43 @@ message AddWorkspaceResponse {
   repeated Workspace workspaces = 2;
   bool added = 3;
   bool created_dir = 4;
+}
+
+// --- Native PTY terminal streaming & RPC-to-Terminal hot switch -------------
+
+message PtyOutput {
+  // Raw VT100/xterm byte stream from the attached PTY.
+  bytes data = 1;
+  // Authoritative remote pane width in columns.
+  uint32 cols = 2;
+  // Authoritative remote pane height in rows.
+  uint32 rows = 3;
+  // True when a desktop client (outside sidekick-bridge) is also attached to this mux session.
+  bool attached_locally = 4;
+  // True on the initial attach snapshot/burst so the client resets its terminal state cleanly.
+  bool reset = 5;
+}
+
+message PtyWriteRequest {
+  string session_id = 1;
+  bytes data = 2;
+}
+
+message PtyResizeRequest {
+  string session_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  // When false and a desktop client is attached, the bridge keeps the desktop pane size
+  // instead of shrinking the desktop window and reports the authoritative pane size back.
+  bool force = 4;
+}
+
+message SwitchToTerminalRequest {
+  string session_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+
+message SwitchToTerminalResponse {
+  Session session = 1;
 }

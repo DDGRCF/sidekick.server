@@ -58,6 +58,10 @@ func (s *Service) GetSessionConfig(ctx context.Context, sessionID string) (*side
 		SessionId:         sessionID,
 		SupportsInterrupt: true,
 	}
+	convID := ""
+	if rec, ok := state.Read(s.StateDir, sessionID); ok && rec.Conversation != nil {
+		convID = rec.Conversation.ID
+	}
 	if ms.Tool == "pi" {
 		if ctrl := s.controlPathForSession(sessionID); ctrl != "" {
 			if raw, rErr := os.ReadFile(siblingControlFile(ctrl, ".state.json")); rErr == nil {
@@ -101,6 +105,53 @@ func (s *Service) GetSessionConfig(ctx context.Context, sessionID string) (*side
 					}
 				}
 			}
+		}
+	} else if ms.Tool != "shell" {
+		if convID == "" {
+			if sessions, lErr := s.ListSessions(ctx); lErr == nil {
+				for _, sess := range sessions {
+					if sess != nil && sess.GetId() == sessionID && sess.GetConversation() != nil {
+						convID = sess.GetConversation().GetId()
+						break
+					}
+				}
+			}
+		}
+		if convID != "" {
+			var snapModel, snapThinking string
+			var snapCU *sidekickv1.ContextUsage
+			if s.History != nil {
+				if h, _, hErr := s.History.Find(ctx, ms.Tool, convID); hErr == nil && h.Path != "" {
+					snapModel, snapThinking, snapCU = runtime.ReadTranscriptSnapshotByPath(ms.Tool, h.Path)
+				}
+			}
+			if snapModel == "" && snapCU == nil && runtime.CanonicalTool(ms.Tool) == "antigravity" {
+				snapModel, snapThinking, snapCU = runtime.ReadAntigravityTranscriptSnapshot(convID)
+			}
+			if snapModel == "" && s.History != nil {
+				if tailMsgs, _, _, _, mErr := s.History.GetMessagesPage(ctx, ms.Tool, convID, 0, 0, 5); mErr == nil {
+					for i := len(tailMsgs) - 1; i >= 0; i-- {
+						if m := strings.TrimSpace(tailMsgs[i].GetModel()); m != "" {
+							snapModel = m
+							break
+						}
+					}
+				}
+			}
+			if snapModel != "" {
+				cfg.Model = snapModel
+			}
+			if snapThinking != "" {
+				cfg.ThinkingLevel = snapThinking
+			}
+			if snapCU != nil {
+				cfg.ContextUsage = snapCU
+			}
+		}
+	}
+	if s.Runtime != nil && cfg.Quota == nil {
+		if q := s.Runtime.ToolQuotaForModel(ms.Tool, cfg.Model); q != nil {
+			cfg.Quota = q
 		}
 	}
 	return cfg, nil

@@ -598,7 +598,9 @@ func (s *codexRPCSession) SendPrompt(ctx context.Context, text string) error {
 
 func (s *codexRPCSession) Compact(ctx context.Context, instructions string) error {
 	model := s.Config().GetModel()
-	s.beginCompact(model, instructions)
+	if _, _, err := s.beginCompact(model, instructions); err != nil {
+		return err
+	}
 	_, err := s.call(ctx, "thread/compact/start", map[string]any{
 		"threadId": s.threadID,
 	})
@@ -1133,6 +1135,15 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 		clear(s.itemLiveOut)
 		clear(s.itemLastEmit)
 		s.streamMu.Unlock()
+		if s.isCompactActive() {
+			var compactErr string
+			if p.Turn.Status == "failed" && p.Turn.Error != nil && strings.TrimSpace(p.Turn.Error.Message) != "" {
+				compactErr = strings.TrimSpace(p.Turn.Error.Message)
+			} else if p.Turn.Status == "interrupted" || p.Turn.Status == "cancelled" {
+				compactErr = "上下文压缩已中断"
+			}
+			s.finishCompact(s.Config().GetModel(), compactErr, s.Config().GetContextUsage().GetUsedTokens())
+		}
 		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: s.Config().GetModel()})
 		s.flushDraftNow()
 		s.setRunning(false)

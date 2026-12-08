@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -205,7 +206,11 @@ func (s *Service) CompactSession(ctx context.Context, deviceID string, req *side
 			}
 			if err := rtSess.Compact(ctx, instructions); err != nil {
 				s.auditAction(deviceID, "compact", sid, len(instructions), rtSess.Tool(), false, err.Error())
-				return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, err.Error(), err)
+				code := sidekickv1.ErrorCode_ERROR_CODE_INTERNAL
+				if errors.Is(err, runtime.ErrCompactBusy) {
+					code = sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE
+				}
+				return nil, newErr(code, err.Error(), err)
 			}
 			s.auditAction(deviceID, "compact", sid, len(instructions), rtSess.Tool(), true, "")
 			return &sidekickv1.CompactSessionResponse{

@@ -804,7 +804,9 @@ func (s *piRPCSession) Compact(_ context.Context, instructions string) error {
 	s.cancelIdleSettle()
 	model := s.Config().GetModel()
 	trimmed := strings.TrimSpace(instructions)
-	s.beginCompact(model, trimmed)
+	if _, _, err := s.beginCompact(model, trimmed); err != nil {
+		return err
+	}
 	cmd := map[string]any{"type": "compact"}
 	if trimmed != "" {
 		cmd["customInstructions"] = trimmed

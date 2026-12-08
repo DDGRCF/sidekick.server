@@ -34,6 +34,7 @@ type subKey struct {
 type subEntry struct {
 	cancel context.CancelFunc
 	stream *liveStreamState
+	pty    *ptyAttachment
 	// gen identifies this subscription. A re-subscribe used to cancel the old
 	// context and start the new goroutines immediately, so the old stream could
 	// still be blocked in a send or a parser read while the new one was already
@@ -315,7 +316,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 
 	case *sidekickv1.Frame_StartSession:
 		req := body.StartSession
-		sess, err := h.Svc.StartSession(reqCtx, peerID, req.Tool, req.Cwd, req.ResumeConversationId, "", req.GetAttachExisting())
+		sess, err := h.Svc.StartSessionWithOptions(reqCtx, peerID, req, "")
 		if err != nil {
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
@@ -486,6 +487,66 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		}
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
 			Body: &sidekickv1.Frame_CompactSessionResp{CompactSessionResp: resp},
+		})
+
+	case *sidekickv1.Frame_PtyWrite:
+		req := body.PtyWrite
+		sidStr := strings.TrimSpace(req.GetSessionId())
+		if sidStr == "" {
+			if f.Id > 0 {
+				h.replyErr(ctx, peerID, f.Id, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "session_id required", nil))
+			}
+			return
+		}
+		h.markRemoteInput(sidStr)
+		att := h.getPtyAttachment(peerID, sidStr)
+		if err := att.Write(req.GetData()); err != nil {
+			if f.Id > 0 {
+				h.replyErr(ctx, peerID, f.Id, err)
+			}
+			return
+		}
+		if f.Id > 0 {
+			h.replyAck(ctx, peerID, f.Id)
+		}
+
+	case *sidekickv1.Frame_PtyResize:
+		req := body.PtyResize
+		sidStr := strings.TrimSpace(req.GetSessionId())
+		if sidStr == "" {
+			if f.Id > 0 {
+				h.replyErr(ctx, peerID, f.Id, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "session_id required", nil))
+			}
+			return
+		}
+		att := h.getPtyAttachment(peerID, sidStr)
+		cols, rows, desktopAttached, err := att.Resize(reqCtx, req.GetCols(), req.GetRows(), req.GetForce())
+		if err != nil {
+			if f.Id > 0 {
+				h.replyErr(ctx, peerID, f.Id, err)
+			}
+			return
+		}
+		h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
+			SessionId: sidStr,
+			Kind: &sidekickv1.SessionEvent_PtyOutput{PtyOutput: &sidekickv1.PtyOutput{
+				Cols:            cols,
+				Rows:            rows,
+				AttachedLocally: desktopAttached,
+			}},
+		})
+		if f.Id > 0 {
+			h.replyAck(ctx, peerID, f.Id)
+		}
+
+	case *sidekickv1.Frame_SwitchToTerminal:
+		resp, err := h.Svc.SwitchToTerminal(reqCtx, peerID, body.SwitchToTerminal)
+		if err != nil {
+			h.replyErr(ctx, peerID, f.Id, err)
+			return
+		}
+		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
+			Body: &sidekickv1.Frame_SwitchToTerminalResp{SwitchToTerminalResp: resp},
 		})
 
 	case *sidekickv1.Frame_BrowseHostDirs:
@@ -744,6 +805,7 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 	wantScreen := false
 	wantMessages := false
 	wantNotify := false
+	wantPty := false
 	for _, st := range req.Streams {
 		if st == sidekickv1.Stream_STREAM_SCREEN {
 			wantScreen = true
@@ -754,12 +816,15 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 		if st == sidekickv1.Stream_STREAM_NOTIFY {
 			wantNotify = true
 		}
+		if st == sidekickv1.Stream_STREAM_PTY {
+			wantPty = true
+		}
 	}
 	// A notify-only subscription is the lightweight background listener mode:
 	// lifecycle events (config/running state, runtime requests, metadata, close)
 	// without message bodies or streaming drafts. Content streams win when both
 	// are requested — the union is just the content stream.
-	notifyOnly := wantNotify && !wantMessages && !wantScreen
+	notifyOnly := wantNotify && !wantMessages && !wantScreen && !wantPty
 
 	// Resolve the session that actually owns this conversation BEFORE touching
 	// the previous subscription: input routing already redirects to the owner,
@@ -854,6 +919,9 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 
 	if wantMessages && req.AfterSeq > 0 {
 		h.advanceTurnSeq(peerID, sidStr, req.AfterSeq)
+	}
+	if wantPty {
+		spawn("pty", func() { h.streamPty(subCtx, peerID, sidStr, gen) })
 	}
 	if wantScreen || wantMessages {
 		spawn("screen", func() { h.streamScreen(subCtx, peerID, sidStr, wantScreen, wantMessages, parsedTool, ls) })

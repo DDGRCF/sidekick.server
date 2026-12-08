@@ -1002,6 +1002,30 @@ func (b *sessionBase) markClosed(reason string) {
 		b.draftFlushTimer.Stop()
 		b.draftFlushTimer = nil
 	}
+	if b.compactActive {
+		seq := b.compactSeq
+		cid := b.compactID
+		b.compactActive = false
+		b.compactSeq = 0
+		b.compactID = ""
+		b.compactBeforeTokens = 0
+		b.compactInstructions = ""
+		part := &sidekickv1.Part{
+			Kind: &sidekickv1.Part_SystemEvent{SystemEvent: &sidekickv1.SystemEventPart{
+				Kind:    "compact_failed",
+				Title:   "上下文压缩失败",
+				Detail:  "会话已关闭，压缩中断",
+				IsError: true,
+			}},
+		}
+		if seq > 0 && int(seq) <= len(b.messages) {
+			cur := b.messages[seq-1]
+			if cid == "" || cur.Id == "" || cur.Id == cid {
+				cur.Parts = []*sidekickv1.Part{part}
+				b.emitLocked(Event{Message: proto.Clone(cur).(*sidekickv1.Message)})
+			}
+		}
+	}
 	if b.cfg != nil {
 		b.cfg.IsRunning = false
 	}
@@ -1059,13 +1083,25 @@ func truncateRunes(s string, maxRunes int) string {
 	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
 }
 
-func (b *sessionBase) beginCompact(model, instructions string) (uint64, string) {
+// ErrCompactBusy is returned when a compaction request overlaps an active
+// compaction or running agent turn on the same session.
+var ErrCompactBusy = errors.New("当前会话正在压缩或执行任务，请等待完成后再试")
+
+func (b *sessionBase) beginCompact(model, instructions string) (uint64, string, error) {
 	trimmedInstr := strings.TrimSpace(instructions)
 	b.mu.Lock()
-	if b.compactActive && b.compactSeq > 0 {
+	if b.closed {
+		b.mu.Unlock()
+		return 0, "", errors.New("会话已关闭，无法压缩上下文")
+	}
+	if b.compactActive {
 		seq, id := b.compactSeq, b.compactID
 		b.mu.Unlock()
-		return seq, id
+		return seq, id, ErrCompactBusy
+	}
+	if b.cfg != nil && b.cfg.GetIsRunning() {
+		b.mu.Unlock()
+		return 0, "", ErrCompactBusy
 	}
 	before := b.cfg.GetContextUsage().GetUsedTokens()
 	cid := b.nextID("compact")
@@ -1092,7 +1128,7 @@ func (b *sessionBase) beginCompact(model, instructions string) (uint64, string) 
 	}
 	b.mu.Unlock()
 	b.setRunning(true)
-	return seq, cid
+	return seq, cid, nil
 }
 
 func (b *sessionBase) isCompactActive() bool {

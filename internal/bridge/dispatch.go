@@ -100,6 +100,12 @@ func frameOrderKey(f *sidekickv1.Frame) string {
 		return "sess" + sep + body.HandoverSession.GetSourceSessionId()
 	case *sidekickv1.Frame_CompactSession:
 		return "sess" + sep + body.CompactSession.GetSessionId()
+	case *sidekickv1.Frame_PtyWrite:
+		return "sess" + sep + body.PtyWrite.GetSessionId()
+	case *sidekickv1.Frame_PtyResize:
+		return "sess" + sep + body.PtyResize.GetSessionId()
+	case *sidekickv1.Frame_SwitchToTerminal:
+		return "sess" + sep + body.SwitchToTerminal.GetSessionId()
 	// Frame_StopSession and Frame_InterruptTurn are intentionally unordered (empty key):
 	// stopping a wedged session or aborting an active turn is an emergency control signal
 	// and must preempt queued per-session RPCs rather than blocking behind a stuck call.

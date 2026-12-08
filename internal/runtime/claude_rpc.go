@@ -344,7 +344,9 @@ func (s *claudeRPCSession) SendPrompt(ctx context.Context, text string) error {
 func (s *claudeRPCSession) Compact(_ context.Context, instructions string) error {
 	model := s.Config().GetModel()
 	trimmed := strings.TrimSpace(instructions)
-	s.beginCompact(model, trimmed)
+	if _, _, err := s.beginCompact(model, trimmed); err != nil {
+		return err
+	}
 	cmd := "/compact"
 	if trimmed != "" {
 		cmd = "/compact " + trimmed
