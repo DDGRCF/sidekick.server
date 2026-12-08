@@ -93,6 +93,7 @@ func NewService(cfg config.BridgeConfig) (*Service, error) {
 	hist := history.NewRegistry(nil)
 	rtMgr := runtime.NewManager(stateDir, hist)
 	rtMgr.WithDefaultRuntimeModes(cfg.DefaultRuntimeMode, cfg.ToolRuntimeModes)
+	rtMgr.WithDefaultThinkingLevels(cfg.DefaultThinkingLevel, cfg.ToolThinkingLevels)
 	return &Service{
 		Cfg:          cfg,
 		Tmux:         mux.NewTmux(cfg.TmuxSocket),

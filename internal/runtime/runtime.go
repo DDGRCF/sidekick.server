@@ -64,7 +64,10 @@ type StartSpec struct {
 	InitialMessages    []*sidekickv1.Message
 	StateDir           string
 	DefaultRuntimeMode sidekickv1.RuntimeMode
-	CmdFactory         CommandFactory
+	// DefaultThinkingLevel is the effort a fresh session should start with; empty defers to the
+	// agent's own config or whatever its RPC reports during the handshake.
+	DefaultThinkingLevel string
+	CmdFactory           CommandFactory
 }
 
 // Manager coordinates active native RPC agent sessions across all 5 tools.
@@ -74,6 +77,8 @@ type Manager struct {
 	cmdFactory         CommandFactory
 	defaultRuntimeMode string
 	toolRuntimeModes   map[string]string
+	defaultThinking    string
+	toolThinking       map[string]string
 
 	mu       sync.RWMutex
 	sessions map[string]Session
@@ -143,6 +148,24 @@ func (m *Manager) WithDefaultRuntimeModes(defaultMode string, perTool map[string
 		m.toolRuntimeModes = cp
 	} else {
 		m.toolRuntimeModes = nil
+	}
+}
+
+// WithDefaultThinkingLevels configures global and per-tool overrides for the thinking effort a new
+// session starts with. Empty values defer to the agent's own config file.
+func (m *Manager) WithDefaultThinkingLevels(defaultLevel string, perTool map[string]string) {
+	if m == nil {
+		return
+	}
+	m.defaultThinking = defaultLevel
+	if len(perTool) > 0 {
+		cp := make(map[string]string, len(perTool))
+		for k, v := range perTool {
+			cp[k] = v
+		}
+		m.toolThinking = cp
+	} else {
+		m.toolThinking = nil
 	}
 }
 
@@ -253,7 +276,11 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 		InitialMessages:    initialMessages,
 		StateDir:           m.stateDir,
 		DefaultRuntimeMode: resolveLocalDefaultRuntimeMode(canonical, normCwd, m.defaultRuntimeMode, m.toolRuntimeModes, ""),
-		CmdFactory:         m.cmdFactory,
+		// Only an explicit bridge override goes here. The agent's own config file is consulted
+		// later, and only when its handshake reported no level — reading it here would shadow
+		// the agent's own precedence and leak the developer's home config into every test.
+		DefaultThinkingLevel: resolveThinkingOverride(canonical, m.defaultThinking, m.toolThinking),
+		CmdFactory:           m.cmdFactory,
 	}
 
 	var sess Session
@@ -270,6 +297,8 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	if err != nil {
 		return nil, err
 	}
+
+	applyStartThinkingLevel(ctx, sess, spec)
 
 	if base := extractSessionBase(sess); base != nil {
 		base.mu.Lock()

@@ -37,6 +37,10 @@ type BridgeConfig struct {
 	LogFormat          string            `toml:"log_format"`
 	DefaultRuntimeMode string            `toml:"default_runtime_mode"`
 	ToolRuntimeModes   map[string]string `toml:"tool_runtime_modes"`
+	// DefaultThinkingLevel overrides the thinking effort a new native session starts with.
+	// Empty means "read the agent's own config" (see runtime.resolveLocalDefaultThinkingLevel).
+	DefaultThinkingLevel string            `toml:"default_thinking_level"`
+	ToolThinkingLevels   map[string]string `toml:"tool_thinking_levels"`
 }
 
 // RelayConfig configures the public sidekick-relay server.
