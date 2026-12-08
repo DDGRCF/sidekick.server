@@ -582,18 +582,30 @@ func (s *piRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSession
 	s.emitConfigLocked()
 	s.mu.Unlock()
 
+	// Thinking level applies immediately even mid-turn: Pi acknowledges
+	// set_thinking_level while isStreaming is true (verified against the real CLI), and waiting for
+	// the next SendPrompt left the slider showing a value the agent had never received.
+	// Model and mode changes are still staged, because swapping the model mid-answer would
+	// interrupt the turn in progress.
+	if thinkingChanged && nextThinking != "" {
+		if err := s.applyConfigLive(ctx, false, "", true, nextThinking, false, sidekickv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED); err != nil {
+			// Roll the optimistic value back so the UI does not keep showing a level the agent rejected.
+			s.mu.Lock()
+			s.cfg.ThinkingLevel = curThinking
+			s.emitConfigLocked()
+			s.mu.Unlock()
+			return s.Config(), err
+		}
+	}
 	if running {
 		// Stage model/thinking for the next SendPrompt without interrupting an active turn.
 		s.stagedMu.Lock()
 		if modelChanged {
 			s.stagedModel = nextModel
 		}
-		if thinkingChanged || modelChanged {
-			if nextThinking != "" {
-				s.stagedThinking = nextThinking
-			} else {
-				s.stagedThinking = clampedThinking
-			}
+		if modelChanged && !thinkingChanged {
+			// A model swap re-clamps the effort against the new model's levels, so carry that along.
+			s.stagedThinking = clampedThinking
 		}
 		if modeChanged {
 			s.stagedMode = nextMode
