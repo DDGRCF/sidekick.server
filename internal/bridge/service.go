@@ -725,6 +725,34 @@ func ownerScore(sess *sidekickv1.Session) int {
 	return score
 }
 
+// conversationBusy reports whether the session currently has a turn in flight.
+//
+// Switching transport (terminal <-> streaming) is a process hand-over: the agent
+// is killed and a new one launches. Doing that mid-turn silently discards the
+// user's request, which reads as "the conversation got aborted". A running turn
+// therefore refuses the switch; the user retries once it finishes.
+func (s *Service) conversationBusy(ctx context.Context, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if s.Runtime != nil {
+		if rtSess := s.Runtime.Get(sessionID); rtSess != nil {
+			cfg := rtSess.Config()
+			return cfg != nil && cfg.GetIsRunning()
+		}
+	}
+	for _, live := range s.listSessionsRaw(ctx) {
+		if live.GetId() != sessionID {
+			continue
+		}
+		return live.GetActivity() == sidekickv1.SessionActivity_SESSION_ACTIVITY_WORKING ||
+			live.GetActivity() == sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_APPROVAL ||
+			live.GetActivity() == sidekickv1.SessionActivity_SESSION_ACTIVITY_WAITING_INPUT
+	}
+	return false
+}
+
+// findSessionBackend resolves the backend that hosts sessionID.
 func (s *Service) findSessionBackend(ctx context.Context, id string) (mux.Backend, *mux.Session, error) {
 	if _, ok := sid.Parse(id); !ok {
 		return nil, nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "invalid session id", nil)
@@ -897,7 +925,14 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 					return owner.Session, nil
 				}
 				// Switching from tmux/mux back to native RPC: cleanly stop the mux owner and wait
-				// for writer locks to clear, then launch a fresh RPC instance id.
+				// for writer locks to clear, then launch a fresh RPC instance id. That kills the
+				// running TUI, so a busy conversation is left alone rather than silently aborted.
+				if s.conversationBusy(ctx, owner.Session.GetId()) {
+					chatTrace("resume.takeover-refused", "tool", tool, "conv", shortID(resumeConvID), "sid", owner.Session.GetId(), "reason", "turn-running")
+					s.auditAction(deviceID, "start", owner.Session.GetId(), 0, tool+":takeover", false, "turn_running")
+					return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE,
+						"会话正在运行，等本轮结束后再切换流式（切换会重启 agent 进程）", nil)
+				}
 				_ = s.StopSession(ctx, deviceID, owner.Session.GetId())
 				s.waitWriterLockReleased(ctx, tool, resumeConvID)
 				if instanceID == "" {

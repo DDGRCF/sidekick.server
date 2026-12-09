@@ -602,6 +602,17 @@ func (s *Service) SwitchToTerminal(ctx context.Context, deviceID string, req *si
 		// Stop the headless RPC runtime first and invalidate its opRegistry cache so subsequent
 		// switches cannot resurrect the dead RPC session id, then wait for single-writer locks
 		// to clear before spawning the fresh tmux session with a distinct instance id.
+		//
+		// This is a process hand-over, not a view switch: the RPC agent is killed and a plain
+		// TUI is started in its place. Killing it mid-turn aborts whatever it was doing, so a
+		// running turn refuses the switch instead of silently discarding it.
+		if cfg := rtSess.Config(); cfg != nil && cfg.GetIsRunning() {
+			chatTrace("switch.terminal-refused", "sid", targetSID, "tool", tool, "conv", shortID(convID), "reason", "turn-running")
+			s.auditAction(deviceID, "switch_terminal", targetSID, 0, tool, false, "turn_running")
+			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE,
+				"会话正在运行，等本轮结束后再切换终端（切换会重启 agent 进程）", nil)
+		}
+		chatTrace("switch.terminal", "sid", targetSID, "tool", tool, "conv", shortID(convID))
 		_ = s.Runtime.Stop(ctx, targetSID)
 		s.ops.invalidateSession(targetSID)
 		s.waitWriterLockReleased(ctx, tool, convID)
