@@ -207,15 +207,14 @@ func (s *subscriber) push(ev Event) {
 		return
 	}
 	if ev.Draft != nil && len(s.queue) >= subscriberQueueSoftLimit {
-		// A backed-up subscriber does not need every intermediate draft, but it
-		// must not lose the active flip: dropping the terminal draft leaves the
-		// phone with a spinner that never stops.
+		// A backed-up subscriber does not need every intermediate draft: the newest
+		// snapshot supersedes the queued one. Dropping an intermediate draft is
+		// harmless, but dropping the one that ends the turn leaves the phone with a
+		// spinner that never stops, so the terminal flip always wins.
 		if n := len(s.queue); n > 0 && s.queue[n-1].Draft != nil {
-			if s.queue[n-1].Draft.GetActive() == ev.Draft.GetActive() {
-				s.queue[n-1] = ev
-				s.mu.Unlock()
-				return
-			}
+			s.queue[n-1] = ev
+			s.mu.Unlock()
+			return
 		}
 		s.dropped++
 		s.mu.Unlock()
