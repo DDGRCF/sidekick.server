@@ -119,3 +119,50 @@ func TestTmuxLifecycleAndExactTarget(t *testing.T) {
 		t.Fatalf("expected ErrNotFound on second stop, got %v", err)
 	}
 }
+
+func TestTmuxListMarksDeadPane(t *testing.T) {
+	// With remain-on-exit the tmux session survives its process. It is still
+	// listable and attachable, but the agent is gone, so List must say so
+	// instead of advertising a live session that only shows an empty pane.
+	tm := testTmux(t)
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	key, err := sid.SID("codex", cwd, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A global option needs a running server, and the server exits while it has
+	// no sessions: park one first, then drop it.
+	if _, stderr, err := tm.run(ctx, nil, "new-session", "-d", "-s", "bootstrap", "-c", cwd, "sleep", "30"); err != nil {
+		t.Fatalf("bootstrap session: %v (%s)", err, string(stderr))
+	}
+	defer func() { _, _, _ = tm.run(context.Background(), nil, "kill-session", "-t", "=bootstrap") }()
+	if _, stderr, err := tm.run(ctx, nil, "set-option", "-g", "remain-on-exit", "on"); err != nil {
+		t.Fatalf("set remain-on-exit: %v (%s)", err, string(stderr))
+	}
+	if _, stderr, err := tm.run(ctx, nil, "new-session", "-d", "-s", key, "-c", cwd, "sh", "-c", "exit 0"); err != nil {
+		t.Fatalf("new-session: %v (%s)", err, string(stderr))
+	}
+
+	var got Session
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sessions, err := tm.List(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range sessions {
+			if s.ID == key {
+				got = s
+			}
+		}
+		if got.Dead {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !got.Dead {
+		t.Fatalf("dead pane not reported as dead: %+v", got)
+	}
+}

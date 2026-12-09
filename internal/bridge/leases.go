@@ -44,6 +44,7 @@ func (s *Service) findConversationOwner(ctx context.Context, tool, convID string
 	if s.Runtime != nil {
 		if rt := s.Runtime.FindByConversation(canonical, convID); rt != nil {
 			if ps := rt.ProtoSession(); ps != nil {
+				chatTrace("owner.rpc", "tool", canonical, "conv", shortID(convID), "sid", ps.GetId(), "live", ps.GetLive())
 				return &conversationOwner{Session: ps, Backend: sidekickv1.Backend_BACKEND_RPC}
 			}
 		}
@@ -74,6 +75,14 @@ func (s *Service) findConversationOwner(ctx context.Context, tool, convID string
 			if convSid[ms.ID] != convID {
 				continue
 			}
+			if ms.Dead {
+				// The mux session outlived its agent (remain-on-exit, or a pane that
+				// dropped back to a shell). Returning it would attach the phone to an
+				// empty terminal instead of resuming the conversation.
+				chatTraceWarn("owner.skip-dead-pane", "tool", canonical, "conv", shortID(convID),
+					"sid", ms.ID, "backend", ms.Backend.String())
+				continue
+			}
 			ps := &sidekickv1.Session{
 				Id:                 ms.ID,
 				Tool:               ms.Tool,
@@ -96,6 +105,7 @@ func (s *Service) findConversationOwner(ctx context.Context, tool, convID string
 					break
 				}
 			}
+			chatTrace("owner.mux", "tool", canonical, "conv", shortID(convID), "sid", ms.ID, "backend", ms.Backend.String())
 			return &conversationOwner{Session: ps, Backend: ms.Backend}
 		}
 	}

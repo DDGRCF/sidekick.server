@@ -29,7 +29,12 @@ type Session struct {
 	Windows            int
 	PaneID             string
 	PanePID            int
-	Backend            sidekickv1.Backend
+	// Dead reports that the multiplexer still holds the session while the
+	// process it was created for has exited (`remain-on-exit`, or a pane that
+	// dropped back to a shell). Such a session can still be attached to, but it
+	// no longer runs the agent, so nothing may treat it as a live owner.
+	Dead    bool
+	Backend sidekickv1.Backend
 }
 
 // StartSpec describes how to launch a new mux session. Env values equal to nil

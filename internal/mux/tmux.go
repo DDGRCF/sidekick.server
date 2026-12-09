@@ -90,12 +90,13 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 		return nil, fmt.Errorf("tmux list-sessions: %w: %s", err, strings.TrimSpace(string(stderr)))
 	}
 	type paneInfo struct {
-		id  string
-		pid int
-		cwd string
+		id   string
+		pid  int
+		cwd  string
+		dead bool
 	}
 	panesBySession := make(map[string]paneInfo)
-	if paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}"); paneErr == nil {
+	if paneOut, _, paneErr := t.run(ctx, nil, "list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}\t#{pane_dead}"); paneErr == nil {
 		for _, pl := range strings.Split(strings.TrimSpace(string(paneOut)), "\n") {
 			if pl == "" {
 				continue
@@ -116,7 +117,10 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 			if len(pCols) >= 4 {
 				cwd = strings.TrimSpace(pCols[3])
 			}
-			panesBySession[sname] = paneInfo{id: strings.TrimSpace(pCols[1]), pid: pid, cwd: cwd}
+			// pane_dead is only meaningful with remain-on-exit, which is exactly
+			// the case where a killed agent leaves an attachable empty pane.
+			dead := len(pCols) >= 5 && strings.TrimSpace(pCols[4]) == "1"
+			panesBySession[sname] = paneInfo{id: strings.TrimSpace(pCols[1]), pid: pid, cwd: cwd, dead: dead}
 		}
 	}
 
@@ -150,6 +154,7 @@ func (t *Tmux) List(ctx context.Context) ([]Session, error) {
 			Windows:            windows,
 			PaneID:             pi.id,
 			PanePID:            pi.pid,
+			Dead:               pi.dead,
 			Backend:            sidekickv1.Backend_BACKEND_TMUX,
 		})
 	}

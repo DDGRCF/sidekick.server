@@ -334,13 +334,20 @@ func (s *Service) scanSessionsRaw(ctx context.Context) []*sidekickv1.Session {
 			if ms.AttachedCount > 0 {
 				attachedLocal = ms.AttachedCount > s.remotePtyAttachCount(ms.ID)
 			}
+			// A mux session whose pane process exited is still attachable, but it
+			// no longer runs the agent: reporting it live binds history rows to it
+			// and hides the resume button behind an empty terminal.
+			live := !ms.Dead
+			if !live {
+				chatTraceWarn("sessions.dead-pane", "sid", ms.ID, "tool", ms.Tool, "backend", ms.Backend.String())
+			}
 			ps := &sidekickv1.Session{
 				Id:                 ms.ID,
 				Tool:               ms.Tool,
 				Cwd:                ms.Cwd,
 				InstanceId:         ms.InstanceID,
 				Backend:            ms.Backend,
-				Live:               true,
+				Live:               live,
 				AttachedLocally:    attachedLocal,
 				LastActivityUnixMs: ms.LastActivityUnixMs,
 				Activity:           sidekickv1.SessionActivity_SESSION_ACTIVITY_IDLE,
@@ -694,6 +701,13 @@ func dedupeConversationSessions(sessions []*sidekickv1.Session) []*sidekickv1.Se
 
 func ownerScore(sess *sidekickv1.Session) int {
 	score := 0
+	// Liveness outranks every structural signal: a closed session keeps its
+	// RPC backend and recent activity, so without this term a crashed runtime
+	// session wins ownership over a healthy mux pane and routing follows it
+	// into a dead chat.
+	if sess.GetLive() {
+		score += 1 << 50
+	}
 	if sess.GetBackend() == sidekickv1.Backend_BACKEND_RPC {
 		score += 1 << 40
 	}
@@ -778,14 +792,15 @@ func (s *Service) StartSessionWithOptions(ctx context.Context, deviceID string, 
 	var key string
 	var ttl time.Duration
 	if resume {
-		key = fmt.Sprintf("start-resume\x00%s\x00%s\x00%s\x00%t\x00%t", tool, cwd, resumeConvID, attach, preferMux)
+		key = resumeOpKey(tool, cwd, resumeConvID, attach, preferMux)
 		if attach {
 			ttl = 2 * time.Minute
 		}
 	} else {
 		key = fmt.Sprintf("start-new\x00%s\x00%s\x00%t", tool, cwd, preferMux)
 	}
-	res, err := s.ops.do(ctx, key, ttl, func(ctx context.Context) (any, error) {
+
+	launch := func(ctx context.Context) (any, error) {
 		sess, err := s.startSession(ctx, deviceID, tool, cwd, resumeConvID, instanceID, attach, preferMux, cols, rows)
 		if err != nil {
 			return nil, err
@@ -795,11 +810,31 @@ func (s *Service) StartSessionWithOptions(ctx context.Context, deviceID string, 
 			s.History.InvalidateListCache()
 		}
 		return &sessionResultHolder{id: sess.GetId(), value: sess}, nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	return res.(*sessionResultHolder).value.(*sidekickv1.Session), nil
+
+	// A cached success can outlive the session it names: the agent exits, but
+	// nothing invalidates the entry because only an explicit stop does. Replaying
+	// it would open the phone on a dead chat and hide the resume button. One
+	// re-run is enough; the second result is whatever the launch really returned.
+	for attempt := 0; ; attempt++ {
+		res, err := s.ops.do(ctx, key, ttl, launch)
+		if err != nil {
+			return nil, err
+		}
+		sess := res.(*sessionResultHolder).value.(*sidekickv1.Session)
+		if sess.GetLive() || attempt > 0 {
+			return sess, nil
+		}
+		chatTrace("resume.replay-stale",
+			"tool", tool, "conv", resumeConvID, "sid", sess.GetId(), "attempt", attempt)
+		s.ops.invalidateSession(sess.GetId())
+	}
+}
+
+// resumeOpKey is the semantic operation key for a resume request: retries of
+// the same conversation share one execution and one cached success.
+func resumeOpKey(tool, cwd, resumeConvID string, attach, preferMux bool) string {
+	return fmt.Sprintf("start-resume\x00%s\x00%s\x00%s\x00%t\x00%t", tool, cwd, resumeConvID, attach, preferMux)
 }
 
 func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeConvID, instanceID string, attachExisting, preferMux bool, cols, rows uint32) (*sidekickv1.Session, error) {
@@ -827,9 +862,14 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		// failing on provider-level single-writer locks (e.g. devin's
 		// "already open in another process").
 		if owner := s.findConversationOwner(ctx, tool, strings.TrimSpace(resumeConvID)); owner != nil {
+			chatTrace("resume.attach-owner",
+				"tool", tool, "conv", shortID(resumeConvID), "sid", owner.Session.GetId(),
+				"backend", owner.Backend.String(), "live", owner.Session.GetLive())
 			s.auditAction(deviceID, "start", owner.Session.GetId(), 0, tool+":attach:"+owner.Backend.String(), true, "")
 			return owner.Session, nil
 		}
+		chatTrace("resume.no-owner", "tool", tool, "conv", shortID(resumeConvID),
+			"writer", writerlock.Status(s.StateDir, tool, strings.TrimSpace(resumeConvID)))
 		// No discoverable owner, but the cross-process writer flock may still be
 		// held — by a mux pane whose conversation binding never persisted, or a
 		// terminal-mode session inside another nvim. Spawning now would either
@@ -837,10 +877,12 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 		// with an actionable message instead.
 		switch writerlock.Status(s.StateDir, tool, strings.TrimSpace(resumeConvID)) {
 		case "active":
+			chatTraceWarn("resume.writer-lock", "tool", tool, "conv", shortID(resumeConvID), "status", "active")
 			s.auditAction(deviceID, "start", "", 0, tool+":writer-lock", false, "active_writer")
 			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE,
 				"conversation already has an active writer in another session; attach to it or stop it first", nil)
 		case "unknown":
+			chatTraceWarn("resume.writer-lock", "tool", tool, "conv", shortID(resumeConvID), "status", "unknown")
 			s.auditAction(deviceID, "start", "", 0, tool+":writer-lock", false, "writer_unknown")
 			return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE,
 				"conversation writer state could not be confirmed; not starting a duplicate resume", nil)
@@ -851,6 +893,7 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 			if owner := s.findConversationOwner(ctx, tool, strings.TrimSpace(resumeConvID)); owner != nil {
 				if owner.Backend == sidekickv1.Backend_BACKEND_RPC {
 					// Already running in native RPC mode: return idempotently instead of restarting.
+					chatTrace("resume.takeover-rpc-idempotent", "tool", tool, "conv", shortID(resumeConvID), "sid", owner.Session.GetId())
 					return owner.Session, nil
 				}
 				// Switching from tmux/mux back to native RPC: cleanly stop the mux owner and wait
@@ -862,8 +905,11 @@ func (s *Service) startSession(ctx context.Context, deviceID, tool, cwd, resumeC
 				}
 			}
 		}
+		chatTrace("resume.spawn-rpc", "tool", tool, "conv", shortID(resumeConvID),
+			"cwd", resolvedCwd, "instance", instanceID)
 		rtSess, rErr := s.Runtime.Start(ctx, tool, resolvedCwd, resumeConvID, instanceID)
 		if rErr != nil {
+			chatTraceWarn("resume.spawn-rpc-failed", "tool", tool, "conv", shortID(resumeConvID), "err", rErr.Error())
 			s.auditAction(deviceID, "start", "", 0, tool, false, rErr.Error())
 			if strings.TrimSpace(resumeConvID) != "" {
 				// Remote errors intentionally carry only Message, not Err; resume failures
@@ -1108,6 +1154,26 @@ func (s *Service) StopSession(ctx context.Context, deviceID, sessionID string) e
 	return nil
 }
 
+// liveConvToSid indexes "<tool>:<conversation>" -> session id for sessions whose
+// agent is actually running. Sessions that merely still exist in a mux pane or
+// in the runtime registry after their agent exited must not be indexed: the
+// phone treats a bound history row as "open this live session" and never asks
+// for a resume, so a stale binding is exactly the session that cannot reopen.
+func liveConvToSid(sessions []*sidekickv1.Session) map[string]string {
+	out := make(map[string]string, len(sessions))
+	for _, ls := range sessions {
+		if ls == nil || !ls.GetLive() {
+			continue
+		}
+		conv := ls.GetConversation()
+		if conv == nil || conv.GetId() == "" {
+			continue
+		}
+		out[ls.GetTool()+":"+conv.GetId()] = ls.GetId()
+	}
+	return out
+}
+
 // ListHistory returns stored conversations filtered by tool/cwd and linked to live sessions.
 func (s *Service) ListHistory(ctx context.Context, tool, cwd string, limit uint32, pageToken string) ([]*sidekickv1.HistoryEntry, string, error) {
 	if s.History == nil {
@@ -1118,17 +1184,17 @@ func (s *Service) ListHistory(ctx context.Context, tool, cwd string, limit uint3
 		return nil, "", err
 	}
 	live, _ := s.ListSessions(ctx)
-	convToSid := make(map[string]string)
-	for _, ls := range live {
-		if ls.Conversation != nil && ls.Conversation.Id != "" {
-			convToSid[ls.Tool+":"+ls.Conversation.Id] = ls.Id
-		}
-	}
+	convToSid := liveConvToSid(live)
 	for _, e := range entries {
-		if e.Conversation != nil {
-			if sidVal, ok := convToSid[e.Tool+":"+e.Conversation.Id]; ok {
-				e.SessionId = sidVal
-			}
+		if e.Conversation == nil {
+			continue
+		}
+		if sidVal, ok := convToSid[e.Tool+":"+e.Conversation.Id]; ok {
+			e.SessionId = sidVal
+			chatTraceDebug("history.bind-live", "tool", e.Tool, "conv", shortID(e.Conversation.Id), "sid", sidVal)
+		} else {
+			e.SessionId = ""
+			chatTraceDebug("history.bind-resume", "tool", e.Tool, "conv", shortID(e.Conversation.Id))
 		}
 	}
 	return entries, next, nil
