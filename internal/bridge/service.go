@@ -233,6 +233,12 @@ func (s *Service) HelloInfo(agent string, structuredHistoryFn func(string) bool)
 		if structuredHistoryFn != nil {
 			structured = structuredHistoryFn(t)
 		}
+		// A native RPC/ACP runtime streams structured messages even when the
+		// provider has no on-disk history parser (opencode), so the phone can
+		// use the Chat view for live sessions.
+		if !structured && s.Runtime != nil && s.Runtime.Supports(t) {
+			structured = true
+		}
 		tools = append(tools, &sidekickv1.ToolInfo{
 			Name:              t,
 			Installed:         err == nil,

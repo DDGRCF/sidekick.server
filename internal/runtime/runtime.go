@@ -199,7 +199,7 @@ func (m *Manager) Supports(tool string) bool {
 		return false
 	}
 	switch CanonicalTool(tool) {
-	case "pi", "omp", "codex", "claude", "antigravity", "devin", "grok":
+	case "pi", "omp", "codex", "claude", "antigravity", "devin", "grok", "opencode":
 		return true
 	default:
 		return false
@@ -306,7 +306,7 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 		sess, err = startCodexRPC(ctx, spec)
 	case "claude":
 		sess, err = startClaudeRPC(ctx, spec)
-	case "antigravity", "devin", "grok":
+	case "antigravity", "devin", "grok", "opencode":
 		sess, err = startACPRPC(ctx, spec)
 	}
 	if err != nil {

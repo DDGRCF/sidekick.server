@@ -98,6 +98,8 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 	case "grok":
 		bin = "grok"
 		args = []string{"agent", "stdio"}
+	case "opencode":
+		bin = "opencode"
 	}
 	proc, err := startStdioProc(ctx, spec, bin, args, nil)
 	if err != nil {

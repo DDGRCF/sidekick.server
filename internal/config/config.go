@@ -68,7 +68,7 @@ type RelayConfig struct {
 // DefaultBridgeConfig returns sensible defaults for sidekick-bridge.
 func DefaultBridgeConfig() BridgeConfig {
 	return BridgeConfig{
-		Tools:         []string{"codex", "claude", "pi", "omp", "devin", "antigravity", "grok"},
+		Tools:         []string{"codex", "claude", "pi", "omp", "devin", "antigravity", "grok", "opencode"},
 		AuditLog:      "~/.local/state/sidekick-bridge/audit.jsonl",
 		ScreenIdleMs:  DefaultScreenIdleMs,
 		MuxDumpLines:  DefaultMuxDumpLines,
