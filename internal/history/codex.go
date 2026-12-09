@@ -542,9 +542,9 @@ func readCodexHeaderMeta(path string) (id, cwd string) {
 	return id, cwd
 }
 
-// List enumerates codex conversations under root using cached head/tail summaries.
+// List enumerates recent codex conversations under root using cached head/tail summaries.
 func (p CodexParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
-	files, err := collectRecentJSONLFiles(ctx, root, 0)
+	files, err := collectRecentJSONLFiles(ctx, root, fastListMaxScanFiles)
 	if err != nil {
 		return nil, err
 	}

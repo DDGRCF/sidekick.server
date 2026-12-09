@@ -449,9 +449,9 @@ func readClaudeHeaderCwd(path string) string {
 	return ""
 }
 
-// List enumerates claude conversations under root using cached head/tail summaries.
+// List enumerates recent claude conversations under root using cached head/tail summaries.
 func (p ClaudeParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
-	files, err := collectRecentJSONLFiles(ctx, root, 0)
+	files, err := collectRecentJSONLFiles(ctx, root, fastListMaxScanFiles)
 	if err != nil {
 		return nil, err
 	}
