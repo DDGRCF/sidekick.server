@@ -86,6 +86,7 @@ func startClaudeRPC(ctx context.Context, spec StartSpec) (*claudeRPCSession, err
 		toolCallSeq: make(map[string]uint64),
 		toolMeta:    make(map[string]*claudeToolMeta),
 	}
+	s.runtimePID = proc.cmd.Process.Pid
 	s.cfg.SupportsSteer = true
 	s.cfg.SupportsMidTurnConfig = true
 	s.cfg.AvailableThinkingLevels = []string{"off", "low", "medium", "high"}

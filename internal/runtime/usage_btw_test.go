@@ -116,6 +116,9 @@ for line in sys.stdin:
 				if se := m.GetParts()[0].GetSystemEvent(); se != nil &&
 					se.GetKind() == "compact_completed" &&
 					se.GetTitle() == "上下文已压缩" {
+					if strings.Contains(se.GetDetail(), "关键状态已保留") {
+						t.Fatalf("compact detail must not claim key state was retained: %q", se.GetDetail())
+					}
 					foundCompact = true
 					break
 				}

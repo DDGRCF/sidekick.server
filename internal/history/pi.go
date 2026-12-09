@@ -485,13 +485,13 @@ func parseTreeJSONLSummary(provider string, meta jsonlFileMeta) (*sidekickv1.His
 	return entry, id, cwd, nil
 }
 
-// List enumerates recent pi conversations under root using cached head/tail summaries.
+// List enumerates pi conversations under root using cached head/tail summaries.
 func (p PiParser) List(ctx context.Context, root string) ([]*sidekickv1.HistoryEntry, error) {
 	return listTreeJSONL(ctx, p.Provider(), root)
 }
 
 func listTreeJSONL(ctx context.Context, provider, root string) ([]*sidekickv1.HistoryEntry, error) {
-	files, err := collectRecentJSONLFiles(ctx, root, fastListMaxScanFiles)
+	files, err := collectRecentJSONLFiles(ctx, root, 0)
 	if err != nil {
 		return nil, err
 	}

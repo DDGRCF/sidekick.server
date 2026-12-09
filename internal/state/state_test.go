@@ -94,6 +94,7 @@ func TestSaveAndListNvimServers(t *testing.T) {
 			Provider:  "codex",
 			Resumable: true,
 		},
+		RuntimePID: os.Getpid(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +104,9 @@ func TestSaveAndListNvimServers(t *testing.T) {
 	}
 	if len(recs) != 1 || recs[0].Key != key || recs[0].Conversation == nil || recs[0].Conversation.ID != "thr-1" {
 		t.Fatalf("unexpected saved records: %+v", recs)
+	}
+	if recs[0].RuntimePID != os.Getpid() {
+		t.Fatalf("runtime_pid = %d, want %d", recs[0].RuntimePID, os.Getpid())
 	}
 
 	// Register a live fake socket path + one dead PID entry in nvim-servers.json.

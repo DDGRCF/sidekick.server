@@ -123,6 +123,7 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 		modelCtxWins:  make(map[string]uint64),
 		seenCostIDs:   make(map[string]bool),
 	}
+	s.runtimePID = proc.cmd.Process.Pid
 	s.cfg.SupportsSteer = true
 	s.cfg.SupportsMidTurnConfig = true
 

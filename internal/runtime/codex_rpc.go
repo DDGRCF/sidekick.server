@@ -94,6 +94,7 @@ func startCodexRPC(ctx context.Context, spec StartSpec) (*codexRPCSession, error
 		itemLiveOut:   make(map[string]*strings.Builder),
 		itemLastEmit:  make(map[string]time.Time),
 	}
+	s.runtimePID = proc.cmd.Process.Pid
 	s.cfg.SupportsSteer = true
 	s.cfg.SupportsMidTurnConfig = false
 

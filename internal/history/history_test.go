@@ -322,6 +322,43 @@ func TestDevinWatchMainChainSwitchReset(t *testing.T) {
 	}
 }
 
+func TestRegistryListsHistoryBeyondFormerScanCap(t *testing.T) {
+	root := t.TempDir()
+	const count = 251
+	for i := 0; i < count; i++ {
+		id := "pi-" + strconv.Itoa(i)
+		content := `{"type":"session","id":"` + id + `","cwd":"/repo","timestamp":"2026-12-01T00:00:00Z"}` + "\n" +
+			`{"type":"message","id":"u1","parentId":"","timestamp":"2026-12-01T00:00:01Z","message":{"role":"user","content":"hello"}}` + "\n"
+		if err := os.WriteFile(filepath.Join(root, id+".jsonl"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty := t.TempDir()
+	reg := NewRegistry(map[string]ToolCfg{
+		"pi":          {Root: root},
+		"codex":       {Root: empty},
+		"claude":      {Root: empty},
+		"omp":         {Root: empty},
+		"devin":       {Root: filepath.Join(empty, "devin.db")},
+		"antigravity": {Root: empty},
+		"grok":        {Root: empty},
+	})
+	first, next, err := reg.ListHistory(context.Background(), "pi", "", 200, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 200 || next == "" {
+		t.Fatalf("first page = %d entries, next=%q", len(first), next)
+	}
+	second, next, err := reg.ListHistory(context.Background(), "pi", "", 200, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != count-200 || next != "" {
+		t.Fatalf("second page = %d entries, next=%q", len(second), next)
+	}
+}
+
 func TestRegistryAndAntigravity(t *testing.T) {
 	empty := t.TempDir()
 	reg := NewRegistry(map[string]ToolCfg{

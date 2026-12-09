@@ -203,6 +203,7 @@ func startPiRPC(ctx context.Context, spec StartSpec) (*piRPCSession, error) {
 		toolMeta:      make(map[string]piToolMeta),
 		toolLastEmit:  make(map[string]time.Time),
 	}
+	s.runtimePID = proc.cmd.Process.Pid
 	s.cfg.SupportsSteer = true
 	s.cfg.SupportsMidTurnConfig = false
 

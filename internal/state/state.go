@@ -29,6 +29,7 @@ type Record struct {
 	Title        string
 	Conversation *Conversation
 	ForkedFrom   *ForkInfo
+	RuntimePID   int
 	ModTime      time.Time
 }
 
@@ -113,6 +114,7 @@ type fileData struct {
 	Title        string          `json:"title"`
 	Conversation json.RawMessage `json:"conversation"`
 	ForkedFrom   *ForkInfo       `json:"forked_from"`
+	RuntimePID   int             `json:"runtime_pid"`
 }
 
 func parseFile(dir, name string, info fs.FileInfo) (Record, bool) {
@@ -145,6 +147,7 @@ func parseFile(dir, name string, info fs.FileInfo) (Record, bool) {
 		InstanceID: d.InstanceID,
 		Title:      d.Title,
 		ForkedFrom: d.ForkedFrom,
+		RuntimePID: d.RuntimePID,
 	}
 	if len(d.Conversation) > 0 {
 		rec.Conversation = parseConversation(d.Conversation)
@@ -196,6 +199,7 @@ func Save(dir string, rec Record) error {
 		Title        string          `json:"title,omitempty"`
 		Conversation json.RawMessage `json:"conversation,omitempty"`
 		ForkedFrom   *ForkInfo       `json:"forked_from,omitempty"`
+		RuntimePID   int             `json:"runtime_pid,omitempty"`
 	}{
 		Tool:         rec.Tool,
 		Cwd:          rec.Cwd,
@@ -203,6 +207,7 @@ func Save(dir string, rec Record) error {
 		Title:        rec.Title,
 		Conversation: convRaw,
 		ForkedFrom:   rec.ForkedFrom,
+		RuntimePID:   rec.RuntimePID,
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {

@@ -300,6 +300,7 @@ type sessionBase struct {
 	lastActivityMs   int64
 	activitySinceMs  int64
 	closed           bool
+	runtimePID       int
 
 	cfg          *sidekickv1.SessionConfig
 	draft        *sidekickv1.StreamingDraft
@@ -818,6 +819,7 @@ func (b *sessionBase) persistStateLocked() {
 		InstanceID:   b.instanceID,
 		Title:        b.title,
 		Conversation: conv,
+		RuntimePID:   b.runtimePID,
 	})
 }
 
@@ -1011,6 +1013,8 @@ func (b *sessionBase) markClosed(reason string) {
 		return
 	}
 	b.closed = true
+	b.runtimePID = 0
+	b.persistStateLocked()
 	if b.draftFlushTimer != nil {
 		b.draftFlushTimer.Stop()
 		b.draftFlushTimer = nil
@@ -1187,10 +1191,10 @@ func (b *sessionBase) finishCompact(model, errMsg string, afterTokens uint64) {
 			IsError: true,
 		}
 	} else {
-		detail := "关键状态已保留"
+		detail := ""
 		switch {
 		case before > 0 && afterTokens > 0 && afterTokens != before:
-			detail = fmt.Sprintf("%s → %s · 关键状态已保留", formatCompactTokenCount(before), formatCompactTokenCount(afterTokens))
+			detail = fmt.Sprintf("%s → %s", formatCompactTokenCount(before), formatCompactTokenCount(afterTokens))
 		case instr != "":
 			detail = fmt.Sprintf("已按要求压缩（%s）", truncateRunes(instr, 48))
 		}

@@ -21,7 +21,6 @@ const (
 	fastSummaryFullParseLimit = 256 * 1024
 	fastSummaryHeadBytes      = 128 * 1024
 	fastSummaryTailBytes      = 96 * 1024
-	fastListMaxScanFiles      = 250
 )
 
 var (
