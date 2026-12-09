@@ -332,6 +332,7 @@ func TestRegistryAndAntigravity(t *testing.T) {
 		"devin":       {Root: filepath.Join(empty, "devin.db")},
 		"antigravity": {Root: filepath.Join(empty, "agy")},
 		"grok":        {Root: filepath.Join(empty, "grok")},
+		"opencode":    {Root: filepath.Join(empty, "opencode.db")},
 	})
 	if !reg.SupportsStructured("codex") || !reg.SupportsStructured("antigravity") || !reg.SupportsStructured("agy") || !reg.SupportsStructured("omp") || !reg.SupportsStructured("grok") {
 		t.Fatalf("unexpected structured support flags")
@@ -361,6 +362,7 @@ func TestRegistryAndAntigravity(t *testing.T) {
 		"devin":       {Root: filepath.Join(empty, "devin.db")},
 		"antigravity": {Root: agyRoot},
 		"grok":        {Root: filepath.Join(empty, "grok")},
+		"opencode":    {Root: filepath.Join(empty, "opencode.db")},
 	})
 	agyMsgs, _, err := agyReg.GetMessages(context.Background(), "agy", "agy-conv-1", 0, 10)
 	if err != nil || len(agyMsgs) != 4 {

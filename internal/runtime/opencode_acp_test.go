@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -57,5 +58,18 @@ for line in sys.stdin:
 	}
 	if err := sess.SendPrompt(context.Background(), "hi"); err != nil {
 		t.Fatalf("SendPrompt: %v", err)
+	}
+}
+
+func TestOpencodeBtwCommandSpec(t *testing.T) {
+	bin, args, positional, ok := btwCommandSpec("opencode", "opencode/free")
+	if !ok || bin != "opencode" || !positional {
+		t.Fatalf("btw spec = (%q, %v, positional=%v, ok=%v)", bin, args, positional, ok)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"run", "--title sidekick btw", "--model opencode/free"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("args %q missing %q", joined, want)
+		}
 	}
 }

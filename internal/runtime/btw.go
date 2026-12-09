@@ -366,6 +366,14 @@ func btwCommandSpec(tool, model string) (bin string, args []string, positional, 
 			args = append(args, "--model", m)
 		}
 		return "grok", args, false, true
+	case "opencode":
+		// No --no-session exists, so the throwaway session is tagged with a title
+		// the history parser filters out of the phone list.
+		args = []string{"run", "--title", "sidekick btw"}
+		if m := strings.TrimSpace(model); m != "" {
+			args = append(args, "--model", m)
+		}
+		return "opencode", args, true, true
 	case "devin":
 		args = []string{"-p", "--respect-workspace-trust", "false", "--permission-mode", "auto"}
 		if m := strings.TrimSpace(model); m != "" {

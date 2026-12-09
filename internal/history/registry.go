@@ -37,6 +37,7 @@ func NewRegistry(cfgs map[string]ToolCfg) *Registry {
 		"devin":       DevinParser{},
 		"antigravity": AntigravityParser{},
 		"grok":        GrokParser{},
+		"opencode":    OpenCodeParser{},
 	}
 	return &Registry{
 		parsers:   parsers,
