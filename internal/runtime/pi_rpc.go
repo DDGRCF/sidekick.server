@@ -467,7 +467,20 @@ func (s *piRPCSession) applyPiStateData(raw json.RawMessage) {
 	}
 	s.cfg.AvailableModels = protoModels
 	s.cfg.AvailableThinkingLevels = activeModelLevels
-	s.cfg.IsRunning = st.IsStreaming
+	if s.cfg.IsRunning != st.IsStreaming {
+		// Pi reports the whole status frame, including isStreaming, on every push:
+		// only an edge restarts the turn clock.
+		now := time.Now().UnixMilli()
+		if st.IsStreaming {
+			if s.turnStartedMs == 0 {
+				s.turnStartedMs = now
+			}
+		} else {
+			s.turnStartedMs = 0
+		}
+		s.cfg.IsRunning = st.IsStreaming
+		s.cfg.TurnStartedUnixMs = s.turnStartedMs
+	}
 	s.emitConfigLocked()
 	s.mu.Unlock()
 }

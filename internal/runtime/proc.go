@@ -298,6 +298,7 @@ type sessionBase struct {
 	lastReplyPreview string
 	lastActivityMs   int64
 	activitySinceMs  int64
+	turnStartedMs    int64
 	closed           bool
 	runtimePID       int
 
@@ -853,6 +854,16 @@ func (b *sessionBase) setRunning(running bool) {
 	}
 	b.activitySinceMs = now
 	b.cfg.IsRunning = running
+	if running {
+		// Only a fresh turn restarts the clock: the agent re-reports running on
+		// every config push, and the client renders elapsed time from here.
+		if b.turnStartedMs == 0 {
+			b.turnStartedMs = now
+		}
+	} else {
+		b.turnStartedMs = 0
+	}
+	b.cfg.TurnStartedUnixMs = b.turnStartedMs
 	if !running {
 		b.emitLocked(Event{Updated: b.protoSessionLocked()})
 	}
@@ -1044,6 +1055,8 @@ func (b *sessionBase) markClosed(reason string) {
 	}
 	if b.cfg != nil {
 		b.cfg.IsRunning = false
+		b.cfg.TurnStartedUnixMs = 0
+		b.turnStartedMs = 0
 	}
 	for id, req := range b.requests {
 		cp := proto.Clone(req).(*sidekickv1.RuntimeRequest)

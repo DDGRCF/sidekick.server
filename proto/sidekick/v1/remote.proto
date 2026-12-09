@@ -696,6 +696,10 @@ message SessionConfig {
   bool is_running = 11;
   ContextUsage context_usage = 12;
   QuotaInfo quota = 13;
+  // Unix milliseconds when the current turn started, 0 when idle. Lets a client
+  // that joins mid-turn render the elapsed time from the real start instead of
+  // restarting its local clock at subscription time.
+  int64 turn_started_unix_ms = 14;
 }
 
 message GetSessionConfigRequest {

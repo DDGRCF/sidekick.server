@@ -5698,8 +5698,12 @@ type SessionConfig struct {
 	IsRunning               bool                   `protobuf:"varint,11,opt,name=is_running,json=isRunning,proto3" json:"is_running,omitempty"`
 	ContextUsage            *ContextUsage          `protobuf:"bytes,12,opt,name=context_usage,json=contextUsage,proto3" json:"context_usage,omitempty"`
 	Quota                   *QuotaInfo             `protobuf:"bytes,13,opt,name=quota,proto3" json:"quota,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Unix milliseconds when the current turn started, 0 when idle. Lets a client
+	// that joins mid-turn render the elapsed time from the real start instead of
+	// restarting its local clock at subscription time.
+	TurnStartedUnixMs int64 `protobuf:"varint,14,opt,name=turn_started_unix_ms,json=turnStartedUnixMs,proto3" json:"turn_started_unix_ms,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SessionConfig) Reset() {
@@ -5821,6 +5825,13 @@ func (x *SessionConfig) GetQuota() *QuotaInfo {
 		return x.Quota
 	}
 	return nil
+}
+
+func (x *SessionConfig) GetTurnStartedUnixMs() int64 {
+	if x != nil {
+		return x.TurnStartedUnixMs
+	}
+	return 0
 }
 
 type GetSessionConfigRequest struct {
@@ -8835,7 +8846,7 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x04plan\x18\x01 \x01(\tR\x04plan\x122\n" +
 	"\awindows\x18\x02 \x03(\v2\x18.sidekick.v1.QuotaWindowR\awindows\x12\x18\n" +
 	"\asummary\x18\x03 \x01(\tR\asummary\x12&\n" +
-	"\x0fupdated_unix_ms\x18\x04 \x01(\x03R\rupdatedUnixMs\"\x97\x05\n" +
+	"\x0fupdated_unix_ms\x18\x04 \x01(\x03R\rupdatedUnixMs\"\xc8\x05\n" +
 	"\rSessionConfig\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
@@ -8852,7 +8863,8 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\n" +
 	"is_running\x18\v \x01(\bR\tisRunning\x12>\n" +
 	"\rcontext_usage\x18\f \x01(\v2\x19.sidekick.v1.ContextUsageR\fcontextUsage\x12,\n" +
-	"\x05quota\x18\r \x01(\v2\x16.sidekick.v1.QuotaInfoR\x05quota\"8\n" +
+	"\x05quota\x18\r \x01(\v2\x16.sidekick.v1.QuotaInfoR\x05quota\x12/\n" +
+	"\x14turn_started_unix_ms\x18\x0e \x01(\x03R\x11turnStartedUnixMs\"8\n" +
 	"\x17GetSessionConfigRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\xb2\x01\n" +
