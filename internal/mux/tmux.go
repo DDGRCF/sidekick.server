@@ -198,6 +198,7 @@ func (t *Tmux) Start(ctx context.Context, spec StartSpec) (Session, error) {
 	target := exactTarget(spec.SID)
 	_, _, _ = t.run(ctx, nil, "set-option", "-t", target, "status", "off")
 	_, _, _ = t.run(ctx, nil, "set-option", "-t", target, "detach-on-destroy", "on")
+	_, _, _ = t.run(ctx, nil, "set-option", "-t", target, "mouse", "on")
 
 	sessions, err := t.List(ctx)
 	if err != nil {
@@ -407,6 +408,12 @@ func (t *Tmux) BinaryPath() string {
 // AttachArgs returns arguments to attach a PTY client to session id.
 func (t *Tmux) AttachArgs(id string) []string {
 	return append(t.baseArgs(), "attach-session", "-t", exactTarget(id))
+}
+
+// EnableMouse ensures SGR mouse-wheel scrolling works on mobile PTY clients even when the
+// user's global tmux.conf leaves mouse mode off. Scoped strictly to the target session.
+func (t *Tmux) EnableMouse(ctx context.Context, id string) {
+	_, _, _ = t.run(ctx, nil, "set-option", "-t", exactTarget(id), "mouse", "on")
 }
 
 // PaneInfo queries the session's active pane width, height, and total attached client count.

@@ -253,6 +253,8 @@ func (h *RemoteHandler) streamPty(ctx context.Context, peerID, sidStr string, ge
 	desktopAttached := totalClients > existingRemote
 	initCols, initRows := clampPtyDimensions(paneCols, paneRows)
 
+	tm.EnableMouse(ctx, sidStr)
+
 	cmd := exec.Command(tm.BinaryPath(), tm.AttachArgs(sidStr)...)
 	cmd.Env = ptyAttachEnv()
 
