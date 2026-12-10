@@ -105,6 +105,65 @@ func TestListDirSubdirAndRejects(t *testing.T) {
 	}
 }
 
+func TestReadFileAcceptsAbsolutePathInsideWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	text := []byte("<h1>hi</h1>\n")
+	page := filepath.Join(ws, "demo.html")
+	mustWrite(t, page, text)
+
+	svc := browseService(t, ws)
+
+	resp, err := svc.ReadFile(t.Context(), "", "", page, 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFile(absolute): %v", err)
+	}
+	if resp.RelPath != "demo.html" || !bytes.Equal(resp.Data, text) {
+		t.Fatalf("unexpected absolute read: rel=%q data=%q", resp.RelPath, resp.Data)
+	}
+
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	mustWrite(t, outside, []byte("nope"))
+	if _, err := svc.ReadFile(t.Context(), "", "", outside, 0, 0); err == nil {
+		t.Fatal("expected out-of-workspace absolute path to be rejected")
+	}
+}
+
+func TestReadFileDownloadModeLiftsPreviewCap(t *testing.T) {
+	ws := t.TempDir()
+	payload := bytes.Repeat([]byte{0x50, 0x4b, 0x00, 0x11}, 900*1024) // ~3.4 MiB binary
+	mustWrite(t, filepath.Join(ws, "app.apk"), payload)
+
+	svc := browseService(t, ws)
+
+	preview, err := svc.ReadFile(t.Context(), "", "", "app.apk", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFile preview: %v", err)
+	}
+	if !preview.Truncated {
+		t.Fatal("expected preview to report truncation above the inline cap")
+	}
+
+	var got []byte
+	var offset uint64
+	for {
+		resp, rerr := svc.ReadFile(t.Context(), "", "", "app.apk", offset, downloadFileSentinel)
+		if rerr != nil {
+			t.Fatalf("ReadFile download at %d: %v", offset, rerr)
+		}
+		if resp.Truncated {
+			t.Fatalf("download mode must not truncate a %d byte file", len(payload))
+		}
+		got = append(got, resp.Data...)
+		if resp.Eof {
+			break
+		}
+		offset = resp.NextOffset
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("download bytes mismatch: got %d want %d", len(got), len(payload))
+	}
+}
+
 func TestReadFileChunksTextAndDetectsBinary(t *testing.T) {
 	ws := t.TempDir()
 	text := []byte("package main\n\nfunc main() {}\n")

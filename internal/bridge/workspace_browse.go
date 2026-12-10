@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"github.com/DDGRCF/sidekick.server/internal/config"
 )
 
 const (
@@ -20,9 +21,17 @@ const (
 	defaultReadFileChunk = 256 * 1024
 	// maxReadFileChunk caps a single ReadFile chunk.
 	maxReadFileChunk = 1024 * 1024
-	// maxReadFileBytes caps how much of one file the phone can page through.
-	// Larger files are readable up to this offset and then reported truncated.
+	// maxReadFileBytes caps how much of one file the phone can page through for
+	// inline viewing. Larger files are readable up to this offset and then
+	// reported truncated.
 	maxReadFileBytes = 2 * 1024 * 1024
+	// downloadFileSentinel is the `limit` a client sends when it wants to pull the
+	// whole file down to the phone instead of previewing it. It lifts the inline
+	// preview cap up to maxDownloadFileBytes in the same paging protocol, so no
+	// extra RPC is needed for "download this APK/PDF".
+	downloadFileSentinel = 1 << 30
+	// maxDownloadFileBytes caps a full download; it matches the media stream cap.
+	maxDownloadFileBytes = 48 * 1024 * 1024
 	// binarySniffBytes is how much of the file head is scanned for NUL bytes.
 	binarySniffBytes = 8192
 )
@@ -65,6 +74,41 @@ func resolveBrowsePath(rootResolved, rel string) (string, string, error) {
 		return "", "", newErr(sidekickv1.ErrorCode_ERROR_CODE_INTERNAL, "relative path", err)
 	}
 	return resolved, filepath.ToSlash(relOut), nil
+}
+
+// resolveAbsoluteBrowsePath maps an absolute path that lives inside any configured
+// workspace to (resolvedFile, relPath). Agent prose links are usually absolute
+// (`file:///home/me/repo/x.html`), and the phone cannot always know which configured
+// workspace that path belongs to, so containment is checked here against every
+// allow-listed workspace instead of only the session root.
+func (s *Service) resolveAbsoluteBrowsePath(abs string) (string, string, error) {
+	clean := strings.TrimSpace(abs)
+	if strings.Contains(clean, "\x00") {
+		return "", "", newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "path contains NUL", nil)
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", "", newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "path not found", err)
+	}
+	for _, ws := range s.Workspaces() {
+		expanded, xerr := config.ExpandHome(ws)
+		if xerr != nil {
+			continue
+		}
+		wsResolved, rerr := filepath.EvalSymlinks(expanded)
+		if rerr != nil {
+			continue
+		}
+		if !isSubpath(wsResolved, resolved) {
+			continue
+		}
+		rel, rerr := filepath.Rel(wsResolved, resolved)
+		if rerr != nil {
+			continue
+		}
+		return resolved, filepath.ToSlash(rel), nil
+	}
+	return "", "", newErr(sidekickv1.ErrorCode_ERROR_CODE_FORBIDDEN, "path is outside configured workspaces", nil)
 }
 
 // ListDir lists one directory inside the session's workspace. Read-only: it
@@ -149,7 +193,17 @@ func (s *Service) ReadFile(ctx context.Context, sessionID, reqCwd, relPath strin
 	}
 	path, relOut, err := resolveBrowsePath(rootResolved, relPath)
 	if err != nil {
-		return nil, err
+		// Agent prose links are absolute. Accept them when they land inside any
+		// allow-listed workspace instead of failing the whole tap.
+		if filepath.IsAbs(strings.TrimSpace(relPath)) {
+			absPath, absRel, absErr := s.resolveAbsoluteBrowsePath(relPath)
+			if absErr != nil {
+				return nil, absErr
+			}
+			path, relOut, err = absPath, absRel, nil
+		} else {
+			return nil, err
+		}
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -165,10 +219,17 @@ func (s *Service) ReadFile(ctx context.Context, sessionID, reqCwd, relPath strin
 	if limit == 0 {
 		limit = defaultReadFileChunk
 	}
+	downloadMode := limit == downloadFileSentinel
+	if downloadMode {
+		limit = defaultReadFileChunk
+	}
 	if limit > maxReadFileChunk {
 		limit = maxReadFileChunk
 	}
 	capBytes := uint64(maxReadFileBytes)
+	if downloadMode {
+		capBytes = maxDownloadFileBytes
+	}
 	truncated := total > capBytes
 
 	f, err := os.Open(path)
