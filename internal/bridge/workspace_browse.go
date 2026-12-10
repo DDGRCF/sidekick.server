@@ -219,9 +219,10 @@ func (s *Service) ReadFile(ctx context.Context, sessionID, reqCwd, relPath strin
 	if limit == 0 {
 		limit = defaultReadFileChunk
 	}
-	downloadMode := limit == downloadFileSentinel
+	downloadMode := limit >= downloadFileSentinel
 	if downloadMode {
-		limit = defaultReadFileChunk
+		// One megabyte per round trip: a 28 MiB APK then needs 28 requests, not 112.
+		limit = maxReadFileChunk
 	}
 	if limit > maxReadFileChunk {
 		limit = maxReadFileChunk
