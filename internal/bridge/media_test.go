@@ -122,8 +122,8 @@ func TestEnrichMessagesAttachesWorkspaceApkAndCachesHash(t *testing.T) {
 	if err := os.WriteFile(outsideApk, []byte("PK\x03\x04"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sourceGo := filepath.Join(ws, "main.go")
-	if err := os.WriteFile(sourceGo, []byte("package main\n"), 0o600); err != nil {
+	unsupportedBin := filepath.Join(ws, "raw.bin")
+	if err := os.WriteFile(unsupportedBin, []byte{0x00, 0x01, 0x02}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -133,9 +133,25 @@ func TestEnrichMessagesAttachesWorkspaceApkAndCachesHash(t *testing.T) {
 		Role: sidekickv1.Role_ROLE_ASSISTANT,
 		Parts: []*sidekickv1.Part{{
 			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{
-				Text: "已打包 [app-release.apk](file://" + apkPath + ")，源码见 [main.go](file://" + sourceGo + ")，越界文件 " + outsideApk,
+				Text: "已打包 ![app-release.apk](file://" + apkPath + ")，忽略 [raw.bin](file://" + unsupportedBin + ")，越界文件 " + outsideApk,
 			}},
 		}},
+	}
+
+	// A plain prose link to an APK must stay a link: only `![…]` delivery creates a card.
+	plain := &sidekickv1.Message{
+		Seq:  2,
+		Role: sidekickv1.Role_ROLE_ASSISTANT,
+		Parts: []*sidekickv1.Part{{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{
+				Text: "安装包 [app-release.apk](file://" + apkPath + ")",
+			}},
+		}},
+	}
+	for _, p := range store.EnrichMessages(ws, []*sidekickv1.Message{plain})[0].Parts {
+		if mp := p.GetMedia(); mp != nil {
+			t.Fatalf("plain apk link must not produce a card, got %s", mp.Filename)
+		}
 	}
 
 	enriched := store.EnrichMessages(ws, []*sidekickv1.Message{msg})
@@ -148,7 +164,7 @@ func TestEnrichMessagesAttachesWorkspaceApkAndCachesHash(t *testing.T) {
 		}
 	}
 	if mediaCount != 1 || mediaPart == nil {
-		t.Fatalf("expected 1 APK media part (ignoring .go and outside apk), got %d", mediaCount)
+		t.Fatalf("expected 1 APK media part (ignoring .bin and outside apk), got %d", mediaCount)
 	}
 	if mediaPart.MimeType != "application/vnd.android.package-archive" || mediaPart.Filename != "app-release.apk" {
 		t.Fatalf("unexpected APK metadata: mime=%q name=%q", mediaPart.MimeType, mediaPart.Filename)
@@ -203,5 +219,60 @@ func TestEnrichMessagesPreservesInlineMediaOrder(t *testing.T) {
 	}
 	if parts[2].GetText().GetText() != "later text" {
 		t.Fatalf("unexpected part[2]: %+v", parts[2])
+	}
+}
+
+func TestEnrichLeavesWebAndDocumentLinksAsPlainLinks(t *testing.T) {
+	ws := t.TempDir()
+	htmlPath := filepath.Join(ws, "demo.html")
+	svgPath := filepath.Join(ws, "chart.svg")
+	pdfPath := filepath.Join(ws, "report.pdf")
+	goPath := filepath.Join(ws, "main.go")
+	_ = os.WriteFile(htmlPath, []byte("<h1>Hello</h1>"), 0o600)
+	_ = os.WriteFile(svgPath, []byte("<svg><circle r='5'/></svg>"), 0o600)
+	_ = os.WriteFile(pdfPath, []byte("%PDF-1.4\n"), 0o600)
+	_ = os.WriteFile(goPath, []byte("package main\n"), 0o600)
+
+	store := NewMediaStore([]string{ws})
+	msg := &sidekickv1.Message{
+		Seq:  1,
+		Role: sidekickv1.Role_ROLE_ASSISTANT,
+		Parts: []*sidekickv1.Part{{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{
+				Text: "网页 [demo.html](file://" + htmlPath + ")，矢量 [chart.svg](file://" + svgPath + ")，文档 [report.pdf](file://" + pdfPath + ")，忽略 [main.go](file://" + goPath + ")",
+			}},
+		}},
+	}
+
+	enriched := store.EnrichMessages(ws, []*sidekickv1.Message{msg})
+	var got []string
+	for _, p := range enriched[0].Parts {
+		if mp := p.GetMedia(); mp != nil {
+			got = append(got, mp.Filename+":"+mp.MimeType)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("web/code/document links must stay plain clickable links, got cards: %v", got)
+	}
+
+	// The same files sent with embed syntax ("deliver this to me") must become cards.
+	sendMsg := &sidekickv1.Message{
+		Seq:  2,
+		Role: sidekickv1.Role_ROLE_ASSISTANT,
+		Parts: []*sidekickv1.Part{{
+			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{
+				Text: "发你两个文件：![demo.html](file://" + htmlPath + ") ![](file://" + goPath + ")",
+			}},
+		}},
+	}
+	sent := store.EnrichMessages(ws, []*sidekickv1.Message{sendMsg})
+	var delivered []string
+	for _, p := range sent[0].Parts {
+		if mp := p.GetMedia(); mp != nil {
+			delivered = append(delivered, mp.Filename)
+		}
+	}
+	if len(delivered) != 2 || delivered[0] != "demo.html" || delivered[1] != "main.go" {
+		t.Fatalf("expected embed syntax to deliver both files, got %v", delivered)
 	}
 }

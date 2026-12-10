@@ -478,7 +478,9 @@ func mimeTypeForMediaExt(ext string) string {
 		return "application/vnd.android.package-archive"
 	case ".pdf":
 		return "application/pdf"
-	case ".txt", ".log", ".py", ".go", ".kt", ".ts", ".js", ".lua", ".sh", ".rs", ".c", ".cpp", ".java":
+	case ".txt", ".log", ".py", ".go", ".kt", ".kts", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+		".lua", ".sh", ".zsh", ".bash", ".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".java",
+		".css", ".scss", ".sql", ".vue", ".svelte", ".proto", ".gradle", ".toml", ".ini", ".conf":
 		return "text/plain"
 	case ".md":
 		return "text/markdown"
@@ -490,8 +492,10 @@ func mimeTypeForMediaExt(ext string) string {
 		return "text/csv"
 	case ".xml":
 		return "application/xml"
-	case ".html":
+	case ".html", ".htm":
 		return "text/html"
+	case ".svg":
+		return "image/svg+xml"
 	case ".zip":
 		return "application/zip"
 	case ".tar":
@@ -524,6 +528,8 @@ func kindFromMedia(kind sidekickv1.MediaKind, mimeType, filename string) sidekic
 	m := strings.ToLower(mimeType)
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch {
+	case m == "image/svg+xml", ext == ".svg":
+		return sidekickv1.MediaKind_MEDIA_KIND_UNSPECIFIED
 	case strings.HasPrefix(m, "image/"), ext == ".png", ext == ".jpg", ext == ".jpeg", ext == ".webp", ext == ".gif":
 		return sidekickv1.MediaKind_MEDIA_KIND_IMAGE
 	case strings.HasPrefix(m, "video/"), ext == ".mp4", ext == ".mov", ext == ".webm", ext == ".mkv":

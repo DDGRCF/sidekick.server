@@ -169,8 +169,8 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 		}
 	}
 
-	buildMediaPart := func(cand string) *sidekickv1.Part {
-		resolved, sizeBytes, modNano, ok := m.resolveWorkspaceMedia(convCwd, cand)
+	buildMediaPart := func(cand mediaCandidate) *sidekickv1.Part {
+		resolved, sizeBytes, modNano, ok := m.resolveWorkspaceMediaOpt(convCwd, cand.path, cand.deliver)
 		if !ok {
 			return nil
 		}
@@ -279,7 +279,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 	enrichedParts := make([]*sidekickv1.Part, 0, len(cloned.Parts)+2)
 	for _, p := range cloned.Parts {
 		enrichedParts = append(enrichedParts, p)
-		var candidates []string
+		var candidates []mediaCandidate
 		if tp := p.GetText(); tp != nil {
 			candidates = append(candidates, extractImageCandidates(tp.Text)...)
 		}
@@ -461,15 +461,24 @@ func isAttachableMediaExt(ext string) bool {
 	switch ext {
 	case ".png", ".jpg", ".jpeg", ".webp", ".gif",
 		".mp4", ".mov", ".webm", ".mkv",
-		".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".flac",
-		".apk":
+		".mp3", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".flac":
 		return true
 	default:
+		// Everything else (including .apk and .pdf) only becomes a card when the agent
+		// explicitly delivers it with `![name](file:///…)`. A plain prose link stays a
+		// clickable link so chat is not doubled up with a card for every mention.
 		return false
 	}
 }
 
 func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uint64, int64, bool) {
+	return m.resolveWorkspaceMediaOpt(convCwd, rawPath, false)
+}
+
+// resolveWorkspaceMediaOpt resolves a candidate path. When deliver is true the extension
+// whitelist is skipped: the agent explicitly delivered the file with `![name](file:///…)`,
+// so any regular file inside an allow-listed workspace may become a card.
+func (m *MediaStore) resolveWorkspaceMediaOpt(convCwd, rawPath string, deliver bool) (string, uint64, int64, bool) {
 	if rawPath == "" || strings.HasPrefix(rawPath, "data:") {
 		return "", 0, 0, false
 	}
@@ -501,7 +510,7 @@ func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uin
 		if err != nil {
 			continue
 		}
-		if !isAttachableMediaExt(strings.ToLower(filepath.Ext(resolved))) {
+		if !deliver && !isAttachableMediaExt(strings.ToLower(filepath.Ext(resolved))) {
 			continue
 		}
 		info, err := os.Stat(resolved)
@@ -541,24 +550,33 @@ func isInsideAllowlistedWorkspace(workspaces []string, resolvedFile string) bool
 	return false
 }
 
-func extractImageCandidates(text string) []string {
+// mediaCandidate is one file reference found in prose or tool output. deliver is true for
+// `![name](file:///…)` embeds, which mean "send this file": those become attachment cards
+// regardless of extension. Plain `[name](file:///…)` links stay ordinary clickable links
+// that the phone previews or downloads on tap.
+type mediaCandidate struct {
+	path    string
+	deliver bool
+}
+
+func extractImageCandidates(text string) []mediaCandidate {
 	if text == "" {
 		return nil
 	}
-	var out []string
+	var out []mediaCandidate
 	for _, sub := range mdImageRe.FindAllStringSubmatch(text, -1) {
 		if len(sub) > 1 {
-			out = append(out, sub[1])
+			out = append(out, mediaCandidate{path: sub[1], deliver: true})
 		}
 	}
 	for _, sub := range mdFileLinkRe.FindAllStringSubmatch(text, -1) {
 		if len(sub) > 1 {
-			out = append(out, sub[1])
+			out = append(out, mediaCandidate{path: sub[1]})
 		}
 	}
 	for _, sub := range pathMediaRe.FindAllStringSubmatch(text, -1) {
 		if len(sub) > 1 {
-			out = append(out, sub[1])
+			out = append(out, mediaCandidate{path: sub[1]})
 		}
 	}
 	return out
