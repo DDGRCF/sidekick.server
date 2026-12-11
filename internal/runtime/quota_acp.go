@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
@@ -42,15 +41,7 @@ type quantity struct {
 	Val float64 `json:"val"`
 }
 
-type acpQuotaCache struct {
-	mu          sync.Mutex
-	quota       *sidekickv1.QuotaInfo
-	fetched     time.Time
-	lastAttempt time.Time
-	inFlight    bool
-}
-
-var grokQuotaCache acpQuotaCache
+var grokQuotaCache quotaCache
 
 func grokBinaryPath() (string, error) {
 	if resolved, err := ResolveToolBinary("grok"); err == nil && resolved != "" {
@@ -221,46 +212,4 @@ func fetchGrokQuota(ctx context.Context) *sidekickv1.QuotaInfo {
 		return nil
 	}
 	return parseGrokBillingJSON(raw, time.Now().UnixMilli())
-}
-
-// getCachedGrokQuotaOrWarmup returns the cached snapshot and, when it is missing or stale,
-// refreshes it in the background so a caller never blocks on a 12 second ACP handshake.
-func getCachedGrokQuotaOrWarmup(factory CommandFactory) *sidekickv1.QuotaInfo {
-	grokQuotaCache.mu.Lock()
-	cached := grokQuotaCache.quota
-	fetched := grokQuotaCache.fetched
-	var stale bool
-	if cached == nil {
-		stale = grokQuotaCache.lastAttempt.IsZero() ||
-			time.Since(grokQuotaCache.lastAttempt) >= grokQuotaFailureRetryAfter
-	} else {
-		stale = fetched.IsZero() || time.Since(fetched) >= grokQuotaTTL
-	}
-	warm := stale && !grokQuotaCache.inFlight && factory == nil
-	if warm {
-		grokQuotaCache.inFlight = true
-	}
-	grokQuotaCache.mu.Unlock()
-
-	if warm {
-		go func() {
-			defer func() {
-				grokQuotaCache.mu.Lock()
-				grokQuotaCache.inFlight = false
-				grokQuotaCache.mu.Unlock()
-			}()
-			q := fetchGrokQuota(context.Background())
-			grokQuotaCache.mu.Lock()
-			grokQuotaCache.lastAttempt = time.Now()
-			if q != nil {
-				grokQuotaCache.quota = q
-				grokQuotaCache.fetched = time.Now()
-			}
-			grokQuotaCache.mu.Unlock()
-		}()
-	}
-	if cached == nil {
-		return nil
-	}
-	return cached
 }

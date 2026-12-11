@@ -176,16 +176,9 @@ func (m *Manager) ToolQuotas() map[string]*sidekickv1.QuotaInfo {
 			out["omp"] = cached
 		}
 	}
-	if _, ok := out["grok"]; !ok {
-		if cached := getCachedGrokQuotaOrWarmup(m.cmdFactory); cached != nil {
-			out["grok"] = cached
-		}
-	}
-	if _, ok := out["claude"]; !ok {
-		if cached := getCachedClaudeQuotaOrWarmup(m.cmdFactory); cached != nil {
-			out["claude"] = cached
-		}
-	}
+	fillQuota(out, "grok", &grokQuotaCache, grokQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchGrokQuota)
+	fillQuota(out, "claude", &claudeQuotaCache, claudeQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchClaudeQuota)
+	fillQuota(out, "devin", &devinQuotaCache, devinQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchDevinQuota)
 	return out
 }
 
