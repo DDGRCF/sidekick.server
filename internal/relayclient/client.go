@@ -127,17 +127,19 @@ func (c *Client) Run(ctx context.Context) error {
 		maxBackoff = 15 * time.Second
 	}
 
+	attempt := 0
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		start := time.Now()
+		attempt++
 		err := c.connectOnce(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
-			slog.Warn("relay connection ended", "err", err)
+			slog.Warn("relay connection ended", "attempt", attempt, "uptime", time.Since(start).Round(time.Millisecond).String(), "err", err)
 		}
 		if time.Since(start) > 10*time.Second {
 			backoff = c.InitialBackoff
@@ -145,6 +147,7 @@ func (c *Client) Run(ctx context.Context) error {
 		// ±20% jitter.
 		jitter := 0.8 + rand.Float64()*0.4
 		wait := time.Duration(float64(backoff) * jitter)
+		slog.Info("relay reconnect scheduled", "attempt", attempt+1, "in", wait.Round(time.Millisecond).String())
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -299,6 +302,9 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	c.sessions = make(map[string]*noise.Session)
 	onConn := c.onConnected
 	c.mu.Unlock()
+	// One line per successful tunnel so a "phone shows nothing" report can be lined up against
+	// the reconnect history instead of guessing whether the bridge was ever online.
+	slog.Info("relay connected", "device", shortDeviceID(c.DeviceID), "relay", c.RelayWSURL)
 	if onConn != nil {
 		onConn()
 	}
@@ -636,4 +642,12 @@ func (c *Client) audit(action, peerID string, allowed bool, detail string) {
 		Allowed:  allowed,
 		Reason:   detail,
 	})
+}
+
+// shortDeviceID keeps log lines readable; the full device id is a long opaque string.
+func shortDeviceID(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
 }
