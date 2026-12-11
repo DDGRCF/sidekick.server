@@ -365,30 +365,9 @@ func parseGrokChatHistory(path string, defaultTsMs int64) ([]*sidekickv1.Message
 		}
 	}
 
-	var msgs []*sidekickv1.Message
-	var pendingThinking []string
-	var seq uint64
-	lastModel := ""
-
-	flushOrphanThinking := func(ts int64, model string) {
-		if len(pendingThinking) == 0 {
-			return
-		}
-		joined := strings.TrimSpace(strings.Join(pendingThinking, "\n"))
-		pendingThinking = nil
-		if joined == "" {
-			return
-		}
-		seq++
-		msgs = append(msgs, &sidekickv1.Message{
-			Seq:           seq,
-			Role:          sidekickv1.Role_ROLE_ASSISTANT,
-			Parts:         []*sidekickv1.Part{{Kind: &sidekickv1.Part_Thinking{Thinking: &sidekickv1.ThinkingPart{Text: joined}}}},
-			CreatedUnixMs: ts,
-			Model:         model,
-		})
-	}
-
+	// Delegate to the incremental state so the cold summary-preview parse
+	// and live append parsing share one row-consumption implementation.
+	state := &grokIncrementalState{defaultTsMs: defaultTsMs}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 8192), 16*1024*1024)
 	for scanner.Scan() {
@@ -396,124 +375,18 @@ func parseGrokChatHistory(path string, defaultTsMs int64) ([]*sidekickv1.Message
 		if line == "" {
 			continue
 		}
-		var row grokChatRow
-		if json.Unmarshal([]byte(line), &row) != nil {
-			continue
-		}
-		ts := ParseTimestamp(row.Timestamp)
-		if ts == 0 {
-			ts = ParseTimestamp(row.CreatedAt)
-		}
-		if ts == 0 {
-			ts = defaultTsMs
-		}
-
-		switch row.Type {
-		case "system":
-			continue
-		case "reasoning":
-			var blocks []string
-			for _, sm := range row.Summary {
-				if t := strings.TrimSpace(sm.Text); t != "" {
-					blocks = append(blocks, t)
-				}
-			}
-			if len(blocks) > 0 {
-				pendingThinking = append(pendingThinking, strings.Join(blocks, "\n"))
-			}
-		case "user":
-			if strings.TrimSpace(row.SyntheticReason) != "" {
-				continue
-			}
-			txt, ok := extractGrokUserPrompt(flattenGrokContent(row.Content))
-			if !ok {
-				continue
-			}
-			flushOrphanThinking(ts, lastModel)
-			seq++
-			msgs = append(msgs, &sidekickv1.Message{
-				Seq:           seq,
-				Role:          sidekickv1.Role_ROLE_USER,
-				Parts:         []*sidekickv1.Part{{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}}}},
-				CreatedUnixMs: ts,
-			})
-		case "assistant":
-			if row.ModelID != "" {
-				lastModel = row.ModelID
-			}
-			var parts []*sidekickv1.Part
-			if len(pendingThinking) > 0 {
-				joined := strings.TrimSpace(strings.Join(pendingThinking, "\n"))
-				pendingThinking = nil
-				if joined != "" {
-					parts = append(parts, &sidekickv1.Part{Kind: &sidekickv1.Part_Thinking{Thinking: &sidekickv1.ThinkingPart{Text: joined}}})
-				}
-			}
-			if txt := strings.TrimSpace(flattenGrokContent(row.Content)); txt != "" {
-				parts = append(parts, &sidekickv1.Part{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: txt}}})
-			}
-			for _, tc := range row.ToolCalls {
-				if tc.ID == "" && tc.Name == "" {
-					continue
-				}
-				in := strings.TrimSpace(jsonString(tc.Arguments))
-				if in == "" {
-					in = "{}"
-				}
-				parts = append(parts, &sidekickv1.Part{
-					Kind: &sidekickv1.Part_ToolCall{ToolCall: &sidekickv1.ToolCallPart{
-						CallId:    tc.ID,
-						Name:      tc.Name,
-						InputJson: in,
-						Status:    sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED,
-					}},
-				})
-			}
-			if len(parts) == 0 {
-				continue
-			}
-			seq++
-			msgs = append(msgs, &sidekickv1.Message{
-				Seq:           seq,
-				Role:          sidekickv1.Role_ROLE_ASSISTANT,
-				Parts:         parts,
-				CreatedUnixMs: ts,
-				Model:         row.ModelID,
-			})
-		case "tool_result":
-			flushOrphanThinking(ts, lastModel)
-			rawOut := flattenGrokContent(row.Content)
-			if row.ToolCallID == "" && strings.TrimSpace(rawOut) == "" {
-				continue
-			}
-			out, trunc := TruncateOutput(rawOut)
-			seq++
-			msgs = append(msgs, &sidekickv1.Message{
-				Seq:  seq,
-				Role: sidekickv1.Role_ROLE_TOOL,
-				Parts: []*sidekickv1.Part{{
-					Kind: &sidekickv1.Part_ToolResult{ToolResult: &sidekickv1.ToolResultPart{
-						CallId:    row.ToolCallID,
-						Output:    out,
-						IsError:   row.IsError,
-						Truncated: trunc,
-					}},
-				}},
-				CreatedUnixMs: ts,
-			})
-		}
+		_ = state.Consume([]byte(line))
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, nil, err
 	}
-	flushOrphanThinking(defaultTsMs, lastModel)
-	reconcileToolCallStatuses(msgs)
+	state.flushOrphanThinking(defaultTsMs, state.lastModel)
+	msgs, _ := state.Snapshot()
 	return msgs, nil, nil
 }
-
 func loadGrokMessagesCached(path string) ([]*sidekickv1.Message, error) {
-	msgs, _, err := loadOrParseTranscript("grok", path, func() ([]*sidekickv1.Message, []string, error) {
-		return parseGrokChatHistory(path, 0)
+	msgs, _, err := loadOrParseIncremental("grok", path, func() incrementalParser {
+		return newGrokIncrementalState(grokFileMtimeMs(path))
 	})
 	return msgs, err
 }
