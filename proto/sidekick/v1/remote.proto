@@ -279,6 +279,9 @@ message MediaPart {
   uint64 duration_ms = 8;
   bytes sha256_plain = 9;
   bytes thumbnail = 10;
+  // Absolute path on the bridge host, so the client can match prose file links
+  // to this media part by full path instead of guessing from the filename alone.
+  string path = 11;
 }
 
 message SystemEventPart {

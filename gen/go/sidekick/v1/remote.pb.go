@@ -2802,17 +2802,20 @@ func (x *ToolResultPart) GetTruncated() bool {
 }
 
 type MediaPart struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	MediaId       string                 `protobuf:"bytes,1,opt,name=media_id,json=mediaId,proto3" json:"media_id,omitempty"`
-	Kind          MediaKind              `protobuf:"varint,2,opt,name=kind,proto3,enum=sidekick.v1.MediaKind" json:"kind,omitempty"`
-	MimeType      string                 `protobuf:"bytes,3,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
-	Filename      string                 `protobuf:"bytes,4,opt,name=filename,proto3" json:"filename,omitempty"`
-	SizeBytes     uint64                 `protobuf:"varint,5,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
-	Width         uint32                 `protobuf:"varint,6,opt,name=width,proto3" json:"width,omitempty"`
-	Height        uint32                 `protobuf:"varint,7,opt,name=height,proto3" json:"height,omitempty"`
-	DurationMs    uint64                 `protobuf:"varint,8,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
-	Sha256Plain   []byte                 `protobuf:"bytes,9,opt,name=sha256_plain,json=sha256Plain,proto3" json:"sha256_plain,omitempty"`
-	Thumbnail     []byte                 `protobuf:"bytes,10,opt,name=thumbnail,proto3" json:"thumbnail,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	MediaId     string                 `protobuf:"bytes,1,opt,name=media_id,json=mediaId,proto3" json:"media_id,omitempty"`
+	Kind        MediaKind              `protobuf:"varint,2,opt,name=kind,proto3,enum=sidekick.v1.MediaKind" json:"kind,omitempty"`
+	MimeType    string                 `protobuf:"bytes,3,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
+	Filename    string                 `protobuf:"bytes,4,opt,name=filename,proto3" json:"filename,omitempty"`
+	SizeBytes   uint64                 `protobuf:"varint,5,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	Width       uint32                 `protobuf:"varint,6,opt,name=width,proto3" json:"width,omitempty"`
+	Height      uint32                 `protobuf:"varint,7,opt,name=height,proto3" json:"height,omitempty"`
+	DurationMs  uint64                 `protobuf:"varint,8,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
+	Sha256Plain []byte                 `protobuf:"bytes,9,opt,name=sha256_plain,json=sha256Plain,proto3" json:"sha256_plain,omitempty"`
+	Thumbnail   []byte                 `protobuf:"bytes,10,opt,name=thumbnail,proto3" json:"thumbnail,omitempty"`
+	// Absolute path on the bridge host, so the client can match prose file links
+	// to this media part by full path instead of guessing from the filename alone.
+	Path          string `protobuf:"bytes,11,opt,name=path,proto3" json:"path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2915,6 +2918,13 @@ func (x *MediaPart) GetThumbnail() []byte {
 		return x.Thumbnail
 	}
 	return nil
+}
+
+func (x *MediaPart) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
 }
 
 type SystemEventPart struct {
@@ -8608,7 +8618,7 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12\x16\n" +
 	"\x06output\x18\x02 \x01(\tR\x06output\x12\x19\n" +
 	"\bis_error\x18\x03 \x01(\bR\aisError\x12\x1c\n" +
-	"\ttruncated\x18\x04 \x01(\bR\ttruncated\"\xba\x02\n" +
+	"\ttruncated\x18\x04 \x01(\bR\ttruncated\"\xce\x02\n" +
 	"\tMediaPart\x12\x19\n" +
 	"\bmedia_id\x18\x01 \x01(\tR\amediaId\x12*\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x16.sidekick.v1.MediaKindR\x04kind\x12\x1b\n" +
@@ -8622,7 +8632,8 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"durationMs\x12!\n" +
 	"\fsha256_plain\x18\t \x01(\fR\vsha256Plain\x12\x1c\n" +
 	"\tthumbnail\x18\n" +
-	" \x01(\fR\tthumbnail\"n\n" +
+	" \x01(\fR\tthumbnail\x12\x12\n" +
+	"\x04path\x18\v \x01(\tR\x04path\"n\n" +
 	"\x0fSystemEventPart\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x16\n" +

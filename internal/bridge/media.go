@@ -201,6 +201,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 							Height:      entry.height,
 							Sha256Plain: entry.sha256,
 							Thumbnail:   entry.thumb,
+							Path:        resolved,
 						}},
 					}
 				}
@@ -239,6 +240,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 					Height:      entry.height,
 					Sha256Plain: entry.sha256,
 					Thumbnail:   entry.thumb,
+					Path:        resolved,
 				}},
 			}
 		}
@@ -272,6 +274,7 @@ func (m *MediaStore) enrichMessage(convCwd string, msg *sidekickv1.Message) *sid
 				Filename:    baseName,
 				SizeBytes:   sizeBytes,
 				Sha256Plain: sum,
+				Path:        resolved,
 			}},
 		}
 	}
