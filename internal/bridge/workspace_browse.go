@@ -200,7 +200,7 @@ func (s *Service) ReadFile(ctx context.Context, sessionID, reqCwd, relPath strin
 			if absErr != nil {
 				return nil, absErr
 			}
-			path, relOut, err = absPath, absRel, nil
+			path, relOut = absPath, absRel
 		} else {
 			return nil, err
 		}

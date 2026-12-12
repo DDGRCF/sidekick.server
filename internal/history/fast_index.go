@@ -204,68 +204,6 @@ var (
 	transcriptFlights  = make(map[string]*transcriptFlight)
 )
 
-// loadOrParseTranscript caches full parsed message slices per (provider, path) keyed
-// by file size and mtime, eliminating redundant JSONL scans across GetMessages,
-// Subscribe, pagination, and Watch ticks. Concurrent misses for the same file share
-// a single parse pass via lightweight singleflight.
-func loadOrParseTranscript(
-	provider, path string,
-	parseFn func() ([]*sidekickv1.Message, []string, error),
-) ([]*sidekickv1.Message, []string, error) {
-	key := provider + "\x00" + path
-	info1, statErr := os.Stat(path)
-	if statErr == nil {
-		if msgs, extra, ok := parsedTranscriptCache.get(key, info1.Size(), info1.ModTime().UnixNano()); ok {
-			return msgs, extra, nil
-		}
-	}
-
-	transcriptFlightMu.Lock()
-	if f, ok := transcriptFlights[key]; ok {
-		transcriptFlightMu.Unlock()
-		<-f.done
-		return f.msgs, f.extra, f.err
-	}
-	f := &transcriptFlight{done: make(chan struct{})}
-	transcriptFlights[key] = f
-	transcriptFlightMu.Unlock()
-
-	defer func() {
-		transcriptFlightMu.Lock()
-		if transcriptFlights[key] == f {
-			delete(transcriptFlights, key)
-		}
-		transcriptFlightMu.Unlock()
-		close(f.done)
-	}()
-
-	// Re-check cache once inside leader in case a just-finished pass populated it.
-	if statErr == nil {
-		if infoNow, errNow := os.Stat(path); errNow == nil {
-			if msgs, extra, ok := parsedTranscriptCache.get(key, infoNow.Size(), infoNow.ModTime().UnixNano()); ok {
-				f.msgs, f.extra = msgs, extra
-				return msgs, extra, nil
-			}
-			info1 = infoNow
-		}
-	}
-
-	msgs, extra, err := parseFn()
-	if err != nil {
-		f.err = err
-		return nil, nil, err
-	}
-	if statErr == nil {
-		if info2, err2 := os.Stat(path); err2 == nil &&
-			info2.Size() == info1.Size() &&
-			info2.ModTime().UnixNano() == info1.ModTime().UnixNano() {
-			parsedTranscriptCache.put(key, info2.Size(), info2.ModTime().UnixNano(), msgs, extra)
-		}
-	}
-	f.msgs, f.extra = msgs, extra
-	return msgs, extra, nil
-}
-
 type jsonlFileMeta struct {
 	path    string
 	name    string

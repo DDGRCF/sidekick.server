@@ -471,10 +471,6 @@ func isAttachableMediaExt(ext string) bool {
 	}
 }
 
-func (m *MediaStore) resolveWorkspaceMedia(convCwd, rawPath string) (string, uint64, int64, bool) {
-	return m.resolveWorkspaceMediaOpt(convCwd, rawPath, false)
-}
-
 // resolveWorkspaceMediaOpt resolves a candidate path. When deliver is true the extension
 // whitelist is skipped: the agent explicitly delivered the file with `![name](file:///…)`,
 // so any regular file inside an allow-listed workspace may become a card.
