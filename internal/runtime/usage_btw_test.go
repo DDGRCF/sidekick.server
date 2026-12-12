@@ -337,6 +337,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}), flush=True)
     elif m == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"agy-s1","models":{"currentModelId":"gemini-4-neon-high"}}}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"agy-s1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}]}}}), flush=True)
     elif m == "session/prompt":
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}), flush=True)
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-s1","update":{"sessionUpdate":"usage_update","used":209715,"size":1048576}}}), flush=True)
@@ -593,6 +595,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}), flush=True)
     elif m == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"agy-c1","models":{"currentModelId":"gemini-4-neon-high"}}}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"agy-c1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}]}}}), flush=True)
     elif m == "session/prompt":
         txt = req.get("prompt", [{}])[0].get("text", "")
         if txt == "/compact fail":
@@ -775,6 +779,66 @@ func TestACPConfigOptionUpdateUnwrapsUpdateAndClearsUnsupportedThinking(t *testi
 	}
 	if cfg.GetThinkingLevel() != "" || len(cfg.GetAvailableThinkingLevels()) != 0 {
 		t.Fatalf("expected thinking cleared for orchestrator without thought_level, got level=%q levels=%v", cfg.GetThinkingLevel(), cfg.GetAvailableThinkingLevels())
+	}
+}
+
+// Real agy session/new carries no model info (only modes + a mode option); the bridge
+// must fall back to session/resume, whose result has the full models + configOptions.
+func TestAntigravitySessionNewWithoutModelsFallsBackToResume(t *testing.T) {
+	dir := t.TempDir()
+	fakeAgy := filepath.Join(dir, "fake_agy_resume.py")
+	script := `#!/usr/bin/env python3
+import sys, json
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"agy-r1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]},"configOptions":[{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"agy-r1","models":{"currentModelId":"gemini-4-neon","availableModels":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"},{"modelId":"claude-sonnet-5-5","name":"Claude Sonnet 5.5"}]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-sonnet-5-5","name":"Claude Sonnet 5.5"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]}}), flush=True)
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(dir, nil)
+	mgr.WithCommandFactory(func(ctx context.Context, _ string, cwd string, args []string, _ map[string]string) (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, "python3", append([]string{fakeAgy}, args...)...)
+		cmd.Dir = cwd
+		return cmd, nil
+	})
+	sess, err := mgr.Start(context.Background(), "antigravity", dir, "", "agr00001")
+	if err != nil {
+		t.Fatalf("start agy: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	cfg := sess.Config()
+	deadline := time.Now().Add(3 * time.Second)
+	for len(cfg.GetAvailableModels()) != 2 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+		cfg = sess.Config()
+	}
+	if len(cfg.GetAvailableModels()) != 2 {
+		t.Fatalf("expected 2 models from session/resume fallback, got %+v", cfg.GetAvailableModels())
+	}
+	if cfg.GetModel() != "gemini-4-neon" {
+		t.Fatalf("expected current model gemini-4-neon, got %q", cfg.GetModel())
+	}
+	current := 0
+	for _, m := range cfg.GetAvailableModels() {
+		if m.GetCurrent() {
+			current++
+		}
+	}
+	if current != 1 {
+		t.Fatalf("expected exactly 1 current model, got %d", current)
 	}
 }
 

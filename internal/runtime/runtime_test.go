@@ -689,6 +689,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
     elif m == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-steer-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-steer-1","models":{"currentModelId":"gemini-3-pro","availableModels":[{"modelId":"gemini-3-pro","name":"Gemini 3 Pro"}]}}}), flush=True)
     elif m == "session/prompt":
         txt = msg["params"]["prompt"][0]["text"]
         if txt == "slow turn":
@@ -1298,6 +1300,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
     elif m == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-partial-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-partial-1","models":{"currentModelId":"gemini-3-pro","availableModels":[{"modelId":"gemini-3-pro","name":"Gemini 3 Pro"}]}}}), flush=True)
     elif m == "session/prompt":
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial answer"}}}}), flush=True)
     elif m == "session/cancel":
@@ -1369,6 +1373,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
     elif m == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-int-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-int-1","models":{"currentModelId":"gemini-3-pro","availableModels":[{"modelId":"gemini-3-pro","name":"Gemini 3 Pro"}]}}}), flush=True)
     elif m == "session/prompt":
         active_prompt_id = msg["id"]
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"analyzing"}}}}), flush=True)

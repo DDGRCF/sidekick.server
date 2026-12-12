@@ -333,6 +333,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}), flush=True)
     elif m == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-wedge-1","models":{"currentModelId":"gemini-3-pro","availableModels":[]}}}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"acp-wedge-1","models":{"currentModelId":"gemini-3-pro","availableModels":[{"modelId":"gemini-3-pro","name":"Gemini 3 Pro"}]}}}), flush=True)
     elif m == "session/set_model":
         # Intentionally hang without responding to wedge the per-session RPC lane.
         with open(os.path.join(ws, "set-model-entered"), "w") as f:

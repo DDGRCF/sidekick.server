@@ -157,6 +157,13 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 		}
 	}
 
+	// Antigravity only returns the full session setup (models + configOptions) from
+	// session/resume once the client completes the ACP handshake with this notification;
+	// without it resume (and the model picker) only ever sees the mode option.
+	if spec.Tool == "antigravity" {
+		_ = s.notify("initialized", map[string]any{})
+	}
+
 	if spec.ResumeConvID != "" {
 		s.beginReplayCapture(len(spec.InitialMessages) == 0)
 		resp, loadErr := s.call(initCtx, "session/load", map[string]any{
@@ -190,10 +197,51 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 		return nil, fmt.Errorf("%s acp session/new: %w", bin, err)
 	}
 	s.applySessionSetupResult("", resp.Result)
+	// Antigravity's session/new returns no model info at all (only modes and a mode
+	// option), leaving the client with an empty model picker. Fetch the full setup via
+	// session/resume in the background so the session itself starts immediately.
+	if spec.Tool == "antigravity" && s.sessionID != "" && len(s.Config().GetAvailableModels()) == 0 {
+		go s.fetchAntigravityModelsViaResume(s.sessionID, spec.Cwd)
+	}
 	if spec.Tool == "antigravity" {
 		go s.RefreshUsage(context.Background())
 	}
 	return s, nil
+}
+
+// fetchAntigravityModelsViaResume fills in the model list that Antigravity's session/new
+// omits. session/resume on the just-created session returns the full models +
+// configOptions, but only once agy has processed the initialized notification and
+// finished fetching the account's models — both asynchronous — so retry with backoff in
+// the background instead of delaying the session start. The populated list reaches
+// clients through the usual config-change event. Best-effort: giving up leaves the
+// session usable with whatever the initial result provided.
+func (s *acpRPCSession) fetchAntigravityModelsViaResume(sessionID, cwd string) {
+	ctx, cancel := withBoundedTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	backoff := 200 * time.Millisecond
+	for s.proc.alive() {
+		resumed, err := s.call(ctx, "session/resume", map[string]any{
+			"sessionId":  sessionID,
+			"cwd":        cwd,
+			"mcpServers": []any{},
+		})
+		if err != nil {
+			return
+		}
+		if len(resumed.Result) > 0 {
+			s.applySessionSetupResult(sessionID, resumed.Result)
+			if len(s.Config().GetAvailableModels()) > 0 {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 3*time.Second)
+	}
 }
 
 func (s *acpRPCSession) Close() error {

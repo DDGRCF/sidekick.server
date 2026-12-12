@@ -58,9 +58,21 @@ func TestSmokeDevinACPHandshake(t *testing.T) {
 func TestSmokeAgyACPHandshake(t *testing.T) {
 	smokeGate(t, "agy")
 	sess := smokeStart(t, "agy")
-	if sess.Config() == nil {
+	cfg := sess.Config()
+	if cfg == nil {
 		t.Fatal("agy acp config missing")
 	}
+	// agy session/new carries no model info; the background resume fallback must
+	// populate the list once agy's async setup completes.
+	deadline := time.Now().Add(90 * time.Second)
+	for len(cfg.GetAvailableModels()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(250 * time.Millisecond)
+		cfg = sess.Config()
+	}
+	if len(cfg.GetAvailableModels()) == 0 {
+		t.Fatalf("agy reported no available models (session/resume fallback broken?), current model=%q", cfg.GetModel())
+	}
+	t.Logf("agy models available: %d (current %q)", len(cfg.GetAvailableModels()), cfg.GetModel())
 }
 
 func TestSmokeDevinACPLoadSession(t *testing.T) {
