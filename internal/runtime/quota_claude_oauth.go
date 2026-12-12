@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -203,10 +204,28 @@ func parseClaudeUsageJSON(raw []byte, updatedUnixMs int64) *sidekickv1.QuotaInfo
 		}
 	}
 
+	// The map iteration above is random; present windows in a stable 5h -> 1d -> 7d order.
+	sort.SliceStable(info.Windows, func(i, j int) bool {
+		return claudeWindowOrder(info.Windows[i].Label) < claudeWindowOrder(info.Windows[j].Label)
+	})
+
 	if len(info.Windows) == 0 && info.Plan == "" {
 		return nil
 	}
 	return info
+}
+
+func claudeWindowOrder(label string) int {
+	switch label {
+	case "5h":
+		return 0
+	case "1d":
+		return 1
+	case "7d":
+		return 2
+	default:
+		return 3
+	}
 }
 
 func claudeWindowLabel(name string) string {

@@ -200,8 +200,10 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 	// Antigravity's session/new returns no model info at all (only modes and a mode
 	// option), leaving the client with an empty model picker. Fetch the full setup via
 	// session/resume in the background so the session itself starts immediately.
-	if spec.Tool == "antigravity" && s.sessionID != "" && len(s.Config().GetAvailableModels()) == 0 {
-		go s.fetchAntigravityModelsViaResume(s.sessionID, spec.Cwd)
+	if spec.Tool == "antigravity" && len(s.Config().GetAvailableModels()) == 0 {
+		if sid := s.currentSessionID(); sid != "" {
+			go s.fetchAntigravityModelsViaResume(sid, spec.Cwd)
+		}
 	}
 	if spec.Tool == "antigravity" {
 		go s.RefreshUsage(context.Background())
@@ -401,6 +403,15 @@ func (s *acpRPCSession) recordReplayText(updateType, messageID, text string) {
 	s.updateMessage(st.seq, role, messageID, "", parts...)
 }
 
+// currentSessionID reads s.sessionID under s.mu; the field is written by
+// applySessionSetupResult (start path, read loop, and the antigravity resume
+// fallback goroutine) while other goroutines read it.
+func (s *acpRPCSession) currentSessionID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionID
+}
+
 func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawMessage) {
 	var parsed struct {
 		SessionID string `json:"sessionId"`
@@ -427,7 +438,9 @@ func (s *acpRPCSession) applySessionSetupResult(fallbackID string, raw json.RawM
 	}
 	_ = json.Unmarshal(raw, &parsed)
 	if sid := chooseNonEmpty(parsed.SessionID, fallbackID); sid != "" {
+		s.mu.Lock()
 		s.sessionID = sid
+		s.mu.Unlock()
 		s.setConversationID(sid)
 	}
 
@@ -591,45 +604,46 @@ func (s *acpRPCSession) SetConfig(ctx context.Context, req *sidekickv1.SetSessio
 	}
 	s.emitConfigLocked()
 	s.mu.Unlock()
+	sid := s.currentSessionID()
 
-	if modelChanged && s.sessionID != "" {
+	if modelChanged && sid != "" {
 		cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
 		defer cancel()
 		if cid := s.findConfigID("model"); cid != "" {
 			if resp, err := s.call(cctx, "session/set_config_option", map[string]any{
-				"sessionId": s.sessionID,
+				"sessionId": sid,
 				"configId":  cid,
 				"value":     nextModel,
 			}); err == nil && len(resp.Result) > 0 {
-				s.applySessionSetupResult(s.sessionID, resp.Result)
+				s.applySessionSetupResult(sid, resp.Result)
 			}
 		} else {
 			_, _ = s.call(cctx, "session/set_model", map[string]any{
-				"sessionId": s.sessionID,
+				"sessionId": sid,
 				"modelId":   nextModel,
 			})
 		}
 		if thinkingChanged {
 			if cid := s.findConfigID("thought_level", "thinking"); cid != "" {
 				if resp, err := s.call(cctx, "session/set_config_option", map[string]any{
-					"sessionId": s.sessionID,
+					"sessionId": sid,
 					"configId":  cid,
 					"value":     nextThinking,
 				}); err == nil && len(resp.Result) > 0 {
-					s.applySessionSetupResult(s.sessionID, resp.Result)
+					s.applySessionSetupResult(sid, resp.Result)
 				}
 			}
 		}
-	} else if thinkingChanged && s.sessionID != "" {
+	} else if thinkingChanged && sid != "" {
 		if cid := s.findConfigID("thought_level", "thinking"); cid != "" {
 			cctx, cancel := withBoundedTimeout(ctx, 10*time.Second)
 			defer cancel()
 			if resp, err := s.call(cctx, "session/set_config_option", map[string]any{
-				"sessionId": s.sessionID,
+				"sessionId": sid,
 				"configId":  cid,
 				"value":     nextThinking,
 			}); err == nil && len(resp.Result) > 0 {
-				s.applySessionSetupResult(s.sessionID, resp.Result)
+				s.applySessionSetupResult(sid, resp.Result)
 			}
 		}
 	}
@@ -916,7 +930,7 @@ func (s *acpRPCSession) applyPromptUsage(raw json.RawMessage) {
 
 func (s *acpRPCSession) runPrompt(text string) {
 	resp, err := s.call(context.Background(), "session/prompt", map[string]any{
-		"sessionId": s.sessionID,
+		"sessionId": s.currentSessionID(),
 		"prompt":    []map[string]any{{"type": "text", "text": text}},
 	})
 	if err == nil {
@@ -1079,9 +1093,9 @@ func (s *acpRPCSession) Interrupt(_ context.Context) error {
 	s.cancelPendingRequests()
 
 	var notifyErr error
-	if s.sessionID != "" {
+	if sid := s.currentSessionID(); sid != "" {
 		// ACP defines session/cancel as a JSON-RPC notification (no id, no response).
-		notifyErr = s.notify("session/cancel", map[string]any{"sessionId": s.sessionID})
+		notifyErr = s.notify("session/cancel", map[string]any{"sessionId": sid})
 	}
 
 	if notifyErr == nil {
@@ -1520,7 +1534,7 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 			}
 		}
 	case "config_option_update":
-		s.applySessionSetupResult(s.sessionID, rawEnv.Update)
+		s.applySessionSetupResult(s.currentSessionID(), rawEnv.Update)
 	case "usage_update":
 		if sub := strings.TrimSpace(string(u.Meta.SubagentContext)); sub != "" && sub != "null" {
 			return
