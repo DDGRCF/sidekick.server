@@ -100,6 +100,16 @@ for line in sys.stdin:
 		t.Fatalf("unexpected codex context usage: %+v", cu)
 	}
 
+	// The usage event can land before the turn-end is processed; /compact is only
+	// accepted while idle, so wait for the turn to finish first.
+	deadline = time.Now().Add(3 * time.Second)
+	for sess.Config().GetIsRunning() && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if sess.Config().GetIsRunning() {
+		t.Fatal("codex turn still running before /compact")
+	}
+
 	// Test native /compact via thread/compact/start -> ROLE_SYSTEM SystemEventPart (no fake user/assistant bubbles).
 	if err := sess.SendPrompt(context.Background(), "/compact"); err != nil {
 		t.Fatalf("/compact: %v", err)
