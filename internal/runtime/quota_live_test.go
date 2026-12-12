@@ -48,3 +48,21 @@ func TestLiveDevinQuotaHTTP(t *testing.T) {
 		t.Logf("window label=%q used=%d%% minutes=%d resets=%d", w.Label, w.UsedPercent, w.WindowMinutes, w.ResetsAtUnixSec)
 	}
 }
+
+func TestLiveOpenCodeQuota(t *testing.T) {
+	if os.Getenv("LIVE_QUOTA") != "1" {
+		t.Skip("set LIVE_QUOTA=1 to probe the local opencode-go credentials")
+	}
+	key, err := readOpenCodeGoKey()
+	if err != nil || key == "" {
+		t.Skip("no opencode-go credential stored locally")
+	}
+	q := fetchOpenCodeQuota(context.Background())
+	if q == nil {
+		t.Fatal("fetchOpenCodeQuota returned nil")
+	}
+	t.Logf("plan=%q summary=%q windows=%d", q.Plan, q.Summary, len(q.Windows))
+	for _, w := range q.Windows {
+		t.Logf("window label=%q used=%d%% minutes=%d resets=%d", w.Label, w.UsedPercent, w.WindowMinutes, w.ResetsAtUnixSec)
+	}
+}

@@ -179,6 +179,7 @@ func (m *Manager) ToolQuotas() map[string]*sidekickv1.QuotaInfo {
 	fillQuota(out, "grok", &grokQuotaCache, grokQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchGrokQuota)
 	fillQuota(out, "claude", &claudeQuotaCache, claudeQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchClaudeQuota)
 	fillQuota(out, "devin", &devinQuotaCache, devinQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchDevinQuota)
+	fillQuota(out, "opencode", &opencodeQuotaCache, opencodeQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchOpenCodeQuota)
 	return out
 }
 
