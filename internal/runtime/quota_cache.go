@@ -6,6 +6,7 @@ import (
 	"time"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // quotaCache is the one place that answers "do we have a fresh snapshot, and may we refresh it
@@ -37,7 +38,9 @@ func (c *quotaCache) get(
 	} else {
 		stale = fetched.IsZero() || time.Since(fetched) >= ttl
 	}
-	warm := stale && !c.inFlight && factory == nil
+	// A failed refresh keeps the last good value and still observes backoff.
+	retryOK := c.lastAttempt.IsZero() || !c.lastAttempt.After(fetched) || time.Since(c.lastAttempt) >= retryAfter
+	warm := stale && retryOK && !c.inFlight && factory == nil
 	if warm {
 		c.inFlight = true
 	}
@@ -63,8 +66,12 @@ func (c *quotaCache) get(
 	return cached
 }
 
-// fillQuota copies a provider snapshot into the ToolQuotas result map when that tool has no
-// per-session quota of its own. It keeps ToolQuotas readable as providers are added.
+func mergeNewerQuota(out map[string]*sidekickv1.QuotaInfo, tool string, q *sidekickv1.QuotaInfo) {
+	if q != nil && (out[tool] == nil || q.GetUpdatedUnixMs() > out[tool].GetUpdatedUnixMs()) {
+		out[tool] = proto.Clone(q).(*sidekickv1.QuotaInfo)
+	}
+}
+
 func fillQuota(
 	out map[string]*sidekickv1.QuotaInfo,
 	tool string,
@@ -74,10 +81,8 @@ func fillQuota(
 	factory CommandFactory,
 	fetch func(context.Context) *sidekickv1.QuotaInfo,
 ) {
-	if _, ok := out[tool]; ok {
+	if live := out[tool]; live != nil && time.Since(time.UnixMilli(live.GetUpdatedUnixMs())) < ttl {
 		return
 	}
-	if q := cache.get(ttl, retryAfter, factory, fetch); q != nil {
-		out[tool] = q
-	}
+	mergeNewerQuota(out, tool, cache.get(ttl, retryAfter, factory, fetch))
 }

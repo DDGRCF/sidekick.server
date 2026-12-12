@@ -79,3 +79,22 @@ func TestQuotaCacheSkipsWorkWhenFactoryOwned(t *testing.T) {
 		t.Fatalf("factory-owned cache must not spawn fetches, ran %d", calls.Load())
 	}
 }
+
+func TestQuotaNewestObservationWins(t *testing.T) {
+	m := &Manager{}
+	m.RecordQuota("codex", &sidekickv1.QuotaInfo{UpdatedUnixMs: 20})
+	m.RecordQuota("codex", &sidekickv1.QuotaInfo{UpdatedUnixMs: 10})
+	if m.quotas["codex"].UpdatedUnixMs != 20 {
+		t.Fatal("delayed response replaced newer live quota")
+	}
+	cached := &sidekickv1.QuotaInfo{UpdatedUnixMs: 30}
+	c := &quotaCache{quota: cached, fetched: time.Now()}
+	fillQuota(m.quotas, "codex", c, time.Minute, time.Minute, nil, nil)
+	if got := m.quotas["codex"]; got.UpdatedUnixMs != 30 || got == cached {
+		t.Fatalf("expected independent, fresher snapshot, got %v", got)
+	}
+	mergeNewerQuota(m.quotas, "codex", &sidekickv1.QuotaInfo{UpdatedUnixMs: 25})
+	if m.quotas["codex"].UpdatedUnixMs != 30 {
+		t.Fatal("older cached snapshot replaced newer quota")
+	}
+}

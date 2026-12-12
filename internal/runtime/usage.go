@@ -140,14 +140,33 @@ func (m *Manager) RecordQuota(tool string, q *sidekickv1.QuotaInfo) {
 	if m.quotas == nil {
 		m.quotas = make(map[string]*sidekickv1.QuotaInfo)
 	}
-	m.quotas[canon] = proto.Clone(q).(*sidekickv1.QuotaInfo)
+	if q.GetUpdatedUnixMs() >= m.quotas[canon].GetUpdatedUnixMs() {
+		m.quotas[canon] = proto.Clone(q).(*sidekickv1.QuotaInfo)
+	}
 	m.quotaMu.Unlock()
 }
 
-// ToolQuotas returns a cloned snapshot of latest known provider quotas keyed by canonical tool name.
-// When no live Codex session has reported rate limits yet, it performs a bounded, cached cold read
-// from the newest local Codex rollout file so the phone can display Codex remaining quota even before
-// opening a session.
+// WarmCodexQuota coalesces foreground polls across phones. Busy agents push
+// rate-limit events themselves and must not be interrupted by usage probes.
+func (m *Manager) WarmCodexQuota() {
+	m.quotaMu.Lock()
+	now := time.Now()
+	if now.Sub(m.lastCodexProbe) < 30*time.Second ||
+		now.UnixMilli()-m.quotas["codex"].GetUpdatedUnixMs() < 30000 {
+		m.quotaMu.Unlock()
+		return
+	}
+	m.lastCodexProbe = now
+	m.quotaMu.Unlock()
+	for _, session := range m.Sessions() {
+		if codex, ok := session.(*codexRPCSession); ok && !codex.Config().GetIsRunning() && len(codex.PendingRequests()) == 0 {
+			go codex.RefreshUsage(context.Background())
+			return
+		}
+	}
+}
+
+// ToolQuotas returns immediately while stale provider caches warm in the background.
 func (m *Manager) ToolQuotas() map[string]*sidekickv1.QuotaInfo {
 	out := make(map[string]*sidekickv1.QuotaInfo)
 	if m == nil {
@@ -161,21 +180,10 @@ func (m *Manager) ToolQuotas() map[string]*sidekickv1.QuotaInfo {
 	}
 	m.quotaMu.RUnlock()
 
-	if _, ok := out["codex"]; !ok {
-		if cold := readLatestCodexRolloutQuotaCached(); cold != nil {
-			out["codex"] = cold
-		}
-	}
-	if _, ok := out["antigravity"]; !ok {
-		if cached := getCachedAntigravityQuotaOrWarmup(m.cmdFactory, ""); cached != nil {
-			out["antigravity"] = cached
-		}
-	}
-	if _, ok := out["omp"]; !ok {
-		if cached := getCachedOmpQuotaOrWarmup(m.cmdFactory); cached != nil {
-			out["omp"] = cached
-		}
-	}
+	fillQuota(out, "codex", &coldCodexQuota, time.Minute, time.Minute, m.cmdFactory,
+		func(context.Context) *sidekickv1.QuotaInfo { return readLatestCodexRolloutQuota() })
+	mergeNewerQuota(out, "antigravity", getCachedAntigravityQuotaOrWarmup(m.cmdFactory, ""))
+	mergeNewerQuota(out, "omp", getCachedOmpQuotaOrWarmup(m.cmdFactory))
 	fillQuota(out, "grok", &grokQuotaCache, grokQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchGrokQuota)
 	fillQuota(out, "claude", &claudeQuotaCache, claudeQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchClaudeQuota)
 	fillQuota(out, "devin", &devinQuotaCache, devinQuotaTTL, grokQuotaFailureRetryAfter, m.cmdFactory, fetchDevinQuota)
@@ -207,28 +215,7 @@ func (m *Manager) ToolQuotaForModel(tool, activeModel string) *sidekickv1.QuotaI
 	return m.ToolQuotas()[canon]
 }
 
-var (
-	coldCodexQuotaMu sync.Mutex
-	coldCodexQuotaAt time.Time
-	coldCodexQuota   *sidekickv1.QuotaInfo
-)
-
-func readLatestCodexRolloutQuotaCached() *sidekickv1.QuotaInfo {
-	coldCodexQuotaMu.Lock()
-	defer coldCodexQuotaMu.Unlock()
-	if !coldCodexQuotaAt.IsZero() && time.Since(coldCodexQuotaAt) < 60*time.Second {
-		if coldCodexQuota == nil {
-			return nil
-		}
-		return proto.Clone(coldCodexQuota).(*sidekickv1.QuotaInfo)
-	}
-	coldCodexQuotaAt = time.Now()
-	coldCodexQuota = readLatestCodexRolloutQuota()
-	if coldCodexQuota == nil {
-		return nil
-	}
-	return proto.Clone(coldCodexQuota).(*sidekickv1.QuotaInfo)
-}
+var coldCodexQuota quotaCache
 
 func readLatestCodexRolloutQuota() *sidekickv1.QuotaInfo {
 	home, err := os.UserHomeDir()

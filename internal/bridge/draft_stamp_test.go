@@ -246,7 +246,7 @@ func TestStreamRPCSessionResubscribeStampsCurrentUserTurn(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.streamRPCSession(ctx, peerID, sid, rtSess, 16, false)
+		h.streamRPCSession(ctx, peerID, sid, rtSess, 16, false, 0)
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)

@@ -84,8 +84,9 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]Session
 
-	quotaMu sync.RWMutex
-	quotas  map[string]*sidekickv1.QuotaInfo
+	quotaMu        sync.RWMutex
+	lastCodexProbe time.Time
+	quotas         map[string]*sidekickv1.QuotaInfo
 
 	resumeMu   sync.Mutex
 	resumeLock map[string]*sync.Mutex

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -189,8 +190,9 @@ func (p *stdioProc) close() error {
 // Now every event goes through one queue drained by one writer goroutine:
 // order is snapshot-then-live, and nothing blocks while holding b.mu.
 type subscriber struct {
-	ch   chan Event
-	wake chan struct{}
+	notifyOnly bool
+	ch         chan Event
+	wake       chan struct{}
 
 	mu      sync.Mutex
 	queue   []Event
@@ -201,24 +203,33 @@ type subscriber struct {
 const subscriberQueueSoftLimit = 4096
 
 func (s *subscriber) push(ev Event) {
+	if s.notifyOnly {
+		if ev.Message != nil {
+			return
+		}
+		if d := ev.Draft; d != nil {
+			ev.Draft = &sidekickv1.StreamingDraft{Active: d.Active, Status: d.Status}
+		}
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
-	if ev.Draft != nil && len(s.queue) >= subscriberQueueSoftLimit {
-		// A backed-up subscriber does not need every intermediate draft: the newest
-		// snapshot supersedes the queued one. Dropping an intermediate draft is
-		// harmless, but dropping the one that ends the turn leaves the phone with a
-		// spinner that never stops, so the terminal flip always wins.
-		if n := len(s.queue); n > 0 && s.queue[n-1].Draft != nil {
+	// Only collapse contiguous snapshots under backpressure. A terminal
+	// event must survive even when a committed message is at the tail.
+	if n := len(s.queue); n >= 32 && ev.Draft != nil {
+		last := s.queue[n-1].Draft
+		if last != nil && last.Active && last.TurnId == ev.Draft.TurnId {
 			s.queue[n-1] = ev
 			s.mu.Unlock()
 			return
 		}
-		s.dropped++
-		s.mu.Unlock()
-		return
+		if n >= subscriberQueueSoftLimit && ev.Draft.Active {
+			s.dropped++
+			s.mu.Unlock()
+			return
+		}
 	}
 	s.queue = append(s.queue, ev)
 	s.mu.Unlock()
@@ -262,7 +273,11 @@ func (s *subscriber) run(ctx context.Context) {
 			continue
 		}
 		ev := s.queue[0]
+		s.queue[0] = Event{}
 		s.queue = s.queue[1:]
+		if len(s.queue) == 0 {
+			s.queue = nil
+		}
 		s.mu.Unlock()
 		select {
 		case s.ch <- ev:
@@ -532,6 +547,18 @@ func (b *sessionBase) seedMessages(msgs []*sidekickv1.Message) {
 	}
 }
 
+// Messages are appended in seq order. Seek once while holding b.mu.
+func (b *sessionBase) afterLocked(seq uint64) int {
+	if seq == 0 {
+		return 0
+	}
+	n := len(b.messages)
+	if n == 0 || seq >= b.messages[n-1].Seq {
+		return n
+	}
+	return sort.Search(n, func(i int) bool { return b.messages[i].Seq > seq })
+}
+
 func (b *sessionBase) Messages(afterSeq uint64, limit uint32) []*sidekickv1.Message {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -539,12 +566,10 @@ func (b *sessionBase) Messages(afterSeq uint64, limit uint32) []*sidekickv1.Mess
 		limit = 500
 	}
 	var out []*sidekickv1.Message
-	for _, m := range b.messages {
-		if m.Seq > afterSeq {
-			out = append(out, proto.Clone(m).(*sidekickv1.Message))
-			if uint32(len(out)) >= limit {
-				break
-			}
+	for _, m := range b.messages[b.afterLocked(afterSeq):] {
+		out = append(out, proto.Clone(m).(*sidekickv1.Message))
+		if uint32(len(out)) >= limit {
+			break
 		}
 	}
 	return out
@@ -579,16 +604,8 @@ func (b *sessionBase) MessagesPage(afterSeq, beforeSeq uint64, limit uint32) ([]
 	}
 
 	if beforeSeq > 0 {
-		end := n
-		for end > 0 && b.messages[end-1].Seq >= beforeSeq {
-			end--
-		}
-		startBound := 0
-		if afterSeq > 0 {
-			for startBound < end && b.messages[startBound].Seq <= afterSeq {
-				startBound++
-			}
-		}
+		end := b.afterLocked(beforeSeq - 1)
+		startBound := b.afterLocked(afterSeq)
 		if end <= startBound {
 			return nil, false, latestSeq
 		}
@@ -600,10 +617,7 @@ func (b *sessionBase) MessagesPage(afterSeq, beforeSeq uint64, limit uint32) ([]
 	}
 
 	if afterSeq > 0 {
-		start := 0
-		for start < n && b.messages[start].Seq <= afterSeq {
-			start++
-		}
+		start := b.afterLocked(afterSeq)
 		if start >= n {
 			return nil, false, latestSeq
 		}
@@ -648,8 +662,14 @@ func (b *sessionBase) PendingRequests() []*sidekickv1.RuntimeRequest {
 }
 
 func (b *sessionBase) Subscribe(ctx context.Context, afterSeq uint64) <-chan Event {
+	return b.SubscribeWindow(ctx, afterSeq, 0, false)
+}
+
+// SubscribeWindow atomically queues the requested tail before live events.
+// Never truncate recovery from a known cursor.
+func (b *sessionBase) SubscribeWindow(ctx context.Context, afterSeq uint64, tail uint32, notifyOnly bool) <-chan Event {
 	out := make(chan Event, 128)
-	sub := &subscriber{ch: out, wake: make(chan struct{}, 1)}
+	sub := &subscriber{notifyOnly: notifyOnly, ch: out, wake: make(chan struct{}, 1)}
 
 	b.mu.Lock()
 	if b.closed {
@@ -663,8 +683,12 @@ func (b *sessionBase) Subscribe(ctx context.Context, afterSeq uint64) <-chan Eve
 	if b.cfg != nil {
 		sub.push(Event{Config: proto.Clone(b.cfg).(*sidekickv1.SessionConfig)})
 	}
-	for _, m := range b.messages {
-		if m.Seq > afterSeq {
+	if !notifyOnly {
+		start := b.afterLocked(afterSeq)
+		if afterSeq == 0 && tail > 0 && uint64(tail) < uint64(len(b.messages)) {
+			start = len(b.messages) - int(tail)
+		}
+		for _, m := range b.messages[start:] {
 			sub.push(Event{Message: proto.Clone(m).(*sidekickv1.Message)})
 		}
 	}

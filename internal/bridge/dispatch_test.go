@@ -307,6 +307,16 @@ time.sleep(30)
 				if f.GetHello() == nil {
 					t.Fatalf("expected hello reply, got %+v", f.Body)
 				}
+				// Join the cancelled startup before TempDir cleanup races its state writes.
+				cancel()
+				select {
+				case stopped := <-sent:
+					if stopped.ReplyTo != 1 {
+						t.Fatalf("unexpected reply after cancellation: %v", stopped)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("cancelled startup did not finish")
+				}
 				return
 			}
 			if f.ReplyTo == 1 {

@@ -2252,7 +2252,9 @@ func (x *Session) GetLastReplyPreview() string {
 }
 
 type ListSessionsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Return only cached provider quotas without enumerating sessions.
+	QuotasOnly    bool `protobuf:"varint,1,opt,name=quotas_only,json=quotasOnly,proto3" json:"quotas_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2285,6 +2287,13 @@ func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ListSessionsRequest.ProtoReflect.Descriptor instead.
 func (*ListSessionsRequest) Descriptor() ([]byte, []int) {
 	return file_sidekick_v1_remote_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ListSessionsRequest) GetQuotasOnly() bool {
+	if x != nil {
+		return x.QuotasOnly
+	}
+	return false
 }
 
 type ListSessionsResponse struct {
@@ -3875,9 +3884,11 @@ type SubscribeRequest struct {
 	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	Streams   []Stream               `protobuf:"varint,2,rep,packed,name=streams,proto3,enum=sidekick.v1.Stream" json:"streams,omitempty"`
 	// For STREAM_MESSAGES: resume after this seq.
-	AfterSeq      uint64 `protobuf:"varint,3,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	AfterSeq uint64 `protobuf:"varint,3,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
+	// Optional RPC cold replay window. Ignored for nonzero cursors. Zero keeps full replay.
+	InitialTailLimit uint32 `protobuf:"varint,4,opt,name=initial_tail_limit,json=initialTailLimit,proto3" json:"initial_tail_limit,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SubscribeRequest) Reset() {
@@ -3927,6 +3938,13 @@ func (x *SubscribeRequest) GetStreams() []Stream {
 func (x *SubscribeRequest) GetAfterSeq() uint64 {
 	if x != nil {
 		return x.AfterSeq
+	}
+	return 0
+}
+
+func (x *SubscribeRequest) GetInitialTailLimit() uint32 {
+	if x != nil {
+		return x.InitialTailLimit
 	}
 	return 0
 }
@@ -8575,8 +8593,10 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\vstatus_text\x18\f \x01(\tR\n" +
 	"statusText\x123\n" +
 	"\x16activity_since_unix_ms\x18\r \x01(\x03R\x13activitySinceUnixMs\x12,\n" +
-	"\x12last_reply_preview\x18\x0e \x01(\tR\x10lastReplyPreview\"\x15\n" +
-	"\x13ListSessionsRequest\"\xf3\x01\n" +
+	"\x12last_reply_preview\x18\x0e \x01(\tR\x10lastReplyPreview\"6\n" +
+	"\x13ListSessionsRequest\x12\x1f\n" +
+	"\vquotas_only\x18\x01 \x01(\bR\n" +
+	"quotasOnly\"\xf3\x01\n" +
 	"\x14ListSessionsResponse\x120\n" +
 	"\bsessions\x18\x01 \x03(\v2\x14.sidekick.v1.SessionR\bsessions\x12R\n" +
 	"\vtool_quotas\x18\x02 \x03(\v21.sidekick.v1.ListSessionsResponse.ToolQuotasEntryR\n" +
@@ -8712,12 +8732,13 @@ const file_sidekick_v1_remote_proto_rawDesc = "" +
 	"\x13GetMessagesResponse\x120\n" +
 	"\bmessages\x18\x01 \x03(\v2\x14.sidekick.v1.MessageR\bmessages\x12\x19\n" +
 	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x12\x14\n" +
-	"\x05reset\x18\x03 \x01(\bR\x05reset\"}\n" +
+	"\x05reset\x18\x03 \x01(\bR\x05reset\"\xab\x01\n" +
 	"\x10SubscribeRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12-\n" +
 	"\astreams\x18\x02 \x03(\x0e2\x13.sidekick.v1.StreamR\astreams\x12\x1b\n" +
-	"\tafter_seq\x18\x03 \x01(\x04R\bafterSeq\"3\n" +
+	"\tafter_seq\x18\x03 \x01(\x04R\bafterSeq\x12,\n" +
+	"\x12initial_tail_limit\x18\x04 \x01(\rR\x10initialTailLimit\"3\n" +
 	"\x12UnsubscribeRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\x9e\x01\n" +

@@ -232,10 +232,18 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{Body: &sidekickv1.Frame_Hello{Hello: hello}})
 
 	case *sidekickv1.Frame_ListSessions:
-		sessions, err := h.Svc.ListSessions(reqCtx)
-		if err != nil {
-			h.replyErr(ctx, peerID, f.Id, err)
-			return
+		var sessions []*sidekickv1.Session
+		if body.ListSessions.GetQuotasOnly() {
+			if h.Svc.Runtime != nil {
+				h.Svc.Runtime.WarmCodexQuota()
+			}
+		} else {
+			var err error
+			sessions, err = h.Svc.ListSessions(reqCtx)
+			if err != nil {
+				h.replyErr(ctx, peerID, f.Id, err)
+				return
+			}
 		}
 		var quotas map[string]*sidekickv1.QuotaInfo
 		if h.Svc.Runtime != nil {
@@ -938,7 +946,9 @@ func (h *RemoteHandler) handleSubscribe(ctx context.Context, peerID string, repl
 
 	if h.Svc.Runtime != nil {
 		if rtSess := h.Svc.Runtime.Get(canonical); rtSess != nil {
-			spawn("rpc", func() { h.streamRPCSession(subCtx, peerID, sidStr, rtSess, req.AfterSeq, notifyOnly) })
+			spawn("rpc", func() {
+				h.streamRPCSession(subCtx, peerID, sidStr, rtSess, req.AfterSeq, notifyOnly, req.InitialTailLimit)
+			})
 			closeWhenDone()
 			return
 		}
@@ -1590,7 +1600,7 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 	}
 }
 
-func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string, rtSess runtime.Session, afterSeq uint64, notifyOnly bool) {
+func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string, rtSess runtime.Session, afterSeq uint64, notifyOnly bool, tail uint32) {
 	// Notify-only subscribers are background listeners (phone asleep in a pocket):
 	// they need lifecycle signals but must not pay for message bodies or the
 	// ~25Hz streaming draft firehose. Asking for the impossible message seq keeps
@@ -1610,7 +1620,14 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 		}
 		h.advanceTurnSeq(peerID, sid, turnSeq)
 	}
-	ch := rtSess.Subscribe(ctx, effectiveAfterSeq)
+	var ch <-chan runtime.Event
+	if window, ok := rtSess.(interface {
+		SubscribeWindow(context.Context, uint64, uint32, bool) <-chan runtime.Event
+	}); ok {
+		ch = window.SubscribeWindow(ctx, effectiveAfterSeq, tail, notifyOnly)
+	} else {
+		ch = rtSess.Subscribe(ctx, effectiveAfterSeq)
+	}
 	lastNotifyStatus := ""
 	var lastNotifyDraftAt time.Time
 	for {

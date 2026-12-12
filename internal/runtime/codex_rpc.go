@@ -46,9 +46,10 @@ type codexRPCSession struct {
 	proc   *stdioProc
 	cancel context.CancelFunc
 
-	rpcSeq  atomic.Int64
-	rpcMu   sync.Mutex
-	pending map[string]*codexPendingCall
+	quotaRefreshing atomic.Bool
+	rpcSeq          atomic.Int64
+	rpcMu           sync.Mutex
+	pending         map[string]*codexPendingCall
 
 	threadID         string
 	turnMu           sync.Mutex
@@ -145,6 +146,10 @@ func startCodexRPC(ctx context.Context, spec StartSpec) (*codexRPCSession, error
 }
 
 func (s *codexRPCSession) RefreshUsage(ctx context.Context) {
+	if s.proc == nil || !s.quotaRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.quotaRefreshing.Store(false)
 	if s.Config().GetIsRunning() || len(s.PendingRequests()) > 0 {
 		return
 	}
@@ -1175,6 +1180,11 @@ func (s *codexRPCSession) handleNotification(method string, params json.RawMessa
 		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: s.Config().GetModel()})
 		s.flushDraftNow()
 		s.setRunning(false)
+		// Some runtimes omit account/rateLimits/updated. Recheck once idle,
+		// unless a recent notification already supplied this turn's snapshot.
+		if time.Since(time.UnixMilli(s.Config().GetQuota().GetUpdatedUnixMs())) > 15*time.Second {
+			go s.RefreshUsage(context.Background())
+		}
 	}
 }
 

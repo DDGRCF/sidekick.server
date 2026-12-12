@@ -182,7 +182,10 @@ message Session {
   string last_reply_preview = 14;
 }
 
-message ListSessionsRequest {}
+message ListSessionsRequest {
+  // Return only cached provider quotas without enumerating sessions.
+  bool quotas_only = 1;
+}
 
 message ListSessionsResponse {
   repeated Session sessions = 1;
@@ -419,6 +422,8 @@ message SubscribeRequest {
   repeated Stream streams = 2;
   // For STREAM_MESSAGES: resume after this seq.
   uint64 after_seq = 3;
+  // Optional RPC cold replay window. Ignored for nonzero cursors. Zero keeps full replay.
+  uint32 initial_tail_limit = 4;
 }
 
 message UnsubscribeRequest {
