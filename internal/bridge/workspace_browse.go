@@ -30,8 +30,8 @@ const (
 	// preview cap up to maxDownloadFileBytes in the same paging protocol, so no
 	// extra RPC is needed for "download this APK/PDF".
 	downloadFileSentinel = 1 << 30
-	// maxDownloadFileBytes caps a full download; it matches the media stream cap.
-	maxDownloadFileBytes = 48 * 1024 * 1024
+	// maxDownloadFileBytes caps paged workspace downloads independently of chat media.
+	maxDownloadFileBytes = 512 * 1024 * 1024
 	// binarySniffBytes is how much of the file head is scanned for NUL bytes.
 	binarySniffBytes = 8192
 )

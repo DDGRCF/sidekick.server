@@ -276,3 +276,14 @@ func TestEnrichLeavesWebAndDocumentLinksAsPlainLinks(t *testing.T) {
 		t.Fatalf("expected embed syntax to deliver both files, got %v", delivered)
 	}
 }
+
+func TestOrdinaryMediaLinksAreNotDeliveries(t *testing.T) {
+	text := "[图](file:///tmp/a.png) [视频](file:///tmp/b.mp4) [录音](file:///tmp/c.wav)"
+	if got := extractImageCandidates(text); len(got) != 0 {
+		t.Fatalf("ordinary links generated media: %+v", got)
+	}
+	got := extractImageCandidates(text + " ![图](file:///tmp/a.png) /tmp/d.jpg")
+	if len(got) != 2 || !got[0].deliver || got[0].path != "file:///tmp/a.png" || got[1].path != "/tmp/d.jpg" {
+		t.Fatalf("expected explicit embed and bare path, got %+v", got)
+	}
+}

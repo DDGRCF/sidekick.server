@@ -109,7 +109,7 @@ var (
 	// Bare paths in prose and tool output. `.apk` is deliberately absent: a build log, an `ls`
 	// listing or a code review that merely mentions an APK path used to attach it to the phone as
 	// an install card, in every conversation that touched the repo. An APK still ships when the
-	// agent links it explicitly (`[app-release.apk](file:///path/app-release.apk)`).
+	// agent embeds it explicitly (`![app-release.apk](file:///path/app-release.apk)`).
 	pathMediaRe = regexp.MustCompile(`(?:^|[\s"'(\x60])((?:\.{0,2}/)?[^\s"'()\x60<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|opus|aac|flac))(?:\b|$)`)
 )
 
@@ -568,10 +568,10 @@ func extractImageCandidates(text string) []mediaCandidate {
 			out = append(out, mediaCandidate{path: sub[1], deliver: true})
 		}
 	}
-	for _, sub := range mdFileLinkRe.FindAllStringSubmatch(text, -1) {
-		if len(sub) > 1 {
-			out = append(out, mediaCandidate{path: sub[1]})
-		}
+	// Exclude both the label and destination of ordinary links from bare-path detection.
+	// Explicit embeds have already been collected above.
+	if strings.Contains(text, "](file://") {
+		text = mdFileLinkRe.ReplaceAllString(text, " ")
 	}
 	for _, sub := range pathMediaRe.FindAllStringSubmatch(text, -1) {
 		if len(sub) > 1 {

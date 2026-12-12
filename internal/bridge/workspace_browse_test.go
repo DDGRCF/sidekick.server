@@ -290,3 +290,23 @@ func mustWrite(t *testing.T, path string, data []byte) {
 		t.Fatal(err)
 	}
 }
+
+func TestWorkspaceDownloadBoundaries(t *testing.T) {
+	ws := t.TempDir()
+	path := filepath.Join(ws, "large.bin")
+	mustWrite(t, path, []byte("test"))
+	svc := browseService(t, ws)
+	for _, size := range []int64{100 << 20, maxDownloadFileBytes, maxDownloadFileBytes + 1} {
+		if err := os.Truncate(path, size); err != nil {
+			t.Fatal(err)
+		}
+		last := min(size, int64(maxDownloadFileBytes)) - 1
+		got, err := svc.ReadFile(t.Context(), "", "", "large.bin", uint64(last), downloadFileSentinel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Data) != 1 || !got.Eof || got.Truncated != (size > maxDownloadFileBytes) {
+			t.Fatalf("size=%d: length=%d eof=%v truncated=%v", size, len(got.Data), got.Eof, got.Truncated)
+		}
+	}
+}
