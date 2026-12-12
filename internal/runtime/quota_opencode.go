@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -95,7 +96,7 @@ func parseOpenCodeUsageJSON(raw []byte, updatedUnixMs int64) *sidekickv1.QuotaIn
 		return nil
 	}
 	info := &sidekickv1.QuotaInfo{UpdatedUnixMs: updatedUnixMs}
-	add := func(w *opencodeUsageWindow, minutes uint64) {
+	add := func(w *opencodeUsageWindow, label string, minutes uint64) {
 		if w == nil {
 			return
 		}
@@ -104,16 +105,23 @@ func parseOpenCodeUsageJSON(raw []byte, updatedUnixMs int64) *sidekickv1.QuotaIn
 			reset = t.Unix()
 		}
 		info.Windows = append(info.Windows, &sidekickv1.QuotaWindow{
+			Label:           label,
 			UsedPercent:     clampPercent(int32(w.Percent + 0.5)),
 			WindowMinutes:   minutes,
 			ResetsAtUnixSec: reset,
 		})
 	}
-	add(parsed.Usage.Rolling, 5*60)
-	add(parsed.Usage.Weekly, 7*24*60)
-	add(parsed.Usage.Monthly, 30*24*60)
+	add(parsed.Usage.Rolling, "5h", 5*60)
+	add(parsed.Usage.Weekly, "7d", 7*24*60)
+	add(parsed.Usage.Monthly, "30d", 30*24*60)
 	if len(info.Windows) == 0 {
 		return nil
 	}
+	// Order by consumption, most exhausted first: the compact surfaces (start-session
+	// list, session header) render only Windows[0], and a nearly-idle 5h meter must not
+	// mask an exhausted monthly cap. Equal usage keeps the shorter window first.
+	sort.SliceStable(info.Windows, func(i, j int) bool {
+		return info.Windows[i].GetUsedPercent() > info.Windows[j].GetUsedPercent()
+	})
 	return info
 }
