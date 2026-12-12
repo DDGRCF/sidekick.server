@@ -237,7 +237,9 @@ func (p *fakePhone) sendFrame(t *testing.T, f *sidekickv1.Frame) {
 
 func (p *fakePhone) waitFrame(t *testing.T, pred func(*sidekickv1.Frame) bool) *sidekickv1.Frame {
 	t.Helper()
-	deadline := time.After(4 * time.Second)
+	// Generous budget: under `go test -race -p 2 ./...` the in-process relay/bridge
+	// can lag seconds behind; a tight 4s budget flaked the streaming test.
+	deadline := time.After(15 * time.Second)
 	for {
 		select {
 		case f := <-p.framesCh:
