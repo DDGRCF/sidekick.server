@@ -415,11 +415,20 @@ func (m *Manager) List() []*sidekickv1.Session {
 
 // Stop terminates sessionID and removes it from the registry.
 func (m *Manager) Stop(_ context.Context, sessionID string) error {
+	return m.StopIfCurrent(sessionID, nil)
+}
+
+// StopIfCurrent prevents a stale handoff from closing a replacement session.
+func (m *Manager) StopIfCurrent(sessionID string, expected Session) error {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
 	sess, ok := m.sessions[sessionID]
+	if expected != nil && sess != expected {
+		m.mu.Unlock()
+		return fmt.Errorf("session changed during handoff")
+	}
 	if ok {
 		delete(m.sessions, sessionID)
 	}

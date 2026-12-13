@@ -17,6 +17,7 @@ import (
 
 // ControlRequest is the single-line JSON request accepted over the bridge unix socket.
 type ControlRequest struct {
+	Server   string   `json:"server,omitempty"`
 	Cmd      string   `json:"cmd"`
 	ID       string   `json:"id,omitempty"`
 	Tool     string   `json:"tool,omitempty"`
@@ -157,6 +158,10 @@ func (s *SocketServer) handleConn(ctx context.Context, conn net.Conn) {
 			writeResp(conn, ControlResponse{OK: false, Code: "INVALID_ARGUMENT", Error: err.Error()})
 			continue
 		}
+		if req.Cmd == "rpc_watch" {
+			s.watchRPC(ctx, conn, req)
+			return
+		}
 		resp := s.dispatch(ctx, req)
 		writeResp(conn, resp)
 	}
@@ -182,6 +187,37 @@ func (s *SocketServer) dispatch(ctx context.Context, req ControlRequest) Control
 		}
 	}
 	switch req.Cmd {
+	case "rpc_takeover":
+		if req.Server == "" || req.ID == "" || req.Conv == "" {
+			return ControlResponse{Error: "Missing editor or conversation"}
+		}
+		res, err := s.svc.openInNvimTarget(ctx, "local-ctl", &sidekickv1.OpenInNvimRequest{SessionId: req.ID, ConversationId: req.Conv, StopRemoteRpc: true}, req.Server)
+		if err != nil {
+			return errResp(err)
+		}
+		if !res.Opened {
+			return ControlResponse{Error: res.Message}
+		}
+		return ControlResponse{OK: true}
+	case "rpc_list":
+		var live []*sidekickv1.Session
+		for _, session := range s.svc.Runtime.List() {
+			if session.GetLive() {
+				live = append(live, session)
+			}
+		}
+		return ControlResponse{OK: true, Sessions: live}
+	case "rpc_send":
+		rt := s.svc.Runtime.Get(req.ID)
+		if rt == nil || !rt.ProtoSession().GetLive() || req.Conv != rt.ProtoSession().GetConversation().GetId() || strings.TrimSpace(req.Text) == "" || !s.svc.Cfg.ValidateTool(rt.Tool()) {
+			return ControlResponse{Error: "Conversation changed or unavailable. Reopen before sending."}
+		}
+		err := rt.SendPrompt(ctx, req.Text)
+		s.svc.auditAction("local-ctl", "input", req.ID, len(req.Text), req.Text, err == nil, "")
+		if err != nil {
+			return errResp(err)
+		}
+		return ControlResponse{OK: true}
 	case "sessions", "list":
 		sessions, err := s.svc.ListSessions(ctx)
 		if err != nil {

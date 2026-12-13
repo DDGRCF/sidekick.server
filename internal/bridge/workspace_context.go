@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,6 +45,8 @@ type nvimSnapshotPayload struct {
 }
 
 type nvimOpenPayload struct {
+	Check          bool   `json:"check,omitempty"`
+	Shared         bool   `json:"shared,omitempty"`
 	Tool           string `json:"tool"`
 	Cwd            string `json:"cwd"`
 	ConversationID string `json:"conversation_id,omitempty"`
@@ -321,7 +324,7 @@ func matchNvimServers(stateDir, cwd string) []string {
 
 const nvimSnapshotLuaTemplate = `luaeval('(function(cwd) local ok, rb = pcall(require, "sidekick.cli.remote_bridge"); if ok and type(rb) == "table" and type(rb.snapshot) == "function" then return vim.json.encode(rb.snapshot(cwd)) end; local root = (type(cwd) == "string" and cwd ~= "") and vim.fs.normalize(cwd) or vim.fs.normalize(vim.fn.getcwd()); local function in_cwd(p) return root == "" or p == root or p:sub(1, #root + 1) == root .. "/" end; local function rel(p) local n = vim.fs.normalize(p); if root ~= "" and n == root then return "." end; if root ~= "" and n:sub(1, #root + 1) == root .. "/" then return n:sub(#root + 2) end; return vim.fn.fnamemodify(n, ":~") end; local target_buf = vim.api.nvim_get_current_buf(); local target_win = 0; local cur_name = vim.api.nvim_buf_is_valid(target_buf) and vim.api.nvim_buf_get_name(target_buf) or ""; if cur_name == "" or vim.bo[target_buf].buftype ~= "" then local fb_win, fb_buf = nil, nil; for _, w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_is_valid(w) then local b = vim.api.nvim_win_get_buf(w); if vim.api.nvim_buf_is_valid(b) and vim.bo[b].buftype == "" then local bn = vim.api.nvim_buf_get_name(b); if bn ~= "" then if in_cwd(vim.fs.normalize(bn)) then target_win, target_buf, cur_name = w, b, bn; break elseif not fb_win then fb_win, fb_buf = w, b end end end end end; if (cur_name == "" or vim.bo[target_buf].buftype ~= "") and fb_win then target_win, target_buf = fb_win, fb_buf; cur_name = vim.api.nvim_buf_get_name(fb_buf) end end; local cf, cl, cc = "", 0, 0; if cur_name ~= "" and vim.bo[target_buf].buftype == "" then cf = rel(cur_name); local okp, pos = pcall(vim.api.nvim_win_get_cursor, target_win); if okp and type(pos) == "table" then cl, cc = pos[1] or 0, (pos[2] or 0) + 1 end end; local bufs, seen = {}, {}; for _, b in ipairs(vim.api.nvim_list_bufs()) do if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buflisted and vim.bo[b].buftype == "" then local n = vim.api.nvim_buf_get_name(b); if n ~= "" then local norm = vim.fs.normalize(n); if in_cwd(norm) or b == target_buf then local r = rel(norm); if not seen[r] then seen[r] = true; bufs[#bufs + 1] = r; if #bufs >= 20 then break end end end end end end; local sev_names = { [1] = "error", [2] = "warn", [3] = "info", [4] = "hint" }; local diags = {}; for _, d in ipairs(vim.diagnostic.get()) do if d.bufnr and vim.api.nvim_buf_is_valid(d.bufnr) then local bn = vim.api.nvim_buf_get_name(d.bufnr); if bn ~= "" then local norm = vim.fs.normalize(bn); if in_cwd(norm) or d.bufnr == target_buf then local sv = tonumber(d.severity) or 3; diags[#diags + 1] = { file = rel(norm), line = (d.lnum or 0) + 1, col = (d.col or 0) + 1, severity = sev_names[sv] or "info", message = tostring(d.message or ""), source = tostring(d.source or "") }; if #diags >= 50 then break end end end end end; return vim.json.encode({ server = vim.v.servername or "", cwd = root, file = cf, line = cl, col = cc, open_buffers = bufs, diagnostics = diags }) end)(_A)', %s)`
 
-const nvimOpenLuaTemplate = `luaeval('(function(raw) local opts = vim.json.decode(raw) or {}; local ok_rb, rb = pcall(require, "sidekick.cli.remote_bridge"); if ok_rb and type(rb) == "table" and type(rb.open_conversation) == "function" then return vim.json.encode(rb.open_conversation(opts)) end; local ok_cli, cli = pcall(require, "sidekick.cli"); if ok_cli and type(cli) == "table" and type(cli.show) == "function" then local tool_name = type(opts.tool) == "string" and opts.tool or ""; if tool_name == "" then return vim.json.encode({ ok = false, error = "missing tool" }) end; local cwd = (type(opts.cwd) == "string" and opts.cwd ~= "") and opts.cwd or nil; vim.schedule(function() cli.show({ name = tool_name, cwd = cwd, focus = true }) end); return vim.json.encode({ ok = true, mode = "show" }) end; return vim.json.encode({ ok = false, error = "sidekick.nvim not loaded" }) end)(_A)', %s)`
+const nvimOpenLuaTemplate = `luaeval('(function(raw) local opts = vim.json.decode(raw) or {}; if opts.shared then return vim.json.encode(require("sidekick.cli.rpc").open_remote(opts)) end; if opts.check then return vim.json.encode(require("sidekick.cli.remote_bridge").can_resume(opts)) end; local ok_rb, rb = pcall(require, "sidekick.cli.remote_bridge"); if ok_rb and type(rb) == "table" and type(rb.open_conversation) == "function" then return vim.json.encode(rb.open_conversation(opts)) end; local ok_cli, cli = pcall(require, "sidekick.cli"); if not opts.conversation_id and ok_cli and type(cli) == "table" and type(cli.show) == "function" then local tool_name = type(opts.tool) == "string" and opts.tool or ""; if tool_name == "" then return vim.json.encode({ ok = false, error = "missing tool" }) end; local cwd = (type(opts.cwd) == "string" and opts.cwd ~= "") and opts.cwd or nil; vim.schedule(function() cli.show({ name = tool_name, cwd = cwd, focus = true }) end); return vim.json.encode({ ok = true, mode = "show" }) end; return vim.json.encode({ ok = false, error = "sidekick.nvim not loaded" }) end)(_A)', %s)`
 
 func defaultProbeNvim(ctx context.Context, srv, cwd string) (*nvimSnapshotPayload, error) {
 	// Fast socket liveness check before spawning `nvim --headless` (avoids 1.5s timeout on stale sockets).
@@ -360,7 +363,10 @@ func defaultOpenNvim(ctx context.Context, srv string, payload nvimOpenPayload) e
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 	}
-	if json.Unmarshal(bytes.TrimSpace(out), &res) == nil && !res.OK && res.Error != "" {
+	if json.Unmarshal(bytes.TrimSpace(out), &res) != nil {
+		return fmt.Errorf("invalid Neovim response")
+	}
+	if !res.OK {
 		return fmt.Errorf("%s", res.Error)
 	}
 	return nil
@@ -486,9 +492,9 @@ func (s *Service) OpenInNvim(ctx context.Context, deviceID string, req *sidekick
 	// across multiple nvim instances). In-flight sharing only — outcomes are
 	// deliberately not cached because a negative Opened=false result (no nvim
 	// running) must never replay after the user opens their editor.
-	key := "nvim\x00" + req.GetSessionId() + "\x00" + req.GetTool() + "\x00" + req.GetCwd() + "\x00" + req.GetConversationId()
+	key := "nvim\x00" + req.GetSessionId() + "\x00" + req.GetTool() + "\x00" + req.GetCwd() + "\x00" + req.GetConversationId() + fmt.Sprint("\x00", req.GetStopRemoteRpc())
 	res, err := s.ops.do(ctx, key, 0, func(ctx context.Context) (any, error) {
-		return s.openInNvim(ctx, deviceID, req)
+		return s.openInNvimTarget(ctx, deviceID, req, "")
 	})
 	if err != nil {
 		return nil, err
@@ -496,7 +502,7 @@ func (s *Service) OpenInNvim(ctx context.Context, deviceID string, req *sidekick
 	return res.(*sidekickv1.OpenInNvimResponse), nil
 }
 
-func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekickv1.OpenInNvimRequest) (*sidekickv1.OpenInNvimResponse, error) {
+func (s *Service) openInNvimTarget(ctx context.Context, deviceID string, req *sidekickv1.OpenInNvimRequest, target string) (*sidekickv1.OpenInNvimResponse, error) {
 	sidStr := strings.TrimSpace(req.GetSessionId())
 	tool := strings.TrimSpace(req.GetTool())
 	cwd := strings.TrimSpace(req.GetCwd())
@@ -555,7 +561,15 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 	}
 
 	resumeCmd := buildResumeCommand(tool, resolvedCwd, convID)
-	if s.StateDir != "" && sidStr != "" && convID != "" {
+	rt := s.Runtime.Get(sidStr)
+	if rt != nil && !rt.ProtoSession().GetLive() {
+		rt = nil
+	}
+	shared := rt != nil && !req.GetStopRemoteRpc()
+	if rt != nil && (rt.Tool() != tool || rt.Cwd() != resolvedCwd || rt.ProtoSession().GetConversation().GetId() != convID) {
+		return &sidekickv1.OpenInNvimResponse{Message: "会话已切换，请刷新后再试"}, nil
+	}
+	if rt == nil && s.StateDir != "" && sidStr != "" && convID != "" {
 		var iid string
 		if parsed, ok := sid.Parse(sidStr); ok {
 			iid = parsed.InstanceID
@@ -574,6 +588,12 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 	}
 
 	srvs := matchNvimServers(s.StateDir, resolvedCwd)
+	if target != "" {
+		if rt == nil || !slices.Contains(srvs, target) {
+			return nil, fmt.Errorf("RPC session or editor is no longer available")
+		}
+		srvs = []string{target}
+	}
 	openFn := s.openNvimFn
 	if openFn == nil {
 		// Verify unix socket liveness BEFORE stopping any active RPC session so a
@@ -597,8 +617,27 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 		}, nil
 	}
 
-	if req.GetStopRemoteRpc() && s.Runtime != nil && sidStr != "" && s.Runtime.Get(sidStr) != nil {
-		_ = s.Runtime.Stop(ctx, sidStr)
+	stopped := false
+	if req.GetStopRemoteRpc() && rt != nil {
+		if convID == "" || rt.Config().GetIsRunning() || len(rt.PendingRequests()) > 0 {
+			return &sidekickv1.OpenInNvimResponse{Message: "当前任务尚未完成或无法精确恢复，请使用共享模式"}, nil
+		}
+		// Match a capable target before releasing the only writer. Older
+		// plugins lack this method and leave the original runner untouched.
+		var ready []string
+		for _, srv := range srvs {
+			if err := openFn(ctx, srv, nvimOpenPayload{Tool: tool, Cwd: resolvedCwd, ConversationID: convID, SID: sidStr, Check: true}); err == nil {
+				ready = append(ready, srv)
+			}
+		}
+		if len(ready) == 0 || ctx.Err() != nil || rt.Config().GetIsRunning() || len(rt.PendingRequests()) != 0 || rt.ProtoSession().GetConversation().GetId() != convID {
+			return &sidekickv1.OpenInNvimResponse{Message: "无法安全移交，原任务已保留。请检查插件版本和本地 CLI。"}, nil
+		}
+		srvs = ready
+		if err := s.Runtime.StopIfCurrent(sidStr, rt); err != nil {
+			return nil, err
+		}
+		stopped = true
 	}
 
 	var openedSrv string
@@ -608,6 +647,7 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 		// Brief backoff retry when the just-stopped writer's flock is still releasing.
 		for attempt := 0; attempt < 4; attempt++ {
 			callErr = openFn(ctx, srv, nvimOpenPayload{
+				Shared:         shared,
 				Tool:           tool,
 				Cwd:            resolvedCwd,
 				ConversationID: convID,
@@ -637,6 +677,16 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 		if lastErr != nil {
 			errMsg = lastErr.Error()
 		}
+		if stopped {
+			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_, restoreErr := s.Runtime.Start(rollback, tool, resolvedCwd, convID, rt.ProtoSession().GetInstanceId())
+			if restoreErr == nil {
+				errMsg = "已重新启动原 App 对话 · " + errMsg
+			} else {
+				errMsg += " · App 恢复失败 " + restoreErr.Error()
+			}
+		}
 		s.auditAction(deviceID, "open_in_nvim", sidStr, 0, srvs[0], false, errMsg)
 		return &sidekickv1.OpenInNvimResponse{
 			Opened:        false,
@@ -647,6 +697,9 @@ func (s *Service) openInNvim(ctx context.Context, deviceID string, req *sidekick
 	}
 
 	s.auditAction(deviceID, "open_in_nvim", sidStr, 0, openedSrv, true, "")
+	if shared {
+		return &sidekickv1.OpenInNvimResponse{Opened: true, NvimServer: openedSrv, Message: "已在 Neovim 共享查看，手机任务继续运行"}, nil
+	}
 	return &sidekickv1.OpenInNvimResponse{
 		Opened:        true,
 		NvimServer:    openedSrv,
