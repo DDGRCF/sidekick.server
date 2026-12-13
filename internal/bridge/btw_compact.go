@@ -195,6 +195,11 @@ func (s *Service) CompactSession(ctx context.Context, deviceID string, req *side
 	}
 
 	if s.Runtime != nil {
+		release, gateErr := s.reserveRPC(sid, false)
+		if gateErr != nil {
+			return nil, gateErr
+		}
+		defer release()
 		if rtSess := s.Runtime.Get(sid); rtSess != nil {
 			if !s.Cfg.ValidateTool(rtSess.Tool()) {
 				s.auditAction(deviceID, "compact", sid, len(instructions), rtSess.Tool(), false, "tool not allowed")

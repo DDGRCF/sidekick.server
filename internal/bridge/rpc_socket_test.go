@@ -152,3 +152,89 @@ func TestNvimTakeoverGuardsAndRollback(t *testing.T) {
 		t.Fatalf("rollback: %v %v spawns=%d", res, err, spawns.Load())
 	}
 }
+
+func TestHandoffExcludesInputUntilRollback(t *testing.T) {
+	svc, _, _, _ := setupOwnerAttachEnv(t, "conv-1")
+	defer svc.Close()
+	end, err := svc.reserveRPC("agent", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.reserveRPC("agent", true); err == nil {
+		t.Fatal("handoff during input")
+	}
+	end()
+	done, err := svc.reserveRPC("agent", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if _, err := svc.reserveRPC("agent", false); err == nil {
+		t.Fatal("input during handoff")
+	}
+	parallel, err := svc.reserveRPC("other", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parallel()
+	if resp := NewSocketServer(svc, "", nil, nil).dispatch(context.Background(), ControlRequest{Cmd: "rpc_send", ID: "agent", Text: "hi"}); resp.OK || !strings.Contains(resp.Error, "移交") {
+		t.Fatalf("local send: %+v", resp)
+	}
+}
+
+type cursorTestSession struct {
+	*fakePushSession
+	msg *sidekickv1.Message
+}
+
+func (s *cursorTestSession) Messages(after uint64, limit uint32) []*sidekickv1.Message {
+	if after == s.msg.Seq-1 {
+		return []*sidekickv1.Message{s.msg}
+	}
+	return nil
+}
+func (s *cursorTestSession) Subscribe(ctx context.Context, after uint64) <-chan runtime.Event {
+	ch := make(chan runtime.Event, 1)
+	ch <- runtime.Event{Message: &sidekickv1.Message{Seq: after + 1, Parts: s.msg.Parts}}
+	close(ch)
+	return ch
+}
+
+func TestRPCReplayAnchorAndToolResult(t *testing.T) {
+	result := &sidekickv1.ToolResultPart{IsError: true, Output: strings.Repeat("错误", 90)}
+	m := &sidekickv1.Message{Seq: 50, Parts: []*sidekickv1.Part{{Kind: &sidekickv1.Part_ToolResult{ToolResult: result}}}}
+	rt := &cursorTestSession{&fakePushSession{id: "a", tool: "codex"}, m}
+	mgr := runtime.NewManager(t.TempDir(), nil)
+	mgr.RegisterForTest(rt)
+	s := NewSocketServer(&Service{Runtime: mgr}, "", nil, nil)
+	req := ControlRequest{Cmd: "rpc_result", ID: "a", After: 50, Anchor: messageAnchor(m)}
+	if out := s.dispatch(context.Background(), req); !out.OK || out.Status["output"] != "Failed · "+result.Output {
+		t.Fatalf("detail: %+v", out)
+	}
+	for _, reset := range []bool{false, true} {
+		if reset {
+			req.Anchor = "old"
+		}
+		client, server := net.Pipe()
+		_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+		go func(r ControlRequest) { defer server.Close(); s.watchRPC(context.Background(), server, r) }(req)
+		dec := json.NewDecoder(client)
+		var ack ControlResponse
+		if err := dec.Decode(&ack); err != nil || ack.Reset != reset {
+			t.Fatalf("ack: %v %+v", err, ack)
+		}
+		var f struct {
+			Seq    int
+			Text   string
+			Result bool
+		}
+		expected := 51
+		if reset {
+			expected = 1
+		}
+		if err := dec.Decode(&f); err != nil || f.Seq != expected || !f.Result || !strings.HasPrefix(f.Text, "Failed") || !strings.HasSuffix(f.Text, "…") || strings.Contains(f.Text, "�") {
+			t.Fatalf("frame: %v %+v", err, f)
+		}
+		client.Close()
+	}
+}

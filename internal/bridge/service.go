@@ -51,6 +51,8 @@ type sessionsFetchCall struct {
 
 // Service implements all local and remote bridge operations.
 type Service struct {
+	rpcMu           sync.Mutex
+	rpcWriters      map[string]int // positive = active calls, -1 = exclusive handoff
 	Cfg             config.BridgeConfig
 	ConfigPath      string
 	Tmux            mux.Backend
@@ -1067,6 +1069,34 @@ func (s *Service) CaptureStreamFast(ctx context.Context, sessionID string, lines
 	return capture, "", nil
 }
 
+// Hold the reservation through the entire operation, not the mutex. A phone
+// can still answer an approval while a prompt is waiting for that answer.
+func (s *Service) reserveRPC(id string, handoff bool) (func(), error) {
+	s.rpcMu.Lock()
+	defer s.rpcMu.Unlock()
+	n := s.rpcWriters[id]
+	if n < 0 || (handoff && n != 0) {
+		return nil, newErr(sidekickv1.ErrorCode_ERROR_CODE_UNAVAILABLE, "会话正在处理输入或移交，请稍后再试", nil)
+	}
+	if s.rpcWriters == nil {
+		s.rpcWriters = make(map[string]int)
+	}
+	if handoff {
+		s.rpcWriters[id] = -1
+	} else {
+		s.rpcWriters[id] = n + 1
+	}
+	return func() {
+		s.rpcMu.Lock()
+		defer s.rpcMu.Unlock()
+		if s.rpcWriters[id] <= 1 {
+			delete(s.rpcWriters, id)
+		} else {
+			s.rpcWriters[id]--
+		}
+	}, nil
+}
+
 // Input pastes text (and optional Enter) into sessionID.
 func (s *Service) Input(ctx context.Context, deviceID, sessionID, text string, submit bool) error {
 	_, err := s.InputTo(ctx, deviceID, sessionID, text, submit)
@@ -1086,6 +1116,11 @@ func (s *Service) InputTo(ctx context.Context, deviceID, sessionID, text string,
 		)
 		sessionID = owner
 	}
+	release, gateErr := s.reserveRPC(sessionID, false)
+	if gateErr != nil {
+		return sessionID, gateErr
+	}
+	defer release()
 	if len(text) > s.Cfg.MaxInputBytes {
 		s.auditAction(deviceID, "input", sessionID, len(text), text, false, "max_input_bytes exceeded")
 		return sessionID, newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "input exceeds max_input_bytes", nil)

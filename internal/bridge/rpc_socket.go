@@ -2,13 +2,54 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
 	"github.com/DDGRCF/sidekick.server/internal/runtime"
+	"google.golang.org/protobuf/proto"
 )
+
+// Detect a rewritten transcript even when it still has the same length.
+func messageAnchor(m *sidekickv1.Message) string {
+	raw, _ := proto.MarshalOptions{Deterministic: true}.Marshal(m)
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%x", sum[:12])
+}
+
+func rpcAnchor(rt runtime.Session, req ControlRequest) *sidekickv1.Message {
+	if req.After == 0 {
+		return nil
+	}
+	ms := rt.Messages(req.After-1, 1)
+	if len(ms) != 1 || ms[0].Seq != req.After || (req.Anchor != "" && messageAnchor(ms[0]) != req.Anchor) {
+		return nil
+	}
+	return ms[0]
+}
+
+func toolOutput(r *sidekickv1.ToolResultPart, limit int) string {
+	label := "Completed"
+	if r.IsError {
+		label = "Failed"
+	}
+	output := r.Output
+	if len(output) > limit {
+		for limit > 0 && !utf8.RuneStart(output[limit]) {
+			limit--
+		}
+		output = output[:limit] + "…"
+	}
+	if r.Truncated {
+		output += " [truncated]"
+	}
+	return label + " · " + output
+}
 
 // One read-only subscription per visible editor buffer. A disconnected reader
 // must release even a completely idle subscription without waiting for a turn.
@@ -21,6 +62,10 @@ func (s *SocketServer) watchRPC(parent context.Context, conn net.Conn, req Contr
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	go func() { var b [1]byte; _, _ = conn.Read(b[:]); cancel() }()
+	reset := req.After != 0 && rpcAnchor(rt, req) == nil
+	if reset {
+		req.After = 0
+	}
 	var events <-chan runtime.Event
 	if window, ok := rt.(interface {
 		SubscribeWindow(context.Context, uint64, uint32, bool) <-chan runtime.Event
@@ -34,7 +79,7 @@ func (s *SocketServer) watchRPC(parent context.Context, conn net.Conn, req Contr
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return enc.Encode(v) == nil
 	}
-	if !send(ControlResponse{OK: true, Session: rt.ProtoSession()}) {
+	if !send(ControlResponse{OK: true, Session: rt.ProtoSession(), Reset: reset}) {
 		return
 	}
 	for {
@@ -57,7 +102,11 @@ func (s *SocketServer) watchRPC(parent context.Context, conn net.Conn, req Contr
 					case part.GetText() != nil:
 						parts = append(parts, part.GetText().GetText())
 					case part.GetToolCall() != nil:
-						parts = append(parts, "› "+part.GetToolCall().GetName())
+						call := part.GetToolCall()
+						parts = append(parts, "› "+call.Name+" · "+strings.ToLower(strings.TrimPrefix(call.Status.String(), "TOOL_CALL_STATUS_")))
+					case part.GetToolResult() != nil:
+						frame["result"] = true
+						parts = append(parts, toolOutput(part.GetToolResult(), 320))
 					case part.GetSystemEvent() != nil:
 						parts = append(parts, part.GetSystemEvent().GetTitle())
 					case part.GetMedia() != nil:
@@ -65,6 +114,7 @@ func (s *SocketServer) watchRPC(parent context.Context, conn net.Conn, req Contr
 					}
 				}
 				frame["seq"] = m.GetSeq()
+				frame["anchor"] = messageAnchor(m)
 				frame["role"] = strings.TrimPrefix(m.GetRole().String(), "ROLE_")
 				frame["text"] = strings.Join(parts, "\n")
 			case ev.Draft != nil:

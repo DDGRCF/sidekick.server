@@ -630,6 +630,11 @@ func (s *Service) openInNvimTarget(ctx context.Context, deviceID string, req *si
 				ready = append(ready, srv)
 			}
 		}
+		release, gateErr := s.reserveRPC(sidStr, true)
+		if gateErr != nil {
+			return nil, gateErr
+		}
+		defer release()
 		if len(ready) == 0 || ctx.Err() != nil || rt.Config().GetIsRunning() || len(rt.PendingRequests()) != 0 || rt.ProtoSession().GetConversation().GetId() != convID {
 			return &sidekickv1.OpenInNvimResponse{Message: "无法安全移交，原任务已保留。请检查插件版本和本地 CLI。"}, nil
 		}

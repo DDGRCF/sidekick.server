@@ -234,6 +234,11 @@ func (s *Service) RespondRuntimeRequest(ctx context.Context, deviceID string, re
 	if s.Runtime == nil {
 		return newErr(sidekickv1.ErrorCode_ERROR_CODE_UNSUPPORTED, "runtime unavailable", nil)
 	}
+	release, gateErr := s.reserveRPC(req.SessionId, false)
+	if gateErr != nil {
+		return gateErr
+	}
+	defer release()
 	rtSess := s.Runtime.Get(req.SessionId)
 	if rtSess == nil {
 		return newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "rpc session not found", nil)

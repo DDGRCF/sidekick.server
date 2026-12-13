@@ -17,6 +17,7 @@ import (
 
 // ControlRequest is the single-line JSON request accepted over the bridge unix socket.
 type ControlRequest struct {
+	Anchor   string   `json:"anchor,omitempty"`
 	Server   string   `json:"server,omitempty"`
 	Cmd      string   `json:"cmd"`
 	ID       string   `json:"id,omitempty"`
@@ -207,7 +208,31 @@ func (s *SocketServer) dispatch(ctx context.Context, req ControlRequest) Control
 			}
 		}
 		return ControlResponse{OK: true, Sessions: live}
+	case "rpc_result":
+		rt := s.svc.Runtime.Get(req.ID)
+		if rt == nil || req.After == 0 || rt.ProtoSession().GetConversation().GetId() != req.Conv {
+			return ControlResponse{Error: "Session unavailable"}
+		}
+		m := rpcAnchor(rt, req)
+		if m == nil {
+			return ControlResponse{Error: "History changed"}
+		}
+		var outputs []string
+		for _, part := range m.Parts {
+			if result := part.GetToolResult(); result != nil {
+				outputs = append(outputs, toolOutput(result, 128*1024))
+			}
+		}
+		return ControlResponse{OK: true, Status: map[string]any{"output": strings.Join(outputs, "\n")}}
 	case "rpc_send":
+		release, gateErr := s.svc.reserveRPC(req.ID, false)
+		if gateErr != nil {
+			return errResp(gateErr)
+		}
+		defer release()
+		if len(req.Text) > s.svc.Cfg.MaxInputBytes {
+			return ControlResponse{Error: "Message exceeds input limit"}
+		}
 		rt := s.svc.Runtime.Get(req.ID)
 		if rt == nil || !rt.ProtoSession().GetLive() || req.Conv != rt.ProtoSession().GetConversation().GetId() || strings.TrimSpace(req.Text) == "" || !s.svc.Cfg.ValidateTool(rt.Tool()) {
 			return ControlResponse{Error: "Conversation changed or unavailable. Reopen before sending."}
