@@ -36,7 +36,7 @@ func TestLocalRPCWatchDisconnect(t *testing.T) {
 	m.RegisterForTest(rt)
 	s := NewSocketServer(&Service{Runtime: m}, "", nil, nil)
 	client, server := net.Pipe()
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	_ = client.SetDeadline(time.Now().Add(time.Second * 3))
 	go s.handleConn(context.Background(), server)
 	if err := json.NewEncoder(client).Encode(ControlRequest{Cmd: "rpc_watch", ID: rt.id}); err != nil {
@@ -51,7 +51,7 @@ func TestLocalRPCWatchDisconnect(t *testing.T) {
 	if err := dec.Decode(&frame); err != nil || frame["text"] != "partial" {
 		t.Fatalf("%v %+v", err, frame)
 	}
-	client.Close()
+	_ = client.Close()
 	select {
 	case <-rt.done:
 	case <-time.After(time.Second):
@@ -187,13 +187,13 @@ type cursorTestSession struct {
 	msg *sidekickv1.Message
 }
 
-func (s *cursorTestSession) Messages(after uint64, limit uint32) []*sidekickv1.Message {
+func (s *cursorTestSession) Messages(after uint64, _ uint32) []*sidekickv1.Message {
 	if after == s.msg.Seq-1 {
 		return []*sidekickv1.Message{s.msg}
 	}
 	return nil
 }
-func (s *cursorTestSession) Subscribe(ctx context.Context, after uint64) <-chan runtime.Event {
+func (s *cursorTestSession) Subscribe(_ context.Context, after uint64) <-chan runtime.Event {
 	ch := make(chan runtime.Event, 1)
 	ch <- runtime.Event{Message: &sidekickv1.Message{Seq: after + 1, Parts: s.msg.Parts}}
 	close(ch)
@@ -217,7 +217,10 @@ func TestRPCReplayAnchorAndToolResult(t *testing.T) {
 		}
 		client, server := net.Pipe()
 		_ = client.SetDeadline(time.Now().Add(2 * time.Second))
-		go func(r ControlRequest) { defer server.Close(); s.watchRPC(context.Background(), server, r) }(req)
+		go func(r ControlRequest) {
+			defer func() { _ = server.Close() }()
+			s.watchRPC(context.Background(), server, r)
+		}(req)
 		dec := json.NewDecoder(client)
 		var ack ControlResponse
 		if err := dec.Decode(&ack); err != nil || ack.Reset != reset {
@@ -235,6 +238,6 @@ func TestRPCReplayAnchorAndToolResult(t *testing.T) {
 		if err := dec.Decode(&f); err != nil || f.Seq != expected || !f.Result || !strings.HasPrefix(f.Text, "Failed") || !strings.HasSuffix(f.Text, "…") || strings.Contains(f.Text, "�") {
 			t.Fatalf("frame: %v %+v", err, f)
 		}
-		client.Close()
+		_ = client.Close()
 	}
 }
