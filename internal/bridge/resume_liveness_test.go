@@ -150,7 +150,8 @@ func (f *fakeRunningRT) PendingRequests() []*sidekickv1.RuntimeRequest { return 
 func (f *fakeRunningRT) RespondRequest(context.Context, *sidekickv1.RespondRuntimeRequest) error {
 	return nil
 }
-func (f *fakeRunningRT) Subscribe(context.Context, uint64) <-chan runtime.Event {
+func (f *fakeRunningRT) LatestUserSeq() uint64 { return 0 }
+func (f *fakeRunningRT) SubscribeWindow(context.Context, uint64, uint32, bool) <-chan runtime.Event {
 	ch := make(chan runtime.Event)
 	close(ch)
 	return ch

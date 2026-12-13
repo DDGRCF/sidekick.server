@@ -66,14 +66,7 @@ func (s *SocketServer) watchRPC(parent context.Context, conn net.Conn, req Contr
 	if reset {
 		req.After = 0
 	}
-	var events <-chan runtime.Event
-	if window, ok := rt.(interface {
-		SubscribeWindow(context.Context, uint64, uint32, bool) <-chan runtime.Event
-	}); ok {
-		events = window.SubscribeWindow(ctx, req.After, 40, false)
-	} else {
-		events = rt.Subscribe(ctx, req.After)
-	}
+	events := rt.SubscribeWindow(ctx, req.After, 40, false)
 	enc := json.NewEncoder(conn)
 	send := func(v any) bool {
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))

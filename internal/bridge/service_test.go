@@ -552,7 +552,8 @@ func (s *fakeRuntimePagedSess) SetConfig(context.Context, *sidekickv1.SetSession
 func (s *fakeRuntimePagedSess) RespondRequest(context.Context, *sidekickv1.RespondRuntimeRequest) error {
 	return nil
 }
-func (s *fakeRuntimePagedSess) Subscribe(context.Context, uint64) <-chan runtime.Event {
+func (s *fakeRuntimePagedSess) LatestUserSeq() uint64 { return 0 }
+func (s *fakeRuntimePagedSess) SubscribeWindow(context.Context, uint64, uint32, bool) <-chan runtime.Event {
 	ch := make(chan runtime.Event)
 	close(ch)
 	return ch

@@ -69,7 +69,7 @@ func DefaultDir() (string, error) {
 
 // List returns all valid session records in dir, newest first by ModTime.
 // Files that do not end in .json, fail to parse, or whose key does not match
-// sid.SID(tool, cwd, instance_id) (or the legacy key without instance id)
+// sid.SID(tool, cwd, instance_id)
 // are skipped silently.
 func List(dir string) ([]Record, error) {
 	entries, err := os.ReadDir(dir)
@@ -108,13 +108,13 @@ func Read(dir, key string) (Record, bool) {
 }
 
 type fileData struct {
-	Tool         string          `json:"tool"`
-	Cwd          string          `json:"cwd"`
-	InstanceID   string          `json:"instance_id"`
-	Title        string          `json:"title"`
-	Conversation json.RawMessage `json:"conversation"`
-	ForkedFrom   *ForkInfo       `json:"forked_from"`
-	RuntimePID   int             `json:"runtime_pid"`
+	Tool         string        `json:"tool"`
+	Cwd          string        `json:"cwd"`
+	InstanceID   string        `json:"instance_id"`
+	Title        string        `json:"title"`
+	Conversation *Conversation `json:"conversation"`
+	ForkedFrom   *ForkInfo     `json:"forked_from"`
+	RuntimePID   int           `json:"runtime_pid"`
 }
 
 func parseFile(dir, name string, info fs.FileInfo) (Record, bool) {
@@ -130,14 +130,8 @@ func parseFile(dir, name string, info fs.FileInfo) (Record, bool) {
 
 	key := strings.TrimSuffix(name, ".json")
 	full, err := sid.SID(d.Tool, d.Cwd, d.InstanceID)
-	if err != nil {
+	if err != nil || key != full || (d.Conversation != nil && strings.TrimSpace(d.Conversation.ID) == "") {
 		return Record{}, false
-	}
-	if key != full {
-		legacy, lerr := sid.SID(d.Tool, d.Cwd, "")
-		if lerr != nil || key != legacy {
-			return Record{}, false
-		}
 	}
 
 	rec := Record{
@@ -149,9 +143,7 @@ func parseFile(dir, name string, info fs.FileInfo) (Record, bool) {
 		ForkedFrom: d.ForkedFrom,
 		RuntimePID: d.RuntimePID,
 	}
-	if len(d.Conversation) > 0 {
-		rec.Conversation = parseConversation(d.Conversation)
-	}
+	rec.Conversation = d.Conversation
 	if info == nil {
 		info, _ = os.Stat(path)
 	}
@@ -161,51 +153,40 @@ func parseFile(dir, name string, info fs.FileInfo) (Record, bool) {
 	return rec, true
 }
 
-func parseConversation(raw json.RawMessage) *Conversation {
-	var c Conversation
-	if err := json.Unmarshal(raw, &c); err == nil {
-		return &c
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return &Conversation{ID: s}
-	}
-	return nil
-}
-
 // Save atomically persists rec to dir/<rec.Key>.json matching sidekick.nvim's Util.set_state.
 func Save(dir string, rec Record) error {
 	if strings.TrimSpace(dir) == "" || strings.TrimSpace(rec.Key) == "" ||
 		strings.TrimSpace(rec.Tool) == "" || strings.TrimSpace(rec.Cwd) == "" {
 		return errors.New("state: dir, key, tool, and cwd are required")
 	}
+	if expected, err := sid.SID(rec.Tool, rec.Cwd, rec.InstanceID); err != nil || expected != rec.Key {
+		return errors.New("state: key does not match session identity")
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	var convRaw json.RawMessage
+	var conversation *Conversation
 	if rec.Conversation != nil && strings.TrimSpace(rec.Conversation.ID) != "" {
 		c := *rec.Conversation
 		if c.Provider == "" {
 			c.Provider = rec.Tool
 		}
-		if b, err := json.Marshal(c); err == nil {
-			convRaw = b
-		}
+		conversation = &c
 	}
 	payload := struct {
-		Tool         string          `json:"tool"`
-		Cwd          string          `json:"cwd"`
-		InstanceID   string          `json:"instance_id,omitempty"`
-		Title        string          `json:"title,omitempty"`
-		Conversation json.RawMessage `json:"conversation,omitempty"`
-		ForkedFrom   *ForkInfo       `json:"forked_from,omitempty"`
-		RuntimePID   int             `json:"runtime_pid,omitempty"`
+		Tool         string        `json:"tool"`
+		Cwd          string        `json:"cwd"`
+		InstanceID   string        `json:"instance_id,omitempty"`
+		Title        string        `json:"title,omitempty"`
+		Conversation *Conversation `json:"conversation,omitempty"`
+		ForkedFrom   *ForkInfo     `json:"forked_from,omitempty"`
+		RuntimePID   int           `json:"runtime_pid,omitempty"`
 	}{
 		Tool:         rec.Tool,
 		Cwd:          rec.Cwd,
 		InstanceID:   rec.InstanceID,
 		Title:        rec.Title,
-		Conversation: convRaw,
+		Conversation: conversation,
 		ForkedFrom:   rec.ForkedFrom,
 		RuntimePID:   rec.RuntimePID,
 	}

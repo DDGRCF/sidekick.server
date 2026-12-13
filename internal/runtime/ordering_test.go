@@ -32,7 +32,7 @@ func TestSubscribeBacklogPrecedesLiveEvents(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch := b.Subscribe(ctx, 0)
+	ch := b.SubscribeWindow(ctx, 0, 0, false)
 
 	// Append immediately: the backlog may not have left the writer yet.
 	b.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", textPart("three"))
@@ -66,7 +66,7 @@ func TestPendingDraftIsFlushedBeforeCommit(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch := b.Subscribe(ctx, 0)
+	ch := b.SubscribeWindow(ctx, 0, 0, false)
 
 	// First draft flips active -> emitted immediately.
 	b.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: true, Text: "a"})
@@ -104,7 +104,7 @@ func TestCloseFlushesQueuedEvents(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch := b.Subscribe(ctx, 0)
+	ch := b.SubscribeWindow(ctx, 0, 0, false)
 
 	b.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", "", textPart("tail"))
 	b.markClosed("done")

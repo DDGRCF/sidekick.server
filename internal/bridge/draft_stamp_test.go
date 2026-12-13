@@ -187,7 +187,15 @@ func (s *stubResubscribeRPCSession) MessagesPage(uint64, uint64, uint32) ([]*sid
 }
 func (s *stubResubscribeRPCSession) PendingRequests() []*sidekickv1.RuntimeRequest { return nil }
 func (s *stubResubscribeRPCSession) Close() error                                  { return nil }
-func (s *stubResubscribeRPCSession) Subscribe(ctx context.Context, afterSeq uint64) <-chan runtime.Event {
+func (s *stubResubscribeRPCSession) LatestUserSeq() uint64 {
+	for i := len(s.msgs) - 1; i >= 0; i-- {
+		if s.msgs[i].GetRole() == sidekickv1.Role_ROLE_USER {
+			return s.msgs[i].Seq
+		}
+	}
+	return 0
+}
+func (s *stubResubscribeRPCSession) SubscribeWindow(ctx context.Context, afterSeq uint64, _ uint32, _ bool) <-chan runtime.Event {
 	ch := make(chan runtime.Event, 8)
 	if s.cfg != nil {
 		ch <- runtime.Event{Config: s.cfg}

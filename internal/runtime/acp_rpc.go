@@ -1163,6 +1163,10 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 	}
 	s.srvMu.Lock()
 	sr, ok := s.srvReqs[req.RequestId]
+	if sr.method == "session/request_permission" && !req.Cancelled && req.Decision != "decline" && sr.options[req.Decision] == "" {
+		s.srvMu.Unlock()
+		return errors.New("approval decision was not offered")
+	}
 	var result any
 	if sr.form != nil {
 		r, err := sr.form.result(req)
@@ -1183,18 +1187,20 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 		sr    acpServerReq
 	}
 	if sr.method == "session/request_permission" {
-		if req.Cancelled || strings.EqualFold(req.Decision, "decline") || strings.EqualFold(req.Decision, "cancel") {
+		if req.Cancelled {
+			result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+		} else if req.Decision == "decline" {
 			if oid, ok := sr.options["decline"]; ok {
 				result = map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": oid}}
 			} else {
 				result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
 			}
 		} else {
-			if strings.EqualFold(req.Decision, "acceptForSession") {
+			if req.Decision == "acceptForSession" {
 				s.markToolApprovedForSession(sr.toolName)
 				s.srvMu.Lock()
 				for otherID, other := range s.srvReqs {
-					if other.method == "session/request_permission" && s.isToolApprovedForSession(other.toolName) {
+					if other.method == "session/request_permission" && s.isToolApprovedForSession(other.toolName) && (other.options["accept"] != "" || other.options["acceptForSession"] != "") {
 						delete(s.srvReqs, otherID)
 						autoApproveOthers = append(autoApproveOthers, struct {
 							reqID string
@@ -1204,21 +1210,7 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 				}
 				s.srvMu.Unlock()
 			}
-			oid := sr.options[req.Decision]
-			if oid == "" {
-				oid = sr.options["accept"]
-			}
-			if oid == "" {
-				for _, v := range sr.options {
-					oid = v
-					break
-				}
-			}
-			if oid != "" {
-				result = map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": oid}}
-			} else {
-				result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
-			}
+			result = map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": sr.options[req.Decision]}}
 		}
 	}
 
@@ -1231,22 +1223,11 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 		"result":  result,
 	})
 	for _, other := range autoApproveOthers {
-		otherOid := chooseNonEmpty(other.sr.options["acceptForSession"], other.sr.options["accept"])
-		if otherOid == "" {
-			for _, v := range other.sr.options {
-				otherOid = v
-				break
-			}
-		}
+		otherOid := chooseNonEmpty(other.sr.options["accept"], other.sr.options["acceptForSession"])
 		s.resolveRequest(other.reqID)
 		var oRawID any
 		_ = json.Unmarshal(other.sr.rpcID, &oRawID)
-		var oRes any
-		if otherOid != "" {
-			oRes = map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": otherOid}}
-		} else {
-			oRes = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
-		}
+		oRes := map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": otherOid}}
 		_ = s.proc.writeLine(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      oRawID,
@@ -1597,33 +1578,31 @@ func (s *acpRPCSession) handleServerRequest(msg jsonRPCResponse) {
 		optMap := make(map[string]string)
 		var uiOpts []*sidekickv1.RuntimeRequestOption
 		for _, o := range p.Options {
-			kindLow := strings.ToLower(strings.TrimSpace(o.Kind))
-			decID := "accept"
-			switch kindLow {
-			case "allow_always", "allow_session", "accept_for_session":
+			if strings.TrimSpace(o.OptionID) == "" {
+				continue
+			}
+			var decID string
+			switch o.Kind {
+			case "allow_always":
+				decID = "acceptAlways"
+			case "allow_session":
 				decID = "acceptForSession"
-			case "allow_once", "allow":
+			case "allow_once":
 				decID = "accept"
-			case "reject_once", "reject_always", "reject", "deny":
+			case "reject_once":
 				decID = "decline"
 			default:
-				if strings.Contains(kindLow, "session") || strings.Contains(kindLow, "always") {
-					if strings.Contains(kindLow, "reject") || strings.Contains(kindLow, "deny") {
-						decID = "decline"
-					} else {
-						decID = "acceptForSession"
-					}
-				} else if strings.Contains(kindLow, "reject") || strings.Contains(kindLow, "deny") {
-					decID = "decline"
-				}
+				continue
 			}
-			if _, exists := optMap[decID]; !exists || kindLow == "allow_once" || kindLow == "allow_always" || kindLow == "reject_once" {
-				optMap[decID] = o.OptionID
+			if _, exists := optMap[decID]; exists {
+				continue
 			}
-			uiOpts = append(uiOpts, &sidekickv1.RuntimeRequestOption{
-				Id:    decID,
-				Label: chooseNonEmpty(o.Name, decID),
-			})
+			optMap[decID] = o.OptionID
+			uiOpts = append(uiOpts, &sidekickv1.RuntimeRequestOption{Id: decID, Label: chooseNonEmpty(o.Name, decID)})
+		}
+		// ACP always permits cancelling, even without a provider-specific reject option.
+		if optMap["decline"] == "" {
+			uiOpts = append(uiOpts, &sidekickv1.RuntimeRequestOption{Id: "decline", Label: "取消"})
 		}
 		title := "请求工具权限"
 		toolName := "tool"
@@ -1635,7 +1614,7 @@ func (s *acpRPCSession) handleServerRequest(msg jsonRPCResponse) {
 		}
 		autoOptID := ""
 		if shouldAutoApproveForMode(s.Config().GetRuntimeMode(), toolName) || s.isToolApprovedForSession(toolName) {
-			autoOptID = chooseNonEmpty(optMap["acceptForSession"], optMap["accept"])
+			autoOptID = chooseNonEmpty(optMap["accept"], optMap["acceptForSession"])
 		}
 		if autoOptID != "" {
 			var rawID any

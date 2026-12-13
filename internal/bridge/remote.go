@@ -673,22 +673,6 @@ func (h *RemoteHandler) advanceTurnSeq(peerID, sid string, seq uint64) {
 	}
 }
 
-func latestRuntimeUserSeq(rtSess runtime.Session) uint64 {
-	if rtSess == nil {
-		return 0
-	}
-	if p, ok := rtSess.(interface{ LatestUserSeq() uint64 }); ok {
-		return p.LatestUserSeq()
-	}
-	msgs, _, _ := rtSess.MessagesPage(0, 0, 500)
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].GetRole() == sidekickv1.Role_ROLE_USER {
-			return msgs[i].GetSeq()
-		}
-	}
-	return 0
-}
-
 func (h *RemoteHandler) sendDraftEvent(ctx context.Context, peerID, sid string, draft *sidekickv1.StreamingDraft) {
 	if draft == nil {
 		return
@@ -1165,7 +1149,6 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid, canonic
 		return
 	}
 
-	subStartedMs := time.Now().UnixMilli()
 	var (
 		tool          string
 		convID        string
@@ -1179,7 +1162,6 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid, canonic
 		// pane and a transcript, and resolving through the de-duplicated list made
 		// the stream silently never bind while input was redirected to the owner.
 		sessions := h.Svc.listSessionsRaw(ctx)
-		var sessCwd string
 		var matchedSess *sidekickv1.Session
 		pick := func(id string) *sidekickv1.Session {
 			for _, s := range sessions {
@@ -1193,13 +1175,10 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid, canonic
 		if matchedSess == nil && canonical != sid {
 			matchedSess = pick(sid)
 		}
-		if matchedSess != nil {
-			tool = matchedSess.Tool
-			sessCwd = matchedSess.Cwd
-			if matchedSess.Conversation != nil && matchedSess.Conversation.Id != "" {
-				convID = matchedSess.Conversation.Id
-			}
-		}
+		// Re-read both identities on each attempt. A missing binding must never
+		// inherit a previous attempt or another conversation in the same directory.
+		tool = matchedSess.GetTool()
+		convID = matchedSess.GetConversation().GetId()
 		if tool == "" || !h.Svc.History.SupportsStructured(tool) {
 			return false
 		}
@@ -1207,46 +1186,6 @@ func (h *RemoteHandler) streamMessages(ctx context.Context, peerID, sid, canonic
 			ls.mu.Lock()
 			ls.tool = tool
 			ls.mu.Unlock()
-		}
-		// Recency-based guessing is only a fallback for mux/PTY sessions, whose
-		// conversation id can only be learned from history files. RPC sessions get an
-		// authoritative conversation id from the agent itself during session setup —
-		// guessing here would bind the stream to whatever conversation in this cwd was
-		// most recently active (e.g. a separate local CLI session), cross-wiring the
-		// phone view into a foreign conversation.
-		// The guessing window is also capped: since resolve() retries while the
-		// stream is open, an unbounded lower-bounded check would let arbitrary later
-		// activity in this cwd bind the stream hours or days after subscription.
-		// After the deadline the correct binding can still arrive via sidekick state
-		// records (written by the local nvim instance), just not via recency guesses.
-		guessOpen := time.Now().UnixMilli() < subStartedMs+15*60_000
-		if convID == "" && sessCwd != "" && guessOpen && matchedSess.GetBackend() != sidekickv1.Backend_BACKEND_RPC {
-			if entries, _, lerr := h.Svc.History.ListHistory(ctx, tool, sessCwd, 5, ""); lerr == nil && len(entries) > 0 {
-				cand := entries[0]
-				if cand.GetConversation() != nil && cand.GetUpdatedUnixMs() >= subStartedMs-15_000 {
-					convID = cand.GetConversation().GetId()
-					// Deliberately NOT persisted: a guess that is written into the
-					// sticky session->conversation cache survives reconnects and is
-					// served back through ListSessions as if it were authoritative,
-					// so one wrong guess pins the phone to a foreign conversation
-					// until the user restarts the session.
-					chatTraceWarn("conv.guess",
-						"sid", shortID(sid),
-						"canonical", shortID(canonical),
-						"conv", shortID(convID),
-						"cwd", sessCwd,
-						"tool", tool,
-						"note", "recency fallback, not persisted",
-					)
-					if matchedSess != nil {
-						matchedSess.Conversation = cand.GetConversation()
-						h.sendEvent(ctx, peerID, &sidekickv1.SessionEvent{
-							SessionId: sid,
-							Kind:      &sidekickv1.SessionEvent_Updated{Updated: matchedSess},
-						})
-					}
-				}
-			}
 		}
 		if convID == "" {
 			return false
@@ -1611,33 +1550,14 @@ func (h *RemoteHandler) watchSessionMetadata(ctx context.Context, peerID, sid st
 }
 
 func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string, rtSess runtime.Session, afterSeq uint64, notifyOnly bool, tail uint32) {
-	// Notify-only subscribers are background listeners (phone asleep in a pocket):
-	// they need lifecycle signals but must not pay for message bodies or the
-	// ~25Hz streaming draft firehose. Asking for the impossible message seq keeps
-	// the runtime replay backlog empty so even the initial burst stays small.
-	effectiveAfterSeq := afterSeq
-	if notifyOnly {
-		effectiveAfterSeq = ^uint64(0)
-	}
 	if !notifyOnly {
 		// Re-subscribing with afterSeq skips already-synced user messages, so
 		// sendEvent(ROLE_USER) may never run before the active StreamingDraft
 		// snapshot is replayed. Seed turnID from the runtime's latest user seq
 		// so the phone does not drop the live draft as belonging to an older turn.
-		turnSeq := latestRuntimeUserSeq(rtSess)
-		if turnSeq == 0 && afterSeq > 0 {
-			turnSeq = afterSeq
-		}
-		h.advanceTurnSeq(peerID, sid, turnSeq)
+		h.advanceTurnSeq(peerID, sid, rtSess.LatestUserSeq())
 	}
-	var ch <-chan runtime.Event
-	if window, ok := rtSess.(interface {
-		SubscribeWindow(context.Context, uint64, uint32, bool) <-chan runtime.Event
-	}); ok {
-		ch = window.SubscribeWindow(ctx, effectiveAfterSeq, tail, notifyOnly)
-	} else {
-		ch = rtSess.Subscribe(ctx, effectiveAfterSeq)
-	}
+	ch := rtSess.SubscribeWindow(ctx, afterSeq, tail, notifyOnly)
 	var window rpcTraceWindow
 	defer window.flush(peerID, sid, "unsubscribe")
 	lastNotifyStatus := ""

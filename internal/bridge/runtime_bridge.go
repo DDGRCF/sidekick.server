@@ -247,6 +247,28 @@ func (s *Service) RespondRuntimeRequest(ctx context.Context, deviceID string, re
 	if rtSess == nil {
 		return newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "rpc session not found", nil)
 	}
+	var pending *sidekickv1.RuntimeRequest
+	for _, candidate := range rtSess.PendingRequests() {
+		if candidate.RequestId == req.RequestId {
+			pending = candidate
+			break
+		}
+	}
+	if pending == nil {
+		return newErr(sidekickv1.ErrorCode_ERROR_CODE_NOT_FOUND, "runtime request no longer pending", nil)
+	}
+	if !req.Cancelled && pending.Kind == sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_APPROVAL {
+		offered := false
+		for _, opt := range pending.ApprovalOptions {
+			if req.Decision != "" && opt.GetId() == req.Decision {
+				offered = true
+				break
+			}
+		}
+		if !offered {
+			return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, "approval decision was not offered", nil)
+		}
+	}
 	if err := rtSess.RespondRequest(ctx, req); err != nil {
 		s.auditAction(deviceID, "respond_request", req.SessionId, 0, req.RequestId, false, err.Error())
 		return newErr(sidekickv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, err.Error(), err)

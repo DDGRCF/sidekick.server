@@ -663,10 +663,6 @@ func (b *sessionBase) PendingRequests() []*sidekickv1.RuntimeRequest {
 	return out
 }
 
-func (b *sessionBase) Subscribe(ctx context.Context, afterSeq uint64) <-chan Event {
-	return b.SubscribeWindow(ctx, afterSeq, 0, false)
-}
-
 // SubscribeWindow atomically queues the requested tail before live events.
 // Never truncate recovery from a known cursor.
 func (b *sessionBase) SubscribeWindow(ctx context.Context, afterSeq uint64, tail uint32, notifyOnly bool) <-chan Event {
@@ -922,12 +918,9 @@ func (b *sessionBase) setRunning(running bool) {
 
 // updateDraftCoalesced merges streaming draft state and flushes every 40ms (or immediately when active flips).
 func (b *sessionBase) updateDraftCoalesced(draft *sidekickv1.StreamingDraft) {
-	if draft.Active && b.stopping.Load() {
-		return
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	if b.closed || (draft.Active && b.stopping.Load()) {
 		return
 	}
 	prevActive := b.draft != nil && b.draft.Active

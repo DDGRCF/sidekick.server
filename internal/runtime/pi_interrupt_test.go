@@ -26,6 +26,7 @@ for line in sys.stdin:
         print(json.dumps({"type":"agent_start"}), flush=True)
     elif t == "abort":
         print(json.dumps({"id":msg["id"],"type":"response","command":"abort","success":True}), flush=True)
+        print(json.dumps({"type":"agent_start"}), flush=True)
         print(json.dumps({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"late draft"}}), flush=True)
 `
 	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
@@ -41,7 +42,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := sess.Subscribe(ctx, 0)
+	ch := sess.SubscribeWindow(ctx, 0, 0, false)
 	if err := sess.SendPrompt(ctx, "hi"); err != nil {
 		t.Fatal(err)
 	}

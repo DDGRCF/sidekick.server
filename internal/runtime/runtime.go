@@ -47,7 +47,8 @@ type Session interface {
 	Messages(afterSeq uint64, limit uint32) []*sidekickv1.Message
 	MessagesPage(afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, uint64)
 	PendingRequests() []*sidekickv1.RuntimeRequest
-	Subscribe(ctx context.Context, afterSeq uint64) <-chan Event
+	LatestUserSeq() uint64
+	SubscribeWindow(ctx context.Context, afterSeq uint64, tail uint32, notifyOnly bool) <-chan Event
 	Close() error
 }
 

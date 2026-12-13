@@ -187,7 +187,7 @@ func TestMessageReplyPreviewAndSetRunningUpdatedOrder(t *testing.T) {
 		Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "**全部单测已通过**"}},
 	})
 
-	ch := b.Subscribe(t.Context(), ^uint64(0))
+	ch := b.SubscribeWindow(t.Context(), ^uint64(0), 0, false)
 	// Drain initial snapshot (Config running=true).
 	<-ch
 	b.setRunning(false)
@@ -242,5 +242,41 @@ func TestSessionBaseMessagesPageWindowAndPagination(t *testing.T) {
 	msgs, more, latest = b.MessagesPage(0, 4, 5)
 	if latest != 10 || more || len(msgs) != 3 || msgs[0].Seq != 1 || msgs[2].Seq != 3 {
 		t.Fatalf("head page = (len=%d, more=%v, latest=%d), want 1..3 more=false latest=10", len(msgs), more, latest)
+	}
+}
+
+func TestACPRejectsUnadvertisedDecisionsWithoutLosingRequest(t *testing.T) {
+	var out nopWriteCloser
+	sess := &acpRPCSession{sessionBase: newSessionBase(StartSpec{SID: "test", Tool: "opencode", Cwd: "/repo"}, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED), proc: &stdioProc{stdin: &out}, srvReqs: make(map[string]acpServerReq)}
+	sess.handleServerRequest(jsonRPCResponse{ID: json.RawMessage("101"), Method: "session/request_permission", Params: json.RawMessage(`{"options":[{"kind":"unknown","optionId":"unexpected"},{"kind":"allow_once","optionId":"once"}]}`)})
+	r := sess.PendingRequests()[0]
+	if len(r.ApprovalOptions) != 2 || r.ApprovalOptions[0].Id != "accept" || r.ApprovalOptions[1].Id != "decline" {
+		t.Fatal(r)
+	}
+	for _, decision := range []string{"", "acceptForSession", "allow", "unknown"} {
+		if err := sess.RespondRequest(context.Background(), &sidekickv1.RespondRuntimeRequest{RequestId: r.RequestId, Decision: decision}); err == nil || out.Len() != 0 || len(sess.PendingRequests()) != 1 {
+			t.Fatalf("invalid decision %q consumed request", decision)
+		}
+	}
+	if err := sess.RespondRequest(context.Background(), &sidekickv1.RespondRuntimeRequest{RequestId: r.RequestId, Decision: "decline"}); err != nil || !bytes.Contains(out.Bytes(), []byte("cancelled")) {
+		t.Fatal(err, out.String())
+	}
+}
+
+func TestACPAlwaysNeedsExplicitDecision(t *testing.T) {
+	var out nopWriteCloser
+	sess := &acpRPCSession{sessionBase: newSessionBase(StartSpec{SID: "test", Tool: "opencode", Cwd: "/repo"}, sidekickv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS), proc: &stdioProc{stdin: &out}, srvReqs: make(map[string]acpServerReq)}
+	sess.handleServerRequest(jsonRPCResponse{ID: json.RawMessage("102"), Method: "session/request_permission", Params: json.RawMessage(`{"options":[{"kind":"allow_always","optionId":"permanent"}]}`)})
+	pending := sess.PendingRequests()
+	if len(pending) != 1 || out.Len() != 0 || pending[0].ApprovalOptions[0].Id != "acceptAlways" {
+		t.Fatalf("unexpected persistent grant: %v %s", pending, out.String())
+	}
+	r := &sidekickv1.RespondRuntimeRequest{RequestId: pending[0].RequestId, Decision: "acceptForSession"}
+	if err := sess.RespondRequest(context.Background(), r); err == nil || out.Len() != 0 {
+		t.Fatal("session grant became permanent")
+	}
+	r.Decision = "acceptAlways"
+	if err := sess.RespondRequest(context.Background(), r); err != nil || !bytes.Contains(out.Bytes(), []byte("permanent")) {
+		t.Fatal(err, out.String())
 	}
 }

@@ -902,8 +902,8 @@ func (s *piRPCSession) Interrupt(_ context.Context) error {
 	}
 	// Pi's RPC abort waits for agent_settled before acknowledging. The phone
 	// should reflect the successful stop immediately, not wait for that event.
-	s.inAgentTurn.Store(false)
 	s.settleIdleTurn()
+	s.inAgentTurn.Store(false)
 	return nil
 }
 
@@ -1053,14 +1053,15 @@ func (s *piRPCSession) handleLine(raw []byte) {
 			s.replaceCommands(catalog.Commands)
 		}
 	case "agent_start":
+		// A delayed start must not reactivate a turn that Interrupt already settled.
+		s.streamMu.Lock()
 		if s.stopping.Load() {
-			s.stopping.Store(false)
+			s.streamMu.Unlock()
 			return
 		}
 		s.inAgentTurn.Store(true)
 		s.cancelIdleSettle()
 		s.setRunning(true)
-		s.streamMu.Lock()
 		s.curThinking.Reset()
 		s.curText.Reset()
 		s.curStatus = "思考中…"

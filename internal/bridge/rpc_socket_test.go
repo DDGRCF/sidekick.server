@@ -23,7 +23,7 @@ type watchTestSession struct {
 	done chan struct{}
 }
 
-func (w *watchTestSession) Subscribe(ctx context.Context, _ uint64) <-chan runtime.Event {
+func (w *watchTestSession) SubscribeWindow(ctx context.Context, _ uint64, _ uint32, _ bool) <-chan runtime.Event {
 	events := make(chan runtime.Event, 1)
 	events <- runtime.Event{Draft: &sidekickv1.StreamingDraft{Active: true, Text: "partial"}}
 	go func() { <-ctx.Done(); close(w.done) }()
@@ -193,7 +193,7 @@ func (s *cursorTestSession) Messages(after uint64, _ uint32) []*sidekickv1.Messa
 	}
 	return nil
 }
-func (s *cursorTestSession) Subscribe(_ context.Context, after uint64) <-chan runtime.Event {
+func (s *cursorTestSession) SubscribeWindow(_ context.Context, after uint64, _ uint32, _ bool) <-chan runtime.Event {
 	ch := make(chan runtime.Event, 1)
 	ch <- runtime.Event{Message: &sidekickv1.Message{Seq: after + 1, Parts: s.msg.Parts}}
 	close(ch)

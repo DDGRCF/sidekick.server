@@ -22,7 +22,6 @@ func TestList(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantKeys := []string{
-		"codex 59bb842411d b637004a",
 		"antigravity 59bb8 a947bb91",
 		"codex 59bb842411d 00c6f0aa",
 		"antigravity 59bb8",
@@ -60,13 +59,21 @@ func TestRecordFields(t *testing.T) {
 		t.Errorf("bad conversation data: %v", full.Conversation.Data)
 	}
 
-	str := byKey["codex 59bb842411d b637004a"]
-	if str.Conversation == nil || str.Conversation.ID != "01a03978-33ec-77e1-af76-0dae846c77ae" {
-		t.Errorf("bare string conversation not mapped to ID: %+v", str.Conversation)
+}
+func TestRejectOldSessionFormats(t *testing.T) {
+	if _, ok := Read(testDir(t), "codex 59bb842411d b637004a"); ok {
+		t.Fatal("accepted bare conversation string")
 	}
-	if str.ForkedFrom == nil || str.ForkedFrom.Provider != "codex" ||
-		str.ForkedFrom.Title != "Can you review my changes?" {
-		t.Errorf("bad forked_from: %+v", str.ForkedFrom)
+	dir := t.TempDir()
+	key, _ := sid.SID("codex", "/repo", "")
+	if err := os.WriteFile(filepath.Join(dir, key+".json"), []byte(`{"tool":"codex","cwd":"/repo","instance_id":"abc12345"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Read(dir, key); ok {
+		t.Fatal("accepted a different instance key")
+	}
+	if err := Save(dir, Record{Key: key, Tool: "codex", Cwd: "/repo", InstanceID: "abc12345"}); err == nil {
+		t.Fatal("saved mismatched instance")
 	}
 }
 

@@ -189,7 +189,7 @@ for line in sys.stdin:
 
 	subCtx, subCancel := context.WithCancel(ctx)
 	defer subCancel()
-	ch := sess.Subscribe(subCtx, 0)
+	ch := sess.SubscribeWindow(subCtx, 0, 0, false)
 
 	if err := sess.SendPrompt(ctx, "跑一次测试"); err != nil {
 		t.Fatal(err)
@@ -341,7 +341,7 @@ for line in sys.stdin:
 		ThinkingLevel: "high",
 		RuntimeMode:   sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED,
 	})
-	cCh := cs.Subscribe(ctx, 0)
+	cCh := cs.SubscribeWindow(ctx, 0, 0, false)
 	if err := cs.SendPrompt(ctx, "run tests"); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ for line in sys.stdin:
 		t.Fatal(err)
 	}
 	_, _ = ls.SetConfig(ctx, &sidekickv1.SetSessionConfigRequest{SessionId: ls.ID(), ThinkingLevel: "max"})
-	lCh := ls.Subscribe(ctx, 0)
+	lCh := ls.SubscribeWindow(ctx, 0, 0, false)
 	_ = ls.SendPrompt(ctx, "ask me")
 	waitRuntimeEvent(t, lCh, 4*time.Second, func(e Event) bool {
 		return e.Message != nil && len(e.Message.Parts) > 0 && e.Message.Parts[0].GetToolCall() != nil &&
@@ -401,7 +401,7 @@ for line in sys.stdin:
 			t.Fatalf("%s unexpected config: %+v", tool, as.Config())
 		}
 		_, _ = as.SetConfig(ctx, &sidekickv1.SetSessionConfigRequest{SessionId: as.ID(), ThinkingLevel: "high"})
-		aCh := as.Subscribe(ctx, 0)
+		aCh := as.SubscribeWindow(ctx, 0, 0, false)
 		_ = as.SendPrompt(ctx, "check")
 		aToolStart := waitRuntimeEvent(t, aCh, 4*time.Second, func(e Event) bool {
 			return e.Message != nil && len(e.Message.Parts) > 0 && e.Message.Parts[0].GetToolCall() != nil &&
@@ -543,7 +543,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := ps.Subscribe(ctx, 0)
+	ch := ps.SubscribeWindow(ctx, 0, 0, false)
 
 	// /btw must rewrite to /sidekick-btw and settle to idle upon __sidekick_btw__ notify.
 	if err := ps.SendPrompt(ctx, "/btw 架构怎么分层"); err != nil {
@@ -635,7 +635,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := cs.Subscribe(ctx, 0)
+	ch := cs.SubscribeWindow(ctx, 0, 0, false)
 	_ = cs.SendPrompt(ctx, "trigger question")
 	reqEv := waitRuntimeEvent(t, ch, 4*time.Second, func(e Event) bool {
 		return e.Request != nil && !e.Request.Resolved && e.Request.Kind == sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT
@@ -728,7 +728,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	pCh := ps.Subscribe(ctx, 0)
+	pCh := ps.SubscribeWindow(ctx, 0, 0, false)
 	if err := ps.SendPrompt(ctx, "first"); err != nil {
 		t.Fatal(err)
 	}
@@ -753,7 +753,7 @@ for line in sys.stdin:
 	if !as.Config().SupportsSteer {
 		t.Fatalf("expected acp SupportsSteer=true")
 	}
-	aCh := as.Subscribe(ctx, 0)
+	aCh := as.SubscribeWindow(ctx, 0, 0, false)
 	if err := as.SendPrompt(ctx, "slow turn"); err != nil {
 		t.Fatal(err)
 	}
@@ -992,7 +992,7 @@ for line in sys.stdin:
 		t.Fatalf("canonical DB seq ordering changed: %+v", msgs)
 	}
 
-	ch := sess.Subscribe(ctx, 0)
+	ch := sess.SubscribeWindow(ctx, 0, 0, false)
 	if err := sess.SendPrompt(ctx, "continue"); err != nil {
 		t.Fatal(err)
 	}
@@ -1225,7 +1225,8 @@ func (s *stubRuntimeSession) MessagesPage(uint64, uint64, uint32) ([]*sidekickv1
 	return nil, false, 0
 }
 func (s *stubRuntimeSession) PendingRequests() []*sidekickv1.RuntimeRequest { return nil }
-func (s *stubRuntimeSession) Subscribe(_ context.Context, _ uint64) <-chan Event {
+func (s *stubRuntimeSession) LatestUserSeq() uint64                         { return 0 }
+func (s *stubRuntimeSession) SubscribeWindow(_ context.Context, _ uint64, _ uint32, _ bool) <-chan Event {
 	ch := make(chan Event)
 	close(ch)
 	return ch
@@ -1343,7 +1344,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := sess.Subscribe(ctx, 0)
+	ch := sess.SubscribeWindow(ctx, 0, 0, false)
 	if err := sess.SendPrompt(ctx, "do slow task"); err != nil {
 		t.Fatal(err)
 	}
@@ -1429,7 +1430,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := sess.Subscribe(ctx, 0)
+	ch := sess.SubscribeWindow(ctx, 0, 0, false)
 
 	if err := sess.SendPrompt(ctx, "do slow task"); err != nil {
 		t.Fatal(err)
@@ -1528,7 +1529,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := sess.Subscribe(ctx, 0)
+	ch := sess.SubscribeWindow(ctx, 0, 0, false)
 
 	// Case 1: Interrupt while turn/start hasn't returned turnID yet.
 	sendErr := make(chan error, 1)
@@ -1652,7 +1653,7 @@ for line in sys.stdin:
 	if err != nil {
 		t.Fatal(err)
 	}
-	cCh := cs.Subscribe(ctx, 0)
+	cCh := cs.SubscribeWindow(ctx, 0, 0, false)
 	if err := cs.SendPrompt(ctx, "hi"); err != nil {
 		t.Fatal(err)
 	}
@@ -1676,7 +1677,7 @@ for line in sys.stdin:
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pCh := ps.Subscribe(ctx, 0)
+	pCh := ps.SubscribeWindow(ctx, 0, 0, false)
 	if err := ps.SendPrompt(ctx, "hi"); err != nil {
 		t.Fatal(err)
 	}

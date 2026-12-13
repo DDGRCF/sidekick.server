@@ -43,7 +43,7 @@ for line in sys.stdin:
 			if err != nil {
 				t.Fatal(err)
 			}
-			ch := s.Subscribe(ctx, 0)
+			ch := s.SubscribeWindow(ctx, 0, 0, false)
 			if err := s.SendPrompt(ctx, mode); err != nil {
 				t.Fatal(err)
 			}
@@ -51,7 +51,7 @@ for line in sys.stdin:
 			if mode != "active" {
 				waitRuntimeEvent(t, ch, 3*time.Second, func(e Event) bool { return e.Config != nil && !e.Config.IsRunning })
 			}
-			replay := waitRuntimeEvent(t, s.Subscribe(ctx, 0), 3*time.Second, func(e Event) bool { return e.Request != nil })
+			replay := waitRuntimeEvent(t, s.SubscribeWindow(ctx, 0, 0, false), 3*time.Second, func(e Event) bool { return e.Request != nil })
 			if replay.Request.RequestId != ev.Request.RequestId || len(replay.Request.Questions) != 2 || len(replay.Request.Questions[0].Options) != 2 {
 				t.Fatal(replay.Request)
 			}

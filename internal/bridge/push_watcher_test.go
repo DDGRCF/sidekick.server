@@ -49,7 +49,8 @@ func (f *fakePushSession) PendingRequests() []*sidekickv1.RuntimeRequest {
 	defer f.mu.Unlock()
 	return append([]*sidekickv1.RuntimeRequest(nil), f.pending...)
 }
-func (f *fakePushSession) Subscribe(context.Context, uint64) <-chan runtime.Event {
+func (f *fakePushSession) LatestUserSeq() uint64 { return 0 }
+func (f *fakePushSession) SubscribeWindow(context.Context, uint64, uint32, bool) <-chan runtime.Event {
 	ch := make(chan runtime.Event)
 	close(ch)
 	return ch
