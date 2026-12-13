@@ -74,6 +74,11 @@ func TestParseOmpUsageJSON(t *testing.T) {
 		]
 	}`)
 
+	for _, model := range []string{"", "google/gemini"} {
+		if q := parseOmpUsageJSON(sample, model, 0); q.GetPlan() != "" || len(q.GetWindows()) != 2 {
+			t.Fatalf("ambiguous plan for %q: %v", model, q)
+		}
+	}
 	q := parseOmpUsageJSON(sample, "anthropic/claude-opus-4-6", 0)
 	if q == nil || len(q.GetWindows()) != 2 {
 		t.Fatalf("expected 2 quota windows, got %+v", q)
@@ -295,5 +300,12 @@ for line in sys.stdin:
 	}
 	if !foundBtw {
 		t.Fatalf("expected formatted grok /btw reply")
+	}
+}
+
+func TestOMPPlanOnly(t *testing.T) {
+	q := parseOmpUsageJSON([]byte(`{"reports":[{"provider":"openai-codex","metadata":{"planType":"plus"}}]}`), "openai-codex/gpt-5", 10)
+	if q.GetPlan() != "plus" || len(q.Windows) != 0 {
+		t.Fatal(q)
 	}
 }

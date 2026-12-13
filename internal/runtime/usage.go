@@ -117,7 +117,7 @@ func (b *sessionBase) setQuota(q *sidekickv1.QuotaInfo) {
 	b.mu.Lock()
 	cb := b.onQuota
 	tool := b.tool
-	if b.cfg != nil && !proto.Equal(b.cfg.Quota, cp) {
+	if b.cfg != nil && cp.UpdatedUnixMs >= b.cfg.Quota.GetUpdatedUnixMs() && !proto.Equal(b.cfg.Quota, cp) {
 		b.cfg.Quota = proto.Clone(cp).(*sidekickv1.QuotaInfo)
 		b.emitConfigLocked()
 	}
@@ -1090,12 +1090,12 @@ func parseOmpUsageJSON(raw []byte, activeModel string, updatedUnixMs int64) *sid
 		for _, e := range entries {
 			wins = append(wins, e.win)
 		}
-		if len(wins) == 0 {
-			continue
-		}
 		plan := ""
 		if r.Metadata != nil {
 			plan = strings.TrimSpace(r.Metadata.PlanType)
+		}
+		if len(wins) == 0 && plan == "" {
+			continue
 		}
 		groups = append(groups, reportGroup{preferred: isPreferred, plan: plan, windows: wins})
 	}
@@ -1112,12 +1112,20 @@ func parseOmpUsageJSON(raw []byte, activeModel string, updatedUnixMs int64) *sid
 	if updatedUnixMs == 0 {
 		updatedUnixMs = time.Now().UnixMilli()
 	}
-	q := &sidekickv1.QuotaInfo{
-		Plan:          groups[0].plan,
-		UpdatedUnixMs: updatedUnixMs,
+	q := &sidekickv1.QuotaInfo{UpdatedUnixMs: updatedUnixMs}
+	// Do not present another provider's subscription as the active model's plan.
+	// A global picker has no model, so require an unambiguous report.
+	if groups[0].preferred || (activePrefix == "" && len(groups) == 1) {
+		q.Plan = groups[0].plan
 	}
 	for _, g := range groups {
+		if g.preferred && g.plan != q.Plan {
+			q.Plan = ""
+		}
 		q.Windows = append(q.Windows, g.windows...)
+	}
+	if q.Plan == "" && len(q.Windows) == 0 {
+		return nil
 	}
 	return q
 }

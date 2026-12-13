@@ -19,6 +19,7 @@ type acpPendingCall struct {
 }
 
 type acpServerReq struct {
+	form     *inputForm
 	rpcID    json.RawMessage
 	method   string
 	toolName string
@@ -86,6 +87,8 @@ type acpRPCSession struct {
 	replayAnonIndex int
 	replayBlock     int
 
+	usagePath    string
+	hasLiveUsage bool
 	usageMu      sync.Mutex
 	ctxUsage     *sidekickv1.ContextUsage
 	modelCtxWins map[string]uint64
@@ -116,6 +119,7 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	s := &acpRPCSession{
+		usagePath:     spec.ResumePath,
 		sessionBase:   newSessionBase(spec, initialMode),
 		proc:          proc,
 		cancel:        cancel,
@@ -180,6 +184,9 @@ func startACPRPC(ctx context.Context, spec StartSpec) (*acpRPCSession, error) {
 			return nil, fmt.Errorf("%s acp session/load %q: %w", bin, spec.ResumeConvID, loadErr)
 		}
 		s.applySessionSetupResult(spec.ResumeConvID, resp.Result)
+		if spec.Tool == "opencode" {
+			s.restoreOpenCodeUsage(initCtx)
+		}
 		if spec.Tool == "antigravity" {
 			if s.Config().GetContextUsage() == nil {
 				if _, _, u := ReadAntigravityTranscriptSnapshot(spec.ResumeConvID); u != nil {
@@ -737,6 +744,10 @@ func (s *acpRPCSession) Compact(_ context.Context, instructions string) error {
 
 func (s *acpRPCSession) RefreshUsage(ctx context.Context) {
 	if s.tool != "antigravity" {
+		if s.tool == "opencode" {
+			s.restoreOpenCodeUsage(ctx)
+		}
+		s.refreshProviderQuota(ctx)
 		return
 	}
 	q := fetchAntigravityQuota(ctx, s.cmdFactory, s.cwd, s.Config().GetModel(), 15*time.Second)
@@ -759,6 +770,7 @@ func (s *acpRPCSession) applyContextUsageUpdate(used, size uint64) {
 		cur.MaxTokens = s.ctxUsage.MaxTokens
 	}
 	cur.UsedTokens = used
+	s.hasLiveUsage = true
 	if size > 0 {
 		cur.MaxTokens = size
 	}
@@ -804,6 +816,9 @@ func (s *acpRPCSession) recordACPModelContextWindows(models []struct {
 func (s *acpRPCSession) lookupModelContextWindowLocked(modelID string) uint64 {
 	if w := s.modelCtxWins[strings.TrimSpace(modelID)]; w > 0 {
 		return w
+	}
+	if s.tool == "opencode" {
+		return 0
 	}
 	for _, w := range s.modelCtxWins {
 		if w > 0 {
@@ -926,7 +941,7 @@ func (s *acpRPCSession) applyPromptUsage(raw json.RawMessage) {
 	cur.OutputTokens = u.OutputTokens
 	cur.CacheReadTokens = u.CachedReadTokens
 	cur.CacheWriteTokens = u.CachedWriteTokens
-	if cur.UsedTokens == 0 {
+	if cur.UsedTokens == 0 || (s.tool == "opencode" && !s.hasLiveUsage) {
 		cur.UsedTokens = total
 	}
 	if cur.MaxTokens == 0 {
@@ -1148,13 +1163,21 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 	}
 	s.srvMu.Lock()
 	sr, ok := s.srvReqs[req.RequestId]
+	var result any
+	if sr.form != nil {
+		r, err := sr.form.result(req)
+		if err != nil {
+			s.srvMu.Unlock()
+			return err
+		}
+		result = r
+	}
 	delete(s.srvReqs, req.RequestId)
 	s.srvMu.Unlock()
 	if !ok {
 		return fmt.Errorf("request %s not found", req.RequestId)
 	}
 
-	var result any
 	var autoApproveOthers []struct {
 		reqID string
 		sr    acpServerReq
@@ -1196,23 +1219,6 @@ func (s *acpRPCSession) RespondRequest(_ context.Context, req *sidekickv1.Respon
 			} else {
 				result = map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
 			}
-		}
-	} else {
-		if req.Cancelled {
-			result = map[string]any{"action": "cancel"}
-		} else {
-			content := make(map[string]any)
-			for _, a := range req.Answers {
-				if strings.TrimSpace(a.CustomText) != "" {
-					content[a.QuestionId] = strings.TrimSpace(a.CustomText)
-				} else if len(a.SelectedValues) > 0 {
-					content[a.QuestionId] = a.SelectedValues[0]
-				}
-			}
-			if len(content) == 0 && strings.TrimSpace(req.Feedback) != "" {
-				content["response"] = strings.TrimSpace(req.Feedback)
-			}
-			result = map[string]any{"action": "accept", "content": content}
 		}
 	}
 
@@ -1313,11 +1319,21 @@ func (s *acpRPCSession) upsertACPToolCall(callID, name, inputJSON string, status
 	s.streamMu.Lock()
 	seq := s.toolCallSeq[callID]
 	meta := s.toolMeta[callID]
-	if strings.TrimSpace(name) != "" {
-		meta.name = strings.TrimSpace(name)
+	// OpenCode can replace the tool title with a filename or a command
+	// description. Keep the action stable as the same call receives updates.
+	name = strings.TrimSpace(name)
+	if s.tool == "opencode" {
+		switch strings.ToLower(meta.name) {
+		case "edit", "read", "write", "bash", "grep", "glob", "todowrite", "apply_patch":
+			name = meta.name
+		}
 	}
-	if strings.TrimSpace(inputJSON) != "" && strings.TrimSpace(inputJSON) != "null" {
-		meta.input = strings.TrimSpace(inputJSON)
+	if name != "" {
+		meta.name = name
+	}
+	inputJSON = strings.TrimSpace(inputJSON)
+	if inputJSON != "" && inputJSON != "null" && (s.tool != "opencode" || inputJSON != "{}" || meta.input == "") {
+		meta.input = inputJSON
 	}
 	effName := chooseNonEmpty(meta.name, "tool")
 	effInput := chooseNonEmpty(meta.input, "{}")
@@ -1462,6 +1478,13 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 	}
 	model := s.currentModel()
 	switch u.SessionUpdate {
+	case "available_commands_update":
+		var catalog struct {
+			Commands []commandSpec `json:"availableCommands"`
+		}
+		if json.Unmarshal(rawEnv.Update, &catalog) == nil {
+			s.replaceCommands(catalog.Commands)
+		}
 	case "user_message_chunk":
 		if replaying {
 			s.recordReplayText(u.SessionUpdate, replayMessageID, extractACPOutputText(nil, u.Content))
@@ -1640,26 +1663,14 @@ func (s *acpRPCSession) handleServerRequest(msg jsonRPCResponse) {
 	}
 
 	if msg.Method == "elicitation/create" || msg.Method == "session/elicitation" {
-		var p struct {
-			Message string `json:"message"`
+		req, form := parseInputForm(reqID, msg.Params)
+		if req == nil {
+			_ = s.proc.writeLine(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"action": "cancel"}})
+			return
 		}
-		_ = json.Unmarshal(msg.Params, &p)
 		s.srvMu.Lock()
-		s.srvReqs[reqID] = acpServerReq{rpcID: msg.ID, method: msg.Method}
+		s.srvReqs[reqID] = acpServerReq{rpcID: msg.ID, method: msg.Method, form: form}
 		s.srvMu.Unlock()
-		s.openRequest(&sidekickv1.RuntimeRequest{
-			RequestId:   reqID,
-			Kind:        sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT,
-			Title:       "需要你的输入",
-			Dismissible: true,
-			Questions: []*sidekickv1.RuntimeQuestion{
-				{
-					Id:                "response",
-					Header:            "输入",
-					Question:          chooseNonEmpty(p.Message, "请补充信息"),
-					AllowCustomAnswer: true,
-				},
-			},
-		})
+		s.openRequest(req)
 	}
 }

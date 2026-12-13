@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -216,27 +217,33 @@ func randomInstanceID() string {
 }
 
 func loadAllHistoryMessages(ctx context.Context, p history.Parser, h history.Handle) ([]*sidekickv1.Message, error) {
+	// The first page is the tail. Its more flag points *backward*. Reading
+	// forward from that tail and reseeding at 1 reuses old phone cursors.
 	var out []*sidekickv1.Message
-	var after uint64
+	var before uint64
 	for {
-		page, more, err := p.Messages(ctx, h, after, 0, 500)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, more, err := p.Messages(ctx, h, 0, before, 500)
 		if err != nil {
 			return nil, err
 		}
-		progressed := false
-		for _, msg := range page {
-			if msg == nil || msg.Seq <= after {
+		previous := before
+		for i := len(page) - 1; i >= 0; i-- {
+			msg := page[i]
+			if msg == nil || msg.Seq == 0 || (before != 0 && msg.Seq >= before) {
 				continue
 			}
 			out = append(out, msg)
-			after = msg.Seq
-			progressed = true
+			before = msg.Seq
 		}
 		if !more {
+			slices.Reverse(out)
 			return out, nil
 		}
-		if !progressed {
-			return nil, fmt.Errorf("history pagination made no progress after seq %d", after)
+		if previous == before {
+			return nil, fmt.Errorf("history pagination made no progress before seq %d", before)
 		}
 	}
 }
@@ -322,6 +329,15 @@ func (m *Manager) Start(ctx context.Context, tool, cwd, resumeConvID, instanceID
 	}
 
 	if base := extractSessionBase(sess); base != nil {
+		if (canonical == "codex" || canonical == "claude") && resumePath != "" && sess.Config().GetContextUsage() == nil {
+			if _, _, u := ReadTranscriptSnapshotByPath(canonical, resumePath); u != nil {
+				base.mu.Lock()
+				if base.cfg.ContextUsage == nil {
+					base.cfg.ContextUsage = u
+				}
+				base.mu.Unlock()
+			}
+		}
 		base.mu.Lock()
 		base.onQuota = m.RecordQuota
 		existingQuota := base.cfg.GetQuota()

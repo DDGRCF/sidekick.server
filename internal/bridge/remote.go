@@ -278,6 +278,9 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 			return
 		}
 		reset := req.AfterSeq > 0 && len(msgs) == 0 && latestSeq < req.AfterSeq
+		if reset {
+			chatTraceWarn("history.reset", "peer", shortID(peerID), "req", f.Id, "conv", shortID(req.ConversationId), "after", req.AfterSeq, "latest", latestSeq)
+		}
 		h.reply(ctx, peerID, f.Id, &sidekickv1.Frame{
 			Body: &sidekickv1.Frame_Messages_{Messages_: &sidekickv1.GetMessagesResponse{
 				Messages: msgs,
@@ -296,8 +299,13 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 	case *sidekickv1.Frame_Input:
 		req := body.Input
 		h.markRemoteInput(req.SessionId)
+		started := time.Now()
+		if req.Submit {
+			chatTrace("input.received", "peer", shortID(peerID), "req", f.Id, "sid", shortID(req.SessionId), "bytes", len(req.Text))
+		}
 		actualSID, err := h.Svc.InputTo(reqCtx, peerID, req.SessionId, req.Text, req.Submit)
 		if err != nil {
+			chatTraceWarn("input.failed", "peer", shortID(peerID), "req", f.Id, "sid", shortID(req.SessionId), "type", fmt.Sprintf("%T", err))
 			h.replyErr(ctx, peerID, f.Id, err)
 			return
 		}
@@ -307,7 +315,7 @@ func (h *RemoteHandler) processFrame(ctx context.Context, peerID string, f *side
 			"requested", shortID(req.SessionId),
 			"actual", shortID(actualSID),
 			"submit", req.Submit,
-			"text", shortText(req.Text, 32),
+			"req", f.Id, "bytes", len(req.Text), "elapsedMs", time.Since(started).Milliseconds(),
 		)
 		// The "thinking" draft must reach the peer that is watching the session it
 		// addressed, so it stays on the requested id even when the write was
@@ -800,11 +808,13 @@ func (h *RemoteHandler) sendEvent(ctx context.Context, peerID string, ev *sideki
 		)
 		return
 	}
-	_ = h.Send(ctx, peerID, &sidekickv1.Frame{
+	if err := h.Send(ctx, peerID, &sidekickv1.Frame{
 		Version: sidekickv1.ProtocolVersion_PROTOCOL_VERSION_2,
 		Id:      0, // 0 indicates asynchronous server-initiated event.
 		Body:    &sidekickv1.Frame_Event{Event: ev},
-	})
+	}); err != nil && ctx.Err() == nil {
+		chatTraceWarn("event.send_failed", "peer", shortID(peerID), "sid", shortID(ev.SessionId), "event", ev.EventSeq, "seq", ev.GetMessage().GetSeq(), "type", fmt.Sprintf("%T", err))
+	}
 }
 
 func (h *RemoteHandler) unsubscribe(peerID, sessionID string) {
@@ -1628,6 +1638,8 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 	} else {
 		ch = rtSess.Subscribe(ctx, effectiveAfterSeq)
 	}
+	var window rpcTraceWindow
+	defer window.flush(peerID, sid, "unsubscribe")
 	lastNotifyStatus := ""
 	var lastNotifyDraftAt time.Time
 	for {
@@ -1659,6 +1671,7 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 			}
 			if ev.Message != nil && !notifyOnly {
 				msg := ev.Message
+				window.observe(msg)
 				if h.Svc.Media != nil {
 					if enriched := h.Svc.Media.EnrichMessages(rtSess.Cwd(), []*sidekickv1.Message{msg}); len(enriched) == 1 {
 						msg = enriched[0]
@@ -1683,6 +1696,10 @@ func (h *RemoteHandler) streamRPCSession(ctx context.Context, peerID, sid string
 			}
 			if ev.Draft != nil {
 				if !notifyOnly {
+					window.drafts++
+					if !ev.Draft.Active {
+						window.flush(peerID, sid, "idle")
+					}
 					chatTraceDebug("draft.emit",
 						"sid", shortID(sid),
 						"source", "rpc",

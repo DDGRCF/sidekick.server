@@ -17,7 +17,7 @@ type quotaCache struct {
 	quota       *sidekickv1.QuotaInfo
 	fetched     time.Time
 	lastAttempt time.Time
-	inFlight    bool
+	inFlight    chan struct{}
 }
 
 // get returns whatever is cached right now and, when the entry is stale, refreshes it in the
@@ -40,9 +40,9 @@ func (c *quotaCache) get(
 	}
 	// A failed refresh keeps the last good value and still observes backoff.
 	retryOK := c.lastAttempt.IsZero() || !c.lastAttempt.After(fetched) || time.Since(c.lastAttempt) >= retryAfter
-	warm := stale && retryOK && !c.inFlight && factory == nil
+	warm := stale && retryOK && c.inFlight == nil && factory == nil
 	if warm {
-		c.inFlight = true
+		c.inFlight = make(chan struct{})
 	}
 	c.mu.Unlock()
 
@@ -50,7 +50,8 @@ func (c *quotaCache) get(
 		go func() {
 			defer func() {
 				c.mu.Lock()
-				c.inFlight = false
+				close(c.inFlight)
+				c.inFlight = nil
 				c.mu.Unlock()
 			}()
 			q := fetch(context.Background())
@@ -86,3 +87,46 @@ func fillQuota(
 	}
 	mergeNewerQuota(out, tool, cache.get(ttl, retryAfter, factory, fetch))
 }
+
+// Session refresh joins the same in-flight request as the dashboard. Push
+// its result to the subscribed session without waiting for the next list poll.
+func (b *sessionBase) refreshProviderQuota(ctx context.Context) {
+	var cache *quotaCache
+	var ttl time.Duration
+	var fetch func(context.Context) *sidekickv1.QuotaInfo
+	switch b.tool {
+	case "opencode":
+		cache, ttl, fetch = &opencodeQuotaCache, opencodeQuotaTTL, fetchOpenCodeQuota
+	case "devin":
+		cache, ttl, fetch = &devinQuotaCache, devinQuotaTTL, fetchDevinQuota
+	case "grok":
+		cache, ttl, fetch = &grokQuotaCache, grokQuotaTTL, fetchGrokQuota
+	case "claude":
+		cache, ttl, fetch = &claudeQuotaCache, claudeQuotaTTL, fetchClaudeQuota
+	default:
+		return
+	}
+	cache.get(ttl, grokQuotaFailureRetryAfter, b.cmdFactory, fetch)
+	b.publishCachedQuota(ctx, cache)
+}
+
+func (b *sessionBase) publishCachedQuota(ctx context.Context, cache *quotaCache) {
+	cache.mu.Lock()
+	done := cache.inFlight
+	cache.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+	}
+	cache.mu.Lock()
+	q := cache.quota
+	cache.mu.Unlock()
+	if q != nil && !b.isClosed() {
+		b.setQuota(q)
+	}
+}
+
+func (s *claudeRPCSession) RefreshUsage(ctx context.Context) { s.refreshProviderQuota(ctx) }

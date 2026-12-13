@@ -98,3 +98,24 @@ func TestQuotaNewestObservationWins(t *testing.T) {
 		t.Fatal("older cached snapshot replaced newer quota")
 	}
 }
+
+func TestSessionQuotaPushJoinsDashboardRefresh(t *testing.T) {
+	// Use an isolated cache to avoid contacting the provider.
+	var cache quotaCache
+	release := make(chan struct{})
+	cache.get(time.Minute, time.Minute, nil, func(context.Context) *sidekickv1.QuotaInfo {
+		<-release
+		return &sidekickv1.QuotaInfo{UpdatedUnixMs: 20, Plan: "current"}
+	})
+	base := newSessionBase(StartSpec{Tool: "opencode", SID: "test"}, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); base.publishCachedQuota(ctx, &cache) }()
+	close(release)
+	<-done
+	base.setQuota(&sidekickv1.QuotaInfo{UpdatedUnixMs: 10, Plan: "older"})
+	if got := base.Config().GetQuota().GetPlan(); got != "current" {
+		t.Fatalf("quota = %q", got)
+	}
+}

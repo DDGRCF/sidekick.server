@@ -167,7 +167,8 @@ func (s *claudeRPCSession) applyInitializeResponse(raw json.RawMessage) {
 		Response struct {
 			Subtype  string `json:"subtype"`
 			Response struct {
-				Models []struct {
+				Commands []commandSpec `json:"commands"`
+				Models   []struct {
 					Value                 string   `json:"value"`
 					DisplayName           string   `json:"displayName"`
 					SupportsEffort        *bool    `json:"supportsEffort"`
@@ -182,6 +183,7 @@ func (s *claudeRPCSession) applyInitializeResponse(raw json.RawMessage) {
 	var opts []*sidekickv1.ModelOption
 	defaultLvls := []string{"off", "low", "medium", "high"}
 	var activeLevels []string
+	s.replaceCommands(env.Response.Response.Commands)
 	for i, m := range env.Response.Response.Models {
 		if m.Value == "" {
 			continue

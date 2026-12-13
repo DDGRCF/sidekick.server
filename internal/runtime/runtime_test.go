@@ -1146,18 +1146,25 @@ func (p pagingTestParser) Find(context.Context, string, string) (history.Handle,
 	return history.Handle{}, nil
 }
 func (p pagingTestParser) Messages(_ context.Context, _ history.Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
-	_ = beforeSeq
-	var out []*sidekickv1.Message
-	for seq := uint64(1); seq <= uint64(p.total); seq++ {
-		if seq <= afterSeq {
-			continue
-		}
-		out = append(out, &sidekickv1.Message{Seq: seq, Id: fmt.Sprintf("m%d", seq)})
-		if limit > 0 && uint32(len(out)) >= limit {
-			break
+	// Match the provider contract: zero cursors return the newest page.
+	end := uint64(p.total)
+	if beforeSeq > 0 && beforeSeq <= end {
+		end = beforeSeq - 1
+	}
+	start := afterSeq + 1
+	more := false
+	if end >= start && end-start+1 > uint64(limit) {
+		more = true
+		if afterSeq > 0 {
+			end = afterSeq + uint64(limit)
+		} else {
+			start = end - uint64(limit) + 1
 		}
 	}
-	more := afterSeq+uint64(len(out)) < uint64(p.total)
+	var out []*sidekickv1.Message
+	for seq := start; seq <= end; seq++ {
+		out = append(out, &sidekickv1.Message{Seq: seq, Id: fmt.Sprintf("m%d", seq)})
+	}
 	return out, more, nil
 }
 func (p pagingTestParser) Watch(context.Context, history.Handle) (<-chan history.Event, error) {
@@ -1165,12 +1172,24 @@ func (p pagingTestParser) Watch(context.Context, history.Handle) (<-chan history
 }
 
 func TestLoadAllHistoryMessagesPagesPastSinglePageLimit(t *testing.T) {
-	msgs, err := loadAllHistoryMessages(context.Background(), pagingTestParser{total: 1201}, history.Handle{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(msgs) != 1201 || msgs[len(msgs)-1].Seq != 1201 {
-		t.Fatalf("expected complete 1201-message chain, got len=%d last=%+v", len(msgs), msgs[len(msgs)-1])
+	for _, total := range []int{0, 1, 500, 501, 805, 1201} {
+		msgs, err := loadAllHistoryMessages(context.Background(), pagingTestParser{total: total}, history.Handle{})
+		if err != nil || len(msgs) != total {
+			t.Fatalf("want %d messages, got %d, err=%v", total, len(msgs), err)
+		}
+		for i, m := range msgs {
+			if m.Seq != uint64(i+1) {
+				t.Fatalf("message %d has seq %d", i, m.Seq)
+			}
+		}
+		b := newTestBase(t)
+		b.seedMessages(msgs)
+		b.appendMessage(sidekickv1.Role_ROLE_USER, "prompt", "", textPart("continue"))
+		b.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "answer", "", textPart("done"))
+		delta := b.Messages(uint64(total), 10)
+		if len(delta) != 2 || delta[0].Id != "prompt" || delta[1].Id != "answer" {
+			t.Fatalf("bad resume after %d: %v", total, delta)
+		}
 	}
 }
 

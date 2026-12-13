@@ -55,16 +55,6 @@ func shortID(id string) string {
 	return id[:12]
 }
 
-// shortText previews prompt text for logs; full prompts are never logged here.
-func shortText(s string, limit int) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.TrimSpace(s)
-	if len(s) <= limit {
-		return s
-	}
-	return s[:limit] + "…"
-}
-
 // seqOf returns the lowest (lowest=true) or highest seq in msgs, 0 when empty.
 func seqOf(msgs []*sidekickv1.Message, lowest bool) uint64 {
 	var out uint64
@@ -77,4 +67,34 @@ func seqOf(msgs []*sidekickv1.Message, lowest bool) uint64 {
 		}
 	}
 	return out
+}
+
+// Count emitted frames, including replays and in-place tool updates. Do not
+// retain message content or allocate a log record for each streaming delta.
+type rpcTraceWindow struct {
+	high                        uint64
+	users, texts, tools, drafts int
+}
+
+func (w *rpcTraceWindow) observe(m *sidekickv1.Message) {
+	w.high = max(w.high, m.GetSeq())
+	if m.GetRole() == sidekickv1.Role_ROLE_USER {
+		w.users++
+		return
+	}
+	for _, p := range m.GetParts() {
+		if p.GetText() != nil {
+			w.texts++
+		}
+		if p.GetToolCall() != nil {
+			w.tools++
+		}
+	}
+}
+func (w *rpcTraceWindow) flush(peer, sid, reason string) {
+	if w.high == 0 && w.drafts == 0 {
+		return
+	}
+	chatTrace("rpc.window", "peer", shortID(peer), "sid", shortID(sid), "reason", reason, "maxSeq", w.high, "userFrames", w.users, "textParts", w.texts, "toolFrames", w.tools, "drafts", w.drafts)
+	*w = rpcTraceWindow{}
 }

@@ -122,7 +122,11 @@ func (s *Service) GetSessionConfig(ctx context.Context, sessionID string) (*side
 			var snapCU *sidekickv1.ContextUsage
 			if s.History != nil {
 				if h, _, hErr := s.History.Find(ctx, ms.Tool, convID); hErr == nil && h.Path != "" {
-					snapModel, snapThinking, snapCU = runtime.ReadTranscriptSnapshotByPath(ms.Tool, h.Path)
+					if ms.Tool == "opencode" {
+						snapModel, snapCU = runtime.ReadOpenCodeContext(ctx, h.Path, convID)
+					} else {
+						snapModel, snapThinking, snapCU = runtime.ReadTranscriptSnapshotByPath(ms.Tool, h.Path)
+					}
 				}
 			}
 			if snapModel == "" && snapCU == nil && runtime.CanonicalTool(ms.Tool) == "antigravity" {

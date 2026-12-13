@@ -36,7 +36,15 @@ func readOpenCodeGoKey() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := os.ReadFile(filepath.Join(home, ".local", "share", "opencode", "auth.json"))
+	dir := strings.TrimSpace(os.Getenv("OPENCODE_DATA"))
+	if dir == "" {
+		data := strings.TrimSpace(os.Getenv("XDG_DATA_HOME"))
+		if data == "" {
+			data = filepath.Join(home, ".local", "share")
+		}
+		dir = filepath.Join(data, "opencode")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "auth.json"))
 	if err != nil {
 		return "", err
 	}

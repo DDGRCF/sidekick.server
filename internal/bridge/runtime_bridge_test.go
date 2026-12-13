@@ -561,3 +561,19 @@ func TestGetSessionConfigTmuxAntigravityIncludesQuotaAndTranscriptSnapshot(t *te
 		t.Fatalf("expected recorded Antigravity quota attached, got %+v", got.GetQuota())
 	}
 }
+
+func TestRPCTraceWindowTracksFramesWithoutCountingUserTextAsOutput(t *testing.T) {
+	var window rpcTraceWindow
+	text := &sidekickv1.Part{Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "sensitive"}}}
+	tool := &sidekickv1.Part{Kind: &sidekickv1.Part_ToolCall{ToolCall: &sidekickv1.ToolCallPart{CallId: "t"}}}
+	window.observe(&sidekickv1.Message{Seq: 501, Role: sidekickv1.Role_ROLE_USER, Parts: []*sidekickv1.Part{text}})
+	window.observe(&sidekickv1.Message{Seq: 503, Role: sidekickv1.Role_ROLE_ASSISTANT, Parts: []*sidekickv1.Part{text, tool}})
+	window.observe(&sidekickv1.Message{Seq: 502, Role: sidekickv1.Role_ROLE_ASSISTANT, Parts: []*sidekickv1.Part{tool}})
+	if window.high != 503 || window.users != 1 || window.texts != 1 || window.tools != 2 {
+		t.Fatalf("unexpected counters: %+v", window)
+	}
+	window.flush("peer", "session", "idle")
+	if window != (rpcTraceWindow{}) {
+		t.Fatalf("stale counts: %+v", window)
+	}
+}

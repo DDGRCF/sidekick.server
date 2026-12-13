@@ -165,9 +165,52 @@ func (s *Service) ListCommands(ctx context.Context, sessionID, reqTool, reqCwd s
 		tool = resolvedTool
 	}
 	homeDir, _ := os.UserHomeDir()
-	return &sidekickv1.ListCommandsResponse{
-		Commands: DiscoverCommands(homeDir, tool, cwd),
-	}, nil
+	if s.Runtime != nil && sessionID != "" {
+		if live, ok := s.Runtime.Get(sessionID).(interface {
+			RuntimeCommands(context.Context) []*sidekickv1.SlashCommand
+		}); ok {
+			return &sidekickv1.ListCommandsResponse{Commands: rpcCommands(homeDir, resolvedTool, cwd, live.RuntimeCommands(ctx))}, nil
+		}
+	}
+	return &sidekickv1.ListCommandsResponse{Commands: DiscoverCommands(homeDir, tool, cwd)}, nil
+}
+
+// Native RPC sessions have no terminal menu. Offer only App actions,
+// advertised commands and explicitly supported prompt/skill sources.
+func rpcCommands(home, tool, cwd string, advertised []*sidekickv1.SlashCommand) []*sidekickv1.SlashCommand {
+	seen := map[string]bool{}
+	var out []*sidekickv1.SlashCommand
+	add := func(commands []*sidekickv1.SlashCommand) {
+		for _, c := range commands {
+			key := strings.ToLower(c.GetName())
+			if key != "" && !seen[key] {
+				seen[key] = true
+				out = append(out, c)
+			}
+		}
+	}
+	for _, c := range CoreBuiltinCommands(tool) {
+		switch c.Name {
+		case "compact", "btw", "model", "thinking", "settings", "approvals", "context", "diff", "status":
+			add([]*sidekickv1.SlashCommand{c})
+		}
+	}
+	for _, v := range [][2]string{{"btw", "旁白追问"}, {"model", "切换模型"}, {"context", "查看上下文用量"}, {"quota", "查看可用额度"}, {"diff", "查看工作区改动"}} {
+		add([]*sidekickv1.SlashCommand{{Name: v[0], Description: v[1], Source: sidekickv1.SlashCommandSource_SLASH_COMMAND_SOURCE_BUILTIN}})
+	}
+	add(advertised)
+	add(sidekickBuiltinPrompts())
+	if tool == "codex" {
+		for _, dir := range []string{cwd, home} {
+			if dir == "" {
+				continue
+			}
+			for _, folder := range []string{".agents", ".codex"} {
+				add(scanSkillsDir(filepath.Join(dir, folder, "skills")))
+			}
+		}
+	}
+	return out
 }
 
 // DiscoverCommands combines core built-in CLI commands with real filesystem

@@ -1045,6 +1045,13 @@ func (s *piRPCSession) handleLine(raw []byte) {
 	}
 
 	switch env.Type {
+	case "available_commands_update":
+		var catalog struct {
+			Commands []commandSpec `json:"commands"`
+		}
+		if json.Unmarshal(raw, &catalog) == nil {
+			s.replaceCommands(catalog.Commands)
+		}
 	case "agent_start":
 		if s.stopping.Load() {
 			s.stopping.Store(false)

@@ -299,12 +299,14 @@ func extractSessionBase(s Session) *sessionBase {
 }
 
 type sessionBase struct {
-	sid        string
-	tool       string
-	cwd        string
-	instanceID string
-	stateDir   string
-	cmdFactory CommandFactory
+	commands        []*sidekickv1.SlashCommand
+	commandsChecked time.Time
+	sid             string
+	tool            string
+	cwd             string
+	instanceID      string
+	stateDir        string
+	cmdFactory      CommandFactory
 
 	mu               sync.Mutex
 	onQuota          func(tool string, q *sidekickv1.QuotaInfo)

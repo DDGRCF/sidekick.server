@@ -162,3 +162,24 @@ func TestRemoteHandlerListFilesAndCommandsFrames(t *testing.T) {
 		t.Fatalf("expected /compact first for codex commands frame, got %+v", replies[2])
 	}
 }
+
+func TestRPCCommandsOnlyIncludeSupportedActions(t *testing.T) {
+	for _, tool := range []string{"pi", "omp", "claude", "codex", "opencode", "grok", "antigravity", "devin"} {
+		cmds := rpcCommands("", tool, "", []*sidekickv1.SlashCommand{{Name: "review", Description: "agent review"}})
+		byName := map[string]*sidekickv1.SlashCommand{}
+		for _, c := range cmds {
+			if byName[c.Name] != nil {
+				t.Fatal("duplicate", c.Name)
+			}
+			byName[c.Name] = c
+		}
+		for _, name := range []string{"compact", "model", "btw", "context", "quota", "diff"} {
+			if byName[name] == nil {
+				t.Fatal(tool, name)
+			}
+		}
+		if byName["clear"] != nil || byName["tree"] != nil || byName["review"].GetDescription() != "agent review" {
+			t.Fatal(tool, cmds)
+		}
+	}
+}

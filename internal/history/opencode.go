@@ -408,3 +408,45 @@ func opencodeWatchSignature(ctx context.Context, root, convID string) (string, e
 	}
 	return fmt.Sprintf("%d:%d", count, latest), nil
 }
+
+// OpenCodeUsage reads the most recent usable model response, not the sum of
+// all turns. A pending assistant row can already exist with zero token counts.
+func OpenCodeUsage(ctx context.Context, path, conversation string) (string, string, *sidekickv1.ContextUsage) {
+	if path == "" || conversation == "" {
+		return "", "", nil
+	}
+	db, err := openOpenCodeRO(path)
+	if err != nil {
+		return "", "", nil
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := db.QueryContext(ctx, `SELECT json_extract(data,'$.providerID'),json_extract(data,'$.modelID'),json_extract(data,'$.tokens')
+ FROM message WHERE session_id=? AND json_extract(data,'$.role')='assistant'
+ ORDER BY time_created DESC,id DESC LIMIT 8`, conversation)
+	if err != nil {
+		return "", "", nil
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var provider, model string
+		var raw []byte
+		if rows.Scan(&provider, &model, &raw) != nil {
+			continue
+		}
+		var t struct {
+			Total, Input, Output, Reasoning uint64
+			Cache                           struct{ Read, Write uint64 }
+		}
+		if json.Unmarshal(raw, &t) != nil {
+			continue
+		}
+		if t.Total == 0 {
+			t.Total = t.Input + t.Output + t.Reasoning + t.Cache.Read + t.Cache.Write
+		}
+		if t.Total == 0 {
+			continue
+		}
+		return provider, model, &sidekickv1.ContextUsage{UsedTokens: t.Total, InputTokens: t.Input, OutputTokens: t.Output, CacheReadTokens: t.Cache.Read, CacheWriteTokens: t.Cache.Write, Percent: -1}
+	}
+	return "", "", nil
+}

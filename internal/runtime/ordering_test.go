@@ -243,9 +243,9 @@ func TestACPProgressOrder(t *testing.T) {
 					emit(`"sessionUpdate":"tool_call_update","toolCallId":"read","status":"completed","rawOutput":"ok"`)
 					text("2", "定位到")
 					text("2", "了。")
-					emit(`"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"in_progress","title":"edit"`)
+					emit(`"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"in_progress","title":"edit","rawInput":{"filePath":"main.kt"}`)
 					text("3", "已")
-					emit(`"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"`)
+					emit(`"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed","title":"main.kt","rawInput":{}`)
 					text("3", "完成。")
 					if mode == "live" {
 						s.finalizePromptTurn()
@@ -258,6 +258,9 @@ func TestACPProgressOrder(t *testing.T) {
 						if got := msgs[i].Parts[0].GetText().GetText(); got != want {
 							t.Errorf("message %d: got %q, want %q", i, got, want)
 						}
+					}
+					if call := msgs[4].Parts[0].GetToolCall(); agent == "opencode" && (call.GetName() != "edit" || call.GetInputJson() != `{"filePath":"main.kt"}`) {
+						t.Fatalf("lost action or target on completion: %v", call)
 					}
 					if msgs[1].Parts[0].GetToolCall().GetCallId() != "read" || msgs[2].Parts[0].GetToolResult().GetCallId() != "read" || msgs[4].Parts[0].GetToolCall().GetCallId() != "edit" {
 						t.Fatal(msgs)

@@ -30,10 +30,13 @@ type codexPendingCall struct {
 }
 
 type codexServerReq struct {
-	rpcID       json.RawMessage
-	method      string
-	tool        string
-	questionIDs []string
+	form           *inputForm
+	permissions    json.RawMessage
+	rpcID          json.RawMessage
+	method         string
+	tool           string
+	questionIDs    []string
+	asyncQuestions []*sidekickv1.RuntimeQuestion
 }
 
 type codexToolMeta struct {
@@ -645,10 +648,17 @@ func (s *codexRPCSession) cancelPendingRequests() {
 
 	for reqID, sr := range reqs {
 		s.resolveRequest(reqID)
+		if len(sr.asyncQuestions) > 0 {
+			continue
+		}
 		var rawID any
 		_ = json.Unmarshal(sr.rpcID, &rawID)
 		var result any
 		switch sr.method {
+		case "mcpServer/elicitation/request":
+			result = map[string]any{"action": "cancel"}
+		case "item/permissions/requestApproval":
+			result = map[string]any{"permissions": map[string]any{}, "scope": "turn"}
 		case "item/tool/requestUserInput":
 			answers := make(map[string]map[string]any, len(sr.questionIDs))
 			for _, qid := range sr.questionIDs {
@@ -757,20 +767,57 @@ func (s *codexRPCSession) finishInterruptedTurn() {
 	s.setRunning(false)
 }
 
-func (s *codexRPCSession) RespondRequest(_ context.Context, req *sidekickv1.RespondRuntimeRequest) error {
+func (s *codexRPCSession) RespondRequest(ctx context.Context, req *sidekickv1.RespondRuntimeRequest) error {
 	if req == nil || strings.TrimSpace(req.RequestId) == "" {
 		return errors.New("missing request_id")
 	}
 	s.srvReqMu.Lock()
 	sr, ok := s.srvReqs[req.RequestId]
+	var result any
+	if sr.form != nil {
+		r, err := sr.form.result(req)
+		if err != nil {
+			s.srvReqMu.Unlock()
+			return err
+		}
+		result = r
+	}
 	delete(s.srvReqs, req.RequestId)
 	s.srvReqMu.Unlock()
 	if !ok {
 		return fmt.Errorf("request %s not found", req.RequestId)
 	}
 
-	var result any
+	if len(sr.asyncQuestions) > 0 {
+		// No JSON-RPC response is expected for questions embedded in agent messages.
+		// Claim once above, and allow retry if the turn rejected the answer.
+		if !req.Cancelled {
+			text := asyncAnswerText(sr.asyncQuestions, req)
+			var err error
+			if text == "" {
+				err = errors.New("missing answer")
+			} else {
+				err = s.SendPrompt(ctx, text)
+			}
+			if err != nil {
+				s.srvReqMu.Lock()
+				s.srvReqs[req.RequestId] = sr
+				s.srvReqMu.Unlock()
+				return err
+			}
+		}
+		s.resolveRequest(req.RequestId)
+		return nil
+	}
 	switch sr.method {
+	case "mcpServer/elicitation/request":
+		// Already validated before removing the pending request.
+	case "item/permissions/requestApproval":
+		permissions := json.RawMessage("{}")
+		if req.Decision == "accept" && !req.Cancelled && len(sr.permissions) > 0 {
+			permissions = sr.permissions
+		}
+		result = map[string]any{"permissions": permissions, "scope": "turn"}
 	case "item/tool/requestUserInput":
 		answers := make(map[string]map[string]any)
 		for _, a := range req.Answers {
@@ -939,6 +986,22 @@ func (s *codexRPCSession) appendLiveOutputDelta(itemID, delta string) {
 
 func (s *codexRPCSession) handleNotification(method string, params json.RawMessage) {
 	switch method {
+	case "serverRequest/resolved":
+		var p struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(params, &p) != nil || len(p.RequestID) == 0 {
+			return
+		}
+		s.srvReqMu.Lock()
+		for id, sr := range s.srvReqs {
+			if string(sr.rpcID) == string(p.RequestID) {
+				delete(s.srvReqs, id)
+				s.resolveRequest(id)
+				break
+			}
+		}
+		s.srvReqMu.Unlock()
 	case "turn/started":
 		var p struct {
 			Turn struct {
@@ -1232,26 +1295,92 @@ func codexItemIsError(status string, exitCode *int, errRaw json.RawMessage) bool
 	return len(errRaw) > 0 && string(errRaw) != "null" && strings.TrimSpace(string(errRaw)) != ""
 }
 
+type codexAsyncQuestion struct {
+	Title   string   `json:"title"`
+	Options []string `json:"options"`
+}
+
+func (s *codexRPCSession) openAsyncQuestions(itemID string, questions []codexAsyncQuestion) {
+	if len(questions) == 0 {
+		return
+	}
+	req := &sidekickv1.RuntimeRequest{
+		RequestId: "codex-async-" + chooseNonEmpty(itemID, s.nextID("question")),
+		Kind:      sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT,
+		Title:     "等待你的回答", Dismissible: true,
+	}
+	for i, question := range questions {
+		title := strings.TrimSpace(question.Title)
+		if title == "" {
+			continue
+		}
+		q := &sidekickv1.RuntimeQuestion{Id: fmt.Sprintf("q%d", i+1), Question: title, AllowCustomAnswer: true}
+		for _, opt := range question.Options {
+			if label := strings.TrimSpace(opt); label != "" {
+				q.Options = append(q.Options, &sidekickv1.RuntimeRequestOption{Id: label, Label: label})
+			}
+		}
+		req.Questions = append(req.Questions, q)
+	}
+	if len(req.Questions) == 0 {
+		return
+	}
+	s.srvReqMu.Lock()
+	defer s.srvReqMu.Unlock()
+	if _, ok := s.srvReqs[req.RequestId]; ok {
+		return
+	}
+	s.srvReqs[req.RequestId] = codexServerReq{asyncQuestions: req.Questions}
+	s.openRequest(req)
+}
+
+func asyncAnswerText(questions []*sidekickv1.RuntimeQuestion, req *sidekickv1.RespondRuntimeRequest) string {
+	var lines []string
+	for _, q := range questions {
+		for _, a := range req.Answers {
+			if a.GetQuestionId() != q.Id {
+				continue
+			}
+			answer := strings.TrimSpace(a.CustomText)
+			if answer == "" {
+				answer = strings.TrimSpace(strings.Join(a.SelectedValues, "、"))
+			}
+			if answer != "" {
+				lines = append(lines, q.Question+"："+answer)
+			}
+			break
+		}
+	}
+	if len(lines) == 0 && strings.TrimSpace(req.Feedback) != "" {
+		lines = append(lines, strings.TrimSpace(req.Feedback))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "我的回答：" + strings.Join(lines, "\n")
+}
+
 func (s *codexRPCSession) commitCodexItem(params json.RawMessage) {
 	var p struct {
 		Item struct {
-			ID               string          `json:"id"`
-			Type             string          `json:"type"`
-			Text             string          `json:"text"`
-			Summary          []string        `json:"summary"`
-			Content          []string        `json:"content"`
-			Command          string          `json:"command"`
-			Cwd              string          `json:"cwd"`
-			Status           string          `json:"status"`
-			AggregatedOutput string          `json:"aggregatedOutput"`
-			ExitCode         *int            `json:"exitCode"`
-			Tool             string          `json:"tool"`
-			Server           string          `json:"server"`
-			Query            string          `json:"query"`
-			Arguments        json.RawMessage `json:"arguments"`
-			Changes          json.RawMessage `json:"changes"`
-			Error            json.RawMessage `json:"error"`
-			Result           json.RawMessage `json:"result"`
+			ID               string               `json:"id"`
+			Type             string               `json:"type"`
+			Text             string               `json:"text"`
+			Questions        []codexAsyncQuestion `json:"questions"`
+			Summary          []string             `json:"summary"`
+			Content          []string             `json:"content"`
+			Command          string               `json:"command"`
+			Cwd              string               `json:"cwd"`
+			Status           string               `json:"status"`
+			AggregatedOutput string               `json:"aggregatedOutput"`
+			ExitCode         *int                 `json:"exitCode"`
+			Tool             string               `json:"tool"`
+			Server           string               `json:"server"`
+			Query            string               `json:"query"`
+			Arguments        json.RawMessage      `json:"arguments"`
+			Changes          json.RawMessage      `json:"changes"`
+			Error            json.RawMessage      `json:"error"`
+			Result           json.RawMessage      `json:"result"`
 		} `json:"item"`
 	}
 	if json.Unmarshal(params, &p) != nil {
@@ -1278,6 +1407,7 @@ func (s *codexRPCSession) commitCodexItem(params json.RawMessage) {
 			s.updateDraftCoalesced(draft)
 		}
 	case "agentMessage":
+		s.openAsyncQuestions(it.ID, it.Questions)
 		if strings.TrimSpace(it.Text) != "" {
 			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, it.ID, model, &sidekickv1.Part{
 				Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: it.Text}},
@@ -1397,10 +1527,30 @@ func (s *codexRPCSession) handleServerRequest(msg jsonRPCResponse) {
 		return
 	}
 
+	switch msg.Method {
+	case "mcpServer/elicitation/request":
+		req, form := parseInputForm(reqID, msg.Params)
+		if req == nil {
+			_ = s.proc.writeLine(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"action": "cancel"}})
+			return
+		}
+		s.srvReqMu.Lock()
+		s.srvReqs[reqID] = codexServerReq{rpcID: msg.ID, method: msg.Method, form: form}
+		s.srvReqMu.Unlock()
+		s.openRequest(req)
+		return
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "applyPatchApproval", "execCommandApproval":
+	default:
+		// Never route unknown requests through the command approval cache.
+		_ = s.proc.writeLine(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32601, "message": "Unsupported request method"}})
+		return
+	}
+
 	// Command / file-change / permissions approval requests.
 	var p struct {
-		Command string `json:"command"`
-		Reason  string `json:"reason"`
+		Command     string          `json:"command"`
+		Reason      string          `json:"reason"`
+		Permissions json.RawMessage `json:"permissions"`
 	}
 	_ = json.Unmarshal(msg.Params, &p)
 	toolName := "command"
@@ -1412,7 +1562,7 @@ func (s *codexRPCSession) handleServerRequest(msg jsonRPCResponse) {
 		toolName = "permissions"
 		title = "请求额外权限"
 	}
-	if s.isToolApprovedForSession(toolName) {
+	if toolName != "permissions" && s.isToolApprovedForSession(toolName) {
 		var rawID any
 		_ = json.Unmarshal(msg.ID, &rawID)
 		_ = s.proc.writeLine(map[string]any{
@@ -1423,21 +1573,23 @@ func (s *codexRPCSession) handleServerRequest(msg jsonRPCResponse) {
 		return
 	}
 
+	opts := []*sidekickv1.RuntimeRequestOption{
+		{Id: "accept", Label: "允许一次"}, {Id: "acceptForSession", Label: "本会话允许"}, {Id: "decline", Label: "拒绝"},
+	}
+	detail := chooseNonEmpty(p.Command, p.Reason)
+	if toolName == "permissions" {
+		opts = []*sidekickv1.RuntimeRequestOption{{Id: "accept", Label: "允许本轮"}, {Id: "decline", Label: "拒绝"}}
+		detail = strings.TrimSpace(p.Reason + "\n" + string(p.Permissions))
+	}
 	s.srvReqMu.Lock()
-	s.srvReqs[reqID] = codexServerReq{rpcID: msg.ID, method: msg.Method, tool: toolName}
+	s.srvReqs[reqID] = codexServerReq{rpcID: msg.ID, method: msg.Method, tool: toolName, permissions: p.Permissions}
 	s.srvReqMu.Unlock()
 
 	s.openRequest(&sidekickv1.RuntimeRequest{
 		RequestId: reqID,
 		Kind:      sidekickv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_APPROVAL,
 		Title:     title,
-		Detail:    chooseNonEmpty(p.Command, p.Reason),
-		ToolName:  toolName,
-		ApprovalOptions: []*sidekickv1.RuntimeRequestOption{
-			{Id: "accept", Label: "允许一次"},
-			{Id: "acceptForSession", Label: "本会话允许"},
-			{Id: "decline", Label: "拒绝"},
-		},
+		Detail:    detail, ToolName: toolName, ApprovalOptions: opts,
 		Dismissible: true,
 	})
 }
