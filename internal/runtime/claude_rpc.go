@@ -674,19 +674,7 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 				s.setContextUsage(cu)
 			}
 		}
-		var nonToolParts []*sidekickv1.Part
-		var toolParts []*sidekickv1.ToolCallPart
-		for _, p := range parts {
-			if tc := p.GetToolCall(); tc != nil {
-				toolParts = append(toolParts, tc)
-			} else {
-				nonToolParts = append(nonToolParts, p)
-			}
-		}
-		if len(nonToolParts) > 0 {
-			s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, header.UUID, model, nonToolParts...)
-		}
-		for _, tc := range toolParts {
+		hasTools := s.commitAssistantParts(header.UUID, model, parts, func(tc *sidekickv1.ToolCallPart) {
 			s.streamMu.Lock()
 			meta := s.toolMeta[tc.CallId]
 			done := meta != nil && meta.done
@@ -701,7 +689,7 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 				}
 			}
 			s.upsertClaudeToolCall(tc.CallId, tc.Name, tc.InputJson, st)
-		}
+		})
 		s.streamMu.Lock()
 		s.curThinking.Reset()
 		s.curText.Reset()
@@ -709,7 +697,7 @@ func (s *claudeRPCSession) handleLine(raw []byte) {
 		curStatus := s.curStatus
 		s.streamMu.Unlock()
 		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{
-			Active: len(toolParts) > 0,
+			Active: hasTools,
 			Model:  model,
 			Status: curStatus,
 		})
@@ -945,6 +933,8 @@ func (s *claudeRPCSession) handleStreamEvent(raw json.RawMessage) {
 		}
 		s.curStatus = "思考中…"
 	case "content_block_start":
+		// Defer tool persistence while earlier prose is still a draft. The
+		// assistant event commits those blocks together in provider order.
 		if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" && ev.ContentBlock.Name != "" {
 			s.curStatus = "正在执行 " + ev.ContentBlock.Name + "…"
 			if ev.ContentBlock.ID != "" {
@@ -953,7 +943,7 @@ func (s *claudeRPCSession) handleStreamEvent(raw json.RawMessage) {
 				toolCallID = ev.ContentBlock.ID
 				toolName = ev.ContentBlock.Name
 				toolInput = "{}"
-				shouldUpsertTool = true
+				shouldUpsertTool = s.curText.Len() == 0 && s.curThinking.Len() == 0
 			}
 		}
 	case "content_block_delta":
@@ -976,7 +966,7 @@ func (s *claudeRPCSession) handleStreamEvent(raw json.RawMessage) {
 							toolCallID = cid
 							toolName = meta.name
 							toolInput = meta.inputBuf.String()
-							shouldUpsertTool = true
+							shouldUpsertTool = s.curText.Len() == 0 && s.curThinking.Len() == 0
 						}
 					}
 				}

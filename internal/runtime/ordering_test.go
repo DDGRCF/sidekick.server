@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -199,5 +200,102 @@ func TestDeadProcSendPromptDoesNotAppendUserMessage(t *testing.T) {
 	}
 	if len(pi.messages) != 0 {
 		t.Fatalf("expected 0 appended messages on dead pi proc, got %d", len(pi.messages))
+	}
+}
+
+func TestACPProgressOrder(t *testing.T) {
+	for _, agent := range []string{"opencode", "devin", "grok", "antigravity"} {
+		for _, mode := range []string{"live", "replay"} {
+			for _, ids := range []string{"anonymous", "shared", "distinct"} {
+				t.Run(agent+"/"+mode+"/"+ids, func(t *testing.T) {
+					s := &acpRPCSession{
+						sessionBase: newSessionBase(StartSpec{Tool: agent, SID: "ordering", Cwd: t.TempDir()}, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED),
+						toolCallSeq: map[string]uint64{}, toolResultSeq: map[string]uint64{},
+						toolMeta: map[string]acpToolMeta{}, toolLastEmit: map[string]time.Time{},
+					}
+					if mode == "replay" {
+						s.beginReplayCapture(true)
+						defer s.endReplayCapture()
+					} else {
+						s.setRunning(true)
+					}
+					emit := func(f string, args ...any) { s.handleSessionUpdate([]byte(fmt.Sprintf(`{"update":{`+f+`}}`, args...))) }
+					text := func(id, chunk string) {
+						switch ids {
+						case "anonymous":
+							id = ""
+						case "shared":
+							id = "same"
+						}
+						emit(`"sessionUpdate":"agent_message_chunk","messageId":%q,"content":{"type":"text","text":%q}`, id, chunk)
+					}
+					text("1", "收到")
+					text("1", "两个问题。")
+					emit(`"sessionUpdate":"tool_call","toolCallId":"read","title":"read"`)
+					if mode == "live" {
+						s.mu.Lock()
+						active := s.draft.GetActive() && s.draft.GetText() == "" && s.cfg.GetIsRunning()
+						s.mu.Unlock()
+						if !active {
+							t.Fatal("a tool should clear the committed draft without ending the turn")
+						}
+					}
+					emit(`"sessionUpdate":"tool_call_update","toolCallId":"read","status":"completed","rawOutput":"ok"`)
+					text("2", "定位到")
+					text("2", "了。")
+					emit(`"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"in_progress","title":"edit"`)
+					text("3", "已")
+					emit(`"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"`)
+					text("3", "完成。")
+					if mode == "live" {
+						s.finalizePromptTurn()
+					}
+					msgs := s.Messages(0, 0)
+					if len(msgs) != 6 {
+						t.Fatalf("got %d messages: %v", len(msgs), msgs)
+					}
+					for i, want := range map[int]string{0: "收到两个问题。", 3: "定位到了。", 5: "已完成。"} {
+						if got := msgs[i].Parts[0].GetText().GetText(); got != want {
+							t.Errorf("message %d: got %q, want %q", i, got, want)
+						}
+					}
+					if msgs[1].Parts[0].GetToolCall().GetCallId() != "read" || msgs[2].Parts[0].GetToolResult().GetCallId() != "read" || msgs[4].Parts[0].GetToolCall().GetCallId() != "edit" {
+						t.Fatal(msgs)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestStructuredAgentProgressOrder(t *testing.T) {
+	for _, agent := range []string{"claude", "pi", "omp", "codex"} {
+		t.Run(agent, func(t *testing.T) {
+			b := newSessionBase(StartSpec{Tool: agent, SID: "test", Cwd: t.TempDir()}, sidekickv1.RuntimeMode_RUNTIME_MODE_APPROVAL_REQUIRED)
+			switch agent {
+			case "claude":
+				s := &claudeRPCSession{sessionBase: b, toolCallSeq: map[string]uint64{}, blockToolID: map[int]string{}, toolMeta: map[string]*claudeToolMeta{}}
+				s.handleStreamEvent([]byte(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"before"}}`))
+				s.handleStreamEvent([]byte(`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"read","name":"Read"}}`))
+				s.handleStreamEvent([]byte(`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`))
+				s.handleLine([]byte(`{"type":"assistant","uuid":"a","message":{"role":"assistant","content":[{"type":"text","text":"before"},{"type":"tool_use","id":"read","name":"Read","input":{}},{"type":"text","text":"after"}]}}`))
+			case "pi", "omp":
+				s := &piRPCSession{sessionBase: b, toolCallSeq: map[string]uint64{}, toolMeta: map[string]piToolMeta{}}
+				s.handleMessageUpdate([]byte(`{"type":"text_delta","delta":"before"}`))
+				s.handleMessageUpdate([]byte(`{"type":"toolcall_start","id":"read","toolName":"Read"}`))
+				s.handleMessageUpdate([]byte(`{"type":"toolcall_end","toolCall":{"id":"read","name":"Read","arguments":{}}}`))
+				s.handleMessageEnd([]byte(`{"message":{"id":"a","role":"assistant","content":[{"type":"text","text":"before"},{"type":"toolCall","id":"read","name":"Read","arguments":{}},{"type":"text","text":"after"}]}}`))
+			case "codex":
+				s := &codexRPCSession{sessionBase: b, itemCallSeq: map[string]uint64{}, itemMeta: map[string]codexToolMeta{}}
+				s.handleNotification("item/agentMessage/delta", []byte(`{"delta":"before"}`))
+				s.handleNotification("item/completed", []byte(`{"item":{"type":"agentMessage","id":"a","text":"before"}}`))
+				s.handleNotification("item/started", []byte(`{"item":{"type":"commandExecution","id":"read","command":"ls"}}`))
+				s.handleNotification("item/completed", []byte(`{"item":{"type":"agentMessage","id":"b","text":"after"}}`))
+			}
+			msgs := b.Messages(0, 0)
+			if len(msgs) != 3 || msgs[0].Parts[0].GetText().GetText() != "before" || msgs[1].Parts[0].GetToolCall().GetCallId() != "read" || msgs[2].Parts[0].GetText().GetText() != "after" {
+				t.Fatalf("expected text/tool/text, got %v", msgs)
+			}
+		})
 	}
 }

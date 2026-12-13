@@ -812,14 +812,14 @@ for line in sys.stdin:
 		t.Fatal(err)
 	}
 	msgs := sess.Messages(0, 50)
-	if len(msgs) != 4 {
-		t.Fatalf("expected 4 replayed committed messages, got %d: %+v", len(msgs), msgs)
+	if len(msgs) != 5 {
+		t.Fatalf("expected 5 replayed committed messages, got %d: %+v", len(msgs), msgs)
 	}
 	if msgs[0].Role != sidekickv1.Role_ROLE_USER || msgs[0].Parts[0].GetText().GetText() != "hello world" {
 		t.Fatalf("unexpected replayed user message: %+v", msgs[0])
 	}
 	if msgs[1].Role != sidekickv1.Role_ROLE_ASSISTANT || len(msgs[1].Parts) != 2 ||
-		msgs[1].Parts[0].GetThinking().GetText() != "think" || msgs[1].Parts[1].GetText().GetText() != "answer done" {
+		msgs[1].Parts[0].GetThinking().GetText() != "think" || msgs[1].Parts[1].GetText().GetText() != "answer " {
 		t.Fatalf("unexpected replayed assistant message: %+v", msgs[1])
 	}
 	if msgs[2].Parts[0].GetToolCall().GetCallId() != "tc-replay" ||
@@ -828,6 +828,9 @@ for line in sys.stdin:
 	}
 	if msgs[3].Parts[0].GetToolResult().GetOutput() != "file contents" {
 		t.Fatalf("unexpected replayed tool result: %+v", msgs[3])
+	}
+	if msgs[4].Parts[0].GetText().GetText() != "done" || msgs[4].Id == msgs[1].Id {
+		t.Fatalf("expected a distinct reply after the tool result: %+v", msgs[4])
 	}
 	if _, err := os.Stat(filepath.Join(ws, "new-called")); !os.IsNotExist(err) {
 		t.Fatalf("successful session/load unexpectedly fell back to session/new")

@@ -1310,7 +1310,9 @@ func (s *piRPCSession) handleMessageUpdate(raw json.RawMessage) {
 	}
 	s.streamMu.Unlock()
 
-	if pendingCallID != "" {
+	// The final message contains the ordered blocks. Publishing a tool
+	// before pending prose would give it an earlier, permanent sequence number.
+	if pendingCallID != "" && draft.Text == "" && draft.Thinking == "" {
 		s.upsertPiToolCall(pendingCallID, pendingToolName, pendingArgs, pendingStatus)
 	}
 	s.updateDraft(draft)
@@ -1381,36 +1383,17 @@ func (s *piRPCSession) handleMessageEnd(raw []byte) {
 		}
 	}
 
-	var nonToolParts []*sidekickv1.Part
-	var toolParts []*sidekickv1.ToolCallPart
-	for _, p := range parts {
-		if tc := p.GetToolCall(); tc != nil {
-			toolParts = append(toolParts, tc)
-		} else {
-			nonToolParts = append(nonToolParts, p)
-		}
-	}
-
-	if len(nonToolParts) == 0 && len(toolParts) == 0 {
+	if len(parts) == 0 {
 		errTxt := strings.TrimSpace(msgEnv.Message.ErrorMessage)
 		if errTxt == "" {
 			return
 		}
-		nonToolParts = append(nonToolParts, &sidekickv1.Part{
+		parts = append(parts, &sidekickv1.Part{
 			Kind: &sidekickv1.Part_Text{Text: &sidekickv1.TextPart{Text: "⚠️ " + errTxt}},
 		})
 	}
 
-	if len(nonToolParts) > 0 {
-		s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, msgEnv.Message.ID, model, nonToolParts...)
-	}
-
-	hasNonQuestionTool := false
-	for _, tc := range toolParts {
-		n := strings.ToLower(strings.TrimSpace(tc.Name))
-		if n != "ask_user_question" && n != "askuserquestion" && n != "ask_question" {
-			hasNonQuestionTool = true
-		}
+	hasTools := s.commitAssistantParts(msgEnv.Message.ID, model, parts, func(tc *sidekickv1.ToolCallPart) {
 		s.streamMu.Lock()
 		meta := s.toolMeta[tc.CallId]
 		s.streamMu.Unlock()
@@ -1423,7 +1406,7 @@ func (s *piRPCSession) handleMessageEnd(raw []byte) {
 			}
 		}
 		s.upsertPiToolCall(tc.CallId, tc.Name, tc.InputJson, st)
-	}
+	})
 
 	s.streamMu.Lock()
 	s.curThinking.Reset()
@@ -1431,7 +1414,7 @@ func (s *piRPCSession) handleMessageEnd(raw []byte) {
 	curStatus := s.curStatus
 	s.streamMu.Unlock()
 
-	keepActive := hasNonQuestionTool || len(toolParts) > 0 || msgEnv.Message.StopReason == "toolUse"
+	keepActive := hasTools || msgEnv.Message.StopReason == "toolUse"
 	if keepActive {
 		s.updateDraft(&sidekickv1.StreamingDraft{
 			Active: true,

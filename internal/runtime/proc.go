@@ -728,6 +728,30 @@ func (b *sessionBase) isClosed() bool {
 	return b.closed
 }
 
+// commitAssistantParts preserves the provider's block order. Tool calls need
+// separate messages for later status updates. Keep adjacent prose together.
+func (b *sessionBase) commitAssistantParts(id, model string, parts []*sidekickv1.Part, commitTool func(*sidekickv1.ToolCallPart)) bool {
+	hasTools := false
+	start := 0
+	for i, p := range parts {
+		tc := p.GetToolCall()
+		if tc == nil {
+			continue
+		}
+		if i > start {
+			b.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, id, model, parts[start:i]...)
+			id = "" // Assign a unique local id to each subsequent prose block.
+		}
+		hasTools = true
+		commitTool(tc)
+		start = i + 1
+	}
+	if start < len(parts) {
+		b.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, id, model, parts[start:]...)
+	}
+	return hasTools
+}
+
 func (b *sessionBase) appendMessage(role sidekickv1.Role, id, model string, parts ...*sidekickv1.Part) *sidekickv1.Message {
 	b.mu.Lock()
 	defer b.mu.Unlock()

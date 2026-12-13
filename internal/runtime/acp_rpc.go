@@ -41,6 +41,8 @@ type acpToolMeta struct {
 }
 
 type acpReplayMessageState struct {
+	block    int
+	id       string
 	seq      uint64
 	role     sidekickv1.Role
 	thinking string
@@ -82,6 +84,7 @@ type acpRPCSession struct {
 	replayMessages  map[string]*acpReplayMessageState
 	replayAnonRole  string
 	replayAnonIndex int
+	replayBlock     int
 
 	usageMu      sync.Mutex
 	ctxUsage     *sidekickv1.ContextUsage
@@ -316,6 +319,7 @@ func (s *acpRPCSession) beginReplayCapture(capture bool) {
 	s.replayMessages = make(map[string]*acpReplayMessageState)
 	s.replayAnonRole = ""
 	s.replayAnonIndex = 0
+	s.replayBlock = 0
 	s.replayMu.Unlock()
 }
 
@@ -326,6 +330,7 @@ func (s *acpRPCSession) endReplayCapture() {
 	s.replayMessages = nil
 	s.replayAnonRole = ""
 	s.replayAnonIndex = 0
+	s.replayBlock = 0
 	s.replayMu.Unlock()
 }
 
@@ -380,8 +385,13 @@ func (s *acpRPCSession) recordReplayText(updateType, messageID, text string) {
 	}
 
 	st, ok := s.replayMessages[key]
+	// Some providers reuse one assistant id for every step in a turn.
+	if ok && st.block != s.replayBlock {
+		ok = false
+		messageID = ""
+	}
 	if !ok {
-		st = &acpReplayMessageState{role: role}
+		st = &acpReplayMessageState{role: role, block: s.replayBlock}
 	}
 	if updateType == "agent_thought_chunk" {
 		st.thinking += text
@@ -395,12 +405,12 @@ func (s *acpRPCSession) recordReplayText(updateType, messageID, text string) {
 	if !ok {
 		msgID := messageID
 		if msg := s.appendMessage(role, msgID, "", parts...); msg != nil {
-			st.seq = msg.Seq
+			st.seq, st.id = msg.Seq, msg.Id
 			s.replayMessages[key] = st
 		}
 		return
 	}
-	s.updateMessage(st.seq, role, messageID, "", parts...)
+	s.updateMessage(st.seq, role, st.id, "", parts...)
 }
 
 // currentSessionID reads s.sessionID under s.mu; the field is written by
@@ -1026,16 +1036,17 @@ func (s *acpRPCSession) finishOnePrompt() {
 	s.finalizePromptTurn()
 }
 
-func (s *acpRPCSession) finalizePromptTurn() {
+// ACP sends text as deltas without an end-of-message event. A new tool call
+// seals the preceding block, but does not finish the running prompt.
+func (s *acpRPCSession) commitACPBlock(model, nextStatus string) {
 	s.streamMu.Lock()
 	thinking := strings.TrimSpace(s.curThinking.String())
 	txt := strings.TrimSpace(s.curText.String())
 	s.curThinking.Reset()
 	s.curText.Reset()
-	s.curStatus = ""
+	s.curStatus = nextStatus
 	s.streamMu.Unlock()
 
-	model := s.Config().GetModel()
 	var parts []*sidekickv1.Part
 	if thinking != "" {
 		parts = append(parts, &sidekickv1.Part{Kind: &sidekickv1.Part_Thinking{Thinking: &sidekickv1.ThinkingPart{Text: thinking}}})
@@ -1046,6 +1057,11 @@ func (s *acpRPCSession) finalizePromptTurn() {
 	if len(parts) > 0 {
 		s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, "", model, parts...)
 	}
+}
+
+func (s *acpRPCSession) finalizePromptTurn() {
+	model := s.currentModel()
+	s.commitACPBlock(model, "")
 	s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: false, Model: model})
 	s.flushDraftNow()
 	s.setRunning(false)
@@ -1324,6 +1340,19 @@ func (s *acpRPCSession) upsertACPToolCall(callID, name, inputJSON string, status
 		}
 		return
 	}
+	// A status update can introduce a call without a preceding tool_call.
+	// Existing calls return above so late updates never split new text.
+	s.replayMu.Lock()
+	replaying := s.replaying
+	if replaying {
+		s.replayBlock++
+	}
+	s.replayMu.Unlock()
+	if !replaying && !s.isCompactActive() {
+		label := "正在执行 " + effName + "…"
+		s.commitACPBlock(model, label)
+		s.updateDraftCoalesced(&sidekickv1.StreamingDraft{Active: true, Model: model, Status: label})
+	}
 	if msg := s.appendMessage(sidekickv1.Role_ROLE_ASSISTANT, callID+"-call", model, part); msg != nil {
 		s.streamMu.Lock()
 		s.toolCallSeq[callID] = msg.Seq
@@ -1476,26 +1505,9 @@ func (s *acpRPCSession) handleSessionUpdate(params json.RawMessage) {
 	case "tool_call":
 		toolName := chooseNonEmpty(u.Title, chooseNonEmpty(u.Kind, "tool"))
 		inStr := strings.TrimSpace(string(u.RawInput))
-		if replaying {
-			if s.replayCaptureEnabled() && u.ToolCallID != "" {
-				s.upsertACPToolCall(u.ToolCallID, toolName, inStr, sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING)
-			}
-			return
-		}
-		if u.ToolCallID != "" {
+		if !replaying || s.replayCaptureEnabled() {
 			s.upsertACPToolCall(u.ToolCallID, toolName, inStr, sidekickv1.ToolCallStatus_TOOL_CALL_STATUS_RUNNING)
 		}
-		s.streamMu.Lock()
-		s.curStatus = "正在执行 " + toolName + "…"
-		draft := &sidekickv1.StreamingDraft{
-			Active:   true,
-			Thinking: strings.TrimSpace(s.curThinking.String()),
-			Text:     s.curText.String(),
-			Status:   s.curStatus,
-			Model:    model,
-		}
-		s.streamMu.Unlock()
-		s.updateDraftCoalesced(draft)
 	case "tool_call_update":
 		if replaying && !s.replayCaptureEnabled() {
 			return
