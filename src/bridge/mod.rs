@@ -12,3 +12,4 @@ pub mod media_upload;
 pub mod prose_tail;
 pub mod streaming_draft;
 pub mod workspace_browse;
+pub mod workspace_manage;

@@ -450,3 +450,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_workspace_browse.rs` 7 项：路径解析四类拒绝、绝对路径白名单映射、列目录排序（目录优先/大小写不敏感/逃逸软链接跳过/非目录与缺失错误）、1000 条截断、文本与二进制分块（默认块、越界、非文件、缺失、空 rel）、2 MiB 内联上限与下载哨兵（含 1 MiB 夹取与跨上限续读）、绝对链接跨工作区解析。测试总数 330。
 - 未测/差异：`resolveSessionOrWorkspace` 的会话根查找依赖 `Service`，暂由调用方传入 root；`workspace_manage.go`（工作区增删/校验）尚未迁移。
 - 下一项：`workspace_manage.rs`，随后 `pty_stream.rs`。
+
+## 2026-12-14 · P5.11 工作区管理
+
+- 任务与基线：起始 HEAD 为 0b7bdef。对照 `internal/bridge/workspace_manage.go` 全部函数。
+- 实现：`src/bridge/workspace_manage.rs`（不依赖 `Service`；工作区列表与 home 由调用方给出）。`plan_add_workspace` 返回 `AddWorkspacePlan {path, created_dir, already_registered}`，把基线里「建目录 + 校验 + 登记」拆成纯规划，登记/落盘/审计留给服务层。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_workspace_manage.rs` 8 项：`~` 展开、根集合去重与 NOT_FOUND、允许目录解析五类拒绝、子目录软链接内外两态、浏览列表（隐藏开关、`is_workspace`/`is_git_repo`、父路径、缺失）、目录名校验、新建与重复/缺参/非法名、工作区集合与根包含。测试总数 338。
+- 未测/差异：`registerWorkspace` 的落盘（`config.SaveBridgeWorkspaces`）与 `Service.auditAction` 审计待服务层接线；`BrowseHostDirs` 的 `workspace_paths` 直接回传入参。
+- 下一项：`pty_stream.rs`（终端流与按键处理）。
