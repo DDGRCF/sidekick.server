@@ -458,3 +458,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_workspace_manage.rs` 8 项：`~` 展开、根集合去重与 NOT_FOUND、允许目录解析五类拒绝、子目录软链接内外两态、浏览列表（隐藏开关、`is_workspace`/`is_git_repo`、父路径、缺失）、目录名校验、新建与重复/缺参/非法名、工作区集合与根包含。测试总数 338。
 - 未测/差异：`registerWorkspace` 的落盘（`config.SaveBridgeWorkspaces`）与 `Service.auditAction` 审计待服务层接线；`BrowseHostDirs` 的 `workspace_paths` 直接回传入参。
 - 下一项：`pty_stream.rs`（终端流与按键处理）。
+
+## 2026-12-14 · P5.12 原生终端 PTY 流
+
+- 任务与基线：起始 HEAD 为 deeea4a。对照 `internal/bridge/pty_stream.go` 的纯逻辑与 `ptyAttachment` 生命周期（`Write`/`Resize`/`Close`）。
+- 实现：`src/bridge/pty_stream.rs`。纯函数逐条对齐；`PtyAttachment::open` 用 `rustix::pty::{openpt,grantpt,unlockpt,ptsname}` 打开一对 PTY，标注 `NOCTTY`，再把 slave 的三个标准流交给 `setsid -c --wait <cmd>`（获得控制终端 + 独立进程组，且不触发 `unsafe_code` 禁令）；`resize` 只在尺寸变化时 `TIOCSWINSZ`，第一次 resize 或尺寸变化时返回 `true`（调用方据此刷新 tmux 客户端）；`close` 先 SIGHUP 进程组、关 master、最多等 800ms、超时 kill。
+- 依赖：`rustix` 打开 `pty` 与 `termios` 特性（均为纯 Rust 绑定，无新增 crate）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_pty_stream.rs` 10 项：尺寸夹取、环境整理两态、shell 回退、短标签、计数归零、resize 决策三态、写入合并（阈值/到期/强制/超限）、真实 PTY（`stty size` 报告 40x120、写出、关闭幂等且 3s 内完成、关闭后写入报错）、超限拒绝、关闭后读取为 None。测试总数 348。
+- 未测/差异：`streamPty` 的 tmux 客户端挂载、鼠标使能、序号盖章与帧推送依赖 `RemoteHandler`/`mux`；`SwitchToTerminal`/`startShellSession` 的会话编排待 `service.rs`；PTY 与 `setsid` 的路径探测在缺少 `setsid` 的环境中由测试跳过。
+- 下一项：`creds.go`（凭据与二维码/配对）与 `handover.go`，随后集中攻 `service.rs`/`remote.go`。

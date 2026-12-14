@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod media;
 pub mod media_upload;
 pub mod prose_tail;
+pub mod pty_stream;
 pub mod streaming_draft;
 pub mod workspace_browse;
 pub mod workspace_manage;
