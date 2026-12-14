@@ -494,3 +494,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_operations.rs` 7 项：TTL 内只执行一次/过期重执行、失败不缓存且重试执行、`ttl=0` 只做在途共享、并发在途共享（线程 + 通道协调）、`invalidate_session` 失效、七种 fd 路径解析（含 `(deleted)` 与未知工具）、安全 token 与 pid 助手（含不存在 pid）。测试总数 368。
 - 未测/差异：`operations.go` 与 `handover`/`switch-terminal`/`start` 的调用点待 `service.rs`；`resolveConvIDFromPID` 的真实 Provider 进程未联调。
 - 下一项：`btw_compact.go`、`push_watcher.go`、`workspace_context.go`/`workspace_index.go`，然后 `service.rs` 主干。
+
+## 2026-12-14 · P5.16 旁白校验与离线唤醒
+
+- 任务与基线：起始 HEAD 为 71da42d。对照 `btw_compact.go`（参数校验/命令拼装/错误映射）与 `push_watcher.go`（`PollOnce` 差分）。
+- 实现：`src/bridge/btw_compact.rs`（纯校验与文案）、`src/bridge/push_watcher.rs`（`SessionObservation` → `Vec<PushEvent>`，无计时器与网络；`run` 循环留给调用方）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_btw_push.rs` 8 项：问题校验三态、指令校验与 `/compact` 拼装、错误码映射与工具必填、首轮只建基线、回合完成与错误态转换（不重复推送）、新增批准/提问（含不重复）、会话清理与工具沿用、有待处理请求时不算回合完成。测试总数 376。
+- 未测/差异：`BtwQuery`/`CompactSession` 的服务层编排（Runtime 会话、历史回放、mux 输入、审计）依赖 `Service`，待主干迁移；`PushWatcher::Run` 的定时循环由服务层提供。
+- 下一项：`workspace_context.go`（25 KB，会话上下文快照）——先摸清它与 `Service`/history 的接口面。
