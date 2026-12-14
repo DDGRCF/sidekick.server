@@ -342,3 +342,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_quota_providers.rs` 5 项：策略表、通道隔离与 TTL 行为、失败保留旧值并退避 30s、不支持的工具不触发 fetcher、`fetch_for_tool` 无凭据时零请求 + Claude 有凭据时解析（同时验证 `plan` 回落 `subscriptionType`）。测试总数 238。
 - 未测/差异：真实网络与真实 `grok` 二进制仍未跑；`QuotaSources.acp` 的二进制覆盖表目前写死为空表（真实路径解析等 `resolver` 迁移）。
 - 下一项：`usage.go` 剩余额度汇总与 `proc.go`（驱动/进程管理）迁移。
+
+## 2026-12-14 · P4.16 用量与额度汇总
+
+- 任务与基线：起始 HEAD 为 6435a27。对照 `internal/runtime/usage.go`（1131 行）的纯逻辑部分：`computeContextPercent`、`formatQuotaWindowLabel`、`inferClaudeContextWindow`、`inferAntigravityContextWindow`、`splitAntigravityModelAndThinking`、`parseCodexRolloutRateLimits`、`readLatestCodexRolloutQuota`、`parseAntigravityUsageJSON`、`ompProviderLabel`、`parseOmpUsageJSON`、三个转录快照、`agyQuotaCacheEntry`/`ompQuotaCache` 形态。
+- 实现：`src/runtime/usage.rs`。`compute_context_percent` 上限未知返回 -1；`format_quota_window_label` 处理 0/天/时/分；Codex rollout 取最后一条含 `rate_limits` 的行，毫秒时间戳（`2026-12-14T08:30:00.250Z` → ms），`credits.unlimited` 优先于余额，只扫最近 3 个 session 的 `.jsonl` 且遍历预算 200 项；Antigravity 分组名归一化 `Gemini`/`Claude/GPT`，`remaining_fraction` 夹到 [0,1]，组内 5h→7d→其它稳定排序，活动模型含 claude/gpt 时第三方组优先；OMP 用 `usedFraction`/`remainingFraction`/`used÷limit` 三级回退，组内按 `durationMs` 升序，无活动模型时仅当只有一份报告才取套餐名（否则清空，避免把别的订阅当成当前套餐）；三个转录快照都只读尾部 256 KiB 且从后往前找；`antigravity_transcript_path` 拒绝 `/`、`\`、`..`；新增 `RawQuotaCache` 复现 `agyQuotaCacheEntry` 的「缓存原始字节 + TTL 60s + Antigravity 15s 退避 + inFlight」语义。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_usage.rs` 12 项：百分比与窗口标签、上下文窗口推断、模型后缀拆分、Codex rollout（毫秒、Unlimited、空/无关行）、最近 rollout 回退、Antigravity 分组两方向与坏负载、OMP 报告（三级回退、套餐守卫、时间戳）、Provider 显示名、Antigravity 转录（路径穿越拒绝）、Codex/Claude 转录与工具分派、`RawQuotaCache`（TTL/失败退避/后台刷新）、尾部读取。测试总数 250。
+- 未测/差异：`usage.go` 里依赖 `Manager`/`sessionBase` 的部分（`setContextUsage`/`setQuota` 的 `config_updated` 广播、`RecordQuota`、`WarmCodexQuota`、`ToolQuotas`/`ToolQuotaForModel` 的 Provider 混合、`RefreshUsage` 接口）需要 Manager 与 CommandFactory，属 P5 会话/管理器接线；`runAntigravityUsageCmd`/`runOmpUsageCmd` 的进程执行待 CommandFactory 迁移后接入。
+- 下一项：`proc.go`（进程/CommandFactory/二进制解析）迁移，之后 P5。

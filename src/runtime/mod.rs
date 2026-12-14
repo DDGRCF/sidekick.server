@@ -39,6 +39,7 @@ pub mod quota_opencode;
 pub mod quota_providers;
 pub mod standard;
 pub mod timefmt;
+pub mod usage;
 
 /// 单行输出上限（与基线 scanner 缓冲一致）。
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
