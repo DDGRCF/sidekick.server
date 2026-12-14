@@ -392,3 +392,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_streaming_draft.rs` 9 项：命令分类、纯文本与工具判定、摘要稳定性、`begin_prompt` 去重、斜杠命令/未订阅两处跳过、草稿去重与模型回显、等价已提交抑制、轮次收尾（工具调用中间态不关、末条正文与交互提问都关、重复提交不再广播）、user 消息清空尾部。测试总数 288。
 - 未测/差异：`sendDraftEvent` 的 Revision/TurnId 盖章逻辑属于 `remote.go`（RemoteHandler），仍未迁移；`draft_stamp_test.go` 因此暂不可移植。
 - 下一项：`qr.go`、`leases.go`、`agent_defaults.go`（bridge 侧较小且独立），再进 `workspace_*`。
+
+## 2026-12-14 · P5.4 手机默认偏好存储
+
+- 任务与基线：起始 HEAD 为 a3f6f50。对照 `internal/bridge/agent_defaults.go`（`agentDefaultStore`）。
+- 实现：`src/bridge/agent_defaults.rs`。`new` 缺失文件返回空存储、空文件跳过、坏 JSON 报错；读取兼容 Go `encoding/json` 的字段名（`Tool`/`Model`/`ThinkingLevel`）与小写；`set`/`clear` 在落盘失败时回滚内存（覆盖恢复旧值、新建删除、删除恢复）；落盘顺序 create_dir_all(0700) → 临时文件 0600 → `sync_all` → rename。`agent_defaults_rpc.go` 的 RPC 层（`validateAgentDefaultTool`/审计）依赖 `Service`，待 `service.rs` 迁移时一并接入。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_agent_defaults.rs` 5 项：空存储与路径、两种字段名读取、坏 JSON、set/clear 往返 + 无残留临时文件 + 0600 权限、只读目录下三类操作的失败回滚。测试总数 293。
+- 未测/差异：`qr.go` 依赖 `github.com/boombuler/barcode`（离线缓存无对应 crate），暂未迁移；`leases.go` 依赖 `Service`/backends，待 `service.rs`。
+- 下一项：`chat_trace.go`（诊断日志）与 `dispatch.go`（帧分派），然后 `service.rs` 骨架。
