@@ -534,3 +534,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_runtime_bridge.rs` 7 项：兄弟文件名、状态记录取 control 路径（真实 `state::save`/`list`）、快照转配置两态、命令行两种、写入覆盖、审批决策三态、待处理查找与必填校验。测试总数 404。
 - 未测/差异：`GetSessionConfig` 的 history 回放/opencode 快照/额度合并，`SetSessionConfig` 的 Runtime 原生路径，`InterruptTurn` 的 tmux Ctrl-C 回退都依赖 `Service`，待主干迁移。
 - 下一项：`service.go`（50 KB，配置/审计/会话编排主干）——这会是最长的一次提交，先拆分接口面。
+
+## 2026-12-14 · P5.21 mux 抽象与 tmux
+
+- 任务与基线：起始 HEAD 为 ef6cf90。对照 `internal/mux/mux.go`（类型/接口/错误）与 `tmux.go` 全部方法。
+- 实现：`src/mux/mod.rs`（类型 + `Backend` + `MuxRunner` + `ProcessRunner`）、`src/mux/tmux.rs`。所有 tmux 调用都经注入 runner，测试不依赖 tmux/真实终端。
+- 验证：`make verify` 退出 0。新增 `tests/mux_tmux.rs` 10 项：会话+panes 解析（非法 SID/dead/attached）、pane 信息与错误标记、按键映射、列表与无服务器空态、抓屏（命令参数/尺寸/光标）、找不到会话映射、`new-session` 参数与环境排序、粘贴+提交（含 stdin 正文）、导航+Enter 两段发送、resize/refresh/mouse/stop/attach/pane_info。测试总数 414。
+- 未测/差异：`zellij.go` 尚未迁移（下一步）；`Tmux::firstPaneID` 等真实服务器行为未联调。
+- 下一项：`src/mux/zellij.rs`。
