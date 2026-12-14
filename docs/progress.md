@@ -583,3 +583,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/agentstream_translator.rs` 5 项：名称归一与文本判定、目标提炼（basename/首行/截断/优先级/异常）、运行中状态标签三态、草稿推断八态（含默认模型回填与系统消息）、提问判定。测试总数 444。
 - 未测/差异：五个适配器（Pi sideband、Codex、Claude、Antigravity、Devin 的真实事件流）未迁移；`fsnotify` 与基线 120ms 轮询的取舍在历史 `watch.rs` 已记录。
 - 下一项：`agentstream` 适配器（先 Pi，最复杂）。
+
+## 2026-12-14 · P5.27 Agent 适配器状态机
+
+- 任务与基线：起始 HEAD 为 f262901。对照 `pi_adapter.go`（累积器与事件表）、`codex_adapter.go`（event_msg 生命周期）、`claude/antigravity/devin_adapter.go`（共用结构化路径）。
+- 实现：`src/agentstream/adapters.rs`。文件 tailing 与通道分发留给 remote 接线；纯状态机与事件解析全部就位，可离线测试。
+- 验证：`make verify` 退出 0。新增 `tests/agentstream_adapters.rs` 7 项：sideband 路径四态、行解析、块拼接与思考截断、Pi 全流程（开始/思考/双块正文/工具/结束/去重）、噪声与 `message_end`/`text_end`、Codex 生命周期九步、结构化批量翻译（含默认模型回填与便捷入口等价）。测试总数 451。
+- 未测/差异：`watchPiSidebandFile`/`watchCodexEventMsgs` 的 40–60ms 轮询与 45ms 草稿节流由调用方实现（历史 `watch.rs` 已有同款轮询模式）。
+- 下一项：`bridge/service.go` 主干（依赖面最大，先做结构梳理）。

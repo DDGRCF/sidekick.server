@@ -2,6 +2,7 @@
 //!
 //! 严格只看结构化协议与转录，绝不读 PTY/tmux 屏幕文本。
 
+pub mod adapters;
 pub mod translator;
 
 pub use translator::{
