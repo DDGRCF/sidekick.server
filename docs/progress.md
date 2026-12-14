@@ -467,3 +467,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_pty_stream.rs` 10 项：尺寸夹取、环境整理两态、shell 回退、短标签、计数归零、resize 决策三态、写入合并（阈值/到期/强制/超限）、真实 PTY（`stty size` 报告 40x120、写出、关闭幂等且 3s 内完成、关闭后写入报错）、超限拒绝、关闭后读取为 None。测试总数 348。
 - 未测/差异：`streamPty` 的 tmux 客户端挂载、鼠标使能、序号盖章与帧推送依赖 `RemoteHandler`/`mux`；`SwitchToTerminal`/`startShellSession` 的会话编排待 `service.rs`；PTY 与 `setsid` 的路径探测在缺少 `setsid` 的环境中由测试跳过。
 - 下一项：`creds.go`（凭据与二维码/配对）与 `handover.go`，随后集中攻 `service.rs`/`remote.go`。
+
+## 2026-12-14 · P5.13 凭据与设备注册
+
+- 任务与基线：起始 HEAD 为 5f84ff6。对照 `internal/bridge/creds.go` 全部结构与方法。
+- 依赖决策：`creds.go` 的 `curve25519.X25519` 无法用现有依赖表达，且手写曲线算术不可接受；本机网络可用（探测 crates.io 返回 200），因此新增 `x25519-dalek 3.0.0-rc.1`（`static_secrets`）、`base64`、`serde`（derive）、`getrandom`。P6 的 Noise 也将复用同一套原语。
+- 实现：`src/bridge/creds.rs`。`identity.key` 生成时按 RFC 7748 夹取；`fingerprint` 取 `sha256(pubkey)` 前 6 字节十六进制（12 字符）；`do_json` 用注入传输层；`poll_and_register_device` 用注入 `Sleeper` 处理 202 轮询；`refresh` 对 401/403 返回 `AuthError::Fatal`；`create_enrollment` 遇 401 先刷新再重试一次；`logout` 尽力吊销并删除本地文件。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_creds.rs` 7 项：身份密钥持久化/权限/base64 长度/坏文件、设备与凭据往返 + 0600、URL 双向转换、设备登录轮询（202→200）与注册请求形状、刷新三态（401 致命 / 200 写回 / 500 可重试）、enrollment + poll、logout 删除本地状态并发出 DELETE。测试总数 355。
+- 未测/差异：真实 relay 交互未跑（属 P6 联调）；`http.Client` 的连接复用由 `CurlTransport` 进程级承担，未做连接池。
+- 下一项：`handover.go` 与 `btw_compact.go`，随后 `service.rs`/`remote.go` 主干。

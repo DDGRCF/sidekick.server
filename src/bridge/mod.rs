@@ -5,6 +5,7 @@
 
 pub mod agent_defaults;
 pub mod chat_trace;
+pub mod creds;
 pub mod dialog;
 pub mod dispatch;
 pub mod media;
