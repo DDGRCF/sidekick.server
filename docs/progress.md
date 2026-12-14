@@ -367,3 +367,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_stdio.rs` 5 项（真实子进程，非网络）：`cat` 双向往返（含中文）、进程组终止连带孙进程（`/proc/<pid>` 消失）、退出后重复 kill 幂等、关闭后写入失败、stderr 逐行收集。测试总数 266。
 - 未测/差异：`Setpgid` 与 Windows 无对应实现（本项目仅 Linux，与基线一致）；`pi_extension.ts` 属于 Pi 扩展脚本，非 Rust 运行时逻辑，尚未处理。
 - 下一项：P5 摸底 `bridge/`（575 KB，最大模块），先出文件清单与协议面，再按「协议 → 状态 → 媒体」顺序迁移。
+
+## 2026-12-14 · P5.1 交互式弹窗识别
+
+- 任务与基线：起始 HEAD 为 eebf83d。对照 `internal/bridge/dialog_parser.go`（18 KB）与 `dialog_parser_test.go`（13.7 KB，8 个场景）。
+- 实现：`src/bridge/dialog.rs` + `src/bridge/mod.rs`（P5 入口）。逐条复现基线逻辑：`stripDialogANSI`（CSI/OSC/单字符转义、`\r\n` → `\n`、取最后一个 `\r` 之后、去掉行尾空白与尾部空行）；`isDialogRuleLine`（≥6 个框线字符且无其它内容）；底部 40 行窗口；`hasPiDialogSignature`；`hasPiIdleComposerPrompt`（`❯` 上下 3 行内都是横线 ⇒ 空闲输入框）；`splitLeftColumnPreserveIndent`（`│` 左边栏）；Pi footer 状态行；`parsePiBorderedDialog`（hint 行 → 块边界 → 元信息 → 搜索行 → 选项 → 空结果仍开着）；`parseGenericInteractiveDialog`（必须有底部提示行、显式标题、`<2` 选项不开）；`parseOptionRow`（光标/`✓`/序号/缩进白名单、`(current)` 提升）；`splitOptionLabelAndDescription`（model 走 `[`、否则 ≥2 空格分列）。
+- 依赖：新增 `regex = 1.13.2`（`default-features = false`，`std` + `perf`）。编译在 `LazyLock<Option<Regex>>` 里完成，失败时按「无匹配器」处理，避免 `expect_used` 违规。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_dialog.rs` 8 项，逐字节复用基线测试快照（Pi 模型/思考选择器、claude/codex/agy/devin 菜单、80x24 裁剪视口与空搜索、`/settings`、三类误判防护、「右侧预览不得误判为思考强度」、带 `│` 边框 + 空行页脚、ANSI 注入、空输入）。测试总数 274。
+- 未测/差异：`Bridge` 其余 26 个文件未开始；`dialog_parser_test.go` 里还有若干细粒度用例（如超长 title 截断）未逐条搬，可按需补。
+- 下一项：`prose_tail.go`（终端散文尾部提取）与 `streaming_draft.go`。

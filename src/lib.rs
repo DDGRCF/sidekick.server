@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Bridge 层：终端屏幕解析、媒体与远程同步（对照基线 `internal/bridge`）。
+pub mod bridge;
 /// Bridge/Relay 的 TOML 配置加载、工作区校验与原子保存。
 pub mod config;
 /// V2 帧类型与 protobuf wire 编解码（生成文件，见 tools/generate_frames.py）。
