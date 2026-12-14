@@ -1,14 +1,16 @@
-//! 会话身份（SID）的路径规整与解析（P1.1）。
+//! 会话身份（SID）的路径规整、生成与解析（P1.1 与 P1.2）。
 //!
-//! 本模块只做词法处理：展开 `~`、把相对路径补全为绝对路径并清除
+//! 目录规整仅做词法处理：展开 `~`、把相对路径补全为绝对路径并清除
 //! `.` 与 `..` 组件。不访问文件系统，不解析符号链接，也不要求路径真实存在。
-//! 路径规整结果不能替代后续的文件授权检查。由工作目录生成哈希属于
-//! P1.2，本模块不提供该能力。
+//! 路径规整结果不能替代后续的文件授权检查。生成按 Go 基线对规整后的
+//! 工作目录做 SHA-256 并截取小写十六进制摘要，复现 Lua 下标语义。
 //!
 //! 注入参数使测试能使用样本内的虚拟 home 与当前目录，不依赖执行机器。
 
 use std::error::Error;
 use std::fmt;
+
+use sha2::{Digest, Sha256};
 
 /// 路径规整失败的类别。
 ///
@@ -39,6 +41,42 @@ impl fmt::Display for NormalizeCwdError {
 }
 
 impl Error for NormalizeCwdError {}
+
+/// SID 生成失败的类别。
+///
+/// 路径规整失败透传为 [`GenerateSidError::Normalize`]，保留具体来源；
+/// 空工具名单独成类，且与 Go 一致在路径处理之前判断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenerateSidError {
+    /// 工具名为空字符串（Go 的 `missing tool`）。
+    EmptyTool,
+    /// 工作目录规整失败，来源见包装的 [`NormalizeCwdError`]。
+    Normalize(NormalizeCwdError),
+}
+
+impl fmt::Display for GenerateSidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyTool => f.write_str("missing tool"),
+            Self::Normalize(source) => fmt::Display::fmt(source, f),
+        }
+    }
+}
+
+impl Error for GenerateSidError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::EmptyTool => None,
+            Self::Normalize(source) => Some(source),
+        }
+    }
+}
+
+impl From<NormalizeCwdError> for GenerateSidError {
+    fn from(source: NormalizeCwdError) -> Self {
+        Self::Normalize(source)
+    }
+}
 
 /// 解析成功后的 SID 组成部分，字段借用自输入字符串。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +202,78 @@ pub fn parse_sid(name: &str) -> Option<ParsedSid<'_>> {
     })
 }
 
+/// 由工作目录生成 SID 字符串 `<tool> <hash>[ <instance_id>]`。
+///
+/// 先按 [`normalize_cwd`] 的规则规整 `cwd`（`home` 与 `current_dir` 的
+/// 注入语义相同），再对规整结果的 UTF-8 字节做 SHA-256，取小写十六进制
+/// 摘要并按工具名的 UTF-8 字节长度截取：小于 16 时取前 `16 - 字节长度`
+/// 个字符，等于 16 时为空，大于 16 时复现 Lua 负结束下标语义，取前
+/// `max(81 - 字节长度, 0)` 个字符（17 字节取全部 64 个，18 字节取 63 个，
+/// 81 字节及以上为空）。截取长度与 [`parse_sid`] 共用同一计算。
+///
+/// 实例号与 Go 一致：`None` 或 `Some("")` 表示不带实例号；`Some` 非空
+/// 时原样拼接，不做长度或字符校验，非法实例号生成的结果可能被
+/// [`parse_sid`] 拒绝，调用方需要合法实例号时应自行校验。工具名除判空
+/// 外也不校验（含空格的工具名会原样生成且不可解析），与 Go 行为一致。
+/// 本函数是纯计算：不访问文件系统、无随机数，相同输入必得相同输出，
+/// 规整后的路径和最终 SID 各使用一个字符串缓冲区。
+///
+/// # Errors
+///
+/// 工具名为空时返回 [`GenerateSidError::EmptyTool`]；路径规整失败时
+/// 返回 [`GenerateSidError::Normalize`] 并保留来源错误。
+///
+/// # Examples
+///
+/// ```rust
+/// use sidekick_core::sid::generate_sid;
+///
+/// assert_eq!(
+///     generate_sid("codex", "/home/r/Scripts/sidekick.nvim", "/home/r", "/unused", None),
+///     Ok("codex 59bb842411d".to_owned())
+/// );
+/// assert_eq!(
+///     generate_sid("codex", "/home/r/Scripts/sidekick.nvim", "/home/r", "/unused", Some("a947bb91")),
+///     Ok("codex 59bb842411d a947bb91".to_owned())
+/// );
+/// ```
+pub fn generate_sid(
+    tool: &str,
+    cwd: &str,
+    home: &str,
+    current_dir: &str,
+    instance_id: Option<&str>,
+) -> Result<String, GenerateSidError> {
+    if tool.is_empty() {
+        return Err(GenerateSidError::EmptyTool);
+    }
+    let normalized = normalize_cwd(cwd, home, current_dir)?;
+    let take = hash_len(tool.len());
+    let instance = instance_id.filter(|id| !id.is_empty());
+    let mut out =
+        String::with_capacity(tool.len() + 1 + take + instance.map_or(0, |id| id.len() + 1));
+    out.push_str(tool);
+    out.push(' ');
+    // Lua 截取长度按十六进制字符计数，可能只用到最后一字节的高四位。
+    if take != 0 {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = Sha256::digest(normalized.as_bytes());
+        let digits = digest.iter().flat_map(|&byte| [byte >> 4, byte & 0x0f]);
+        out.extend(
+            digits
+                .take(take)
+                .map(|digit| char::from(HEX[usize::from(digit)])),
+        );
+    }
+    if let Some(id) = instance {
+        out.push(' ');
+        out.push_str(id);
+    }
+    Ok(out)
+}
+
+/// 生成与解析共用的哈希截取长度。
+///
 /// Lua 的结束下标为负时从 64 字节的十六进制摘要末尾倒数。
 fn hash_len(tool_bytes: usize) -> usize {
     const WIDTH: usize = 16;

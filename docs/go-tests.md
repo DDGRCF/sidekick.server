@@ -318,8 +318,8 @@
 | `internal/runtime/usage_btw_test.go` | `TestACPSetConfigAppliesResultConfigOptions` | 待迁移 |
 | `internal/runtime/usage_btw_test.go` | `TestReadAntigravityTranscriptSnapshot` | 待迁移 |
 | `internal/runtime/usage_btw_test.go` | `TestReadCodexAndClaudeTranscriptSnapshot` | 待迁移 |
-| `internal/sid/sid_test.go` | `TestNormalizeCwdVectors` | `tests/sid.rs::normalize_cwd_matches_fixture_vectors`、`normalize_cwd_is_lexical`、`normalize_cwd_rejects_missing_inputs` |
-| `internal/sid/sid_test.go` | `TestSIDVectors` | `tests/sid.rs::parse_sid_accepts_without_and_with_instance`、`parse_sid_hash_length_follows_tool_byte_length`（仅解析样本 SID 字符串；哈希生成待 P1.2）|
+| `internal/sid/sid_test.go` | `TestNormalizeCwdVectors` | `tests/sid.rs::matches_neovim_vectors`、`normalize_cwd_is_lexical`、`normalize_cwd_rejects_missing_inputs` |
+| `internal/sid/sid_test.go` | `TestSIDVectors` | `tests/sid.rs::matches_neovim_vectors`（读取样本 9 条 sid 并生成后解析核对）、`parse_sid_accepts_without_and_with_instance`、`parse_sid_hash_length_follows_tool_byte_length`、`generate_sid_round_trips_through_parse_sid`、`generate_sid_passes_invalid_instance_through_like_go`、`generate_sid_rejects_missing_tool_and_bad_cwd_inputs` |
 | `internal/sid/sid_test.go` | `TestParseInvalid` | `tests/sid.rs::parse_sid_rejects_go_invalid_cases`、`parse_sid_rejects_wrong_lengths_and_instance_shapes` |
 | `internal/state/events_test.go` | `TestReadNativeActivity` | 待迁移 |
 | `internal/state/state_test.go` | `TestList` | 待迁移 |
