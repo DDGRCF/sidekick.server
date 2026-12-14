@@ -182,6 +182,8 @@ impl MediaStore {
     }
 
     /// 登记内存负载（按 SHA-256 前 12 字节作 id，重复登记返回既有条目）。
+    ///
+    /// 同时探测图片尺寸并生成内联缩略图；解码失败时尺寸为 0、缩略图为空。
     pub fn register_bytes(&self, raw: &[u8], mime_type: &str, filename: &str) -> MediaEntry {
         let sum = Sha256::digest(raw);
         let id = entry_sha_id(&sum);
@@ -193,6 +195,8 @@ impl MediaStore {
         } else {
             mime_type.to_owned()
         };
+        let dimensions = probe_image_dimensions(raw).unwrap_or_default();
+        let thumb = make_thumbnail(raw, &resolved_mime).unwrap_or_default();
         let entry = MediaEntry {
             kind: kind_from_media(MediaKind::Unspecified, &resolved_mime, filename),
             data: raw.to_vec(),
@@ -201,7 +205,9 @@ impl MediaStore {
             mime_type: resolved_mime,
             filename: filename.to_owned(),
             sha256: sum.to_vec(),
-            ..Default::default()
+            width: dimensions.width,
+            height: dimensions.height,
+            thumb,
         };
         self.put_item(&id, entry.clone());
         entry
@@ -618,3 +624,98 @@ pub fn fit_bounds(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
 
 /// 共享只读句柄（便于在多线程场景传递）。
 pub type SharedMediaStore = Arc<MediaStore>;
+
+// ---------------------------------------------------------------------------
+// 缩略图与尺寸探测
+// ---------------------------------------------------------------------------
+
+/// 图片尺寸。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageDimensions {
+    /// 宽（像素）。
+    pub width: u32,
+    /// 高（像素）。
+    pub height: u32,
+}
+
+/// 读取图片尺寸；不可解码返回 `None`。
+pub fn probe_image_dimensions(raw: &[u8]) -> Option<ImageDimensions> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(ImageDimensions { width, height })
+}
+
+/// 生成内联缩略图（对照基线 `makeThumbnail`）。
+///
+/// 规则：尺寸探测失败或像素数超过 3600 万（解压炸弹）时放弃；已足够小（≤24 KiB
+/// 且 ≤320px）原样返回；否则最近邻缩放到 320 以内，PNG 优先按 PNG 编码，
+/// 失败或超限再按 JPEG q78；仍超限则返回 `None`。
+pub fn make_thumbnail(raw: &[u8], mime_type: &str) -> Option<Vec<u8>> {
+    if let Some(dimensions) = probe_image_dimensions(raw)
+        && u64::from(dimensions.width) * u64::from(dimensions.height) > MAX_THUMBNAIL_DECODE_PIXELS
+    {
+        return None;
+    }
+    let decoded = match image::load_from_memory(raw) {
+        Ok(decoded) => decoded,
+        // 标准库解不出的格式（如某些 WebP）在已经足够小时原样返回。
+        Err(_) => {
+            return if raw.len() <= MAX_THUMBNAIL_BYTES {
+                Some(raw.to_vec())
+            } else {
+                None
+            };
+        }
+    };
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if raw.len() <= MAX_THUMBNAIL_BYTES && width <= THUMBNAIL_MAX_DIM && height <= THUMBNAIL_MAX_DIM
+    {
+        return Some(raw.to_vec());
+    }
+
+    let (target_width, target_height) = fit_bounds(width, height, THUMBNAIL_MAX_DIM);
+    let scaled = decoded.resize_exact(
+        target_width,
+        target_height,
+        image::imageops::FilterType::Nearest,
+    );
+
+    if mime_type == "image/png"
+        && let Some(png) = encode_png(&scaled)
+        && png.len() <= MAX_THUMBNAIL_BYTES
+    {
+        return Some(png);
+    }
+    if let Some(jpeg) = encode_jpeg(&scaled, 78)
+        && jpeg.len() <= MAX_THUMBNAIL_BYTES
+    {
+        return Some(jpeg);
+    }
+    None
+}
+
+fn encode_png(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .ok()
+        .map(|()| buffer.into_inner())
+}
+
+fn encode_jpeg(image: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let rgb = image.to_rgb8();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, quality);
+    encoder
+        .encode_image(&image::DynamicImage::ImageRgb8(rgb))
+        .ok()?;
+    Some(buffer)
+}

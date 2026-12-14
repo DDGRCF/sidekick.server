@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::bridge::media::{
-    MediaStore, detect_image_mime, entry_sha_id, extract_image_candidates, fit_bounds,
-    is_attachable_media_ext, is_inside_allowlisted_workspace, is_subpath, kind_from_media,
-    mime_type_for_ext, normalize, read_file_capped,
+    MAX_THUMBNAIL_BYTES, MediaStore, THUMBNAIL_MAX_DIM, detect_image_mime, entry_sha_id,
+    extract_image_candidates, fit_bounds, is_attachable_media_ext, is_inside_allowlisted_workspace,
+    is_subpath, kind_from_media, make_thumbnail, mime_type_for_ext, normalize,
+    probe_image_dimensions, read_file_capped,
 };
 use sidekick_core::frames::MediaKind;
 
@@ -306,5 +307,100 @@ fn capped_reads_and_hash_cache() -> TResult {
     let third = store.hash_file_sha256_cached(&path, 100, 2)?;
     assert_eq!(first, third);
     let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// 生成一张渐变测试图。
+fn gradient_png(width: u32, height: u32) -> TResultVec {
+    let mut image = image::RgbImage::new(width, height);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        *pixel = image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+    }
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image).write_to(&mut buffer, image::ImageFormat::Png)?;
+    Ok(buffer.into_inner())
+}
+
+fn solid_png(width: u32, height: u32) -> TResultVec {
+    let image = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image).write_to(&mut buffer, image::ImageFormat::Png)?;
+    Ok(buffer.into_inner())
+}
+
+fn gradient_jpeg(width: u32, height: u32) -> TResultVec {
+    let mut image = image::RgbImage::new(width, height);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        *pixel = image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]);
+    }
+    let mut buffer = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 80);
+    encoder.encode_image(&image::DynamicImage::ImageRgb8(image))?;
+    Ok(buffer)
+}
+
+type TResultVec = Result<Vec<u8>, Box<dyn std::error::Error>>;
+
+#[test]
+fn probes_dimensions_and_scales_thumbnails() -> TResult {
+    let png = gradient_png(640, 320)?;
+    let dimensions = probe_image_dimensions(&png).ok_or("应探测出尺寸")?;
+    assert_eq!((dimensions.width, dimensions.height), (640, 320));
+    assert!(probe_image_dimensions(b"not an image").is_none());
+
+    let thumb = make_thumbnail(&png, "image/png").ok_or("应生成缩略图")?;
+    assert!(
+        thumb.len() <= MAX_THUMBNAIL_BYTES,
+        "缩略图 {} 字节",
+        thumb.len()
+    );
+    let thumb_dimensions = probe_image_dimensions(&thumb).ok_or("缩略图应可解码")?;
+    assert!(thumb_dimensions.width <= THUMBNAIL_MAX_DIM);
+    assert!(thumb_dimensions.height <= THUMBNAIL_MAX_DIM);
+    assert_eq!(thumb_dimensions.width, THUMBNAIL_MAX_DIM, "长边贴到上限");
+    assert_eq!(thumb_dimensions.height, 160, "保持宽高比");
+    // 噪点渐变 PNG 压缩后可能超过 24 KiB，基线此时回落 JPEG；纯色图才保持 PNG。
+    let solid = solid_png(640, 320)?;
+    let solid_thumb = make_thumbnail(&solid, "image/png").ok_or("应生成纯色缩略图")?;
+    assert_eq!(
+        &solid_thumb[..4],
+        &[0x89, b'P', b'N', b'G'],
+        "纯色 PNG 应仍出 PNG"
+    );
+
+    // JPEG 输入按 JPEG 编码。
+    let jpeg = gradient_jpeg(640, 480)?;
+    let thumb = make_thumbnail(&jpeg, "image/jpeg").ok_or("应生成 JPEG 缩略图")?;
+    assert_eq!(&thumb[..3], &[0xFF, 0xD8, 0xFF], "JPEG 魔数");
+
+    // 已经够小：原样返回。
+    let small = gradient_png(64, 64)?;
+    assert_eq!(
+        make_thumbnail(&small, "image/png"),
+        Some(small.clone()),
+        "小图应原样返回"
+    );
+
+    // 不可解码且超限：放弃。
+    assert!(make_thumbnail(&[0u8; 40 * 1024], "image/png").is_none());
+    Ok(())
+}
+
+#[test]
+fn registered_images_carry_dimensions_and_thumbnail() -> TResult {
+    let png = gradient_png(800, 400)?;
+    let store = MediaStore::new(&[], "");
+    let entry = store.register_bytes(&png, "", "shot.png");
+    assert_eq!(entry.mime_type, "image/png");
+    assert_eq!((entry.width, entry.height), (800, 400));
+    assert!(!entry.thumb.is_empty(), "内联缩略图应有内容");
+    assert!(entry.thumb.len() <= MAX_THUMBNAIL_BYTES);
+    // 非图片负载不产出尺寸/缩略图。
+    let text = store.register_bytes(b"hello world", "text/plain", "a.txt");
+    assert_eq!((text.width, text.height), (0, 0));
+    // 基线对解码失败的「小负载」原样当缩略图返回（<=24 KiB），这里保持一致。
+    assert_eq!(text.thumb, b"hello world".to_vec());
+    let big = store.register_bytes(&[0u8; MAX_THUMBNAIL_BYTES + 1], "text/plain", "b.txt");
+    assert!(big.thumb.is_empty(), "超限且不可解码时无缩略图");
     Ok(())
 }

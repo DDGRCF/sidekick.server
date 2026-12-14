@@ -424,3 +424,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_media.rs` 11 项：扩展名白名单、子路径包含、MIME/类型推断（含三种魔数）、缩略图边界、候选提取（显式 vs 裸路径、`.apk` 不成卡、普通链接不重复）、条目 id、登记去重与分块（默认/小块/尾块/越界/缺失）、磁盘文件分块、LRU 裁剪、工作区白名单解析（内部/外部/`.apk` 两态/`data:`/URL）、上限读取与哈希缓存。测试总数 313。
 - 未测/差异：**缩略图生成与尺寸探测未做**——基线的 `makeThumbnail`/`image.DecodeConfig` 需要图像解码，离线缓存有 `image 0.25.10`，下一步加入并按 `MaxThumbnailBytes`/`ThumbnailMaxDim`/36M 像素上限复现；`EnrichMessages` 与 `mediaEntry` 元数据下发依赖 `media.go` 后半段与消息层，待接入。`media_upload.go`（分块上传状态机）尚未迁移。
 - 下一项：`image` 依赖 + `make_thumbnail`/`register_bytes` 尺寸，然后 `media_upload.rs`。
+
+## 2026-12-14 · P5.8 媒体缩略图
+
+- 任务与基线：起始 HEAD 为 77554d7。对照 `media.go::makeThumbnail`/`fitBounds`/`scaleNearest` 与常量 `MaxThumbnailBytes=24 KiB`、`ThumbnailMaxDim=320`、`maxThumbnailDecodePixels=36_000_000`。
+- 依赖：新增 `image = 0.25.10`（`default-features=false`，`png`+`jpeg`+`webp`，离线缓存可用）。
+- 实现：`probe_image_dimensions`（`ImageReader::into_dimensions`，0 视为失败）；`make_thumbnail`（像素炸弹上限 → 解码 → 小图原样 → `fit_bounds` + `resize_exact(Nearest)` → 仅当原 MIME 为 `image/png` 时先试 PNG → 否则 JPEG q78 → 均超 24 KiB 返回 `None`）；解码失败时 ≤24 KiB 原样返回（基线行为）。`register_bytes` 填充 `width/height/thumb`。
+- 验证：`make verify` 退出 0。`tests/bridge_media.rs` 增至 13 项：新增尺寸探测与缩放（640x320 渐变 → 320x160、PNG/JPEG 编码路径、小图原样、不可解码且超限放弃）、登记后尺寸与缩略图（含基线「小负载原样当缩略图」的细节）。测试总数 315。
+- 未测/差异：`scaleNearest` 的逐像素最近邻与 `image` 的 `FilterType::Nearest` 在边界采样上可能有 ±1 像素差异（不可见，已记录）；`EnrichMessages`（消息里内联缩略图替换）与 `media_upload` 状态机未做。
+- 下一项：`media_upload.rs` 分块上传状态机（文件暂存、偏移/大小校验、SHA-256 校验、原子提交、附件目录防逃逸）。
