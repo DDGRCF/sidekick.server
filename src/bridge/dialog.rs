@@ -58,6 +58,14 @@ pub fn detect_interactive_dialog(tool: &str, raw_ansi: &[u8]) -> Option<Interact
     parse_generic_interactive_dialog(&tool_norm, window)
 }
 
+/// 只去掉 ANSI 转义（保留原始换行）。
+pub fn strip_ansi(text: &str) -> String {
+    match ANSI_RE.as_ref() {
+        Some(regex) => regex.replace_all(text, "").into_owned(),
+        None => text.to_owned(),
+    }
+}
+
 /// 去掉 ANSI 转义、按行切分、只保留最后一个 `\r` 之后的内容。
 pub fn strip_dialog_ansi(raw_ansi: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(raw_ansi);

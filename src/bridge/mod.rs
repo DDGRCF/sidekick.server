@@ -4,3 +4,4 @@
 //! 远程同步。每个子模块都保持可离线测试（不联网、不依赖真实终端）。
 
 pub mod dialog;
+pub mod prose_tail;

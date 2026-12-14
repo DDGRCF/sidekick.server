@@ -376,3 +376,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_dialog.rs` 8 项，逐字节复用基线测试快照（Pi 模型/思考选择器、claude/codex/agy/devin 菜单、80x24 裁剪视口与空搜索、`/settings`、三类误判防护、「右侧预览不得误判为思考强度」、带 `│` 边框 + 空行页脚、ANSI 注入、空输入）。测试总数 274。
 - 未测/差异：`Bridge` 其余 26 个文件未开始；`dialog_parser_test.go` 里还有若干细粒度用例（如超长 title 截断）未逐条搬，可按需补。
 - 下一项：`prose_tail.go`（终端散文尾部提取）与 `streaming_draft.go`。
+
+## 2026-12-14 · P5.2 终端散文尾部
+
+- 任务与基线：起始 HEAD 为 cba4d5e。对照 `internal/bridge/prose_tail.go`（`proseTail`、`extractDevinProseTail`、`isRuleLine`、`isSpinnerGlyph`、`extractAntigravityLiveStatus`）。
+- 实现：`src/bridge/prose_tail.rs`。Devin：页脚边界（最后一个 `❭` 占位符）→ 向上吞规则/空行 → 状态行（5 行内首个非空且命中四个关键词之一）→ 滚动区最后一个 `❭` 作轮次锚点（无锚点只返回状态）→ 尾部规则/`esc twice`/空行裁掉 → 收集时 `◆`/`●` 结束段落、规则与 spinner 行跳过、空行折叠 → 去尾空行 → 全文 trim → `< 4` 字符丢弃。Antigravity：6 行内找 `esc to cancel/interrupt` 且非 `enter to select/confirm` 的页脚 → 跳过 10 行内的 `>`/`❯` 输入框（含其上方规则与空行）→ 向上最多 8 个非空行，盲文前缀清洗或 `● `/`○ ` 后命中 12 个活动词之一 → `truncate_runes(_, 72)`，兜底 `工作中…`。`collapse_space`/`is_rule_line`/`is_spinner_glyph` 逐条对齐（`─` 至少 10 个、盲文 `U+2800..U+28FF`）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_prose_tail.rs` 5 项：辅助函数边界、Devin 完整链路（散文两段 + 状态行）、无输入框/无锚点两种安静路径、短噪声丢弃、Antigravity 四条路径（spinner/`●`/空闲/兜底/选择器页脚）。测试总数 279。
+- 未测/差异：真实 Devin/agy 终端捕获未跑；`streaming_draft.go` 的 `collapseSpace` 服务侧逻辑仍待迁移（本轮只搬了函数本身）。
+- 下一项：`streaming_draft.go`（草稿快照、committedTail 与工具调用判定）。
