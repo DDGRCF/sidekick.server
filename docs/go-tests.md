@@ -4,8 +4,8 @@
 
 | 基线路径 | 测试 | Rust 证据 |
 |---|---|---|
-| `gen/go/sidekick/v1/remote_test.go` | `TestAgentDefaultFrameRoundTrip` | 待迁移 |
-| `gen/go/sidekick/v1/remote_test.go` | `TestFrameRoundTrip` | 待迁移 |
+| `gen/go/sidekick/v1/remote_test.go` | `TestAgentDefaultFrameRoundTrip` | `tests/frames.rs::all_57_frame_bodies_roundtrip_and_field_numbers`（SetAgentDefault 分支含在 57 分支往返与 Go 金样 `tests/data/go-v2.hex` 中） |
+| `gen/go/sidekick/v1/remote_test.go` | `TestFrameRoundTrip` | `tests/frames.rs::all_57_frame_bodies_roundtrip_and_field_numbers`、`go_golden_bytes_decode_and_encode` |
 | `internal/adminui/adminui_test.go` | `TestServesIndexForRoot` | 待迁移 |
 | `internal/adminui/adminui_test.go` | `TestServesPageDirectory` | 待迁移 |
 | `internal/adminui/adminui_test.go` | `TestServesAssetsWithImmutableCache` | 待迁移 |
@@ -57,10 +57,10 @@
 | `internal/bridge/dispatch_test.go` | `TestFrameOrderKey` | 待迁移 |
 | `internal/bridge/dispatch_test.go` | `TestRemoteHandlerSlowStartDoesNotBlockHello` | 待迁移 |
 | `internal/bridge/dispatch_test.go` | `TestRemoteHandlerStopAndInterruptPreemptWedgedSessionLane` | 待迁移 |
-| `internal/bridge/draft_stamp_test.go` | `TestSendDraftEventStampsDraftWithoutPriorMessage` | 待迁移 |
-| `internal/bridge/draft_stamp_test.go` | `TestSendDraftEventKeepsMonotonicRevisions` | 待迁移 |
-| `internal/bridge/draft_stamp_test.go` | `TestBeginPromptStreamingOpensTurnBeforeDraft` | 待迁移 |
-| `internal/bridge/draft_stamp_test.go` | `TestStreamRPCSessionResubscribeStampsCurrentUserTurn` | 待迁移 |
+| `internal/bridge/draft_stamp_test.go` | `TestSendDraftEventStampsDraftWithoutPriorMessage` | `tests/session.rs::sequencer_stamps_drafts_and_continues_across_resubscribe`（非零 revision 与非空 turn_id） |
+| `internal/bridge/draft_stamp_test.go` | `TestSendDraftEventKeepsMonotonicRevisions` | `tests/session.rs::sequencer_stamps_drafts_and_continues_across_resubscribe`（同轮 revision 递增、turn 不变） |
+| `internal/bridge/draft_stamp_test.go` | `TestBeginPromptStreamingOpensTurnBeforeDraft` | 部分：`tests/session.rs::pending_draft_is_flushed_before_commit`（草稿先于提交）；turn_id 取自用户序号未覆盖 |
+| `internal/bridge/draft_stamp_test.go` | `TestStreamRPCSessionResubscribeStampsCurrentUserTurn` | `tests/session.rs::resubscribe_stamps_current_user_turn` |
 | `internal/bridge/handover_test.go` | `TestHandoverToExistingLiveSession` | 待迁移 |
 | `internal/bridge/handover_test.go` | `TestHandoverRejectsSelfAndOutsideWorkspace` | 待迁移 |
 | `internal/bridge/leases_test.go` | `TestStartSessionAttachExistingReturnsMuxOwner` | 待迁移 |
@@ -95,11 +95,11 @@
 | `internal/bridge/resume_liveness_test.go` | `TestOwnerScorePrefersLiveSessionOverRecentClosedRpc` | 待迁移 |
 | `internal/bridge/resume_liveness_test.go` | `TestStartResumeDoesNotReplayClosedCachedSession` | 待迁移 |
 | `internal/bridge/resume_liveness_test.go` | `TestConversationBusyRefusesTransportSwitchWhileRunning` | 待迁移 |
-| `internal/bridge/rpc_socket_test.go` | `TestLocalRPCWatchDisconnect` | 待迁移 |
-| `internal/bridge/rpc_socket_test.go` | `TestNvimSharedViewRoundTrip` | 待迁移 |
-| `internal/bridge/rpc_socket_test.go` | `TestNvimTakeoverGuardsAndRollback` | 待迁移 |
-| `internal/bridge/rpc_socket_test.go` | `TestHandoffExcludesInputUntilRollback` | 待迁移 |
-| `internal/bridge/rpc_socket_test.go` | `TestRPCReplayAnchorAndToolResult` | 待迁移 |
+| `internal/bridge/rpc_socket_test.go` | `TestLocalRPCWatchDisconnect` | `tests/local_rpc.rs::rpc_watch_disconnect_releases_subscription`、`rpc_guards_and_result_anchor`（ack 会话 id、部分草稿帧、断开释放订阅、stale conv 拒绝） |
+| `internal/bridge/rpc_socket_test.go` | `TestNvimSharedViewRoundTrip` | 待迁移：需真实 nvim 共享视图（P5 Bridge 联调） |
+| `internal/bridge/rpc_socket_test.go` | `TestNvimTakeoverGuardsAndRollback` | 部分：`tests/local_rpc.rs::handoff_gate_excludes_input`（回滚前拒收输入）；takeover 守卫完整断言待 P5 |
+| `internal/bridge/rpc_socket_test.go` | `TestHandoffExcludesInputUntilRollback` | `tests/local_rpc.rs::handoff_gate_excludes_input` |
+| `internal/bridge/rpc_socket_test.go` | `TestRPCReplayAnchorAndToolResult` | `tests/local_rpc.rs::rpc_watch_anchor_reset_and_live_frame`、`rpc_guards_and_result_anchor` |
 | `internal/bridge/runtime_bridge_test.go` | `TestHelperBridgeAgentProcess` | 待迁移 |
 | `internal/bridge/runtime_bridge_test.go` | `TestRemoteHandlerRPCRoundTripAndReconnectReplay` | 待迁移 |
 | `internal/bridge/runtime_bridge_test.go` | `TestRemoteHandlerStartSessionReportsACPLoadFailure` | 待迁移 |
@@ -216,8 +216,8 @@
 | `internal/runtime/local_mode_test.go` | `TestResolveLocalDefaultRuntimeMode` | 待迁移 |
 | `internal/runtime/local_mode_test.go` | `TestACPAutoApprovesPermissionUnderFullAccess` | 待迁移 |
 | `internal/runtime/local_mode_test.go` | `TestACPAcceptForSessionCachesAndAutoApprovesQueuedAndFutureRequests` | 待迁移 |
-| `internal/runtime/local_mode_test.go` | `TestMessageReplyPreviewAndSetRunningUpdatedOrder` | 待迁移 |
-| `internal/runtime/local_mode_test.go` | `TestSessionBaseMessagesPageWindowAndPagination` | 待迁移 |
+| `internal/runtime/local_mode_test.go` | `TestMessageReplyPreviewAndSetRunningUpdatedOrder` | `tests/session.rs::message_reply_preview_and_running_transitions` |
+| `internal/runtime/local_mode_test.go` | `TestSessionBaseMessagesPageWindowAndPagination` | `tests/session.rs::session_messages_page_mirrors_go_window`、`pagination_history_semantics_all_sizes` |
 | `internal/runtime/local_mode_test.go` | `TestACPRejectsUnadvertisedDecisionsWithoutLosingRequest` | 待迁移 |
 | `internal/runtime/local_mode_test.go` | `TestACPAlwaysNeedsExplicitDecision` | 待迁移 |
 | `internal/runtime/local_thinking_test.go` | `TestLookupThinkingLevelFromAgentConfig` | 待迁移 |

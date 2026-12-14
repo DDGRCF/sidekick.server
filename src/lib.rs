@@ -6,13 +6,23 @@
 //! P1.3 增补状态、配置、日志与单写者锁的探测/解析/写入边界：
 //! 状态与配置的读写均以显式注入的 home/环境为准，写入采用
 //! 「临时文件 + 同步 + 原子重命名」，且不依赖进程全局状态。
+//!
+//! P2 增补 V2 编解码、单会话事件与订阅、本地 Unix socket RPC：
+//! 帧编解码为标准库 protobuf wire 实现（无新依赖），事件状态机只以
+//! 注入时钟驱动，本地 RPC 数据面由注入后端适配。
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 /// Bridge/Relay 的 TOML 配置加载、工作区校验与原子保存。
 pub mod config;
+/// V2 帧类型与 protobuf wire 编解码（生成文件，见 tools/generate_frames.py）。
+pub mod frames;
+/// 本地 Unix socket 控制面与 rpc_watch 长连接。
+pub mod local_rpc;
 /// 结构化日志（级别过滤、文本/JSON 输出）与查询参数脱敏。
 pub mod logging;
+/// 单会话事件状态机与订阅盖戳。
+pub mod session;
 /// 会话身份 SID 的路径规整、生成与解析。
 pub mod sid;
 /// sidekick.nvim 持久化会话状态与原生事件活动。

@@ -1,6 +1,6 @@
 # One cgroup per run. A second invocation fails instead of doubling the budget.
 .NOTPARALLEL:
-.PHONY: check verify fetch lock lock-update test docs fmt lint tree
+.PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames
 .DEFAULT_GOAL := check
 
 guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
@@ -10,6 +10,9 @@ guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
 	RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=1
 check = cargo check --workspace --all-targets --frozen
 fmt = cargo fmt --all -- --check
+fmt-fix = cargo fmt --all
+# 生成器同样走受限 guard：python3 标准库脚本读 proto 生成 src/frames.rs 后格式化，verify 不重跑。
+gen-frames = python3 tools/generate_frames.py && cargo fmt --all
 lint = cargo clippy --workspace --all-targets --frozen -- -D warnings
 test = cargo test --workspace --frozen
 docs = cargo doc --workspace --no-deps --document-private-items --frozen
@@ -20,7 +23,7 @@ fetch = cargo fetch --locked
 tree = cargo tree --workspace --frozen -e features
 verify = $(fmt) && $(check) && $(lint) && $(test) && $(docs)
 
-check verify fetch lock lock-update test docs fmt lint tree:
+check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames:
 	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\

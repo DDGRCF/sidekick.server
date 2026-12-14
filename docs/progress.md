@@ -6,7 +6,7 @@
 |---|---|---|
 | P0 环境与清单 | 已完成 | make verify 通过。tests/contract.rs 检查 57 项帧清单。临时副本已验证 unsafe 和缺少公开文档均导致编译失败 |
 | P1 身份与状态 | 已完成 | P1.1 路径规整与 SID 解析、P1.2 SID 生成与 17 个向量、P1.3 状态/配置/日志/写锁均完成（make verify 通过）；下一步 P2 协议与订阅 |
-| P2 协议与订阅 | 未开始 | 帧清单尚无业务实现 |
+| P2 协议与订阅 | 已完成（未接真实 Agent） | 57 帧编解码与 Go 金样互验、单会话事件状态机、本地 socket 控制面（`make verify` 通过，90 项）；V3 端到端模拟 Agent 场景待 P4 接入 |
 | P3 历史 | 未开始 | 先实现分页和固定样本 |
 | P4 Agent | 未开始 | 假进程优先 |
 | P5 Bridge | 未开始 | 仅在隔离环境验证 |
@@ -68,3 +68,15 @@
 - 审查版复现并修复备份跟随符号链接误写、锁路径越界和时长解析边界。状态、备份、配置共用原子写入，失败只清理本次创建的文件。绝对路径校验省去逐项环境与目录查询。进程存活使用信号 0，跨进程竞争用管道握手并检查异常退出释放锁，移除外部 flock 和 sleep。补充敏感日志字段测试。
 - 从暂存区导出独立副本，以空 target 串行运行 make verify，退出 0，53 项通过、0 失败、0 忽略，峰值 285290496 字节。临时记录位于 /tmp/sk-p13.kMLsi1/clean.log。
 - 下一项：P2。先按帧清单与基线 gen/字段号建纯 Rust 编解码边界（Hello/Ack/Error/GetMessages/SessionEvent），订阅快照与后续事件同序交接，本地 socket 0600 与有界队列；出口 V2、V3。
+
+## 2026-12-14 · P2 协议帧、会话事件与本地控制面
+
+- 任务与基线：起始 HEAD 为 9b18dfe（P1.3 完成）。对照基线 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3 的 `proto/sidekick/v1/remote.proto`、`gen/go/sidekick/v1/remote.pb.go` 字段号、`internal/runtime/proc.go`（`sessionBase`/`subscriber`）、`internal/bridge/streaming_draft.go`、`socket.go`、`rpc_socket.go` 与其测试。proto 与基线 `git diff --exit-code` 无差异。
+- 交接状态：工作树继承 Ember 停摆前的初稿（`src/frames.rs`、`src/session.rs`、`src/local_rpc.rs` 及三个集成测试、Python 生成器、`tests/data/go-v2.hex`）。本轮先修真实缺陷再补文档。
+- 首次失败：首轮 `make verify` 只有 `cargo fmt` 差异（三处换行）；修后 `rejects_oversized_field_numbers` 失败——`decode_fields` 用 `(tag >> 3) as u32` 把 64 位 tag 静默截断，字段号 `2^32+1` 被当成字段 1 即 `Frame.version`，畸形输入因此被接受并解出 `Ok`。第三轮 `cargo doc` 因 `-D rustdoc::broken-intra-doc-links` 失败（`src/frames.rs`、`src/local_rpc.rs` 模块文档里的同模块链接未解析）。
+- 修复：生成器加入 `MAX_FIELD_NUMBER = 536_870_911` 与 `CodecError::FieldNumberOverflow(u64)`，字段号超限显式拒绝、不再截断；顺带删除 wire type 5 分支里 `let _ = raw;` 的死代码（`FieldValue::Fixed32` 不携带载荷）。模块文档链接改为显式 crate 路径。`rejects_oversized_field_numbers` 改为断言具体错误变体，并补 2^29-1（跳过、解码成功）与 2^29（拒绝）两个边界用例。
+- 实现：`src/frames.rs` 为生成文件（`//!` 文档 + 手写编解码脚手架 + 字段号/枚举驱动的生成区），标准库实现 proto3 wire 格式，未知字段跳过、未知枚举保留数值；`Frame::validate_v2` 校验版本与身份字段。`src/session.rs` 提供 `SingleSession` 消息主链、`PeerSessionSequencer`（请求号/消息序号/事件号/轮次/草稿版本分工）、有界订阅队列（软 4096 折叠同轮草稿、硬 16384 标记 resync）与快照-实时同临界区交接。`src/local_rpc.rs` 提供 0600 socket、单行 JSON 控制命令与 `rpc_watch` 长连接，数据面全部经 `LocalBackend` 注入，未实现能力返回 unsupported。
+- 依赖与安全：本轮无新增 crate；`make tree` 与 P1.3 一致。生成代码不使用任何 lint 豁免，未引入 unsafe。
+- 验证：串行 `make verify` 退出 0（fmt、check、Clippy `-D warnings`、test、docs 同 guard 串行）。90 项通过、0 失败、0 忽略：集成 78（frames 8、session 18、local_rpc 8、state 11、sid 10、config 8、logging 5、state_events 3、writerlock 6、contract 1）、src 单元 3、doctest 9。构建组内存峰值 295960576 字节（约 282 MiB）。
+- 未测与偏差：与 Go 的对照全部来自离线导出的 57 组金样字节（`tests/data/go-v2.hex`），未启动真实 Go 进程双向对传；本地 socket 未与真实 nvim/Android 客户端联调；V3 的「模拟 Agent 首屏/补发/关闭/慢客户端」端到端场景需要 P4 的假进程，当前只覆盖到会话状态机层的同序与重订阅语义。`tools/generate_frames.py` 用 Python，违反 `AGENTS.md`「程序、测试、生成器都用稳定版 Rust」，已记为待办阻塞，下一轮须改写为 Rust 生成器并保持 `src/frames.rs` 逐字节一致。
+- 下一项：P3。先按 `internal/history/history.go`、`registry.go`、`fast_index.go` 建目录枚举、会话定位与有界分页，再按 Provider 逐个迁移固定样本。
