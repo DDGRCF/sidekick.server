@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use crate::frames::{HistoryEntry, Message};
 use crate::history::claude::ClaudeParser;
 use crate::history::codex::CodexParser;
+use crate::history::grok::GrokParser;
 use crate::history::tree::TreeJsonlParser;
 use crate::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg, normalize_tool};
 
@@ -39,7 +40,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 用默认 Provider 集合构造（当前阶段：codex、claude、pi、omp）。
+    /// 用默认 Provider 集合构造（当前阶段：codex、claude、pi、omp、grok）。
     pub fn new(cfgs: HashMap<String, ToolCfg>) -> Self {
         Self::with_parsers(
             vec![
@@ -47,6 +48,7 @@ impl Registry {
                 Box::new(ClaudeParser),
                 Box::new(TreeJsonlParser::pi()),
                 Box::new(TreeJsonlParser::omp()),
+                Box::new(GrokParser),
             ],
             cfgs,
         )

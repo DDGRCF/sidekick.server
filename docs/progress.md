@@ -135,3 +135,12 @@
 - 验证：`make verify` 退出 0；`tests/history_pi.rs` 增加 1 项（omp 的 Provider 名、根目录优先级与共用解析器），该文件合计 5 项，测试总数 123。
 - 未测/差异：与 Pi 相同的增量/Watch 缺口；omp 未单独取固定样本，共用 Pi 样本验证解析器本身。
 - 下一项：grok（JSONL 变体），随后是三个 SQLite Provider（antigravity、opencode、devin），需要先做 SQLite 依赖准入审查。
+
+## 2026-12-14 · P3.6 Grok Provider
+
+- 任务与基线：起始 HEAD 为 fbeb163。对照 `internal/history/grok.go` 与 `grok_incremental.go`。Grok 的存储不是「一堆 jsonl 文件」而是 `<root>/<urlencoded-cwd>/<session_id>/{chat_history.jsonl,summary.json}`，因此不复用 `collect_recent_jsonl`，改为两级目录扫描。
+- 实现要点：会话 id 必须是安全单层目录名（拒绝空、`.`、`..`、含 `/`、`\`、空格与控制字符），目录名按 URL 百分号解码得到 cwd 回落值，`summary.json` 的 `info.cwd` 优先；摘要缺标题/预览/条数时按需回落到聊天记录解析；reasoning 行累积到 `pending_thinking`，在下一条 user/assistant/tool_result 处合并，文件末尾孤立的 reasoning 单独成条且时间戳回落到文件修改时间（与基线 `flushOrphanThinking(defaultTsMs, lastModel)` 一致）；用户行优先取 `<user_query>` 正文，`synthetic_reason` 非空或只有 `<user_info>`/`<system-reminder>` 的行丢弃。
+- 注册表默认 Provider 变为 codex、claude、pi、omp、grok；`supports_structured`/`providers`/UnsupportedTool 断言改用 devin 作为未注册工具。
+- 验证：`make verify` 退出 0；新增 `tests/history_grok.rs` 4 项（summary 摘要与回落、reasoning 合并与工具配对、合成行过滤、安全 id 与 GROK_HOME），测试总数 127。
+- 未测/差异：仍无增量解析与 Watch；`summary.json` 的 `step_count` 等其它字段不参与展示。
+- 下一项：三个 SQLite Provider（antigravity、opencode、devin）需要先做依赖准入审查（docs/tech-stack.md 要求 SQLite 后端单独审查）。
