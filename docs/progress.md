@@ -80,3 +80,12 @@
 - 验证：串行 `make verify` 退出 0（fmt、check、Clippy `-D warnings`、test、docs 同 guard 串行）。90 项通过、0 失败、0 忽略：集成 78（frames 8、session 18、local_rpc 8、state 11、sid 10、config 8、logging 5、state_events 3、writerlock 6、contract 1）、src 单元 3、doctest 9。构建组内存峰值 295960576 字节（约 282 MiB）。
 - 未测与偏差：与 Go 的对照全部来自离线导出的 57 组金样字节（`tests/data/go-v2.hex`），未启动真实 Go 进程双向对传；本地 socket 未与真实 nvim/Android 客户端联调；V3 的「模拟 Agent 首屏/补发/关闭/慢客户端」端到端场景需要 P4 的假进程，当前只覆盖到会话状态机层的同序与重订阅语义。`tools/generate_frames.py` 用 Python，违反 `AGENTS.md`「程序、测试、生成器都用稳定版 Rust」，已记为待办阻塞，下一轮须改写为 Rust 生成器并保持 `src/frames.rs` 逐字节一致。
 - 下一项：P3。先按 `internal/history/history.go`、`registry.go`、`fast_index.go` 建目录枚举、会话定位与有界分页，再按 Provider 逐个迁移固定样本。
+
+## 2026-12-14 · P2 复审（ponytail review）与修复
+
+- 复审对象：9cd7c94 的 `src/frames.rs`、`src/session.rs`、`src/local_rpc.rs` 与相关测试。按「正确性 → 安全 → 负载 → 测试 → 性能 → 精简」逐项读连接代码，不只看 diff。
+- 必修 1（内存）：`handle_conn` 用 `BufRead::read_line` 读请求行，`MAX_REQUEST_LINE_BYTES` 只在整行读完后判断，客户端不发换行时服务端会无界攒内存。改为 `take(上限 + 1)` 有界读取，超限即回 `request line too large` 并断开；新增集成测试写 4 MiB + 4 KiB 断言该响应。
+- 必修 2（丢消息）：订阅队列打到硬上限时只置 `resync_required`，而该标记没有任何消费者，`Event::Reset` 也从未被产生——慢客户端会静默丢事件且没有恢复路径。改为触顶时在队尾放一个去重的 `Event::Reset`，`rpc_watch` 收到后写 `{"ok":true,"reset":true}` 并重拉尾部快照（编辑器侧 `rpc.lua` 已有 mid-stream reset 分支）；删除无人读取的 `resync_required` 字段与 getter。硬上限仍保留（防御性），但其上界是 16384 个待发事件，集成层面无法在合理时间内造出，因此只做会话层单测（触发一次 Reset、去重、终态仍入队）加 `watch_frame` 单测（Reset → reset 帧、Closed → 无帧）。
+- 未改项（记录）：本地控制面与每个订阅各起一个线程，连接数无上限。基线用 goroutine 每连接一个，本地 0600 socket 单用户场景维持现状；若后续出现客户端重连风暴再加并发上限。
+- 验证：`make verify` 退出 0。测试数 92 项（集成 79、src 单元 4、doctest 9），0 失败、0 忽略。新增用例：`oversized_request_line_is_rejected_without_buffering`、`watch_frame_maps_reset_and_hides_closed`、`subscriber_hard_bound_drops_with_reset_and_keeps_terminal`。
+- 目录结构：`src/` 按「身份（sid）→ 状态（state/config/logging/writerlock）→ 协议（frames/session/local_rpc）」分层，`tests/` 与 `src` 一一对应，`tools/` 只放生成器，`docs/` 放阶段与验收文档。未发现需要拆分的越界模块。生成器为 Python 仍是唯一未合规项，见上一条记录。

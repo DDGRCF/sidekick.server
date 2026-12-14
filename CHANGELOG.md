@@ -8,6 +8,7 @@
 - P1.2：新增 SID 生成（`generate_sid`），复用标准 `sha2` 计算 SHA-256 后按工具名 UTF-8 字节长度截取并复现 Lua 下标，带/不带实例号均与 Go 基线逐项核对（生成时实例号原样透传、解析时校验）；固定向量改由仅测试依赖 `serde_json` 读取样本，未知 kind 失败。Makefile 增加同 guard 的定向 `lock-update` 目标用于索引缺失时更新 `sidekick-core`。
 - P1.3：新增状态、配置、日志与写锁模块（`src/state`、`src/config.rs`、`src/logging.rs`、`src/writerlock.rs`）。状态按 SID 键探测/解析（旧格式、损坏、键错配、空白会话 id 均拒绝），保存采用临时文件同步后原子重命名加 `.bak` 备份（0600）；同目录双实例按实例号分别绑定并在重启后复验，未知实例不回退。配置对齐 TOML 默认值、`RELAY_*` 覆盖、思考等级原样保留、工作区软链逃逸拒绝与原子保存保留未知字段。原生事件尾读复现活动分类与 15 分钟陈旧降级。日志显式持有写入器输出文本/JSON 并按阈值与来源过滤，凭据路径查询脱敏。备份使用原子替换，写锁拒绝越界路径，子进程异常退出后验证锁释放。写锁对齐 Lua 路径方案并支持探测、竞争拒绝与释放。新增生产依赖 `toml` 1.2.3 与启用文件与进程接口的 `rustix` 1.1.6，`serde_json` 转为生产依赖，审查见技术栈文档。
 - P2：新增 V2 帧编解码（`src/frames.rs`，由 `tools/generate_frames.py` 从 proto 生成）、单会话事件状态机（`src/session.rs`）与本地 Unix socket 控制面（`src/local_rpc.rs`）。编解码为标准库实现的 protobuf wire 格式：57 个 `Frame.body` 分支全部往返成立，与 Go `proto.Marshal` 的 57 组金样字节互为对照，未知字段与未知枚举保留，tag 字段号超过 protobuf 上限 2^29-1 时拒绝而不截断。状态机区分请求号、消息序号、事件号、轮次与草稿版本，订阅快照与实时事件在同一临界区交接，慢订阅者按软/硬上限折叠或标记重订阅，不阻塞发布者。本地控制面以 0600 socket 暴露 status/list/sessions/history/messages/rpc_* 命令，数据面通过 `LocalBackend` 注入，未实现能力返回 unsupported 而不是空成功。
+- P2 复审：`decode_fields` 的字段号不再静默截断（新增 `CodecError::FieldNumberOverflow`，按 protobuf 上限 2^29-1 拒绝）；订阅队列硬上限触顶时在队尾放置去重的 `Event::Reset`，`rpc_watch` 收到后写 reset 帧并重拉尾部快照，删掉无人读取的 `resync_required`；本地控制面读请求行改为 4 MiB 有界读取，超限直接断开而不是在内存里攒完整行。
 
 ### Docs
 - 记录 Rust 1.100.1 技术栈、分阶段依赖审查与受限 make tree 入口。

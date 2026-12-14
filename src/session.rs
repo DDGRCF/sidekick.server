@@ -167,7 +167,6 @@ struct SubState {
     queue: VecDeque<Event>,
     closed: bool,
     dropped: u64,
-    resync_required: bool,
 }
 
 struct SubscriberInner {
@@ -186,7 +185,6 @@ impl SubscriberInner {
                 queue: VecDeque::new(),
                 closed: false,
                 dropped: 0,
-                resync_required: false,
             }),
             ready: Condvar::new(),
             cancelled: AtomicBool::new(false),
@@ -240,8 +238,14 @@ impl SubscriberInner {
             }
         }
         if state.queue.len() >= SUBSCRIBER_QUEUE_HARD_LIMIT && !ev.is_terminal() {
-            state.resync_required = true;
             state.dropped += 1;
+            // 队列已满：丢弃非终态事件，并在尾部放一个 Reset（去重），
+            // 消费者收到后重拉快照，避免静默丢消息。
+            if !matches!(state.queue.back(), Some(Event::Reset)) {
+                state.queue.push_back(Event::Reset);
+            }
+            drop(state);
+            self.ready.notify_one();
             return;
         }
         state.queue.push_back(ev);
@@ -288,9 +292,9 @@ impl SubscriberInner {
         self.ready.notify_all();
     }
 
-    fn stats(&self) -> (usize, u64, bool) {
+    fn stats(&self) -> (usize, u64) {
         let state = lock(&self.state);
-        (state.queue.len(), state.dropped, state.resync_required)
+        (state.queue.len(), state.dropped)
     }
 }
 
@@ -340,14 +344,9 @@ impl Subscription {
         self.inner.stats().0
     }
 
-    /// 因背压被丢弃的事件数（只统计草稿软丢弃与硬滞后丢弃）。
+    /// 因背压被丢弃的事件数（只统计草稿软丢弃与硬上限丢弃）。
     pub fn dropped_events(&self) -> u64 {
         self.inner.stats().1
-    }
-
-    /// 是否曾溢出硬上限：此后应以最后已消费 seq 重订阅恢复。
-    pub fn resync_required(&self) -> bool {
-        self.inner.stats().2
     }
 
     /// 本订阅是否已被取消（句柄丢弃后 drain 线程退出）。
@@ -1854,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn subscriber_hard_bound_marks_resync_and_keeps_terminal() {
+    fn subscriber_hard_bound_drops_with_reset_and_keeps_terminal() {
         let sub = SubscriberInner::new(false);
         for i in 0..(SUBSCRIBER_QUEUE_HARD_LIMIT + 5) {
             sub.push(Event::Message(Message {
@@ -1862,16 +1861,35 @@ mod tests {
                 ..Default::default()
             }));
         }
-        let (len, dropped, resync) = sub.stats();
-        assert_eq!(len, SUBSCRIBER_QUEUE_HARD_LIMIT);
-        assert!(dropped >= 5 && resync, "硬上限须计数并标记滞后");
+        let (len, dropped) = sub.stats();
+        assert_eq!(
+            len,
+            SUBSCRIBER_QUEUE_HARD_LIMIT + 1,
+            "硬上限后追加一个 Reset"
+        );
+        assert!(dropped >= 5, "硬上限丢弃须计数");
+        let queue = queue_snapshot(&sub);
+        assert_eq!(
+            queue.iter().filter(|ev| matches!(ev, Event::Reset)).count(),
+            1,
+            "Reset 必须去重: {:?}",
+            queue.last()
+        );
+        assert!(
+            matches!(queue.last(), Some(Event::Reset)),
+            "Reset 必须在队尾，消费者据此重拉快照"
+        );
         sub.push(Event::Closed(crate::frames::SessionClosed {
             reason: "done".to_owned(),
         }));
         assert_eq!(
             sub.stats().0,
-            SUBSCRIBER_QUEUE_HARD_LIMIT + 1,
+            SUBSCRIBER_QUEUE_HARD_LIMIT + 2,
             "终态必须入队"
+        );
+        assert!(
+            matches!(queue_snapshot(&sub).last(), Some(Event::Closed(_))),
+            "Closed 排在 Reset 之后"
         );
     }
 }

@@ -547,7 +547,10 @@ impl SocketServer {
         let mut writer = stream;
         loop {
             let mut line = String::new();
-            match reader.read_line(&mut line) {
+            // 有界读取：与基线 scanner 的 4 MiB 上限一致，超限直接断开，
+            // 不在内存里攒超长行。
+            let mut limited = (&mut reader).take(MAX_REQUEST_LINE_BYTES as u64 + 1);
+            match limited.read_line(&mut line) {
                 Ok(0) => return,
                 Ok(_) => {}
                 Err(_) => {
@@ -818,7 +821,7 @@ impl SocketServer {
         }
         let reset = req.after != 0 && rpc_anchor(&handle, req).is_none();
         let after = if reset { 0 } else { req.after };
-        let subscription = handle.subscribe_window(after, 40, false);
+        let mut subscription = handle.subscribe_window(after, 40, false);
         let mut ack = ControlResponse {
             ok: true,
             session: Some(handle.proto_session()),
@@ -837,14 +840,16 @@ impl SocketServer {
                 SubscriptionRecv::Timeout => {}
                 SubscriptionRecv::Closed => return,
                 SubscriptionRecv::Event(ev) => {
-                    if matches!(ev, crate::session::Event::Closed(_)) {
-                        return;
-                    }
                     let Some(frame) = watch_frame(&ev) else {
-                        continue;
+                        return;
                     };
                     if write_response_value(conn, &frame).is_err() {
                         return;
+                    }
+                    if matches!(ev, crate::session::Event::Reset) {
+                        // 硬上限丢事件后重拉尾部快照：客户端按 reset 帧清空视图，
+                        // 随后收到快照与实时事件，不会静默丢消息。
+                        subscription = handle.subscribe_window(0, 40, false);
                     }
                 }
             }
@@ -1748,4 +1753,26 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_frame_maps_reset_and_hides_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let frame = watch_frame(&crate::session::Event::Reset).ok_or("reset 帧缺失")?;
+        assert_eq!(frame.get("ok"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(frame.get("reset"), Some(&serde_json::Value::Bool(true)));
+        assert!(
+            watch_frame(&crate::session::Event::Closed(
+                crate::frames::SessionClosed {
+                    reason: "done".to_owned(),
+                }
+            ))
+            .is_none(),
+            "Closed 不产出帧，watch 循环据此收尾"
+        );
+        Ok(())
+    }
 }

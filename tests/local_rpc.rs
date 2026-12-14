@@ -753,3 +753,41 @@ fn stop_empty_id_triggers_on_stop_and_stop_session_records() -> TResult {
     let _resp: ControlResponse = resp2;
     Ok(())
 }
+
+#[test]
+fn oversized_request_line_is_rejected_without_buffering() -> TResult {
+    // 与 socket.go 的 scanner 上限一致：4 MiB。超限必须报错并断开，
+    // 不能在内存里攒完整行（BufRead::read_line 本身无上限）。
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let dir = temp_dir("bigline");
+    let sock = dir.join("bridge.sock");
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_server(Arc::clone(&backend), &sock)?;
+    let conn = UnixStream::connect(&sock)?;
+    conn.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut writer = conn.try_clone()?;
+    let payload = vec![b'a'; LIMIT + 4096];
+    let writer_thread = std::thread::spawn(move || {
+        // 服务端读满上限后即断开，剩余字节写失败属预期。
+        let _ = writer.write_all(&payload);
+        let _ = writer.write_all(b"\n");
+    });
+    let mut reader = BufReader::new(conn);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let resp: serde_json::Value = serde_json::from_str(line.trim())?;
+    assert_eq!(
+        resp.get("ok"),
+        Some(&serde_json::Value::Bool(false)),
+        "resp={resp}"
+    );
+    assert_eq!(
+        resp.get("error").and_then(|v| v.as_str()),
+        Some("request line too large"),
+        "resp={resp}"
+    );
+    let _ = writer_thread.join();
+    server.close();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
