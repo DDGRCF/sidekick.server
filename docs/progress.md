@@ -305,3 +305,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_thinking.rs` 7 项（各工具配置读取与坏 JSON、Claude 模型维度与项目优先级、默认级别优先级、覆盖与别名、模型查找、路径作用域、级别排序与夹取）。测试总数 202。
 - 未测/差异：`resolveLocalDefaultRuntimeMode`（`local_mode.go` 里的运行时模式解析）尚未迁移，属下一步 `agent_default` 的配套。
 - 下一项：`agent_default.go`（把记住的模型/思考级别应用到新会话）与 `local_mode.go` 的模式解析。
+
+## 2026-12-14 · P4.12 Agent 默认值与运行时模式
+
+- 任务与基线：起始 HEAD 为 a0c6278。对照 `internal/runtime/agent_default.go`（与 `agent_default_test.go`）、`local_mode.go`（与 `local_mode_test.go` 的 `TestResolveLocalDefaultRuntimeMode`）。
+- `agent_default`：`plan_agent_default` 纯计算（空模型/模型失效/无变化都返回 `None`），级别按「该模型的 thinking_levels，否则会话通用列表」夹取；`config_request` 生成带 `session_id` 与 `runtime_mode` 的请求；`apply_agent_default` 在没有计划时**不调用**写入闭包，避免无意义 RPC。
+- `local_mode`：`parse_runtime_mode` 覆盖基线全部别名（含 `plan`→ApprovalRequired、`acceptedits`→AutoAcceptEdits、`bypasspermissions`/`dontask`/`never`→FullAccess）；`resolve_local_default_runtime_mode` 优先级「每工具覆盖 > 全局覆盖 > Agent 配置 > CLI 默认」，pi/omp 无配置时默认 FullAccess，codex 读 TOML `approval_policy`，claude 按项目 `settings.local.json` → 项目 `settings.json` → home 同名顺序读 `permissions.defaultMode`。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_agent_default.rs` 6 项与 `tests/runtime_local_mode.rs` 4 项，测试总数 212。
+- 未测/差异：尚未把这些计划接到真实会话（需要一个带 `set_config` 的会话抽象）；`local_mode.go` 里 `readJSONModeField` 对非字符串值的容忍度与基线一致（忽略），未额外覆盖。
+- 下一项：会话 `set_config`（模型/思考级别/运行时模式热更新）与 `btw.go`（旁路查询不污染主会话）。

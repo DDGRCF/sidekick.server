@@ -22,10 +22,12 @@ use crate::frames::{
 use crate::session::{SessionSpec, SingleSession};
 
 pub mod acp;
+pub mod agent_default;
 pub mod claude;
 pub mod codex;
 pub mod commands;
 pub mod driver;
+pub mod local_mode;
 pub mod local_thinking;
 pub mod quota;
 pub mod standard;
