@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::frames::{Part, Role, ToolCallStatus};
 use sidekick_core::history::codex::{CodexParser, parse_codex_file};
+use sidekick_core::history::incremental::TranscriptCache;
 use sidekick_core::history::tool_status::reconcile_tool_call_statuses;
 use sidekick_core::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg};
 
@@ -60,7 +61,7 @@ fn codex_filters_harness_envelopes_and_keeps_dialogue() -> TResult {
 
     let handle = parser.find(&root, "clean-1", &cache)?;
     assert_eq!(handle.cwd, "/home/r/Scripts/demo");
-    let (messages, more) = parser.messages(&handle, 0, 0, 50)?;
+    let (messages, more) = parser.messages(&handle, 0, 0, 50, &TranscriptCache::new())?;
     assert!(!more);
     assert_eq!(messages.len(), 2, "只保留 user+assistant: {messages:?}");
     assert_eq!(messages[0].role, Role::User);
@@ -258,18 +259,18 @@ fn codex_messages_respect_pagination_window() -> TResult {
         cwd: "/tmp/ws".to_owned(),
         resumable: true,
     };
-    let (tail, more) = parser.messages(&handle, 0, 0, 10)?;
+    let (tail, more) = parser.messages(&handle, 0, 0, 10, &TranscriptCache::new())?;
     assert_eq!(tail.len(), 10);
     assert!(more);
     assert_eq!(tail.first().map(|m| m.seq), Some(21));
     assert_eq!(tail.last().map(|m| m.seq), Some(30));
 
-    let (back, more) = parser.messages(&handle, 0, 21, 10)?;
+    let (back, more) = parser.messages(&handle, 0, 21, 10, &TranscriptCache::new())?;
     assert_eq!(back.first().map(|m| m.seq), Some(11));
     assert_eq!(back.last().map(|m| m.seq), Some(20));
     assert!(more);
 
-    let (forward, more) = parser.messages(&handle, 25, 0, 10)?;
+    let (forward, more) = parser.messages(&handle, 25, 0, 10, &TranscriptCache::new())?;
     assert_eq!(forward.len(), 5);
     assert!(!more);
     let _ = fs::remove_dir_all(&root);

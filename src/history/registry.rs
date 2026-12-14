@@ -16,6 +16,7 @@ use crate::frames::{HistoryEntry, Message};
 use crate::history::claude::ClaudeParser;
 use crate::history::codex::CodexParser;
 use crate::history::grok::GrokParser;
+use crate::history::incremental::TranscriptCache;
 use crate::history::tree::TreeJsonlParser;
 use crate::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg, normalize_tool};
 
@@ -36,6 +37,7 @@ pub struct Registry {
     parsers: Vec<Box<dyn Parser>>,
     cfgs: HashMap<String, ToolCfg>,
     summary: SummaryCache,
+    transcripts: TranscriptCache,
     list_cache: Mutex<HashMap<String, CachedList>>,
 }
 
@@ -60,6 +62,7 @@ impl Registry {
             parsers,
             cfgs,
             summary: SummaryCache::new(),
+            transcripts: TranscriptCache::new(),
             list_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -197,11 +200,12 @@ impl Registry {
         limit: u32,
     ) -> Result<(Vec<Message>, bool, u64, String), HistoryError> {
         let (handle, parser) = self.find(tool, conv_id)?;
-        let (messages, more) = parser.messages(&handle, after_seq, before_seq, limit)?;
+        let (messages, more) =
+            parser.messages(&handle, after_seq, before_seq, limit, &self.transcripts)?;
         let latest_seq = if !messages.is_empty() && before_seq == 0 {
             messages.last().map(|message| message.seq).unwrap_or(0)
         } else if after_seq > 0 && messages.is_empty() {
-            match parser.messages(&handle, 0, 0, 1) {
+            match parser.messages(&handle, 0, 0, 1, &self.transcripts) {
                 Ok((tail, _)) => tail.last().map(|message| message.seq).unwrap_or(0),
                 Err(_) => 0,
             }

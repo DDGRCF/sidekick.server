@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::frames::{Part, Role};
 use sidekick_core::history::grok::{GrokParser, parse_grok_chat_history};
+use sidekick_core::history::incremental::TranscriptCache;
 use sidekick_core::history::{HistoryError, Parser, SummaryCache, ToolCfg};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
@@ -113,10 +114,12 @@ fn grok_messages_merge_reasoning_and_pair_tools() -> TResult {
     let cache = SummaryCache::new();
     let handle = parser.find(&root, "sess-1", &cache)?;
     assert_eq!(handle.cwd, "/tmp/ws");
-    let (messages, more) = parser.messages(&handle, 0, 0, 20)?;
+    let (messages, more) = parser.messages(&handle, 0, 0, 20, &TranscriptCache::new())?;
     assert!(!more);
     // reasoning 在 user 之前：先落成独立的思考消息，再是 user。
-    assert_eq!(messages.len(), 5, "msgs={messages:?}");
+    // 注意：Messages 走增量状态机，与基线一致不会 flush 文件末尾的孤立 reasoning，
+    // 因此这里是 4 条；冷解析（摘要回落）才会 flush 成第 5 条。
+    assert_eq!(messages.len(), 4, "msgs={messages:?}");
     // reasoning 在 user 之前到达，会被挂到 user 之前的独立思考消息上。
     match &messages[0].parts[0] {
         Part::Thinking(thinking) => assert_eq!(thinking.text, "thinking ahead"),
@@ -141,8 +144,14 @@ fn grok_messages_merge_reasoning_and_pair_tools() -> TResult {
         Part::ToolResult(result) => assert_eq!(result.output, "all green"),
         other => return Err(format!("期望工具结果: {other:?}").into()),
     }
-    // 文件末尾孤立的 reasoning 单独成条（时间戳回落到文件修改时间）。
-    match &messages[4].parts[0] {
+    // 冷解析路径（摘要回落用）会在 EOF flush 孤立 reasoning。
+    let chat_path = root
+        .join("%2Ftmp%2Fws")
+        .join("sess-1")
+        .join("chat_history.jsonl");
+    let cold = parse_grok_chat_history(&chat_path, 0)?;
+    assert_eq!(cold.len(), 5, "cold={cold:?}");
+    match &cold[4].parts[0] {
         Part::Thinking(thinking) => assert_eq!(thinking.text, "orphan tail"),
         other => return Err(format!("期望孤立思考: {other:?}").into()),
     }

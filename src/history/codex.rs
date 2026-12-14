@@ -13,6 +13,7 @@ use crate::frames::{
     Conversation, HistoryEntry, Message, Part, Role, TextPart, ThinkingPart, ToolCallPart,
     ToolCallStatus, ToolResultPart,
 };
+use crate::history::incremental::{IncrementalState, TranscriptCache};
 use crate::history::jsonl::{
     FileMeta, collect_recent_jsonl, read_head_and_tail, read_header_lines,
 };
@@ -590,9 +591,10 @@ impl Parser for CodexParser {
         after_seq: u64,
         before_seq: u64,
         limit: u32,
+        cache: &TranscriptCache,
     ) -> Result<(Vec<Message>, bool), HistoryError> {
-        let parsed = parse_codex_file(&handle.path)?;
-        Ok(paginate(&parsed.msgs, after_seq, before_seq, limit))
+        let messages = cache.messages("codex", &handle.path, || Box::new(CodexState::default()))?;
+        Ok(paginate(&messages, after_seq, before_seq, limit))
     }
 }
 
@@ -603,5 +605,19 @@ fn make_handle(conv_id: &str, meta: &FileMeta, cwd: String) -> Handle {
         path: meta.path.clone(),
         cwd,
         resumable: true,
+    }
+}
+
+impl IncrementalState for CodexState {
+    fn prepare_append(&mut self) {}
+
+    fn consume(&mut self, line: &str) -> Result<(), HistoryError> {
+        CodexState::consume(self, line)
+    }
+
+    fn snapshot(&mut self) -> Vec<Message> {
+        let mut messages = self.parsed.msgs.clone();
+        reconcile_tool_call_statuses(&mut messages);
+        messages
     }
 }

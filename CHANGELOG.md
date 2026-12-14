@@ -15,6 +15,7 @@
 - P3.4：新增 Pi agent v3 树状 JSONL 解析器（`src/history/pi.rs`）。按 `parentId` 从最后一个消息节点回溯主链，分叉节点丢弃；`type=title` 节点优先做标题；`model_change` 等非消息节点不消耗序号；`toolResult` 角色的内容合并为单个工具结果部件（字符串或文本块数组），用户文本经 harness 清洗。根目录依次取 `PI_CODING_AGENT_SESSION_DIR`、`settings.json` 的 `sessionDir`、`PI_CODING_AGENT_DIR` 与默认 `~/.pi/agent/sessions`。注册表默认 Provider 增加 pi；`json_string`/`flatten_tool_result` 提为模块级共享函数，codex/claude 改为复用。
 - P3.5：树状 JSONL 解析器参数化（`src/history/tree.rs` 取代 `pi.rs`）。`TreeJsonlParser` 用「Provider 名 + 根目录规则」两个字段复用同一套主链解析，新增 Oh My Pi（`omp`，根目录 `OMP_SESSION_DIR` → `~/.omp/agent/sessions`）实例，注册表默认 Provider 增加 omp；`build_entry` 改为接收字段结构体，避免参数膨胀。
 - P3.6：新增 Grok Build 解析器（`src/history/grok.rs`）。目录布局为 `<root>/<urlencoded-cwd>/<session_id>/`，列表优先读 `summary.json`（标题/预览/条数/时间戳），缺失字段回落到 `chat_history.jsonl`；会话 id 必须是安全单层目录名（拒绝 `.`、`..`、含路径分隔符或空白）；reasoning 行不立即成条而是合并到后续 user/assistant/tool_result，文件末尾孤立 reasoning 单独成条；`<user_query>` 正文优先，`synthetic_reason` 与纯元数据用户行丢弃。注册表默认 Provider 增加 grok。
+- P3.7：新增解析结果缓存与增量行读取（`src/history/incremental.rs`）。缓存按「大小 + 修改时间」命中；文件只在尾部追加时（inode 未变、大小变大、断点前 256 字节锚点未变）把状态机从句柄处继续消费新增的完整行，截断、替换或同长度改写会因校验失败触发整份重解析；LRU 上限 16 条、24 MiB，占用按消息编码体积估算。`Parser::messages` 增加 `cache` 参数，codex/claude/grok 接入（Pi/OMP 的树状记录需要全量节点，暂不接入并在文档注明）。
 
 ### Docs
 - 记录 Rust 1.100.1 技术栈、分阶段依赖审查与受限 make tree 入口。

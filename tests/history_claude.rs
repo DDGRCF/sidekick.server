@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::frames::{Part, Role, ToolCallStatus};
 use sidekick_core::history::claude::{ClaudeParser, parse_claude_file};
+use sidekick_core::history::incremental::TranscriptCache;
 use sidekick_core::history::{HistoryError, Parser, SummaryCache, ToolCfg};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
@@ -84,11 +85,11 @@ fn claude_list_find_and_messages() -> TResult {
 
     let handle = parser.find(&root, "claude-conv-1", &cache)?;
     assert_eq!(handle.cwd, "/home/r/Scripts/demo");
-    let (messages, more) = parser.messages(&handle, 0, 0, 10)?;
+    let (messages, more) = parser.messages(&handle, 0, 0, 10, &TranscriptCache::new())?;
     assert_eq!(messages.len(), 4);
     assert!(!more);
 
-    let (tail, more) = parser.messages(&handle, 0, 0, 2)?;
+    let (tail, more) = parser.messages(&handle, 0, 0, 2, &TranscriptCache::new())?;
     assert_eq!(tail.len(), 2);
     assert!(more);
     assert_eq!(tail[0].seq, 3, "尾页取最新两条");

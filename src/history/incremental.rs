@@ -1,0 +1,310 @@
+//! 解析结果缓存与增量行读取（对照基线 `incremental.go` 与 `fast_index.go`
+//! 的 `transcriptLRUCache`）。
+//!
+//! 每次翻页都整份解析几 MB 的 transcript 太浪费：缓存按「文件大小 + 修改时间」
+//! 校验，命中后直接复用消息；文件只在尾部追加时（inode 未变、大小变大、断点前
+//! 256 字节锚点未变）把状态机从句柄处继续消费新增的完整行。截断、替换文件或
+//! 同长度改写都会让校验失败，触发整份重解析。
+//!
+//! 缓存是实例状态，不读进程全局。
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Mutex;
+
+use crate::frames::Message;
+use crate::history::HistoryError;
+
+/// 缓存条目上限（与基线 `transcriptCacheCapacity` 一致）。
+pub const TRANSCRIPT_CACHE_CAPACITY: usize = 16;
+/// 缓存体积上限（与基线 `transcriptCacheBudget` 一致，24 MiB）。
+pub const TRANSCRIPT_CACHE_BUDGET: i64 = 24 << 20;
+/// 断点锚点长度。
+const ANCHOR_BYTES: u64 = 256;
+/// 单行上限（与基线 scanner 缓冲一致）。
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// 可增量消费的解析状态。
+pub trait IncrementalState: Send {
+    /// 追加前准备：实现者可在此决定是否需要复制已有消息。
+    fn prepare_append(&mut self);
+    /// 消费一个完整行（已去掉首尾空白）。
+    ///
+    /// # Errors
+    /// 行内容无法解析且不该被跳过时返回错误。
+    fn consume(&mut self, line: &str) -> Result<(), HistoryError>;
+    /// 取当前消息快照。
+    fn snapshot(&mut self) -> Vec<Message>;
+}
+
+struct CacheEntry {
+    messages: Vec<Message>,
+    state: Box<dyn IncrementalState>,
+    size: i64,
+    mod_nano: i64,
+    inode: u64,
+    offset: u64,
+    anchor: Vec<u8>,
+    cost: i64,
+}
+
+impl std::fmt::Debug for CacheEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheEntry")
+            .field("messages", &self.messages.len())
+            .field("size", &self.size)
+            .field("mod_nano", &self.mod_nano)
+            .field("inode", &self.inode)
+            .field("offset", &self.offset)
+            .field("cost", &self.cost)
+            .finish()
+    }
+}
+
+/// 解析结果 LRU 缓存。
+#[derive(Debug, Default)]
+pub struct TranscriptCache {
+    inner: Mutex<CacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct CacheInner {
+    entries: HashMap<String, CacheEntry>,
+    /// 访问顺序，最近使用在前。
+    order: Vec<String>,
+    used: i64,
+}
+
+impl TranscriptCache {
+    /// 创建空缓存。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前缓存条目数。
+    pub fn len(&self) -> usize {
+        lock(&self.inner).entries.len()
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 当前估算占用字节数。
+    pub fn used(&self) -> i64 {
+        lock(&self.inner).used
+    }
+
+    /// 读取（或解析并缓存）一个 transcript 的消息。
+    ///
+    /// `new_state` 提供该 Provider 的增量状态机；追加路径会沿用缓存中的状态，
+    /// 因此新消息的序号从原有序号继续。
+    ///
+    /// # Errors
+    /// 文件读取或行消费失败时返回错误，且不会把半份结果写进缓存。
+    pub fn messages<F>(
+        &self,
+        provider: &str,
+        path: &Path,
+        new_state: F,
+    ) -> Result<Vec<Message>, HistoryError>
+    where
+        F: FnOnce() -> Box<dyn IncrementalState>,
+    {
+        let key = format!("{provider}\u{0}{}", path.display());
+        let meta = std::fs::metadata(path)?;
+        let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        let mod_nano = mtime_nanos(&meta);
+        let inode = inode_of(&meta);
+
+        // 1) 完全命中：文件没有变化。
+        if let Some(messages) = self.hit(&key, size, mod_nano) {
+            return Ok(messages);
+        }
+
+        // 2) 追加：把条目取出（独占状态机），校验锚点后只消费新增行。
+        if let Some(mut entry) = self.take_for_append(&key, inode, size) {
+            let anchor_now = read_anchor(path, entry.offset);
+            if anchor_now == entry.anchor {
+                entry.state.prepare_append();
+                let offset =
+                    read_incremental_lines(path, entry.offset, |line| entry.state.consume(line))?;
+                let messages = entry.state.snapshot();
+                let anchor = read_anchor(path, offset);
+                let cost = estimate_cost(&key, &anchor, &messages);
+                self.put(
+                    key,
+                    CacheEntry {
+                        messages: messages.clone(),
+                        state: entry.state,
+                        size,
+                        mod_nano,
+                        inode,
+                        offset,
+                        anchor,
+                        cost,
+                    },
+                );
+                return Ok(messages);
+            }
+        }
+
+        // 3) 冷启动、截断或同长度改写：整份解析。
+        let mut state = new_state();
+        let offset = read_incremental_lines(path, 0, |line| state.consume(line))?;
+        let messages = state.snapshot();
+        let anchor = read_anchor(path, offset);
+        let cost = estimate_cost(&key, &anchor, &messages);
+        self.put(
+            key,
+            CacheEntry {
+                messages: messages.clone(),
+                state,
+                size,
+                mod_nano,
+                inode,
+                offset,
+                anchor,
+                cost,
+            },
+        );
+        Ok(messages)
+    }
+
+    fn hit(&self, key: &str, size: i64, mod_nano: i64) -> Option<Vec<Message>> {
+        let mut inner = lock(&self.inner);
+        let entry = inner.entries.get(key)?;
+        if entry.size != size || entry.mod_nano != mod_nano {
+            return None;
+        }
+        let messages = entry.messages.clone();
+        inner.order.retain(|item| item != key);
+        inner.order.insert(0, key.to_owned());
+        Some(messages)
+    }
+
+    fn take_for_append(&self, key: &str, inode: u64, size: i64) -> Option<CacheEntry> {
+        let mut inner = lock(&self.inner);
+        let entry = inner.entries.get(key)?;
+        if entry.inode != 0 && inode != 0 && entry.inode != inode {
+            return None;
+        }
+        if size <= entry.size {
+            return None;
+        }
+        if size <= i64::try_from(entry.offset).unwrap_or(i64::MAX) {
+            return None;
+        }
+        let entry = inner.entries.remove(key)?;
+        inner.order.retain(|item| item != key);
+        inner.used -= entry.cost;
+        Some(entry)
+    }
+
+    fn put(&self, key: String, entry: CacheEntry) {
+        let cost = entry.cost;
+        let mut inner = lock(&self.inner);
+        inner.order.retain(|item| item != &key);
+        inner.order.insert(0, key.clone());
+        if let Some(previous) = inner.entries.insert(key, entry) {
+            inner.used -= previous.cost;
+        }
+        inner.used += cost;
+        while inner.order.len() > 1
+            && (inner.order.len() > TRANSCRIPT_CACHE_CAPACITY
+                || inner.used > TRANSCRIPT_CACHE_BUDGET)
+        {
+            let Some(oldest) = inner.order.pop() else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&oldest) {
+                inner.used -= removed.cost;
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn mtime_nanos(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn inode_of(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+fn read_anchor(path: &Path, offset: u64) -> Vec<u8> {
+    if offset == 0 {
+        return Vec::new();
+    }
+    let start = offset.saturating_sub(ANCHOR_BYTES);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u8; usize::try_from(offset - start).unwrap_or(0)];
+    match file.read_exact(&mut buffer) {
+        Ok(()) => buffer,
+        Err(_) => Vec::new(),
+    }
+}
+
+fn estimate_cost(key: &str, anchor: &[u8], messages: &[Message]) -> i64 {
+    let mut cost = i64::try_from(key.len() + anchor.len()).unwrap_or(0);
+    for message in messages {
+        cost += i64::try_from(message.encode().len()).unwrap_or(0)
+            + 160
+            + 128 * message.parts.len() as i64;
+    }
+    cost
+}
+
+/// 从 `offset` 起只消费以换行结尾的完整行，返回新偏移。
+///
+/// 末尾未换行的半行留在断点之后，等它写完再消费。
+///
+/// # Errors
+/// 读取失败或单行超过 16 MiB 时返回错误。
+pub fn read_incremental_lines(
+    path: &Path,
+    offset: u64,
+    mut consume: impl FnMut(&str) -> Result<(), HistoryError>,
+) -> Result<u64, HistoryError> {
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    let mut consumed = offset;
+    let mut start = 0usize;
+    while let Some(position) = raw[start..].iter().position(|byte| *byte == b'\n') {
+        let end = start + position;
+        let line = &raw[start..end];
+        if line.len() > MAX_LINE_BYTES {
+            return Err(HistoryError::Parse(format!(
+                "jsonl line exceeds {MAX_LINE_BYTES} bytes"
+            )));
+        }
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            consume(trimmed)?;
+        }
+        consumed += (end + 1 - start) as u64;
+        start = end + 1;
+    }
+    Ok(consumed)
+}

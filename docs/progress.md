@@ -144,3 +144,13 @@
 - 验证：`make verify` 退出 0；新增 `tests/history_grok.rs` 4 项（summary 摘要与回落、reasoning 合并与工具配对、合成行过滤、安全 id 与 GROK_HOME），测试总数 127。
 - 未测/差异：仍无增量解析与 Watch；`summary.json` 的 `step_count` 等其它字段不参与展示。
 - 下一项：三个 SQLite Provider（antigravity、opencode、devin）需要先做依赖准入审查（docs/tech-stack.md 要求 SQLite 后端单独审查）。
+
+## 2026-12-14 · P3.7 解析缓存与增量行读取
+
+- 任务与基线：起始 HEAD 为 a3861ac。对照 `internal/incremental.go`（`loadOrParseIncremental`、`readIncrementalLines`、`incrementalAnchor`）与 `fast_index.go` 的 `transcriptLRUCache`（容量 16、预算 24 MiB、cost 估算）。
+- 实现：`src/history/incremental.rs` 提供 `IncrementalState`（prepare_append/consume/snapshot）与 `TranscriptCache`。命中策略三层：文件未变直接复用消息；inode 未变且大小变大且断点前 256 字节锚点匹配时，把缓存里的状态机取出来只消费新增完整行（半行留到下次）；其余情况整份重解析。占用按消息编码体积 + 160 + 128×部件数估算，超出容量或预算按 LRU 淘汰，但保留最近一条。
+- 接入：`Parser::messages` 增加 `&TranscriptCache` 参数；Codex/Claude/Grok 的 `State` 实现 `IncrementalState`（snapshot 时对克隆结果做工具状态收尾），注册表持有缓存；Pi/OMP 的树状记录需要先收集全部节点才能确定主链，暂不接入并在代码与文档标注。
+- 验证：`make verify` 退出 0。新增 `tests/history_incremental.rs` 5 项：未变命中、追加只消费新增行且序号连续、同长度改写与截断必须重解析、半行不消费且偏移只推进到换行、超出容量按 LRU 淘汰，以及消费闭包错误必须冒泡。测试总数 132。
+- 与基线的行为差异（已按基线复现）：`Messages` 走增量状态机时不 flush 文件末尾孤立 reasoning（基线 `grokIncrementalState.Snapshot` 同样不 flush，只有摘要回落的冷解析 `parseGrokChatHistory` 在 EOF flush），`tests/history_grok.rs` 同时锁定这两条路径。
+- 未测/差异：未做的部分——并发同文件解析合并（基线用 flight 机制去重）、状态机跨进程持久；Pi/OMP 仍是每次整份解析。
+- 下一项：三个 SQLite Provider 的依赖准入审查（rusqlite 等）与实现；Watch（轮询或 inotify）待 P5 桥接消费方就绪后一并接入。

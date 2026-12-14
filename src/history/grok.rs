@@ -15,6 +15,7 @@ use crate::frames::{
     Conversation, HistoryEntry, Message, Part, Role, TextPart, ThinkingPart, ToolCallPart,
     ToolCallStatus, ToolResultPart,
 };
+use crate::history::incremental::{IncrementalState, TranscriptCache};
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, env_or, expand_home,
@@ -629,8 +630,39 @@ impl Parser for GrokParser {
         after_seq: u64,
         before_seq: u64,
         limit: u32,
+        cache: &TranscriptCache,
     ) -> Result<(Vec<Message>, bool), HistoryError> {
-        let msgs = parse_grok_chat_history(&handle.path, 0)?;
-        Ok(paginate(&msgs, after_seq, before_seq, limit))
+        let default_ts = grok_mtime_ms(&handle.path);
+        let messages = cache.messages("grok", &handle.path, move || {
+            Box::new(GrokState {
+                default_ts_ms: default_ts,
+                ..Default::default()
+            })
+        })?;
+        Ok(paginate(&messages, after_seq, before_seq, limit))
+    }
+}
+
+fn grok_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+impl IncrementalState for GrokState {
+    fn prepare_append(&mut self) {}
+
+    fn consume(&mut self, line: &str) -> Result<(), HistoryError> {
+        GrokState::consume(self, line);
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> Vec<Message> {
+        let mut messages = self.msgs.clone();
+        reconcile_tool_call_statuses(&mut messages);
+        messages
     }
 }

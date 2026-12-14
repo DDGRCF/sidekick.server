@@ -13,6 +13,7 @@ use serde_json::Value;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod incremental;
 pub mod jsonl;
 pub mod media;
 pub mod registry;
@@ -175,6 +176,9 @@ pub trait Parser: Send + Sync {
     ) -> Result<Handle, HistoryError>;
     /// 读取会话消息窗口。
     ///
+    /// `cache` 用于复用已解析结果（Provider 可以忽略它，但那样每次翻页都会
+    /// 整份重解析）。
+    ///
     /// # Errors
     /// 文件不可读或解析失败时返回错误。
     fn messages(
@@ -183,6 +187,7 @@ pub trait Parser: Send + Sync {
         after_seq: u64,
         before_seq: u64,
         limit: u32,
+        cache: &crate::history::incremental::TranscriptCache,
     ) -> Result<(Vec<crate::frames::Message>, bool), HistoryError>;
 }
 

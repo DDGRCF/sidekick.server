@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::frames::{Part, Role, ToolCallStatus};
+use sidekick_core::history::incremental::TranscriptCache;
 use sidekick_core::history::tree::{TreeJsonlParser, parse_tree_file};
 use sidekick_core::history::{HistoryError, Parser, SummaryCache, ToolCfg};
 
@@ -88,7 +89,7 @@ fn pi_list_find_and_messages() -> TResult {
 
     let handle = parser.find(&root, "pi-conv-1", &cache)?;
     assert_eq!(handle.cwd, "/home/r/Scripts/demo");
-    let (messages, more) = parser.messages(&handle, 0, 0, 10)?;
+    let (messages, more) = parser.messages(&handle, 0, 0, 10, &TranscriptCache::new())?;
     assert_eq!(messages.len(), 4);
     assert!(!more);
 

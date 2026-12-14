@@ -681,7 +681,9 @@ impl Parser for TreeJsonlParser {
         after_seq: u64,
         before_seq: u64,
         limit: u32,
+        _cache: &crate::history::incremental::TranscriptCache,
     ) -> Result<(Vec<Message>, bool), HistoryError> {
+        // 树状记录需要先收集全部节点才能确定主链，暂不支持增量缓存。
         let parsed = parse_tree_file(&handle.path)?;
         Ok(paginate(&parsed.msgs, after_seq, before_seq, limit))
     }
