@@ -1,0 +1,456 @@
+//! Provider 原生日志的解析基础设施（历史列表、分页窗口与文本规整）。
+//!
+//! 对照基线 `internal/history/history.go`、`fast_index.go` 与 `window_test.go`：
+//! 这一层只做与 Provider 无关的纯逻辑——预览清洗、工具输出截断、时间戳归一化、
+//! 消息窗口分页，以及注入式环境查询。Provider 自身（codex/claude/pi/…）在此之上
+//! 实现文件枚举与行解析，不重复实现这些规则。
+//!
+//! 所有函数都不访问进程全局状态：路径展开与 env 覆盖由调用方注入，时间戳按
+//! 输入值解析而非读取当前时间。
+
+use serde_json::Value;
+
+/// `HistoryEntry.preview` 的最大字符数（与基线 `MaxPreviewRunes` 一致）。
+pub const MAX_PREVIEW_RUNES: usize = 160;
+/// 工具输出保留的最大字节数（与基线 `MaxToolOutputBytes` 一致）。
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Provider 的根目录与环境覆盖（`ToolCfg`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolCfg {
+    /// 显式根目录；为空时由 Provider 的默认规则推导。
+    pub root: String,
+    /// 环境覆盖，优先于进程环境。
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl ToolCfg {
+    /// 以单个根目录构造（env 为空）。
+    pub fn with_root(root: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            env: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// 解析 Provider 根目录时要读的环境变量：先看 `cfg.env`，再回落到进程环境。
+pub fn env_or(cfg: &ToolCfg, key: &str) -> String {
+    if let Some(value) = cfg.env.get(key)
+        && !value.is_empty()
+    {
+        return value.clone();
+    }
+    std::env::var(key).unwrap_or_default()
+}
+
+/// 按基线语义展开 `~` 与 `~/...`；未给 home 或不是 `~` 开头时原样返回。
+pub fn expand_home(path: &str, home: &str) -> String {
+    if home.is_empty() {
+        return path.to_owned();
+    }
+    if path == "~" {
+        return home.to_owned();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("{home}/{rest}");
+    }
+    path.to_owned()
+}
+
+/// 去掉 ANSI 转义序列（`ESC [ 参数 中间字节 终止字节`）。
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        // 只有完整的 CSI 才整体丢弃，否则保留 ESC 本身（与正则不匹配时一致）。
+        let mut probe = chars.clone();
+        match probe.next() {
+            Some((_, '[')) => {}
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        }
+        let mut matched = false;
+        let mut stage_space = false;
+        let mut advance: Vec<char> = Vec::new();
+        for (_, byte) in probe.by_ref() {
+            advance.push(byte);
+            if !stage_space {
+                if byte.is_ascii_digit() || byte == ';' || byte == '?' {
+                    continue;
+                }
+                if ('\u{20}'..='/').contains(&byte) {
+                    stage_space = true;
+                    continue;
+                }
+            } else if ('\u{20}'..='/').contains(&byte) {
+                continue;
+            }
+            if ('@'..='~').contains(&byte) {
+                matched = true;
+            }
+            break;
+        }
+        if matched {
+            for _ in 0..=advance.len() {
+                chars.next();
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 去掉行首 `#{1,6}` 加空白，以及任意位置的 `*`/`_`/`` ` ``/`~` 连续串。
+fn strip_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let mut body = line;
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &line[hashes..];
+            if rest.starts_with(|c: char| c.is_whitespace()) {
+                body = rest.trim_start_matches(|c: char| c.is_whitespace());
+            }
+        }
+        for ch in body.chars() {
+            if matches!(ch, '*' | '_' | '`' | '~') {
+                continue;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 生成单行纯文本预览并截到 [`MAX_PREVIEW_RUNES`] 个字符。
+///
+/// 依次去除 ANSI 转义、Markdown 标记，把连续空白折叠为单个空格。
+pub fn preview(text: &str) -> String {
+    let cleaned = strip_markdown(&strip_ansi(text));
+    let joined: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = joined.trim();
+    if trimmed.chars().count() <= MAX_PREVIEW_RUNES {
+        return trimmed.to_owned();
+    }
+    trimmed.chars().take(MAX_PREVIEW_RUNES).collect()
+}
+
+/// 按 [`MAX_TOOL_OUTPUT_BYTES`] 截断工具输出，返回（结果, 是否被截断）。
+///
+/// 截断点回退到 UTF-8 字符边界，不产生半个字符。
+pub fn truncate_output(text: &str) -> (String, bool) {
+    if text.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return (text.to_owned(), false);
+    }
+    let mut cut = MAX_TOOL_OUTPUT_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (text[..cut].to_owned(), true)
+}
+
+/// 把 RFC3339 字符串、Unix 秒或 Unix 毫秒归一化为 Unix 毫秒。
+///
+/// 无法识别的输入返回 0（与基线一致，不推测时间）。
+pub fn parse_timestamp(value: &Value) -> i64 {
+    match value {
+        Value::String(text) => parse_rfc3339_millis(text),
+        Value::Number(number) => {
+            if let Some(seconds) = number.as_i64() {
+                normalize_unix(seconds)
+            } else if let Some(float) = number.as_f64() {
+                normalize_unix(float as i64)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn normalize_unix(value: i64) -> i64 {
+    if value > 0 && value < 1_000_000_000_000 {
+        value * 1000
+    } else {
+        value
+    }
+}
+
+/// 解析 RFC3339（含可选小数秒与时区偏移）为 Unix 毫秒；失败返回 0。
+fn parse_rfc3339_millis(text: &str) -> i64 {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let fixed = |range: std::ops::Range<usize>| -> Option<i64> {
+        let slice = bytes.get(range)?;
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<i64>().ok()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        fixed(0..4),
+        fixed(5..7),
+        fixed(8..10),
+        fixed(11..13),
+        fixed(14..16),
+        fixed(17..19),
+    ) else {
+        return 0;
+    };
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return 0;
+    }
+    if !matches!(bytes.get(10), Some(b'T') | Some(b't') | Some(b' ')) {
+        return 0;
+    }
+    if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+        return 0;
+    }
+    let mut pos = 19;
+    let mut millis = 0i64;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == start {
+            return 0;
+        }
+        let digits = &text[start..pos];
+        let mut scaled = String::from(digits.get(..3).unwrap_or(digits));
+        while scaled.len() < 3 {
+            scaled.push('0');
+        }
+        millis = scaled.parse::<i64>().unwrap_or(0);
+    }
+    let offset_seconds = match bytes.get(pos) {
+        Some(b'Z') | Some(b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let Some(offset_hour) = fixed(pos + 1..pos + 3) else {
+                return 0;
+            };
+            let Some(offset_minute) = fixed(pos + 4..pos + 6) else {
+                return 0;
+            };
+            let magnitude = offset_hour * 3600 + offset_minute * 60;
+            if *sign == b'-' { -magnitude } else { magnitude }
+        }
+        _ => return 0,
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return 0;
+    }
+    if second > 60 {
+        return 0;
+    }
+    let days = days_from_civil(year, month, day);
+    (days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds) * 1000 + millis
+}
+
+/// Howard Hinnant 的 `days_from_civil`：公历年月日到 1970-01-01 起的天数。
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 选择消息窗口（对照基线 `paginateMessagesBefore`）。
+///
+/// 两种互斥模式：
+/// - 前进（`before_seq == 0` 且 `after_seq > 0`）：返回 `seq > after_seq` 的最早一页；
+/// - 后退（`before_seq > 0`，或两个游标都为 0）：返回 `seq < before_seq` 的最新一页，
+///   仍按旧到新排列，便于客户端直接前插。
+///
+/// `limit == 0` 取 100，上限 500。返回（窗口, 是否还有更多）。
+pub fn paginate(
+    messages: &[crate::frames::Message],
+    after_seq: u64,
+    before_seq: u64,
+    limit: u32,
+) -> (Vec<crate::frames::Message>, bool) {
+    let mut limit = if limit == 0 { 100 } else { limit };
+    if limit > 500 {
+        limit = 500;
+    }
+    let limit = limit as usize;
+    if before_seq != 0 || after_seq == 0 {
+        let end = if before_seq != 0 {
+            messages.partition_point(|message| message.seq < before_seq)
+        } else {
+            messages.len()
+        };
+        let start = end.saturating_sub(limit);
+        return (messages[start..end].to_vec(), start > 0);
+    }
+    let start = messages.partition_point(|message| message.seq <= after_seq);
+    let end = messages.len().min(start + limit);
+    (messages[start..end].to_vec(), end < messages.len())
+}
+
+/// 最后一条用户/助手文本的单行预览（无文本时为空串）。
+pub fn last_preview(messages: &[crate::frames::Message]) -> String {
+    use crate::frames::{Part, Role};
+    for message in messages.iter().rev() {
+        if message.role != Role::User && message.role != Role::Assistant {
+            continue;
+        }
+        for part in &message.parts {
+            if let Part::Text(text) = part
+                && !text.text.trim().is_empty()
+            {
+                return preview(&text.text);
+            }
+        }
+    }
+    String::new()
+}
+
+/// 需要整体剔除的 CLI/IDE 注入信封标签（小写比较）。
+const HARNESS_TAGS: &[&str] = &[
+    "environment_context",
+    "collaboration_mode",
+    "skills_instructions",
+    "multi_agent_role",
+    "multi_agent_mode",
+    "user_instructions",
+    "system-reminder",
+    "ide_opened_file",
+    "ide_selection",
+    "additional_metadata",
+    "user_settings_change",
+    "instructions",
+    "local-command-caveat",
+    "local-command-stdout",
+    "command-name",
+    "command-message",
+    "command-args",
+];
+
+/// 标识注入信封的标签名（`permissions instructions` 与 `t3_code_*` 要单独匹配）。
+fn harness_tag_name(raw: &str) -> Option<String> {
+    let lowered = raw.to_ascii_lowercase();
+    if HARNESS_TAGS.contains(&lowered.as_str()) {
+        return Some(lowered);
+    }
+    let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed == "permissions instructions" {
+        return Some(collapsed);
+    }
+    if lowered.starts_with("t3_code_")
+        && lowered[8..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && lowered.len() > 8
+    {
+        return Some(lowered);
+    }
+    None
+}
+
+/// 读取 `<name ...>` 的开标签名（返回标签名与结束位置）。
+fn read_open_tag(text: &str, start: usize) -> Option<(String, usize)> {
+    let rest = &text[start..];
+    let mut name_end = 0usize;
+    for (index, ch) in rest.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch.is_whitespace() {
+            name_end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if name_end == 0 {
+        return None;
+    }
+    let name_raw = &rest[..name_end];
+    let close = rest.find('>')?;
+    Some((name_raw.to_owned(), start + close + 1))
+}
+
+/// 清洗用户提示：剥掉 harness 注入的信封，只留真实提问。
+///
+/// 整条消息都是注入元数据时返回空串（对照基线 `CleanUserPrompt`）。
+pub fn clean_user_prompt(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut text = if let Some(inner) = extract_tag_body(trimmed, "user_request") {
+        inner.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    text = strip_harness_blocks(&text);
+    text.trim().to_owned()
+}
+
+/// 取出第一个 `<tag>…</tag>` 的正文（大小写不敏感）。
+fn extract_tag_body(text: &str, tag: &str) -> Option<String> {
+    let lowered = text.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let start = lowered.find(&open)?;
+    let body_start = start + lowered[start..].find('>')? + 1;
+    let close = format!("</{tag}>");
+    let end = lowered[body_start..].find(&close)? + body_start;
+    Some(text[body_start..end].to_owned())
+}
+
+/// 删除所有注入信封块（含标签本身）。
+fn strip_harness_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < text.len() {
+        let Some(offset) = text[index..].find('<') else {
+            out.push_str(&text[index..]);
+            break;
+        };
+        let tag_start = index + offset;
+        out.push_str(&text[index..tag_start]);
+        let Some((name_raw, open_end)) = read_open_tag(text, tag_start + 1) else {
+            out.push('<');
+            index = tag_start + 1;
+            continue;
+        };
+        let Some(name) = harness_tag_name(name_raw.trim()) else {
+            out.push('<');
+            index = tag_start + 1;
+            continue;
+        };
+        let lowered = text.to_ascii_lowercase();
+        let close = format!("</{name}");
+        match lowered[open_end..].find(&close) {
+            Some(found) => {
+                let close_start = open_end + found;
+                match text[close_start..].find('>') {
+                    Some(end) => index = close_start + end + 1,
+                    None => {
+                        out.push('<');
+                        index = tag_start + 1;
+                    }
+                }
+            }
+            None => {
+                out.push('<');
+                index = tag_start + 1;
+            }
+        }
+    }
+    out
+}

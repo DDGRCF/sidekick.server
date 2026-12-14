@@ -89,3 +89,12 @@
 - 未改项（记录）：本地控制面与每个订阅各起一个线程，连接数无上限。基线用 goroutine 每连接一个，本地 0600 socket 单用户场景维持现状；若后续出现客户端重连风暴再加并发上限。
 - 验证：`make verify` 退出 0。测试数 92 项（集成 79、src 单元 4、doctest 9），0 失败、0 忽略。新增用例：`oversized_request_line_is_rejected_without_buffering`、`watch_frame_maps_reset_and_hides_closed`、`subscriber_hard_bound_drops_with_reset_and_keeps_terminal`。
 - 目录结构：`src/` 按「身份（sid）→ 状态（state/config/logging/writerlock）→ 协议（frames/session/local_rpc）」分层，`tests/` 与 `src` 一一对应，`tools/` 只放生成器，`docs/` 放阶段与验收文档。未发现需要拆分的越界模块。生成器为 Python 仍是唯一未合规项，见上一条记录。
+
+## 2026-12-14 · P3.1 历史基础设施（纯函数）
+
+- 任务与基线：起始 HEAD 为 ff9c75b。对照基线 `internal/history/history.go` 的 `Preview`、`TruncateOutput`、`ParseTimestamp`、`paginateMessagesBefore`、`lastPreview`，`fast_index.go` 的 `CleanUserPrompt`，以及 `history_test.go::TestPaginateMessagesBeforeWindow`、`window_test.go::TestTranscriptWindowSparse`。
+- 实现：新增 `src/history/mod.rs`。为免引入正则依赖与编译成本，ANSI 与 Markdown 清洗用显式扫描器实现（与基线正则等价：`#{1,6}` 后必须跟空白、任意位置的 `*`/`_`/`` ` ``/`~` 串、完整 CSI 才整体丢弃）；RFC3339 解析用 `days_from_civil` 自行换算，不引入时间库。`ToolCfg` 的 env 覆盖优先于进程环境，`expand_home` 注入 home，`parse_timestamp` 不读当前时间。
+- 首次失败：`tests/history_core.rs` 首版用了 `unsafe { std::env::set_var }` 验证进程环境回落，被 `#![forbid(unsafe_code)]` 拒绝；改为只断言「注入优先」与「未注入且进程环境没有时返回空串」，不修改进程环境。
+- 验证：`make verify` 退出 0。新增 8 项测试（`tests/history_core.rs`），覆盖基线分页四类游标、缺号序列、limit 上限、ANSI/Markdown/160 字符封顶、64 KiB UTF-8 边界截断、RFC3339 与秒/毫秒归一化、最后预览跳过工具与思考部件、harness 信封清洗（含 `<USER_REQUEST>` 优先、`permissions instructions`、`t3_code_*`）。
+- 未测：尚未实现 Provider（List/Find/Messages/Watch）、Registry 聚合与解析缓存，因此 `TestProvidersTable`、`TestTranscriptCacheBudget`、`TestCleanUserPromptAndCodexSystemFilter` 的解析部分仍待迁移。
+- 下一项：P3.2（Codex Provider + Registry）。先按 `internal/history/codex.go`、`codex_incremental.go`、`registry.go`、`fast_index.go` 的摘要与句柄缓存语义实现，再用 `internal/history/testdata/codex` 固定样本与 `fast_index_test.go` 的两条断言验收。

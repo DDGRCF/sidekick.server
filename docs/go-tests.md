@@ -152,7 +152,7 @@
 | `internal/e2etest/e2e_features_test.go` | `TestE2EChatStreamingDraftOverNoiseWSS` | 待迁移 |
 | `internal/e2etest/e2e_test.go` | `TestFullInProcessE2E` | 待迁移 |
 | `internal/history/codex_event_msg_test.go` | `TestCodexOnlyResponseItemsAdvanceSequence` | 待迁移 |
-| `internal/history/fast_index_test.go` | `TestCleanUserPromptAndCodexSystemFilter` | 待迁移 |
+| `internal/history/fast_index_test.go` | `TestCleanUserPromptAndCodexSystemFilter` | 部分：`tests/history_core.rs::clean_user_prompt_strips_harness_envelopes`（清洗规则）；Codex List/Find/Messages 部分待 P3.2 |
 | `internal/history/fast_index_test.go` | `TestFastCodexLargeFileSummaryAndFind` | 待迁移 |
 | `internal/history/grok_incremental_test.go` | `TestGrokIncrementalEquivalence` | 待迁移 |
 | `internal/history/grok_incremental_test.go` | `TestGrokIncrementalPendingAndPartial` | 待迁移 |
@@ -161,7 +161,7 @@
 | `internal/history/history_test.go` | `TestDevinWatchMainChainSwitchReset` | 待迁移 |
 | `internal/history/history_test.go` | `TestRegistryAndAntigravity` | 待迁移 |
 | `internal/history/history_test.go` | `TestAntigravityOrderingAndToolResultPairing` | 待迁移 |
-| `internal/history/history_test.go` | `TestPaginateMessagesBeforeWindow` | 待迁移 |
+| `internal/history/history_test.go` | `TestPaginateMessagesBeforeWindow` | `tests/history_core.rs::paginate_mirrors_go_window_cases` |
 | `internal/history/history_test.go` | `TestGetMessagesPageLatestSeqAbove500AndCache` | 待迁移 |
 | `internal/history/history_test.go` | `TestAntigravityDeduplicatesStepIndexAndDefersToolCompletionUntilGeneric` | 待迁移 |
 | `internal/history/history_test.go` | `TestReconcileToolCallStatusesAcrossProviders` | 待迁移 |
@@ -179,8 +179,8 @@
 | `internal/history/opencode_test.go` | `TestOpenCodeFindAndMessages` | 待迁移 |
 | `internal/history/opencode_test.go` | `TestOpenCodeRegistryIntegration` | 待迁移 |
 | `internal/history/stream_watch_test.go` | `TestAntigravityWatchEmitsInPlaceStepUpdates` | 待迁移 |
-| `internal/history/window_test.go` | `TestTranscriptCacheBudget` | 待迁移 |
-| `internal/history/window_test.go` | `TestTranscriptWindowSparse` | 待迁移 |
+| `internal/history/window_test.go` | `TestTranscriptCacheBudget` | 待迁移：解析结果 LRU（含 inode/offset 增量状态）属 P3.2 |
+| `internal/history/window_test.go` | `TestTranscriptWindowSparse` | `tests/history_core.rs::paginate_handles_sparse_sequences_and_limit_caps` |
 | `internal/launch/launch_test.go` | `TestLauncherPrepareAndCleanup` | 待迁移 |
 | `internal/logging/logging_test.go` | `TestParseLevel` | `tests/logging.rs::parse_level_matches_go` |
 | `internal/logging/logging_test.go` | `TestSetupJSONEmitsStructuredRecords` | `tests/logging.rs::json_setup_filters_levels_and_includes_source_at_debug`（显式持有写入器代替进程全局 logger，source 含 file/line） |

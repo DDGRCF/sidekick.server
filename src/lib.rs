@@ -17,6 +17,8 @@
 pub mod config;
 /// V2 帧类型与 protobuf wire 编解码（生成文件，见 tools/generate_frames.py）。
 pub mod frames;
+/// Provider 原生日志的解析基础设施（预览、时间戳、分页窗口与注入信封清洗）。
+pub mod history;
 /// 本地 Unix socket 控制面与 rpc_watch 长连接。
 pub mod local_rpc;
 /// 结构化日志（级别过滤、文本/JSON 输出）与查询参数脱敏。
