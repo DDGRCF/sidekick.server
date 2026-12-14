@@ -319,3 +319,102 @@ fn parts_are_preserved_for_message_events() -> TResult {
     }
     Ok(())
 }
+
+/// 支持 JSON-RPC 响应的假驱动：`req <id>` 行被识别为响应。
+struct RpcDriver;
+
+impl Driver for RpcDriver {
+    fn response_id(&mut self, line: &str) -> Option<u64> {
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        if value.get("result").is_none() && value.get("error").is_none() {
+            return None;
+        }
+        value.get("id").and_then(serde_json::Value::as_u64)
+    }
+
+    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+        if line.contains("msg") {
+            return vec![DriverEvent::Message(Box::new(text_message(
+                "m",
+                Role::Assistant,
+                line,
+                "",
+                NOW,
+            )))];
+        }
+        Vec::new()
+    }
+
+    fn encode_prompt(&mut self, text: &str) -> String {
+        text.to_owned()
+    }
+}
+
+#[test]
+fn rpc_request_resolves_from_response_line() -> TResult {
+    let (reader, writer) = std::io::pipe()?;
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(reader));
+    let child = RecordingChild::default();
+    let agent = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(RpcDriver),
+        Box::new(child.clone()),
+        output,
+        NOW,
+    );
+    let id = agent.next_request_id();
+    assert_eq!(id, 1, "首个请求 id 为 1");
+    let request_line = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize"}}"#);
+
+    let requester = {
+        let agent = Arc::clone(&agent);
+        std::thread::spawn(move || agent.rpc_request(&request_line, id, Duration::from_secs(2)))
+    };
+    // 等请求写入后回响应。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && child.lines().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    use std::io::Write;
+    let mut writer = writer;
+    writer.write_all(
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"ok\":true}}}}\n").as_bytes(),
+    )?;
+    writer.flush()?;
+
+    let value = requester.join().map_err(|_| "请求线程 panic")??;
+    assert_eq!(
+        value.get("result").and_then(|result| result.get("ok")),
+        Some(&serde_json::Value::Bool(true))
+    );
+    drop(writer);
+    agent.close("done");
+    Ok(())
+}
+
+#[test]
+fn rpc_request_times_out_and_closed_session_rejects() -> TResult {
+    let (reader, writer) = std::io::pipe()?;
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(reader));
+    let child = RecordingChild::default();
+    let agent = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(RpcDriver),
+        Box::new(child),
+        output,
+        NOW,
+    );
+    let id = agent.next_request_id();
+    let result = agent.rpc_request("{\"id\":1}", id, Duration::from_millis(50));
+    match result {
+        Err(RuntimeError::Unsupported(message)) => assert!(message.contains("超时"), "{message}"),
+        other => return Err(format!("期望超时错误，实际 {other:?}").into()),
+    }
+    agent.close("done");
+    assert!(matches!(
+        agent.rpc_request("{\"id\":2}", 2, Duration::from_millis(50)),
+        Err(RuntimeError::Closed)
+    ));
+    drop(writer);
+    Ok(())
+}

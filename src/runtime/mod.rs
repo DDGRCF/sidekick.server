@@ -140,6 +140,12 @@ pub struct AgentSession {
     writer: Mutex<Option<Box<dyn ChildProcess>>>,
     driver: Mutex<Box<dyn driver::Driver>>,
     closed: AtomicBool,
+    /// 等待 JSON-RPC 响应的调用方（id → 结果通道）。
+    pending: Mutex<
+        std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
+    >,
+    /// 下一个可用请求 id。
+    next_id: std::sync::atomic::AtomicU64,
 }
 
 impl AgentSession {
@@ -162,6 +168,8 @@ impl AgentSession {
             writer: Mutex::new(Some(writer)),
             driver: Mutex::new(driver),
             closed: AtomicBool::new(false),
+            pending: Mutex::new(std::collections::HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
         });
 
         // 驱动握手帧（例如 codex 的 initialize）。
@@ -198,6 +206,20 @@ impl AgentSession {
                 let text = String::from_utf8_lossy(&raw);
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
+                    continue;
+                }
+                // 响应行交给等待中的调用方；其余行交给驱动翻译成事件。
+                let response = {
+                    let mut driver = lock(&agent_thread.driver);
+                    driver.response_id(trimmed)
+                };
+                if let Some(id) = response {
+                    let value: Result<serde_json::Value, String> =
+                        match serde_json::from_str::<serde_json::Value>(trimmed) {
+                            Ok(value) => Ok(value),
+                            Err(err) => Err(err.to_string()),
+                        };
+                    deliver_response(&agent_thread, id, value);
                     continue;
                 }
                 let events = {
@@ -284,6 +306,40 @@ impl AgentSession {
                 DriverEvent::Error(message) => {
                     self.close_with_reason(&format!("驱动错误: {message}"), now_ms);
                 }
+            }
+        }
+    }
+
+    /// 分配下一个 JSON-RPC 请求 id（驱动用它拼请求行）。
+    pub fn next_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// 发送一行请求并等待同 id 的响应。
+    ///
+    /// # Errors
+    /// 会话已关闭、写入失败或超时未收到响应时返回错误。
+    pub fn rpc_request(
+        &self,
+        line: &str,
+        id: u64,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        if self.is_closed() {
+            return Err(RuntimeError::Closed);
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        lock(&self.pending).insert(id, sender);
+        if let Err(err) = self.write_line(line) {
+            lock(&self.pending).remove(&id);
+            return Err(err);
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(message)) => Err(RuntimeError::Unsupported(message)),
+            Err(_) => {
+                lock(&self.pending).remove(&id);
+                Err(RuntimeError::Unsupported(format!("等待响应 {id} 超时")))
             }
         }
     }
@@ -393,6 +449,14 @@ fn read_bounded_line<R: BufRead + ?Sized>(
         if total > limit {
             return Ok(total);
         }
+    }
+}
+
+/// 把响应交给等待者；没有等待者时丢弃（迟到或重复的响应属正常情况）。
+fn deliver_response(agent: &AgentSession, id: u64, value: Result<serde_json::Value, String>) {
+    let sender = lock(&agent.pending).remove(&id);
+    if let Some(sender) = sender {
+        let _ = sender.send(value);
     }
 }
 

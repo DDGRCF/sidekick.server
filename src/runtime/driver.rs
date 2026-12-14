@@ -13,6 +13,14 @@ pub trait Driver: Send {
         None
     }
 
+    /// 如果该行是一个 JSON-RPC 响应（带 `id` 与 `result`/`error`），返回它的 id。
+    ///
+    /// 返回 `Some(id)` 的行会被会话交给正在等待该 id 的调用方，而不是当成事件；
+    /// 默认 `None` 表示该驱动没有请求/响应语义（纯事件流）。
+    fn response_id(&mut self, _line: &str) -> Option<u64> {
+        None
+    }
+
     /// 翻译一行子进程输出（已去掉首尾空白）。
     ///
     /// 无法识别的行必须返回空列表而不是报错：Agent 的日志/提示行很常见。
