@@ -433,3 +433,12 @@
 - 验证：`make verify` 退出 0。`tests/bridge_media.rs` 增至 13 项：新增尺寸探测与缩放（640x320 渐变 → 320x160、PNG/JPEG 编码路径、小图原样、不可解码且超限放弃）、登记后尺寸与缩略图（含基线「小负载原样当缩略图」的细节）。测试总数 315。
 - 未测/差异：`scaleNearest` 的逐像素最近邻与 `image` 的 `FilterType::Nearest` 在边界采样上可能有 ±1 像素差异（不可见，已记录）；`EnrichMessages`（消息里内联缩略图替换）与 `media_upload` 状态机未做。
 - 下一项：`media_upload.rs` 分块上传状态机（文件暂存、偏移/大小校验、SHA-256 校验、原子提交、附件目录防逃逸）。
+
+## 2026-12-14 · P5.9 分块附件上传
+
+- 任务与基线：起始 HEAD 为 70f3c6d。对照 `internal/bridge/media_upload.go` 全部函数与常量。
+- 实现：`src/bridge/media_upload.rs`（`UploadStaging`、`UploadSession`、`receive_upload_chunk`、`sanitize_upload_filename`、`default_ext_for_media`、`ensure_attachments_dir`）与 `MediaStore` 的 `upload_staging`/`home`/`upload_workspace` 接入。
+- 设计差异（内部）：基线用一把 store 互斥锁串行化所有上传；这里用「每会话一把锁 + 暂存区表锁」，语义等价但更细粒度。踩坑记录：最初在持有会话锁时调用 `abort`（它也要取该锁）导致自死锁，已改为「先释放会话锁再 abort」的两阶段写法。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_media_upload.rs` 8 项：文件名清洗、分块提交（0600 权限、`.gitignore`、库存可读、相对路径）、帧字段/偏移/溢出/缺失工作区拒绝、哈希不匹配与不完整 eof 与 total_size 变化、中途偏移跳变、`upload_workspace` 匹配与 10 分钟回收（暂存文件清理）、`侧软链接逃逸拒绝（外部目录不落文件）、并发上限。测试总数 323。
+- 未测/差异：与 Noise 读循环/帧路由的接线待 `service.rs`；基线「先 MkdirAll 再校验」的顺序被保留（外部可能留下空目录，但不落文件），已在测试中注明。
+- 下一项：`workspace_browse.rs`/`workspace_manage.rs`（工作区浏览与管理），之后 `pty_stream.rs`。

@@ -77,6 +77,7 @@ pub struct MediaStore {
     items: Mutex<HashMap<String, MediaEntry>>,
     order: Mutex<Vec<String>>,
     stat_hashes: Mutex<HashMap<String, CachedFileHash>>,
+    staging: crate::bridge::media_upload::UploadStaging,
     home: String,
 }
 
@@ -88,8 +89,19 @@ impl MediaStore {
             items: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             stat_hashes: Mutex::new(HashMap::new()),
+            staging: crate::bridge::media_upload::UploadStaging::new(),
             home: home.to_owned(),
         }
+    }
+
+    /// 上传暂存区。
+    pub fn upload_staging(&self) -> &crate::bridge::media_upload::UploadStaging {
+        &self.staging
+    }
+
+    /// 构造时注入的 home 目录（`~` 展开用）。
+    pub fn home(&self) -> &str {
+        &self.home
     }
 
     /// 更新白名单工作区。

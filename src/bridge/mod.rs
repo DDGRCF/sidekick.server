@@ -8,5 +8,6 @@ pub mod chat_trace;
 pub mod dialog;
 pub mod dispatch;
 pub mod media;
+pub mod media_upload;
 pub mod prose_tail;
 pub mod streaming_draft;
