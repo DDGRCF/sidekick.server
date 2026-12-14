@@ -714,4 +714,21 @@ impl Parser for AntigravityParser {
         })?;
         Ok(paginate(&messages, after_seq, before_seq, limit))
     }
+
+    fn watch(
+        &self,
+        handle: &Handle,
+        poll: std::time::Duration,
+    ) -> Result<crate::history::watch::WatchReceiver, HistoryError> {
+        let path = handle.path.clone();
+        let cache = std::sync::Arc::new(TranscriptCache::new());
+        Ok(crate::history::watch::watch_messages(
+            move || {
+                cache.messages("antigravity", &path, || {
+                    Box::new(AntigravityState::default())
+                })
+            },
+            poll,
+        ))
+    }
 }

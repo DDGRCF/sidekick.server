@@ -382,16 +382,38 @@ impl Parser for DevinParser {
         limit: u32,
         _cache: &crate::history::incremental::TranscriptCache,
     ) -> Result<(Vec<Message>, bool), HistoryError> {
-        let connection = open_ro(&handle.path)?;
-        let Some((model, main_chain)) = session_meta(&connection, &handle.conversation_id)? else {
-            return Err(HistoryError::NotFound);
-        };
-        let messages = load_chain(
-            &connection,
-            &handle.conversation_id,
-            &model,
-            main_chain.unwrap_or(0),
-        )?;
+        let messages = load_handle_messages(handle)?;
         Ok(paginate(&messages, after_seq, before_seq, limit))
     }
+
+    fn watch(
+        &self,
+        handle: &Handle,
+        poll: std::time::Duration,
+    ) -> Result<crate::history::watch::WatchReceiver, HistoryError> {
+        let handle = handle.clone();
+        // 先做一次探测，确保库与会话存在（基线的 Watch 也会先打开库）。
+        let _ = load_handle_messages(&handle)?;
+        Ok(crate::history::watch::watch_messages(
+            move || load_handle_messages(&handle),
+            poll,
+        ))
+    }
+}
+
+/// 读取句柄指向会话的主链消息。
+///
+/// # Errors
+/// 数据库不可读或会话不存在时返回错误。
+pub fn load_handle_messages(handle: &Handle) -> Result<Vec<Message>, HistoryError> {
+    let connection = open_ro(&handle.path)?;
+    let Some((model, main_chain)) = session_meta(&connection, &handle.conversation_id)? else {
+        return Err(HistoryError::NotFound);
+    };
+    load_chain(
+        &connection,
+        &handle.conversation_id,
+        &model,
+        main_chain.unwrap_or(0),
+    )
 }

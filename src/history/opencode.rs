@@ -515,4 +515,17 @@ impl Parser for OpenCodeParser {
         let messages = load_messages(&handle.path, &handle.conversation_id)?;
         Ok(paginate(&messages, after_seq, before_seq, limit))
     }
+
+    fn watch(
+        &self,
+        handle: &Handle,
+        poll: std::time::Duration,
+    ) -> Result<crate::history::watch::WatchReceiver, HistoryError> {
+        let handle = handle.clone();
+        let _ = load_messages(&handle.path, &handle.conversation_id)?;
+        Ok(crate::history::watch::watch_messages(
+            move || load_messages(&handle.path, &handle.conversation_id),
+            poll,
+        ))
+    }
 }

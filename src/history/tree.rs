@@ -687,6 +687,18 @@ impl Parser for TreeJsonlParser {
         let parsed = parse_tree_file(&handle.path)?;
         Ok(paginate(&parsed.msgs, after_seq, before_seq, limit))
     }
+
+    fn watch(
+        &self,
+        handle: &Handle,
+        poll: std::time::Duration,
+    ) -> Result<crate::history::watch::WatchReceiver, HistoryError> {
+        let path = handle.path.clone();
+        Ok(crate::history::watch::watch_messages(
+            move || parse_tree_file(&path).map(|parsed| parsed.msgs),
+            poll,
+        ))
+    }
 }
 
 fn make_handle(provider: &str, conv_id: &str, meta: &FileMeta, cwd: String) -> Handle {

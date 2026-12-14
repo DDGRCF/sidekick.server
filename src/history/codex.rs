@@ -596,6 +596,19 @@ impl Parser for CodexParser {
         let messages = cache.messages("codex", &handle.path, || Box::new(CodexState::default()))?;
         Ok(paginate(&messages, after_seq, before_seq, limit))
     }
+
+    fn watch(
+        &self,
+        handle: &Handle,
+        poll: std::time::Duration,
+    ) -> Result<crate::history::watch::WatchReceiver, HistoryError> {
+        let path = handle.path.clone();
+        let cache = std::sync::Arc::new(TranscriptCache::new());
+        Ok(crate::history::watch::watch_messages(
+            move || cache.messages("codex", &path, || Box::new(CodexState::default())),
+            poll,
+        ))
+    }
 }
 
 fn make_handle(conv_id: &str, meta: &FileMeta, cwd: String) -> Handle {

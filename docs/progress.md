@@ -183,3 +183,13 @@
 - 验证：`make verify` 退出 0；新增 `tests/history_opencode.rs` 3 项（列表过滤与 btw 隐藏、消息/部件拆解与工具配对、用量读取、Roots 优先级）。测试总数 142。
 - 未测/差异：Watch 未实现（基线是 900ms 轮询 part 计数）；`AllMessages` 与 `Messages` 未共用缓存（每次翻页重读库），后续与 Watch 一起优化。
 - 下一项：Watch（codex/claude/pi/grok/antigravity 的 JSONL 轮询 + devin/opencode 的 SQLite probe），随后 P4 Agent。
+
+## 2026-12-14 · P3.11 消息订阅（Watch）
+
+- 任务与基线：起始 HEAD 为 0281a09。对照 `internal/history/watch.go`（fsnotify + 80ms ticker、`truncated` 判定、`Reset` 先发、回看 16 条、摘要比对）、`devin.go` 的 120ms 轮询 + 廉价 probe、`opencode.go` 的 900ms 轮询。
+- 设计取舍：只做轮询，不引入 fsnotify/inotify。理由记录在模块文档：轮询不漏 inode 替换与 WAL 提交，且不增加依赖面与 unsafe 风险；代价是最坏延迟等于一个轮询周期。默认 `DEFAULT_POLL` 取 120ms（Devin 基线节奏）。
+- 语义：`watch_messages(load, poll)` 负责三件事——按消息 id 前缀判断「截断/换分支」并先发 `Reset`；只补发新增或 SHA-256（对 `Message::encode` 结果）变化的消息；读取失败发 `Error(String)` 后继续轮询。事件队列上限 32，`WatchReceiver` 丢弃或 `close()` 后线程退出。
+- 接入：`Parser` 新增必选方法 `watch(&self, handle, poll)`；codex/claude/grok/antigravity 用各自 `IncrementalState` + 独立 `TranscriptCache`，pi/omp 走整份树解析，devin/opencode 复用新增的 `load_handle_messages` / `load_messages`。
+- 验证：`make verify` 退出 0。新增 `tests/history_watch.rs` 3 项（Codex 追加只发新增、截断必发 Reset；Devin SQLite 追加子节点并推进 main_chain_id 后收到新消息；close 后句柄释放）与 `src/history/watch.rs` 内 3 项单元测试（首轮发全量、追加/截断、错误不终止、同 seq 改写重发）。测试总数 148。
+- 未测/差异：SQLite Provider 未做基线那种「廉价 probe」（devin 的 MAX(row_id)、opencode 的 COUNT/MAX(time_updated)），当前每轮直接读主链，轮询成本略高；真实 nvim/Android 客户端联调属 P5。
+- 下一项：P4（原生 Agent 与对话），先做假进程 + 驱动接口，再按 Provider 逐个接入。

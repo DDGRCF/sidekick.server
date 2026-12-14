@@ -22,6 +22,7 @@ pub mod opencode;
 pub mod registry;
 pub mod tool_status;
 pub mod tree;
+pub mod watch;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -195,6 +196,18 @@ pub trait Parser: Send + Sync {
         limit: u32,
         cache: &crate::history::incremental::TranscriptCache,
     ) -> Result<(Vec<crate::frames::Message>, bool), HistoryError>;
+
+    /// 订阅该会话的消息变化（新增、内容改写、历史重写）。
+    ///
+    /// `poll` 是轮询周期，通常用 [`crate::history::watch::DEFAULT_POLL`]。
+    ///
+    /// # Errors
+    /// 会话文件或数据库不可读时返回错误。
+    fn watch(
+        &self,
+        handle: &Handle,
+        poll: std::time::Duration,
+    ) -> Result<crate::history::watch::WatchReceiver, HistoryError>;
 }
 
 /// 把任意 JSON 值转成字符串：字符串原样，其余用紧凑 JSON。
