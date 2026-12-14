@@ -19,4 +19,5 @@ pub mod pty_stream;
 pub mod push_watcher;
 pub mod streaming_draft;
 pub mod workspace_browse;
+pub mod workspace_context;
 pub mod workspace_manage;

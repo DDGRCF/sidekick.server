@@ -502,3 +502,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_btw_push.rs` 8 项：问题校验三态、指令校验与 `/compact` 拼装、错误码映射与工具必填、首轮只建基线、回合完成与错误态转换（不重复推送）、新增批准/提问（含不重复）、会话清理与工具沿用、有待处理请求时不算回合完成。测试总数 376。
 - 未测/差异：`BtwQuery`/`CompactSession` 的服务层编排（Runtime 会话、历史回放、mux 输入、审计）依赖 `Service`，待主干迁移；`PushWatcher::Run` 的定时循环由服务层提供。
 - 下一项：`workspace_context.go`（25 KB，会话上下文快照）——先摸清它与 `Service`/history 的接口面。
+
+## 2026-12-14 · P5.17 工作区上下文快照
+
+- 任务与基线：起始 HEAD 为 91d332e。对照 `workspace_context.go` 的 `parseGitPorcelainZ`/`parseGitNumstat`/`synthesizeUntrackedDiff`/`collectGitWorkspace`/`matchNvimServers`/`nvimSnapshotLuaTemplate`/`nvimOpenLuaTemplate`/`buildResumeCommand`/`chooseStr`。
+- 实现：`src/bridge/workspace_context.rs`。git 命令执行与 nvim 探测仍未搬（`GitRunner`/`NvimProbe` 留待服务层），但解析、合并、排名、命令拼装与模板渲染全部就位；`list_nvim_servers` 直接复用已迁移的 `state` 模块。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_workspace_context.rs` 9 项：Vim 引号（控制字符/单引号）、porcelain 状态（重命名吞原路径、无提交/空输入）、numstat 累加、未跟踪预览（CRLF/二进制/越界/目录/截断）、合并三段 diff、nvim 排名、续接命令七态、Lua 模板渲染、快照 JSON 解析（含缺字段与坏 JSON）。测试总数 385。
+- 未测/差异：`GetWorkspaceContext`/`OpenInNvim` 的服务编排（缓存 1.5s、socket 存活探测、`nvim --headless` 调用）依赖 `Service`，待主干迁移；`nvimSnapshotLuaTemplate` 被精简为「优先 `remote_bridge.snapshot`，否则空快照」——完整内联 Lua（缓冲区遍历、诊断收集）会在 nvim 侧 remote_bridge 缺失时才需要，属已知差异。
+- 下一项：`workspace_index.go`（20 KB，历史索引聚合）。
