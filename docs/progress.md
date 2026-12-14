@@ -575,3 +575,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/store_relay.rs` 8 项：迁移幂等 + 用户/TOTP/恢复码、OAuth state 与授权码三态、MFA 工单读写、设备码批准与消费、刷新令牌轮换/重放吊销族/过期、设备与推送端点/吊销、配对批准（含跨用户拒绝与过期）、审计分页。测试总数 439。
 - 未测/差异：`modernc.org/sqlite` 与 `rusqlite` 的极端并发/锁行为差异未压测；`auth/server.go` 的 HTTP 路由与 GitHub OAuth/TOTP 流程仍未迁移。
 - 下一项：`agentstream`（46 KB，Provider 适配器与译者）——bridge 的远端消息解析依赖它。
+
+## 2026-12-14 · P5.26 Agent 翻译器
+
+- 任务与基线：起始 HEAD 为 44dbd63。对照 `internal/agentstream/translator.go`。
+- 实现：`src/agentstream/{mod,translator}.rs`。五条草稿推断分支逐条对齐（含「助手先说话再调工具要保持活跃」与「仅思考仍在进行」两处易错点）。
+- 验证：`make verify` 退出 0。新增 `tests/agentstream_translator.rs` 5 项：名称归一与文本判定、目标提炼（basename/首行/截断/优先级/异常）、运行中状态标签三态、草稿推断八态（含默认模型回填与系统消息）、提问判定。测试总数 444。
+- 未测/差异：五个适配器（Pi sideband、Codex、Claude、Antigravity、Devin 的真实事件流）未迁移；`fsnotify` 与基线 120ms 轮询的取舍在历史 `watch.rs` 已记录。
+- 下一项：`agentstream` 适配器（先 Pi，最复杂）。

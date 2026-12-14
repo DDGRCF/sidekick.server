@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Agent 结构化事件翻译（Pi/Codex/Claude/Antigravity/Devin），对照基线 `internal/agentstream`。
+pub mod agentstream;
 /// Relay 认证（Ed25519 JWT、不透明令牌、限流），对照基线 `internal/auth`。
 pub mod auth;
 /// Bridge 层：终端屏幕解析、媒体与远程同步（对照基线 `internal/bridge`）。
