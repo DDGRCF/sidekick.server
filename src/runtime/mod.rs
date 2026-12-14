@@ -27,6 +27,7 @@ pub mod btw;
 pub mod claude;
 pub mod codex;
 pub mod commands;
+pub mod compact;
 pub mod driver;
 pub mod http;
 pub mod local_mode;

@@ -143,3 +143,32 @@ fn read_claude_settings_mode(path: &Path) -> Option<RuntimeMode> {
         .unwrap_or("");
     parse_runtime_mode(raw)
 }
+
+/// 协议枚举 → CLI 字符串（基线 `runtimeModeToString`）。
+pub fn runtime_mode_to_string(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::AutoAcceptEdits => "auto-accept-edits",
+        RuntimeMode::Auto => "auto",
+        RuntimeMode::FullAccess => "full-access",
+        _ => "approval-required",
+    }
+}
+
+/// 协议枚举 → Claude `--permission-mode`（基线 `mapClaudePermissionMode`）。
+pub fn map_claude_permission_mode(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::AutoAcceptEdits => "acceptEdits",
+        RuntimeMode::Auto => "auto",
+        RuntimeMode::FullAccess => "bypassPermissions",
+        _ => "default",
+    }
+}
+
+/// 协议枚举 → Codex `approval_policy`（基线 `mapCodexApprovalPolicy`）。
+pub fn map_codex_approval_policy(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::FullAccess => "never",
+        RuntimeMode::Auto | RuntimeMode::AutoAcceptEdits => "on-request",
+        _ => "untrusted",
+    }
+}

@@ -241,41 +241,53 @@ pub fn resolve_local_default_thinking_level(
     rpc_reported.trim().to_lowercase()
 }
 
-/// 把级别夹到 Agent 支持的列表里（列表为空时原样返回）。
-pub fn clamp_thinking_level(level: &str, available: &[String]) -> String {
-    let normalized = normalize_level(level);
-    if available.is_empty() || normalized.is_empty() {
-        return normalized;
+/// 把级别夹到 Agent 支持的列表里（对照基线 `clampThinkingLevel`）。
+///
+/// 列表为空时原样返回；命中大小写不敏感等同项时返回列表里的写法；未知级别
+/// 返回列表第一项；否则先找最近的更高等级，再找最近的更低等级。
+pub fn clamp_thinking_level(current: &str, allowed: &[String]) -> String {
+    if allowed.is_empty() {
+        return current.to_owned();
     }
-    if available
-        .iter()
-        .any(|candidate| candidate.trim().eq_ignore_ascii_case(&normalized))
-    {
-        return normalized;
+    let trimmed = current.trim();
+    for level in allowed {
+        if level.eq_ignore_ascii_case(trimmed) {
+            return level.clone();
+        }
     }
-    // 取不超过目标等级的最高可用项；都更高时取最低的。
-    let target = thinking_level_rank(&normalized);
-    let mut best: Option<(i32, String)> = None;
-    for candidate in available {
-        let rank = thinking_level_rank(candidate);
-        if rank < 0 || rank > target {
+    let want_rank = thinking_level_rank(trimmed);
+    if want_rank < 0 {
+        return allowed[0].clone();
+    }
+    let mut up_best: Option<(i32, String)> = None;
+    let mut down_best: Option<(i32, String)> = None;
+    for level in allowed {
+        let rank = thinking_level_rank(level);
+        if rank < 0 {
             continue;
         }
-        if best
-            .as_ref()
-            .map(|(current, _)| rank > *current)
-            .unwrap_or(true)
+        if rank >= want_rank
+            && up_best
+                .as_ref()
+                .map(|(best, _)| rank < *best)
+                .unwrap_or(true)
         {
-            best = Some((rank, normalize_level(candidate)));
+            up_best = Some((rank, level.clone()));
+        }
+        if rank <= want_rank
+            && down_best
+                .as_ref()
+                .map(|(best, _)| rank > *best)
+                .unwrap_or(true)
+        {
+            down_best = Some((rank, level.clone()));
         }
     }
-    best.map(|(_, level)| level)
-        .or_else(|| {
-            available
-                .iter()
-                .filter(|candidate| thinking_level_rank(candidate) >= 0)
-                .min_by_key(|candidate| thinking_level_rank(candidate))
-                .map(|candidate| normalize_level(candidate))
-        })
-        .unwrap_or_default()
+    if let Some((_, level)) = up_best {
+        return level;
+    }
+    if let Some((_, level)) = down_best {
+        return level;
+    }
+    allowed[0].clone()
 }

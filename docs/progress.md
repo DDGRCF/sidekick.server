@@ -350,3 +350,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_usage.rs` 12 项：百分比与窗口标签、上下文窗口推断、模型后缀拆分、Codex rollout（毫秒、Unlimited、空/无关行）、最近 rollout 回退、Antigravity 分组两方向与坏负载、OMP 报告（三级回退、套餐守卫、时间戳）、Provider 显示名、Antigravity 转录（路径穿越拒绝）、Codex/Claude 转录与工具分派、`RawQuotaCache`（TTL/失败退避/后台刷新）、尾部读取。测试总数 250。
 - 未测/差异：`usage.go` 里依赖 `Manager`/`sessionBase` 的部分（`setContextUsage`/`setQuota` 的 `config_updated` 广播、`RecordQuota`、`WarmCodexQuota`、`ToolQuotas`/`ToolQuotaForModel` 的 Provider 混合、`RefreshUsage` 接口）需要 Manager 与 CommandFactory，属 P5 会话/管理器接线；`runAntigravityUsageCmd`/`runOmpUsageCmd` 的进程执行待 CommandFactory 迁移后接入。
 - 下一项：`proc.go`（进程/CommandFactory/二进制解析）迁移，之后 P5。
+
+## 2026-12-14 · P4.17 上下文压缩与模式映射
+
+- 任务与基线：起始 HEAD 为 f100f53。对照 `proc.go` 的 `formatCompactTokenCount`、`truncateRunes`、`ErrCompactBusy`、`beginCompact`/`isCompactActive`/`setCompactBeforeTokens`/`finishCompact`、`shouldAutoApproveForMode`、`clampThinkingLevel`、`runtimeModeToString`/`mapClaudePermissionMode`/`mapCodexApprovalPolicy`。
+- 实现：`src/runtime/compact.rs`（纯函数 + `CompactError`），`SingleSession` 新增压缩状态字段与 `next_id`/`begin_compact`/`set_compact_before_tokens`/`is_compact_active`/`finish_compact`。自动批准清单逐项对齐基线（只读 10 项、写类 8 项）；`clamp_thinking_level` 由「不超过目标的最高项」改为基线的「命中 → 向上最近 → 向下最近 → 列表首项」。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_compact.rs` 11 项：token 单位、字符截断、完成文案、自动批准三维矩阵、模式字符串、级别夹取、压缩全生命周期（含 Busy/Closed/失败路径/改写信道）、`next_id` 单调。测试总数 261。
+- 未测/差异：`stdioProc`（长驻子进程的 spawn/写行/读行/close）与 `sessionBase` 里依赖 `Manager` 的部分仍未迁移；`proc.go` 的 `subscriber`（队列软上限 4096）已由 `session.rs` 的 `Subscription` 表达。
+- 下一项：`proc.go` 的 stdio 进程封装（`stdio_proc`）接线到驱动层，然后 P5。
