@@ -1,0 +1,558 @@
+//! Codex app-server 行协议驱动（对照基线 `internal/runtime/codex_rpc.go`）。
+//!
+//! Codex 用 JSON-RPC over stdio：
+//! - 客户端发 `initialize` → 再发 `initialized` 通知 → `thread/start` 或
+//!   `thread/resume` 拿到 `thread.id` → 每轮 `turn/start`；
+//! - 服务端推 `turn/started`、`item/*`、`turn/completed` 等通知；
+//! - 审批与提问是**服务端发起的请求**（带 `id` 和 `method`），客户端要回一条
+//!   同 id 的响应。
+//!
+//! 本模块只做翻译与状态记录：请求的发送/等待由
+//! [`crate::runtime::AgentSession::rpc_request`] 完成，进程生命周期也归它。
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+
+use crate::frames::{
+    Part, Role, RuntimeMode, RuntimeRequest, StreamingDraft, ToolCallPart, ToolCallStatus,
+    ToolResultPart,
+};
+use crate::runtime::driver::Driver;
+use crate::runtime::{DriverEvent, text_message};
+
+/// Codex 客户端标识（与基线一致）。
+const CLIENT_NAME: &str = "sidekick";
+/// 客户端版本。
+const CLIENT_VERSION: &str = "0.1.0";
+/// 占位工具调用 id 前缀（服务端没给 id 时使用）。
+const ITEM_ID_PREFIX: &str = "item";
+
+/// 服务端发起、需要客户端回复的请求。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerRequest {
+    /// JSON-RPC 请求 id（回响应时必须原样带回）。
+    pub rpc_id: Value,
+    /// 请求方法名（如 `item/commandExecution/requestApproval`）。
+    pub method: String,
+    /// 对应的运行时请求 id（用于 `RespondRuntimeRequest`）。
+    pub request_id: String,
+}
+
+/// Codex 驱动的翻译状态。
+pub struct CodexDriver {
+    thread_id: String,
+    turn_id: String,
+    model: String,
+    thinking: String,
+    text: String,
+    status: String,
+    /// 服务端请求：运行时请求 id → JSON-RPC 请求。
+    server_requests: HashMap<String, ServerRequest>,
+    /// 工具调用 id → 是否已经产出结果。
+    calls: HashMap<String, bool>,
+    /// 本轮的用量/限流信息（未消费时保留最近一次）。
+    rate_limits: Option<Value>,
+    request_seq: u64,
+}
+
+impl Default for CodexDriver {
+    fn default() -> Self {
+        Self::new(RuntimeMode::ApprovalRequired)
+    }
+}
+
+impl CodexDriver {
+    /// 以指定运行时模式创建驱动。
+    pub fn new(_mode: RuntimeMode) -> Self {
+        Self {
+            thread_id: String::new(),
+            turn_id: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            text: String::new(),
+            status: String::new(),
+            server_requests: HashMap::new(),
+            calls: HashMap::new(),
+            rate_limits: None,
+            request_seq: 0,
+        }
+    }
+
+    /// 当前 thread id（握手后由调用方写入）。
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    /// 记录握手得到的 thread id。
+    pub fn set_thread_id(&mut self, thread_id: &str) {
+        self.thread_id = thread_id.to_owned();
+    }
+
+    /// 当前轮次 id（为空表示没有进行中的轮次）。
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// 当前模型（来自 `thread/*` 响应或通知）。
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// 最近一次限流信息（`account/rateLimits/updated`）。
+    pub fn rate_limits(&self) -> Option<&Value> {
+        self.rate_limits.as_ref()
+    }
+
+    /// 待回复的服务端请求。
+    pub fn server_requests(&self) -> Vec<ServerRequest> {
+        self.server_requests.values().cloned().collect()
+    }
+
+    /// 组装 `initialize` 请求行。
+    pub fn initialize_line(id: u64) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}},
+        })
+        .to_string()
+    }
+
+    /// 组装 `initialized` 通知行。
+    pub fn initialized_line() -> String {
+        json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}).to_string()
+    }
+
+    /// 组装 `thread/start` 请求行。
+    pub fn thread_start_line(id: u64, cwd: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "thread/start",
+            "params": {"cwd": cwd},
+        })
+        .to_string()
+    }
+
+    /// 组装 `thread/resume` 请求行。
+    pub fn thread_resume_line(id: u64, thread_id: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "thread/resume",
+            "params": {"threadId": thread_id},
+        })
+        .to_string()
+    }
+
+    /// 从 `thread/start|resume` 的响应里取 thread id 与模型。
+    pub fn apply_thread_response(&mut self, value: &Value) -> Option<String> {
+        let result = value.get("result")?;
+        let thread = result.get("thread").unwrap_or(result);
+        let id = thread
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| thread.get("threadId").and_then(Value::as_str))?;
+        self.thread_id = id.to_owned();
+        if let Some(model) = thread
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty())
+        {
+            self.model = model.to_owned();
+        }
+        Some(id.to_owned())
+    }
+
+    /// 组装一轮用户输入的 `turn/start` 请求行。
+    pub fn turn_start_line(&mut self, id: u64, text: &str) -> String {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "turn/start",
+            "params": {
+                "threadId": self.thread_id,
+                "input": [{"type": "text", "text": text}],
+            },
+        })
+        .to_string();
+        // 新一轮：清空上一轮的流式缓冲。
+        self.thinking.clear();
+        self.text.clear();
+        self.status = String::new();
+        line
+    }
+
+    /// 组装 `turn/interrupt` 请求行；没有进行中的轮次时返回 `None`。
+    pub fn interrupt_line(&self, id: u64) -> Option<String> {
+        if self.turn_id.is_empty() {
+            return None;
+        }
+        Some(
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "turn/interrupt",
+                "params": {"threadId": self.thread_id, "turnId": self.turn_id},
+            })
+            .to_string(),
+        )
+    }
+
+    /// 组装服务端请求的响应行（审批/提问的回复）。
+    pub fn respond_line(&self, request_id: &str, decision: &str) -> Option<String> {
+        let request = self.server_requests.get(request_id)?;
+        Some(
+            json!({
+                "jsonrpc": "2.0",
+                "id": request.rpc_id,
+                "result": {"decision": decision},
+            })
+            .to_string(),
+        )
+    }
+
+    /// 把已经解决的服务端请求从表里删掉（`serverRequest/resolved` 或主动回复后）。
+    pub fn forget_request(&mut self, request_id: &str) {
+        self.server_requests.remove(request_id);
+    }
+
+    fn next_request_id(&mut self, rpc_id: &Value) -> String {
+        self.request_seq += 1;
+        match rpc_id.as_u64() {
+            Some(id) => format!("codex-{id}"),
+            None => format!("codex-req-{}", self.request_seq),
+        }
+    }
+
+    fn current_draft(&self) -> StreamingDraft {
+        StreamingDraft {
+            active: true,
+            text: self.text.clone(),
+            thinking: self.thinking.trim().to_owned(),
+            status: self.status.clone(),
+            model: self.model.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn push_draft(&self, events: &mut Vec<DriverEvent>) {
+        events.push(DriverEvent::Draft(Box::new(self.current_draft())));
+    }
+
+    /// 处理 `item/*` 通知：工具调用、正文增量与完成。
+    fn handle_item(&mut self, method: &str, params: &Value, events: &mut Vec<DriverEvent>) {
+        let item = params.get("item").unwrap_or(&Value::Null);
+        match method {
+            "item/started" => {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(item_type, "agentMessage" | "reasoning" | "userMessage" | "") {
+                    return;
+                }
+                let call_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{ITEM_ID_PREFIX}-{}", self.calls.len() + 1));
+                let (name, input) = normalize_started_tool(item);
+                if name.is_empty() {
+                    return;
+                }
+                self.calls.insert(call_id.clone(), false);
+                self.status = "运行工具…".to_owned();
+                events.push(DriverEvent::Message(Box::new(crate::frames::Message {
+                    id: call_id,
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall(ToolCallPart {
+                        call_id: String::new(),
+                        name,
+                        input_json: input,
+                        status: ToolCallStatus::Running,
+                    })],
+                    model: self.model.clone(),
+                    ..Default::default()
+                })));
+                self.push_draft(events);
+            }
+            "item/completed" => {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match item_type {
+                    "agentMessage" => {
+                        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                        if text.trim().is_empty() {
+                            return;
+                        }
+                        self.text.clear();
+                        self.status.clear();
+                        events.push(DriverEvent::Draft(Box::new(StreamingDraft {
+                            active: false,
+                            ..self.current_draft()
+                        })));
+                        events.push(DriverEvent::Message(Box::new(text_message(
+                            "",
+                            Role::Assistant,
+                            text,
+                            &self.model,
+                            0,
+                        ))));
+                    }
+                    "reasoning" => {
+                        self.thinking.clear();
+                        self.push_draft(events);
+                    }
+                    _ => {
+                        let call_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let output = item
+                            .get("aggregatedOutput")
+                            .and_then(Value::as_str)
+                            .or_else(|| item.get("output").and_then(Value::as_str))
+                            .unwrap_or("");
+                        let is_error = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(|status| status.eq_ignore_ascii_case("failed"))
+                            .unwrap_or(false)
+                            || item.get("error").is_some_and(|error| !error.is_null());
+                        if call_id.is_empty() || (output.is_empty() && !is_error) {
+                            return;
+                        }
+                        self.calls.insert(call_id.clone(), true);
+                        events.push(DriverEvent::Message(Box::new(crate::frames::Message {
+                            id: format!("{call_id}-result"),
+                            role: Role::Tool,
+                            parts: vec![Part::ToolResult(ToolResultPart {
+                                call_id,
+                                output: output.to_owned(),
+                                is_error,
+                                truncated: false,
+                            })],
+                            model: self.model.clone(),
+                            ..Default::default()
+                        })));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 处理服务端发起的请求（审批、提问），翻译成运行时请求事件。
+    fn handle_server_request(&mut self, value: &Value, events: &mut Vec<DriverEvent>) {
+        let Some(method) = value.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let rpc_id = value.get("id").cloned().unwrap_or(Value::Null);
+        let request_id = self.next_request_id(&rpc_id);
+        let params = value.get("params").unwrap_or(&Value::Null);
+        let title = match method {
+            "item/commandExecution/requestApproval" => "是否执行该命令？",
+            "item/fileChange/requestApproval" => "是否写入文件？",
+            "item/permissions/requestApproval" => "是否授予权限？",
+            "item/tool/requestUserInput" => "需要你的回答",
+            _ => "需要你的确认",
+        };
+        self.server_requests.insert(
+            request_id.clone(),
+            ServerRequest {
+                rpc_id,
+                method: method.to_owned(),
+                request_id: request_id.clone(),
+            },
+        );
+        events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+            request_id,
+            title: title.to_owned(),
+            detail: params.to_string(),
+            resolved: false,
+            ..Default::default()
+        })));
+        self.status = title.to_owned();
+        self.push_draft(events);
+    }
+}
+
+/// 把 `item/started` 的条目归一到工具名与参数 JSON。
+fn normalize_started_tool(item: &Value) -> (String, String) {
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let input = |value: Value| value.to_string();
+    match item_type {
+        "commandExecution" => (
+            "shell".to_owned(),
+            input(json!({
+                "command": item.get("command").cloned().unwrap_or(Value::Null),
+                "cwd": item.get("cwd").cloned().unwrap_or(Value::Null),
+            })),
+        ),
+        "fileChange" => (
+            "apply_patch".to_owned(),
+            input(item.get("changes").cloned().unwrap_or(Value::Null)),
+        ),
+        "mcpToolCall" => {
+            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+            let name = if server.is_empty() {
+                tool.to_owned()
+            } else {
+                format!("{server}/{tool}")
+            };
+            (
+                name,
+                input(item.get("arguments").cloned().unwrap_or(Value::Null)),
+            )
+        }
+        "webSearch" => (
+            "web_search".to_owned(),
+            input(json!({"query": item.get("query").cloned().unwrap_or(Value::Null)})),
+        ),
+        "plan" => ("plan".to_owned(), "{}".to_owned()),
+        other => (other.to_owned(), "{}".to_owned()),
+    }
+}
+
+impl Driver for CodexDriver {
+    fn response_id(&mut self, line: &str) -> Option<u64> {
+        let value: Value = serde_json::from_str(line).ok()?;
+        if value.get("method").is_some() {
+            return None;
+        }
+        if value.get("result").is_none() && value.get("error").is_none() {
+            return None;
+        }
+        value.get("id").and_then(Value::as_u64)
+    }
+
+    fn handshake(&mut self) -> Option<String> {
+        // 真正的握手需要等响应，由调用方用 rpc_request 完成；这里不发任何帧。
+        None
+    }
+
+    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if let Some(method) = value.get("method").and_then(Value::as_str) {
+            // 服务端请求（带 id）与通知（无 id）要分开处理。
+            if value.get("id").is_some() {
+                self.handle_server_request(&value, &mut events);
+                return events;
+            }
+            let params = value.get("params").unwrap_or(&Value::Null);
+            match method {
+                "turn/started" => {
+                    if let Some(turn_id) = params
+                        .get("turn")
+                        .and_then(|turn| turn.get("id"))
+                        .and_then(Value::as_str)
+                        && !turn_id.is_empty()
+                    {
+                        self.turn_id = turn_id.to_owned();
+                    }
+                    self.thinking.clear();
+                    self.text.clear();
+                    self.status = "思考中…".to_owned();
+                    events.push(DriverEvent::Config(Box::new(
+                        crate::frames::SessionConfig {
+                            is_running: true,
+                            ..Default::default()
+                        },
+                    )));
+                    self.push_draft(&mut events);
+                }
+                "turn/completed" | "turn/failed" => {
+                    let failed = method == "turn/failed";
+                    self.turn_id.clear();
+                    self.status.clear();
+                    events.push(DriverEvent::Draft(Box::new(StreamingDraft {
+                        active: false,
+                        ..self.current_draft()
+                    })));
+                    if failed {
+                        let reason = params
+                            .get("error")
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "轮次失败".to_owned());
+                        events.push(DriverEvent::Error(reason));
+                    } else {
+                        events.push(DriverEvent::Config(Box::new(
+                            crate::frames::SessionConfig {
+                                is_running: false,
+                                ..Default::default()
+                            },
+                        )));
+                    }
+                }
+                "item/agentMessage/delta" => {
+                    if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                        && !delta.is_empty()
+                    {
+                        self.text.push_str(delta);
+                        self.status = "正在生成回复…".to_owned();
+                        self.push_draft(&mut events);
+                    }
+                }
+                "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                    if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                        && !delta.is_empty()
+                    {
+                        self.thinking.push_str(delta);
+                        self.status = "思考中…".to_owned();
+                        self.push_draft(&mut events);
+                    }
+                }
+                "item/reasoning/summaryPartAdded" => {
+                    if !self.thinking.is_empty() {
+                        self.thinking.push_str("\n\n");
+                    }
+                }
+                "item/started" | "item/completed" => {
+                    self.handle_item(method, params, &mut events);
+                }
+                "serverRequest/resolved" => {
+                    let rpc_id = params.get("requestId").cloned().unwrap_or(Value::Null);
+                    let resolved = self
+                        .server_requests
+                        .iter()
+                        .find(|(_, request)| request.rpc_id == rpc_id)
+                        .map(|(id, _)| id.clone());
+                    if let Some(request_id) = resolved {
+                        self.server_requests.remove(&request_id);
+                        events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+                            request_id,
+                            resolved: true,
+                            ..Default::default()
+                        })));
+                    }
+                }
+                "account/rateLimits/updated" => {
+                    self.rate_limits = Some(params.clone());
+                }
+                "thread/model/updated" => {
+                    if let Some(model) = params.get("model").and_then(Value::as_str) {
+                        self.model = model.to_owned();
+                    }
+                }
+                _ => {}
+            }
+            return events;
+        }
+        events
+    }
+
+    fn encode_prompt(&mut self, text: &str) -> String {
+        // 请求 id 由调用方通过 `turn_start_line` 生成；这里给出不带 id 的兜底，
+        // 正常路径由 `CodexSession::send_prompt` 使用 rpc_request。
+        self.turn_start_line(0, text)
+    }
+
+    fn encode_interrupt(&mut self) -> Option<String> {
+        self.interrupt_line(0)
+    }
+}

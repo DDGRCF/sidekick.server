@@ -21,6 +21,7 @@ use crate::frames::{
 };
 use crate::session::{SessionSpec, SingleSession};
 
+pub mod codex;
 pub mod driver;
 pub mod standard;
 
@@ -245,6 +246,12 @@ impl AgentSession {
         });
 
         agent
+    }
+
+    /// 借用驱动执行一次操作（握手后写入 thread id、读取限流等）。
+    pub fn with_driver<R>(&self, f: impl FnOnce(&mut dyn driver::Driver) -> R) -> R {
+        let mut driver = lock(&self.driver);
+        f(driver.as_mut())
     }
 
     /// 会话状态机（供上层读取快照、订阅、分页）。

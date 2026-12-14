@@ -211,3 +211,12 @@
 - 进程退出/会话关闭时的 `fail_pending` 已补齐（读线程 EOF 与 `close_with_reason` 都会唤醒等待者），新增用例覆盖「不写响应直接关管道」时请求立即失败而不是等超时。
 - 未测：真实 codex app-server 二进制尚未接入。
 - 下一项：Codex app-server 驱动（初始化、thread/start|resume、turn/start|interrupt、通知翻译、审批与异步提问）。
+
+## 2026-12-14 · P4.3 Codex app-server 驱动（协议翻译层）
+
+- 任务与基线：起始 HEAD 为 369ac01。对照 `internal/runtime/codex_rpc.go` 的握手（initialize → initialized → thread/start|resume）、`turn/start`、`turn/interrupt`、通知分发（`turn/started|completed`、`item/*`、`serverRequest/resolved`、`account/rateLimits/updated`）与 `handleServerRequest`。
+- 实现：`src/runtime/codex.rs` 的 `CodexDriver` 只做协议翻译与状态记录（thread id、turn id、模型、流式缓冲、服务端请求表、工具调用表），进程与请求等待仍归 `AgentSession`。提供 `initialize_line`/`initialized_line`/`thread_start_line`/`thread_resume_line`/`turn_start_line`/`interrupt_line`/`respond_line` 与 `apply_thread_response`；`on_line` 处理流式增量（草稿带 thinking/text/status）、提交消息（先发 inactive 草稿）、工具调用与结果、轮次结束（`Config.is_running=false`）、服务端审批请求（转 `RuntimeRequest` 并记录原 JSON-RPC id）与解决通知、限流与模型更新。`response_id` 只把「无 method 且含 result/error」的行当响应，服务端请求仍按事件处理。
+- 与基线的差异：未实现 models 列表加载、审批策略反向映射、异步提问（`requestUserInput` 的多问题表单）与 token 用量聚合；这些在文档里列为待补，不伪装支持。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_codex.rs` 7 项（握手请求行、thread 响应与缺 id、流式增量到提交、工具调用与结果、审批往返与解决、响应识别、turn 与 interrupt 行）。测试总数 165。
+- 未测：未接真实 `codex app-server` 二进制（需真实 codex 安装与登录态，按边界不在本机跑）；`CodexSession` 的线程级封装（initialize→thread→turn 的编排）尚未落地，当前只到驱动层。
+- 下一项：`CodexSession` 编排（用 `rpc_request` 串起握手与轮次）+ 审批回复路径，然后按同样套路推进 Claude（stream-json）与 ACP 系（opencode/antigravity/devin/grok）。

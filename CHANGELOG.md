@@ -22,6 +22,7 @@
 - P3.11：新增消息订阅（`src/history/watch.rs`）与 `Parser::watch`，8 个 Provider 全部接入。纯轮询实现（默认 120ms，与 Devin 基线节奏一致），不引入 fsnotify/inotify 依赖；语义与基线对齐：消息 id 前缀被改写或数量变少时先发 `Reset`，其余情况只补发新增或摘要变化的已提交消息，并在消息量足够时回看 16 条以捕捉同 seq 改写；读取失败发 `Error` 事件后继续下一轮而不是终止。`WatchReceiver` 丢弃或 `close()` 后后台线程退出。
 - P4.1：新增原生 Agent 进程生命周期层（`src/runtime/`）。`AgentSession` 独占子进程，独占读线程按行读取输出（单行上限 16 MiB，超限即关闭会话），驱动（`Driver`）只做「行 ↔ 事件」翻译、不碰进程与状态机；事件统一落到 P2 的 `SingleSession`，因此序号、草稿合并、待决请求与订阅广播沿用既有实现。关闭路径统一：先发关闭帧 → kill 子进程 → 落 `Closed` 终态；`Drop` 也保证回收。`standard::StdChild` 提供标准库子进程（stdin 写、stdout 交读线程、stderr 逐行收集）。
 - P4.2：`AgentSession` 增加 JSON-RPC 请求/响应关联（`next_request_id` / `rpc_request` / `Driver::response_id`）。带 `id` 且含 `result`/`error` 的行交给正在等待的调用方，不再当成事件；迟到的响应被丢弃。进程退出或会话关闭时 `fail_pending` 立即唤醒所有等待者（对齐基线 `failPending`），不必等到超时。这是 codex app-server 与 ACP 驱动的前置能力。
+- P4.3：新增 Codex app-server 驱动（`src/runtime/codex.rs`）。提供 `initialize`/`initialized`/`thread/start`/`thread/resume`/`turn/start`/`turn/interrupt` 的请求行生成、thread 响应解析（thread id 与模型）、`turn/started`/`turn/completed`/`item/agentMessage|reasoning` 增量与完成、`item/started|completed` 的工具调用与结果消息、服务端请求（命令/文件/权限/提问审批）→ 运行时请求并可 `respond_line` 原样带回 JSON-RPC id、`serverRequest/resolved` 标记解决、限流与模型更新记录。`response_id` 只识别真正的响应行，服务端请求仍走事件路径。
 
 ### Docs
 - 记录 Rust 1.100.1 技术栈、分阶段依赖审查与受限 make tree 入口。
