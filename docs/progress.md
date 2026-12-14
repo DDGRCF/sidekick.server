@@ -244,3 +244,11 @@
 - 现象：一次 `make verify 2>&1 | tail -3` 报告 `sidekick-core@0.0.0 requires rustc 1.100.1`，而同一时间 `make lint` 通过。原因是 `PATH` 里没有 `~/.cargo/bin` 时 cargo 落到系统包 `/usr/bin/rustc`（1.100.0），与 `rust-toolchain.toml` 的 1.100.1 不符。
 - 陷阱：命令用管道接 `tail` 时，shell 的退出码取的是 `tail`，失败会被掩盖。本轮一次提交就是这样在「verify 失败」的情况下完成的（提交后用显式 `PATH` + `set -o pipefail` 复验为通过）。
 - 处置：`docs/build.md` 增加「工具链必须显式命中 1.100.1」一节，写明 `export PATH="$HOME/.cargo/bin:$PATH"` 与 `set -o pipefail` 要求；此后每次验证都显式设置。复验结果：`make verify` 退出 0，测试 174 项通过，构建峰值 691089408 字节。
+
+## 2026-12-14 · P4.6 ACP 驱动（opencode/antigravity/devin/grok）
+
+- 任务与基线：起始 HEAD 为 a4b9966。对照 `internal/runtime/acp_rpc.go` 的启动参数（opencode `acp`、agy `acp`、devin `acp`、grok `agent stdio`）、握手（`initialize` → grok 的 `authenticate methodId=cached_token` → antigravity 的 `initialized` 通知 → `session/new` 或 `session/load`）、`session/update` 的 `agent_thought_chunk`/`agent_message_chunk`/`tool_call`/`tool_call_update`/`usage_update`，以及 `handleServerRequest` 的权限选项映射。
+- 实现：`AcpSpec` 把四个工具的差异收敛成常量；`AcpDriver` 负责翻译与状态（会话 id、模型、草稿缓冲、工具调用表、待回复权限表、上下文用量）。权限选项映射与基线一致（`allow_always→acceptAlways`、`allow_session→acceptForSession`、`allow_once→accept`、`reject_once→decline`），重复决策只保留首个；回复时用原 JSON-RPC id 与对应 `optionId`，多选项下未知决策返回 `None`（唯一选项时才回退）。正文/思考块的 `content` 支持字符串、`{text}`、`[{text}|{content:{text}}]` 三种形态。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_acp.rs` 6 项（工具规格与 `agy` 别名、握手请求行、会话响应与 prompt/cancel 行、思考/正文/工具更新、权限选项映射与未知决策、用量与响应识别）。测试总数 180。
+- 未测/差异：未实现 `session/load` 的回放捕获（`beginReplayCapture`/`recordReplayText`）、`available_commands_update` 的命令表、`_x.ai/*` Grok 专用通知与模型上下文窗口推断、`AcpSession` 编排层；真实二进制联调未做。
+- 下一项：`AcpSession`/`ClaudeSession` 编排 + 各工具的模型与额度能力（`quota*.go`、`commands.go`、`agent_default.go`），再进入 P5 桥接层。

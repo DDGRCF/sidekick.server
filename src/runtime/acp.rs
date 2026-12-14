@@ -1,0 +1,606 @@
+//! ACP（Agent Client Protocol）驱动，供 opencode / antigravity / devin / grok 共用
+//! （对照基线 `internal/runtime/acp_rpc.go`）。
+//!
+//! ACP 是双向 JSON-RPC over stdio：
+//! - 客户端发 `initialize` →（grok 再 `authenticate`）→ `session/new` 或
+//!   `session/load`；每轮 `session/prompt`；取消是 `session/cancel` 通知；
+//! - 服务端推 `session/update`（`agent_message_chunk`、`agent_thought_chunk`、
+//!   `tool_call`、`tool_call_update`、`usage_update` 等）；
+//! - 权限询问是**服务端发起的** `session/request_permission`，客户端要用原 id
+//!   回 `{outcome:{outcome:"selected", optionId}}`。
+//!
+//! 不同工具的命令行与个别通知前缀不同，由 [`AcpSpec`] 参数化；协议翻译只写一份。
+
+use serde_json::{Value, json};
+
+use crate::frames::{
+    Message, Part, Role, RuntimeRequest, RuntimeRequestKind, RuntimeRequestOption, SessionConfig,
+    StreamingDraft, TextPart, ThinkingPart, ToolCallPart, ToolCallStatus, ToolResultPart,
+};
+use crate::runtime::DriverEvent;
+use crate::runtime::driver::Driver;
+
+/// 不同 ACP 工具的命令行与协议差异。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpSpec {
+    /// 工具名（`opencode`/`antigravity`/`devin`/`grok`）。
+    pub tool: &'static str,
+    /// 可执行文件名。
+    pub binary: &'static str,
+    /// 固定参数。
+    pub args: &'static [&'static str],
+    /// 是否需要 `authenticate`（grok 用 cached_token）。
+    pub authenticate: bool,
+    /// 是否在 `initialize` 后发 `initialized` 通知（antigravity 需要）。
+    pub send_initialized: bool,
+}
+
+impl AcpSpec {
+    /// opencode（`opencode acp`）。
+    pub const OPENCODE: Self = Self {
+        tool: "opencode",
+        binary: "opencode",
+        args: &["acp"],
+        authenticate: false,
+        send_initialized: false,
+    };
+
+    /// antigravity（`agy acp`，需要 `initialized` 通知才返回完整模型列表）。
+    pub const ANTIGRAVITY: Self = Self {
+        tool: "antigravity",
+        binary: "agy",
+        args: &["acp"],
+        authenticate: false,
+        send_initialized: true,
+    };
+
+    /// devin（`devin acp`）。
+    pub const DEVIN: Self = Self {
+        tool: "devin",
+        binary: "devin",
+        args: &["acp"],
+        authenticate: false,
+        send_initialized: false,
+    };
+
+    /// grok（`grok agent stdio`，需要 authenticate）。
+    pub const GROK: Self = Self {
+        tool: "grok",
+        binary: "grok",
+        args: &["agent", "stdio"],
+        authenticate: true,
+        send_initialized: false,
+    };
+
+    /// 按工具名取规格。
+    pub fn for_tool(tool: &str) -> Option<Self> {
+        match tool {
+            "opencode" => Some(Self::OPENCODE),
+            "antigravity" | "agy" => Some(Self::ANTIGRAVITY),
+            "devin" => Some(Self::DEVIN),
+            "grok" => Some(Self::GROK),
+            _ => None,
+        }
+    }
+}
+
+/// 待回复的权限请求。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingPermission {
+    /// JSON-RPC 请求 id（回响应时原样带回）。
+    pub rpc_id: Value,
+    /// 决策 id → 对方的 optionId。
+    pub options: Vec<(String, String)>,
+}
+
+/// ACP 驱动的翻译状态。
+pub struct AcpDriver {
+    spec: AcpSpec,
+    session_id: String,
+    model: String,
+    thinking: String,
+    text: String,
+    status: String,
+    /// 工具调用 id → 已发出的调用消息 id。
+    tool_messages: std::collections::HashMap<String, String>,
+    /// 运行时请求 id → 待回复权限。
+    permissions: std::collections::HashMap<String, PendingPermission>,
+    /// 上下文用量（used, size）。
+    usage: Option<(u64, u64)>,
+}
+
+impl AcpDriver {
+    /// 按工具创建驱动。
+    pub fn new(spec: AcpSpec) -> Self {
+        Self {
+            spec,
+            session_id: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            text: String::new(),
+            status: String::new(),
+            tool_messages: std::collections::HashMap::new(),
+            permissions: std::collections::HashMap::new(),
+            usage: None,
+        }
+    }
+
+    /// 工具名。
+    pub fn tool(&self) -> &'static str {
+        self.spec.tool
+    }
+
+    /// 会话 id（`session/new` 或 `session/load` 响应给出）。
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// 记录会话 id（编排层写入）。
+    pub fn set_session_id(&mut self, session_id: &str) {
+        self.session_id = session_id.to_owned();
+    }
+
+    /// 当前模型。
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// 上下文用量（used, size）。
+    pub fn usage(&self) -> Option<(u64, u64)> {
+        self.usage
+    }
+
+    /// 待回复的权限请求。
+    pub fn pending_permissions(&self) -> Vec<(String, PendingPermission)> {
+        self.permissions
+            .iter()
+            .map(|(id, pending)| (id.clone(), pending.clone()))
+            .collect()
+    }
+
+    /// 组装 `initialize` 请求。
+    pub fn initialize_line(id: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false,
+                },
+                "clientInfo": {"name": "sidekick", "version": "0.1.0"},
+            },
+        })
+        .to_string()
+    }
+
+    /// 组装 `authenticate` 请求（grok 用 cached_token）。
+    pub fn authenticate_line(id: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "authenticate",
+            "params": {"methodId": "cached_token"},
+        })
+        .to_string()
+    }
+
+    /// 组装 `initialized` 通知（不带 id）。
+    pub fn initialized_line() -> String {
+        json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}).to_string()
+    }
+
+    /// 组装 `session/new` 请求。
+    pub fn session_new_line(id: &str, cwd: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/new",
+            "params": {"cwd": cwd, "mcpServers": []},
+        })
+        .to_string()
+    }
+
+    /// 组装 `session/load` 请求（恢复会话）。
+    pub fn session_load_line(id: &str, session_id: &str, cwd: &str) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": {"sessionId": session_id, "cwd": cwd, "mcpServers": []},
+        })
+        .to_string()
+    }
+
+    /// 从 `session/new|load` 的响应里取会话 id 与模型。
+    pub fn apply_session_response(&mut self, value: &Value) -> Option<String> {
+        let result = value.get("result")?;
+        let session_id = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .or_else(|| result.get("session_id").and_then(Value::as_str))?;
+        self.session_id = session_id.to_owned();
+        if let Some(model) = result
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty())
+        {
+            self.model = model.to_owned();
+        }
+        Some(session_id.to_owned())
+    }
+
+    /// 组装 `session/prompt` 请求。
+    pub fn prompt_line(&mut self, id: &str, text: &str) -> String {
+        self.thinking.clear();
+        self.text.clear();
+        self.status.clear();
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": self.session_id,
+                "prompt": [{"type": "text", "text": text}],
+            },
+        })
+        .to_string()
+    }
+
+    /// 组装 `session/cancel` 通知。
+    pub fn cancel_line(&self) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": self.session_id},
+        })
+        .to_string()
+    }
+
+    /// 组装权限回复：把决策 id 映射回对方的 optionId。
+    pub fn permission_response_line(&self, request_id: &str, decision: &str) -> Option<String> {
+        let pending = self.permissions.get(request_id)?;
+        let option_id = pending
+            .options
+            .iter()
+            .find(|(key, _)| key == decision)
+            .map(|(_, value)| value.clone())
+            .or_else(|| {
+                // 未知决策不能瞎猜：唯一选项时才回退。
+                if pending.options.len() == 1 {
+                    pending.options.first().map(|(_, value)| value.clone())
+                } else {
+                    None
+                }
+            })?;
+        Some(
+            json!({
+                "jsonrpc": "2.0",
+                "id": pending.rpc_id,
+                "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+            })
+            .to_string(),
+        )
+    }
+
+    /// 从待回复表移除。
+    pub fn forget_permission(&mut self, request_id: &str) {
+        self.permissions.remove(request_id);
+    }
+
+    fn current_draft(&self) -> StreamingDraft {
+        StreamingDraft {
+            active: true,
+            text: self.text.clone(),
+            thinking: self.thinking.trim().to_owned(),
+            status: self.status.clone(),
+            model: self.model.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn push_draft(&self, events: &mut Vec<DriverEvent>) {
+        events.push(DriverEvent::Draft(Box::new(self.current_draft())));
+    }
+
+    /// `session/update` 通知。
+    fn handle_session_update(&mut self, params: &Value, events: &mut Vec<DriverEvent>) {
+        let update = params.get("update").unwrap_or(params);
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match kind {
+            "agent_thought_chunk" => {
+                let text = extract_text(update.get("content")).unwrap_or_default();
+                if !text.is_empty() {
+                    self.thinking.push_str(&text);
+                    self.status = "思考中…".to_owned();
+                    self.push_draft(events);
+                }
+            }
+            "agent_message_chunk" => {
+                let text = extract_text(update.get("content")).unwrap_or_default();
+                if !text.is_empty() {
+                    self.text.push_str(&text);
+                    self.status = "正在生成回复…".to_owned();
+                    self.push_draft(events);
+                }
+            }
+            "tool_call" => {
+                let call_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if call_id.is_empty() {
+                    return;
+                }
+                let name = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .or_else(|| update.get("kind").and_then(Value::as_str))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("tool");
+                let input = update
+                    .get("rawInput")
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
+                self.tool_messages
+                    .insert(call_id.to_owned(), format!("{call_id}-call"));
+                events.push(DriverEvent::Message(Box::new(Message {
+                    id: format!("{call_id}-call"),
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall(ToolCallPart {
+                        call_id: call_id.to_owned(),
+                        name: name.to_owned(),
+                        input_json: input,
+                        status: ToolCallStatus::Running,
+                    })],
+                    model: self.model.clone(),
+                    ..Default::default()
+                })));
+                self.status = format!("正在执行 {name}…");
+                self.push_draft(events);
+            }
+            "tool_call_update" => {
+                let call_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if call_id.is_empty() {
+                    return;
+                }
+                let status_text = update.get("status").and_then(Value::as_str).unwrap_or("");
+                let status = match status_text {
+                    "failed" => ToolCallStatus::Failed,
+                    "completed" => ToolCallStatus::Completed,
+                    _ => ToolCallStatus::Running,
+                };
+                if let Some(name) = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                {
+                    events.push(DriverEvent::Message(Box::new(Message {
+                        id: format!("{call_id}-call"),
+                        role: Role::Assistant,
+                        parts: vec![Part::ToolCall(ToolCallPart {
+                            call_id: call_id.to_owned(),
+                            name: name.to_owned(),
+                            input_json: String::new(),
+                            status,
+                        })],
+                        model: self.model.clone(),
+                        ..Default::default()
+                    })));
+                }
+                let output = extract_text(update.get("rawOutput"))
+                    .or_else(|| extract_text(update.get("content")))
+                    .unwrap_or_default();
+                if !output.is_empty() {
+                    events.push(DriverEvent::Message(Box::new(Message {
+                        id: format!("{call_id}-res"),
+                        role: Role::Tool,
+                        parts: vec![Part::ToolResult(ToolResultPart {
+                            call_id: call_id.to_owned(),
+                            output,
+                            is_error: status == ToolCallStatus::Failed,
+                            truncated: false,
+                        })],
+                        model: self.model.clone(),
+                        ..Default::default()
+                    })));
+                }
+            }
+            "usage_update" => {
+                let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
+                let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
+                if used > 0 || size > 0 {
+                    self.usage = Some((used, size));
+                }
+            }
+            "available_commands_update" | "config_option_update" => {}
+            _ => {}
+        }
+    }
+
+    /// 服务端发起的权限请求。
+    fn handle_permission_request(&mut self, value: &Value, events: &mut Vec<DriverEvent>) {
+        let rpc_id = value.get("id").cloned().unwrap_or(Value::Null);
+        let params = value.get("params").unwrap_or(&Value::Null);
+        let title = params
+            .get("toolCall")
+            .and_then(|call| call.get("title"))
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "需要你的确认".to_owned());
+        let mut options: Vec<(String, String)> = Vec::new();
+        let mut ui_options: Vec<RuntimeRequestOption> = Vec::new();
+        if let Some(items) = params.get("options").and_then(Value::as_array) {
+            for option in items {
+                let option_id = option
+                    .get("optionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if option_id.is_empty() {
+                    continue;
+                }
+                let decision = match option.get("kind").and_then(Value::as_str).unwrap_or("") {
+                    "allow_always" => "acceptAlways",
+                    "allow_session" => "acceptForSession",
+                    "allow_once" => "accept",
+                    "reject_once" => "decline",
+                    _ => continue,
+                };
+                if options.iter().any(|(key, _)| key == decision) {
+                    continue;
+                }
+                let label = option
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(decision)
+                    .to_owned();
+                options.push((decision.to_owned(), option_id));
+                ui_options.push(RuntimeRequestOption {
+                    id: decision.to_owned(),
+                    label,
+                    ..Default::default()
+                });
+            }
+        }
+        let request_id = match rpc_id.as_str() {
+            Some(id) => format!("acp-{id}"),
+            None => format!("acp-{rpc_id}"),
+        };
+        self.permissions
+            .insert(request_id.clone(), PendingPermission { rpc_id, options });
+        events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+            request_id,
+            kind: RuntimeRequestKind::Approval,
+            title: title.clone(),
+            approval_options: ui_options,
+            ..Default::default()
+        })));
+        self.status = title;
+        self.push_draft(events);
+    }
+}
+
+/// 把 `content`（字符串、`{text}` 或 `[{text}|{content:{text}}]`）展平成文本。
+fn extract_text(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(map) => map
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| extract_text(map.get("content"))),
+        Value::Array(items) => {
+            let joined = items
+                .iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| extract_text(item.get("content")))
+                })
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Driver for AcpDriver {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn response_key(&mut self, line: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(line).ok()?;
+        if value.get("method").is_some() {
+            return None;
+        }
+        if value.get("result").is_none() && value.get("error").is_none() {
+            return None;
+        }
+        value.get("id").and_then(|id| match id {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+    }
+
+    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        let Some(method) = value.get("method").and_then(Value::as_str) else {
+            return events;
+        };
+        if value.get("id").is_some() {
+            if method == "session/request_permission" {
+                self.handle_permission_request(&value, &mut events);
+            }
+            return events;
+        }
+        match method {
+            "session/update" => {
+                let params = value.get("params").cloned().unwrap_or(Value::Null);
+                self.handle_session_update(&params, &mut events);
+            }
+            "_x.ai/models/update" => {}
+            _ => {}
+        }
+        events
+    }
+
+    fn encode_prompt(&mut self, text: &str) -> String {
+        self.prompt_line("", text)
+    }
+
+    fn encode_interrupt(&mut self) -> Option<String> {
+        Some(self.cancel_line())
+    }
+}
+
+/// 会话结束（ACP 的 `session/prompt` 响应或进程退出）时收尾草稿。
+pub fn turn_finished_events(driver: &AcpDriver) -> Vec<DriverEvent> {
+    vec![
+        DriverEvent::Draft(Box::new(StreamingDraft {
+            active: false,
+            ..driver.current_draft()
+        })),
+        DriverEvent::Config(Box::new(SessionConfig {
+            is_running: false,
+            model: driver.model.clone(),
+            ..Default::default()
+        })),
+    ]
+}
+
+/// 便于测试与编排层复用的纯文本消息构造。
+pub fn text_part(text: &str) -> Part {
+    Part::Text(TextPart {
+        text: text.to_owned(),
+    })
+}
+
+/// 便于测试与编排层复用的思考部件构造。
+pub fn thinking_part(text: &str) -> Part {
+    Part::Thinking(ThinkingPart {
+        text: text.to_owned(),
+    })
+}

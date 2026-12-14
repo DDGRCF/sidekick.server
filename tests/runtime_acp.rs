@@ -1,0 +1,206 @@
+//! ACP 驱动：会话更新翻译、工具调用/结果、权限选项映射与请求行。
+#![forbid(unsafe_code)]
+
+use sidekick_core::frames::{Part, Role, ToolCallStatus};
+use sidekick_core::runtime::DriverEvent;
+use sidekick_core::runtime::acp::{AcpDriver, AcpSpec};
+use sidekick_core::runtime::driver::Driver;
+
+type TResult = Result<(), Box<dyn std::error::Error>>;
+
+fn driver() -> AcpDriver {
+    let mut driver = AcpDriver::new(AcpSpec::OPENCODE);
+    driver.set_session_id("ses_1");
+    driver
+}
+
+#[test]
+fn acp_specs_match_baseline_commands() {
+    assert_eq!(AcpSpec::OPENCODE.binary, "opencode");
+    assert_eq!(AcpSpec::OPENCODE.args, &["acp"]);
+    assert_eq!(AcpSpec::ANTIGRAVITY.binary, "agy");
+    const { assert!(AcpSpec::ANTIGRAVITY.send_initialized) };
+    assert_eq!(AcpSpec::DEVIN.binary, "devin");
+    assert_eq!(AcpSpec::GROK.args, &["agent", "stdio"]);
+    const { assert!(AcpSpec::GROK.authenticate) };
+    assert!(
+        AcpSpec::for_tool("agy").is_some(),
+        "agy 是 antigravity 的别名"
+    );
+    assert!(AcpSpec::for_tool("codex").is_none(), "codex 不走 ACP");
+}
+
+#[test]
+fn handshake_lines_have_expected_shapes() -> TResult {
+    let initialize: serde_json::Value = serde_json::from_str(&AcpDriver::initialize_line("1"))?;
+    assert_eq!(initialize["method"], "initialize");
+    assert_eq!(initialize["params"]["protocolVersion"], 1);
+    assert_eq!(initialize["params"]["clientInfo"]["name"], "sidekick");
+
+    let authenticate: serde_json::Value = serde_json::from_str(&AcpDriver::authenticate_line("2"))?;
+    assert_eq!(authenticate["method"], "authenticate");
+    assert_eq!(authenticate["params"]["methodId"], "cached_token");
+
+    let initialized: serde_json::Value = serde_json::from_str(&AcpDriver::initialized_line())?;
+    assert!(initialized.get("id").is_none(), "通知不能带 id");
+
+    let new: serde_json::Value =
+        serde_json::from_str(&AcpDriver::session_new_line("3", "/tmp/ws"))?;
+    assert_eq!(new["method"], "session/new");
+    assert_eq!(new["params"]["cwd"], "/tmp/ws");
+
+    let load: serde_json::Value =
+        serde_json::from_str(&AcpDriver::session_load_line("4", "ses_9", "/tmp/ws"))?;
+    assert_eq!(load["method"], "session/load");
+    assert_eq!(load["params"]["sessionId"], "ses_9");
+    Ok(())
+}
+
+#[test]
+fn session_response_and_prompt_lines() -> TResult {
+    let mut driver = AcpDriver::new(AcpSpec::OPENCODE);
+    let value: serde_json::Value =
+        serde_json::from_str(r#"{"id":"1","result":{"sessionId":"ses_42","model":"gpt-5"}}"#)?;
+    assert_eq!(
+        driver.apply_session_response(&value).as_deref(),
+        Some("ses_42")
+    );
+    assert_eq!(driver.session_id(), "ses_42");
+    assert_eq!(driver.model(), "gpt-5");
+
+    let prompt: serde_json::Value = serde_json::from_str(&driver.prompt_line("7", "hi"))?;
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"]["sessionId"], "ses_42");
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
+
+    let cancel: serde_json::Value = serde_json::from_str(&driver.cancel_line())?;
+    assert_eq!(cancel["method"], "session/cancel");
+    assert_eq!(cancel["params"]["sessionId"], "ses_42");
+    Ok(())
+}
+
+#[test]
+fn agent_chunks_build_drafts_and_tool_updates_become_messages() -> TResult {
+    let mut driver = driver();
+    let thought = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}"#;
+    let events = driver.on_line(thought);
+    let draft = events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::Draft(draft) => Some(draft.clone()),
+            _ => None,
+        })
+        .ok_or("缺少思考草稿")?;
+    assert_eq!(draft.thinking, "thinking");
+
+    let message = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":[{"type":"text","text":"hello"}]}}}"#;
+    let events = driver.on_line(message);
+    let draft = events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::Draft(draft) => Some(draft.clone()),
+            _ => None,
+        })
+        .ok_or("缺少正文草稿")?;
+    assert_eq!(draft.text, "hello");
+    assert_eq!(draft.thinking, "thinking");
+
+    let tool_call = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"bash","rawInput":{"command":"ls"}}}}"#;
+    let events = driver.on_line(tool_call);
+    let call = events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::Message(message) => Some(message.clone()),
+            _ => None,
+        })
+        .ok_or("缺少工具调用消息")?;
+    match &call.parts[0] {
+        Part::ToolCall(tool) => {
+            assert_eq!(tool.call_id, "call-1");
+            assert_eq!(tool.name, "bash");
+            assert_eq!(tool.status, ToolCallStatus::Running);
+        }
+        other => return Err(format!("期望工具调用: {other:?}").into()),
+    }
+
+    let tool_done = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"text":"a.txt"}}}}"#;
+    let events = driver.on_line(tool_done);
+    let result = events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::Message(message) if message.role == Role::Tool => Some(message.clone()),
+            _ => None,
+        })
+        .ok_or("缺少工具结果消息")?;
+    match &result.parts[0] {
+        Part::ToolResult(tool) => {
+            assert_eq!(tool.call_id, "call-1");
+            assert_eq!(tool.output, "a.txt");
+            assert!(!tool.is_error);
+        }
+        other => return Err(format!("期望工具结果: {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn permission_request_maps_options_and_replies_with_option_id() -> TResult {
+    let mut driver = driver();
+    let request = r#"{"jsonrpc":"2.0","id":"perm-7","method":"session/request_permission","params":{"toolCall":{"title":"run bash"},"options":[{"optionId":"opt-allow","name":"Allow once","kind":"allow_once"},{"optionId":"opt-always","name":"Always","kind":"allow_always"},{"optionId":"opt-no","name":"Deny","kind":"reject_once"}]}}"#;
+    let events = driver.on_line(request);
+    let runtime_request = events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::Request(request) => Some(request.clone()),
+            _ => None,
+        })
+        .ok_or("缺少权限请求")?;
+    assert_eq!(runtime_request.title, "run bash");
+    assert_eq!(runtime_request.approval_options.len(), 3);
+    let ids: Vec<&str> = runtime_request
+        .approval_options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["accept", "acceptAlways", "decline"]);
+    let request_id = runtime_request.request_id.clone();
+
+    let reply: serde_json::Value = serde_json::from_str(
+        &driver
+            .permission_response_line(&request_id, "acceptAlways")
+            .ok_or("缺少权限响应")?,
+    )?;
+    assert_eq!(reply["id"], "perm-7");
+    assert_eq!(reply["result"]["outcome"]["optionId"], "opt-always");
+    assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+
+    // 未知决策在有多选项时必须拒绝，不能瞎猜。
+    assert!(
+        driver
+            .permission_response_line(&request_id, "not-a-decision")
+            .is_none()
+    );
+    driver.forget_permission(&request_id);
+    assert!(driver.pending_permissions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn usage_update_and_response_identification() -> TResult {
+    let mut driver = driver();
+    let usage = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1234,"size":200000}}}"#;
+    driver.on_line(usage);
+    assert_eq!(driver.usage(), Some((1234, 200000)));
+
+    assert_eq!(
+        driver.response_key(r#"{"jsonrpc":"2.0","id":"resp-1","result":{}}"#),
+        Some("resp-1".to_owned())
+    );
+    assert!(
+        driver
+            .response_key(r#"{"jsonrpc":"2.0","id":"req-1","method":"session/request_permission"}"#)
+            .is_none(),
+        "服务端请求不是响应"
+    );
+    Ok(())
+}
