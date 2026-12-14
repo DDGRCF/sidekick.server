@@ -273,3 +273,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_acp.rs` 3 项（session/new + prompt 收尾、session/load 恢复、未知权限请求拒绝）与 `tests/runtime_claude.rs` 2 项（prompt/interrupt 写入与用量初值、未知控制请求拒绝）。测试总数 187。
 - 未测/差异：ACP 的 `session/load` 回放捕获、`available_commands_update` 命令表、Grok `_x.ai/*` 通知与模型窗口推断、Claude 的 compact 与模型切换仍未实现；真实二进制联调未做（边界内不跑）。
 - 下一项：模型/额度能力（`quota*.go`、`context_opencode.go`）与命令能力（`commands.go`），再做 `agent_default.go` 与旁路查询（`btw.go`）。
+
+## 2026-12-14 · P4.8 命令目录
+
+- 任务与基线：起始 HEAD 为 4340a04。对照 `internal/runtime/commands.go` 的 `replaceCommands`/`RuntimeCommands` 与 `commands_test.go::TestCommandsFromAgentAnnouncements`。
+- 实现：`src/runtime/commands.rs`。`CommandSpec::parse_list` 同时接受 `argumentHint` 与 `input.hint`；`to_slash_commands` 复现基线校验（去前导 `/`、空名丢弃、含空白丢弃、`input.hint` 优先、来源 `PLUGIN`）；`CommandCatalog` 用互斥锁保存快照，`replace` 是整体替换（空声明清空目录），`snapshot` 返回副本。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_commands.rs` 3 项（三种 Provider 声明形状与清空、非法名字与 hint 优先级、整体替换与快照隔离）。测试总数 190。
+- 未测/差异：尚未接到各驱动（Claude initialize 响应、Pi/ACP `available_commands_update`）与 `list_commands` RPC；Pi 的「每分钟最多刷新一次」节流未实现（需要挂到 Pi 驱动上）。
+- 下一项：额度与模型能力（`quota*.go`、`context_opencode.go`、`local_thinking.go`），再做 `agent_default.go` 与 `btw.go`。

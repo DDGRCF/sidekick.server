@@ -24,6 +24,7 @@ use crate::session::{SessionSpec, SingleSession};
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod commands;
 pub mod driver;
 pub mod standard;
 
