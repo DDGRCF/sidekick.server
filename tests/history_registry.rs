@@ -77,7 +77,8 @@ fn list_history_sorts_filters_and_pages() -> TResult {
     );
     assert!(registry.supports_structured("claude"));
     assert!(registry.supports_structured("grok"));
-    assert!(!registry.supports_structured("devin"));
+    assert!(registry.supports_structured("devin"));
+    assert!(!registry.supports_structured("opencode"));
 
     // 全部工具、全部 cwd、按 updated 降序；limit=2 分页。
     let (page, next) = registry.list_history("", "", 2, "", 1_000);
@@ -214,14 +215,14 @@ fn find_and_unsupported_tool_errors() -> TResult {
         Err(other) => return Err(format!("期望 NotFound, 实际 {other}").into()),
         Ok(_) => return Err("期望 NotFound, 实际成功".into()),
     }
-    match registry.find("devin", "conv-a") {
-        Err(HistoryError::UnsupportedTool(tool)) => assert_eq!(tool, "devin"),
+    match registry.find("opencode", "conv-a") {
+        Err(HistoryError::UnsupportedTool(tool)) => assert_eq!(tool, "opencode"),
         Err(other) => return Err(format!("期望 UnsupportedTool, 实际 {other}").into()),
         Ok(_) => return Err("期望 UnsupportedTool, 实际成功".into()),
     }
     assert_eq!(
         registry.providers(),
-        vec!["codex", "claude", "pi", "omp", "grok"]
+        vec!["codex", "claude", "pi", "omp", "grok", "devin"]
     );
     let _ = fs::remove_dir_all(&root);
     Ok(())

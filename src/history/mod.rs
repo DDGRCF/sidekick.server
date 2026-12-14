@@ -12,6 +12,7 @@ use serde_json::Value;
 
 pub mod claude;
 pub mod codex;
+pub mod devin;
 pub mod grok;
 pub mod incremental;
 pub mod jsonl;
@@ -35,6 +36,8 @@ pub enum HistoryError {
     Parse(String),
     /// 工具没有结构化历史解析器。
     UnsupportedTool(String),
+    /// 结构化存储（SQLite 等）读写失败。
+    Storage(String),
 }
 
 impl std::fmt::Display for HistoryError {
@@ -44,6 +47,7 @@ impl std::fmt::Display for HistoryError {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),
             Self::UnsupportedTool(tool) => write!(f, "unsupported history tool {tool:?}"),
+            Self::Storage(message) => write!(f, "storage error: {message}"),
         }
     }
 }

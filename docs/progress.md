@@ -154,3 +154,13 @@
 - 与基线的行为差异（已按基线复现）：`Messages` 走增量状态机时不 flush 文件末尾孤立 reasoning（基线 `grokIncrementalState.Snapshot` 同样不 flush，只有摘要回落的冷解析 `parseGrokChatHistory` 在 EOF flush），`tests/history_grok.rs` 同时锁定这两条路径。
 - 未测/差异：未做的部分——并发同文件解析合并（基线用 flight 机制去重）、状态机跨进程持久；Pi/OMP 仍是每次整份解析。
 - 下一项：三个 SQLite Provider 的依赖准入审查（rusqlite 等）与实现；Watch（轮询或 inotify）待 P5 桥接消费方就绪后一并接入。
+
+## 2026-12-14 · P3.8 Devin SQLite Provider 与 SQLite 依赖准入
+
+- 依赖决策：SQLite 三个 Provider 触发「未经明确批准禁止打包 C 源码」的规则，已向负责人列出三个选项（原生 rusqlite / 纯 Rust turso_core pre-release / 跳过），负责人**批准 rusqlite + bundled**。审查记录写入 `docs/tech-stack.md`（只读打开、busy timeout、unsafe 边界、编译成本、后续替换点）。
+- 依赖变更：新增 `rusqlite 0.37.0`（`default-features=false`，`features=["bundled"]`），经 `make lock-update` 锁定 13 个新包（libsqlite3-sys 0.35.0、cc 1.14.0、pkg-config、vcpkg、find-msvc-tools、shlex、fallible-iterator、fallible-streaming-iterator、hashlink、hashbrown 0.15.5、foldhash、smallvec）。`make fetch` 下载后 `make check` 在受限 cgroup 内完成打包 SQLite 的 C 编译，未超 1 GiB `MemoryHigh`。
+- 实现：`src/history/devin.rs`。只读打开 `sessions.db`（`SQLITE_OPEN_READ_ONLY` + `busy_timeout(3000ms)`）；`sessions` 查询过滤 `hidden`，按 `last_activity_at` 降序；主链用递归 CTE（`depth < 100000` 防环）从 `main_chain_id` 回溯并按 depth 降序输出；`chat_message` 解析出 thinking（字符串或 `{thinking}`/`{text}`）、文本/工具结果（64 KiB 截断）、`tool_calls`，user 文本过 harness 清洗，最后做工具状态配对。列表条目按「数据库大小+修改时间」走 `SummaryCache`。
+- 兼容：`HistoryError` 新增 `Storage(String)` 表示结构化存储错误，供后续 OpenCode/Antigravity 复用。
+- 验证：`make verify` 退出 0；新增 `tests/history_devin.rs` 3 项（主链与死分支、隐藏会话过滤、工具配对与分页；摘要缓存失效；Roots 与缺库行为）。测试总数 135。
+- 未测/差异：Watch 未实现（基线是 120ms 轮询 + 廉价 probe，待 P5 接入消费方后补）；`message_nodes` 的 `row_id` 增量缓存未做，列表每次按需读主链。
+- 下一项：antigravity（summaries.db + brain 日志）与 opencode（SQLite + JSON）两个 Provider，之后是 Watch 与 P4。

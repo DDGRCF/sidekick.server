@@ -22,6 +22,20 @@
 - TLS 必须单独审查 [CryptoProvider](https://docs.rs/rustls/latest/rustls/crypto/index.html) 及其传递依赖。禁止默认带入未经批准的 C、汇编或外部构建工具。验证证书链、主机名和失败路径，禁止降级明文。TLS 和 Noise 分别验收。
 - 工作区禁止 unsafe，覆盖测试、生成代码及构建工具。第三方库的内部实现单独审查，安全 API 不能证明整棵依赖树无 unsafe。
 
+## P3 SQLite 依赖审查记录（经负责人批准使用原生 SQLite）
+
+P3 的 Devin / Antigravity / OpenCode Provider 需要读 SQLite。基线规则是「SQLite 优先验证纯 Rust 驱动，未经明确批准禁止链接系统 SQLite 或打包 C 源码」。本轮已就该冲突向负责人提出选项（原生 `rusqlite`、纯 Rust `turso_core 0.9.0-pre.9`、或跳过三个 Provider），**负责人明确批准使用 `rusqlite` + `bundled`**，因此本轮引入原生 SQLite 打包源码，作为「经批准的例外」记录在此。
+
+| 范围 | 功能和边界 |
+|---|---|
+| rusqlite 0.37.0（`default-features=false`，`features=["bundled"]`） | 只读打开用户会话库（`SQLITE_OPEN_READ_ONLY`），设置 `busy_timeout(3000ms)`，全部读取走普通 `SELECT` 与只读递归 CTE。业务层不建表、不写入、不执行 PRAGMA 变更 |
+| libsqlite3-sys 0.35.0（bundled）、cc 1.14.0、pkg-config、vcpkg、find-msvc-tools、shlex | `bundled` 把 SQLite amalgamation 的 C 源码打包进产物，构建期由 `cc` 调用系统 C 编译器（已确认 `cc` 为 GCC 15.3.1）；`pkg-config`/`vcpkg` 在 bundled 模式下不真正探测系统库，仅参与构建脚本条件判断 |
+| fallible-iterator、fallible-streaming-iterator、hashlink、hashbrown 0.15.5、foldhash、smallvec | rusqlite 的行迭代与语句缓存依赖，纯 Rust |
+| unsafe 边界 | libsqlite3-sys 与 rusqlite 内部有 unsafe FFI 与 C 代码，业务层只使用安全 API。工作区的 `forbid(unsafe_code)` 不覆盖第三方源码，**不宣称依赖树零 unsafe** |
+| 编译成本 | 打包 SQLite 增加一次单文件 C 编译，构建组峰值仍在 1 GiB `MemoryHigh` / 1.5 GiB `MemoryMax` 之内（记录见 progress.md） |
+
+若后续替换为纯 Rust 驱动（`turso_core` 等），只需替换 `src/history/devin.rs`、`antigravity.rs`、`opencode.rs` 的打开与查询层，解析逻辑与测试无需改动。
+
 ## 给下一位执行者
 
 1. 每次仅处理当前任务所需的依赖。引入前核对上游稳定版本、最低 Rust 版本、维护与安全公告、许可证和功能开关。若有更新，记录选用或暂缓原因，禁止浮动工具链和预发布版本。
