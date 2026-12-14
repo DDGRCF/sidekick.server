@@ -1,0 +1,7 @@
+{"type":"session","version":3,"id":"pi-conv-1","timestamp":"2026-11-23T12:00:00Z","cwd":"/home/r/Scripts/demo"}
+{"type":"message","id":"n1","parentId":null,"timestamp":"2026-11-23T12:00:01Z","message":{"role":"user","content":[{"type":"text","text":"List files"}]}}
+{"type":"message","id":"n2_dead","parentId":"n1","timestamp":"2026-11-23T12:00:02Z","message":{"role":"assistant","model":"gpt-5","content":[{"type":"text","text":"Dead branch reply"}]}}
+{"type":"model_change","id":"mc1","parentId":"n1","timestamp":"2026-11-23T12:00:03Z","provider":"openai","modelId":"gpt-5.1"}
+{"type":"message","id":"n2","parentId":"mc1","timestamp":"2026-11-23T12:00:04Z","message":{"role":"assistant","model":"gpt-5.1","content":[{"type":"thinking","thinking":"Running ls"},{"type":"toolCall","id":"pc1","name":"bash","arguments":{"cmd":"ls"}}]}}
+{"type":"message","id":"n3","parentId":"n2","timestamp":"2026-11-23T12:00:05Z","message":{"role":"toolResult","toolCallId":"pc1","toolName":"bash","content":[{"type":"text","text":"go.mod\nmain.go"}],"isError":false}}
+{"type":"message","id":"n4","parentId":"n3","timestamp":"2026-11-23T12:00:06Z","message":{"role":"assistant","model":"gpt-5.1","content":[{"type":"text","text":"Found go.mod and main.go."}]}}

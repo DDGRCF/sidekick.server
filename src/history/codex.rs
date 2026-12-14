@@ -20,7 +20,7 @@ use crate::history::media::build_data_media_part;
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, env_or, expand_home,
-    last_preview, paginate, parse_timestamp, preview, truncate_output,
+    json_string, last_preview, paginate, parse_timestamp, preview, truncate_output,
 };
 
 /// 超过该大小改用头/尾摘要而不是整份解析。
@@ -332,15 +332,6 @@ fn map_codex_tool_status(status: &str) -> ToolCallStatus {
         "running" | "in_progress" => ToolCallStatus::Running,
         "failed" | "error" => ToolCallStatus::Failed,
         _ => ToolCallStatus::Completed,
-    }
-}
-
-/// 把任意 JSON 值转成字符串：字符串原样，其余用紧凑 JSON。
-fn json_string(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(other) => serde_json::to_string(other).unwrap_or_default(),
     }
 }
 

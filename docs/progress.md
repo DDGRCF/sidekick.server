@@ -117,3 +117,12 @@
 - 验证：`make verify` 退出 0；新增 `tests/history_claude.rs` 5 项（固定样本逐字段与工具配对、List/Find/Messages/分页、harness 与 meta 过滤、混合 user 记录分类、Roots 注入）。测试总数 118。
 - 未测/差异：仍未实现增量解析与 Watch（每次整份重解析），大文件摘要路径按基线简化分类（不重分类 TOOL），`Find` 未使用句柄缓存。
 - 下一项：继续 Provider（pi、omp、grok、antigravity、opencode、devin），随后补增量解析与 Watch。
+
+## 2026-12-14 · P3.4 Pi Provider（树状 JSONL）
+
+- 任务与基线：起始 HEAD 为 5fe1948。对照 `internal/history/pi.go` 与 `testdata/pi/-home-r-Scripts-demo/2026-11-23_pi-conv-1.jsonl`（已复制为 `fixtures/history/pi/`，逐字节一致）。
+- 实现要点：整份解析先把节点按 id 收进 map 并记住最后一个 message 节点，再沿 `parentId` 回溯到根、反转为主线，分叉节点（样本里的 `n2_dead`）自然丢弃；`type=title` 节点优先做标题，`title` 也要过 `preview` 清洗（`## Rename **this**` → `Rename this`）；`toolResult` 角色把字符串或文本块数组合并成一个工具结果部件并截断；user 文本过 harness 清洗，清洗后为空则整条丢弃；根目录按 `PI_CODING_AGENT_SESSION_DIR` → `settings.json:sessionDir` → `PI_CODING_AGENT_DIR` → `~/.pi/agent/sessions` 的顺序解析。
+- 重构：`json_string` 与 `flatten_tool_result` 从 codex/claude 的私有函数提为 `src/history/mod.rs` 的共享函数，claude 的工具结果展平改为复用。
+- 验证：`make verify` 退出 0；新增 `tests/history_pi.rs` 4 项（固定样本主链与工具配对、List/Find/Messages、title 节点与 harness 清洗、Roots 优先级），测试总数 122。
+- 未测/差异：仍无增量解析与 Watch；Pi 的 Watch 需要用 `chain_ids` 判断分叉切换（Reset），留待 Watch 阶段一并用 `chain_ids` 实现。
+- 下一项：omp（Pi 变体）与 grok，随后评估 SQLite 依赖（antigravity/opencode/devin 需要）的准入审查。

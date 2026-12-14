@@ -1,0 +1,165 @@
+//! Pi 树状 JSONL：主链回溯（丢弃分叉）、工具结果合并、标题节点与固定样本。
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use sidekick_core::frames::{Part, Role, ToolCallStatus};
+use sidekick_core::history::pi::{PiParser, parse_pi_file};
+use sidekick_core::history::{HistoryError, Parser, SummaryCache, ToolCfg};
+
+type TResult = Result<(), Box<dyn std::error::Error>>;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sk-pi-{tag}-{unique}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[test]
+fn pi_baseline_fixture_flattens_main_chain() -> TResult {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/history/pi/2026-11-23_pi-conv-1.jsonl");
+    let parsed = parse_pi_file(&path)?;
+    assert_eq!(parsed.id, "pi-conv-1");
+    assert_eq!(parsed.cwd, "/home/r/Scripts/demo");
+    assert_eq!(parsed.created_ms, 1_795_435_200_000);
+    assert_eq!(parsed.updated_ms, 1_795_435_206_000);
+    assert_eq!(
+        parsed.chain_ids,
+        vec!["n1", "n2", "n3", "n4"],
+        "分叉节点 n2_dead 必须丢弃"
+    );
+    assert_eq!(parsed.msgs.len(), 4);
+    assert_eq!(parsed.title, "List files");
+
+    assert_eq!(parsed.msgs[0].role, Role::User);
+    match &parsed.msgs[0].parts[0] {
+        Part::Text(text) => assert_eq!(text.text, "List files"),
+        other => return Err(format!("期望文本: {other:?}").into()),
+    }
+    match &parsed.msgs[1].parts[0] {
+        Part::Thinking(thinking) => assert_eq!(thinking.text, "Running ls"),
+        other => return Err(format!("期望思考部件: {other:?}").into()),
+    }
+    match &parsed.msgs[1].parts[1] {
+        Part::ToolCall(call) => {
+            assert_eq!(call.call_id, "pc1");
+            assert_eq!(call.name, "bash");
+            assert_eq!(call.input_json, r#"{"cmd":"ls"}"#);
+            assert_eq!(call.status, ToolCallStatus::Completed);
+        }
+        other => return Err(format!("期望工具调用: {other:?}").into()),
+    }
+    assert_eq!(parsed.msgs[2].role, Role::Tool);
+    match &parsed.msgs[2].parts[0] {
+        Part::ToolResult(result) => {
+            assert_eq!(result.call_id, "pc1");
+            assert_eq!(result.output, "go.mod\nmain.go");
+            assert!(!result.is_error);
+        }
+        other => return Err(format!("期望工具结果: {other:?}").into()),
+    }
+    assert_eq!(parsed.msgs[3].role, Role::Assistant);
+    Ok(())
+}
+
+#[test]
+fn pi_list_find_and_messages() -> TResult {
+    let root = temp_dir("list")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/history/pi/2026-11-23_pi-conv-1.jsonl");
+    let project = root.join("-home-r-Scripts-demo");
+    fs::create_dir_all(&project)?;
+    fs::copy(&fixture, project.join("2026-11-23_pi-conv-1.jsonl"))?;
+
+    let parser = PiParser;
+    let cache = SummaryCache::new();
+    let entries = parser.list(&root, &cache)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].tool, "pi");
+    assert_eq!(entries[0].title, "List files");
+    assert_eq!(entries[0].preview, "Found go.mod and main.go.");
+
+    let handle = parser.find(&root, "pi-conv-1", &cache)?;
+    assert_eq!(handle.cwd, "/home/r/Scripts/demo");
+    let (messages, more) = parser.messages(&handle, 0, 0, 10)?;
+    assert_eq!(messages.len(), 4);
+    assert!(!more);
+
+    match parser.find(&root, "missing", &cache) {
+        Err(HistoryError::NotFound) => {}
+        Err(other) => return Err(format!("期望 NotFound, 实际 {other}").into()),
+        Ok(_) => return Err("期望 NotFound, 实际成功".into()),
+    }
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn pi_title_node_wins_and_harness_prompt_is_cleaned() -> TResult {
+    let root = temp_dir("title")?;
+    let path = root.join("conv-title.jsonl");
+    let lines = [
+        r#"{"type":"session","version":3,"id":"conv-title","timestamp":"2026-11-23T12:00:00Z","cwd":"/tmp/ws"}"#,
+        r####"{"type":"title","id":"t1","timestamp":"2026-11-23T12:00:01Z","title":"## Rename **this**"}"####,
+        r#"{"type":"message","id":"n1","parentId":null,"timestamp":"2026-11-23T12:00:02Z","message":{"role":"user","content":[{"type":"text","text":"<environment_context>meta</environment_context>"}]}}"#,
+        r#"{"type":"message","id":"n2","parentId":"n1","timestamp":"2026-11-23T12:00:03Z","message":{"role":"assistant","model":"gpt-5.1","content":"plain answer"}}"#,
+    ];
+    fs::write(&path, format!("{}\n", lines.join("\n")))?;
+    let parsed = parse_pi_file(&path)?;
+    assert_eq!(parsed.title, "Rename this");
+    assert_eq!(parsed.msgs.len(), 1, "纯注入的 user 消息要丢弃");
+    assert_eq!(parsed.msgs[0].role, Role::Assistant);
+    match &parsed.msgs[0].parts[0] {
+        Part::Text(text) => assert_eq!(text.text, "plain answer"),
+        other => return Err(format!("期望文本: {other:?}").into()),
+    }
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn pi_roots_honor_env_and_settings() -> TResult {
+    let root = temp_dir("roots")?;
+    let mut cfg = ToolCfg {
+        home: root.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    // 默认 ~/.pi/agent/sessions。
+    assert_eq!(PiParser.roots(&cfg), vec![root.join(".pi/agent/sessions")]);
+    // PI_CODING_AGENT_DIR 指向的 settings.json 里的 sessionDir 优先。
+    let agent = root.join("agent");
+    fs::create_dir_all(&agent)?;
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"sessionDir":"/custom/sessions"}"#,
+    )?;
+    cfg.env.insert(
+        "PI_CODING_AGENT_DIR".to_owned(),
+        agent.to_string_lossy().to_string(),
+    );
+    assert_eq!(
+        PiParser.roots(&cfg),
+        vec![PathBuf::from("/custom/sessions")]
+    );
+    // PI_CODING_AGENT_SESSION_DIR 优先级最高。
+    cfg.env.insert(
+        "PI_CODING_AGENT_SESSION_DIR".to_owned(),
+        "/explicit/sessions".to_owned(),
+    );
+    assert_eq!(
+        PiParser.roots(&cfg),
+        vec![PathBuf::from("/explicit/sessions")]
+    );
+    // 显式 root 覆盖一切。
+    let cfg = ToolCfg::with_root("/explicit");
+    assert_eq!(PiParser.roots(&cfg), vec![PathBuf::from("/explicit")]);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

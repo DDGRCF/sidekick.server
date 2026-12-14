@@ -19,7 +19,8 @@ use crate::history::media::build_data_media_part;
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, expand_home,
-    last_preview, paginate, parse_timestamp, preview, truncate_output,
+    flatten_tool_result, json_string, last_preview, paginate, parse_timestamp, preview,
+    truncate_output,
 };
 
 const FULL_PARSE_LIMIT: i64 = 256 * 1024;
@@ -251,7 +252,7 @@ pub fn parse_claude_parts(content: Option<&Value>) -> Vec<Part> {
             })),
             "tool_result" => {
                 let (output, truncated) =
-                    truncate_output(&flatten_claude_tool_result(block.get("content")));
+                    truncate_output(&flatten_tool_result(block.get("content")));
                 parts.push(Part::ToolResult(ToolResultPart {
                     call_id: block
                         .get("tool_use_id")
@@ -270,29 +271,6 @@ pub fn parse_claude_parts(content: Option<&Value>) -> Vec<Part> {
         }
     }
     parts
-}
-
-/// tool_result 的 content：字符串、`[{type,text}]` 数组或原样 JSON。
-fn flatten_claude_tool_result(content: Option<&Value>) -> String {
-    match content {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => serde_json::to_string(other).unwrap_or_default(),
-    }
-}
-
-fn json_string(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(other) => serde_json::to_string(other).unwrap_or_default(),
-    }
 }
 
 /// 整份解析一个 Claude JSONL。

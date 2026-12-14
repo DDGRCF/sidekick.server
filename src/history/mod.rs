@@ -14,6 +14,7 @@ pub mod claude;
 pub mod codex;
 pub mod jsonl;
 pub mod media;
+pub mod pi;
 pub mod registry;
 pub mod tool_status;
 
@@ -182,6 +183,30 @@ pub trait Parser: Send + Sync {
         before_seq: u64,
         limit: u32,
     ) -> Result<(Vec<crate::frames::Message>, bool), HistoryError>;
+}
+
+/// 把任意 JSON 值转成字符串：字符串原样，其余用紧凑 JSON。
+pub fn json_string(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// tool_result 的 content：字符串、`[{type,text}]` 数组或原样 JSON。
+pub fn flatten_tool_result(content: Option<&Value>) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => serde_json::to_string(other).unwrap_or_default(),
+    }
 }
 
 /// 工具名归一化：`agy` 是 `antigravity` 的别名。
