@@ -19,6 +19,7 @@ use crate::history::codex::CodexParser;
 use crate::history::devin::DevinParser;
 use crate::history::grok::GrokParser;
 use crate::history::incremental::TranscriptCache;
+use crate::history::opencode::OpenCodeParser;
 use crate::history::tree::TreeJsonlParser;
 use crate::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg, normalize_tool};
 
@@ -44,7 +45,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 用默认 Provider 集合构造（当前阶段：codex、claude、pi、omp、grok、devin、antigravity）。
+    /// 用默认 Provider 集合构造（覆盖基线全部 Provider：codex、claude、pi、omp、grok、devin、antigravity、opencode）。
     pub fn new(cfgs: HashMap<String, ToolCfg>) -> Self {
         Self::with_parsers(
             vec![
@@ -55,6 +56,7 @@ impl Registry {
                 Box::new(GrokParser),
                 Box::new(DevinParser),
                 Box::new(AntigravityParser),
+                Box::new(OpenCodeParser),
             ],
             cfgs,
         )

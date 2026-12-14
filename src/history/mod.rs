@@ -18,6 +18,7 @@ pub mod grok;
 pub mod incremental;
 pub mod jsonl;
 pub mod media;
+pub mod opencode;
 pub mod registry;
 pub mod tool_status;
 pub mod tree;

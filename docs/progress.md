@@ -173,3 +173,13 @@
 - 验证：`make verify` 退出 0；新增 `tests/history_antigravity.rs` 4 项（summaries 列表与子会话过滤、固定 transcript 的消息与工具配对、step 快照原位替换、时间戳与 Roots、错误结果与未配对调用收尾）。测试总数 139。
 - 未测/差异：`TestAntigravityBackgroundRunningGenericFinalizesOnSubsequentStep` 的完整断言只覆盖到「下一步收尾」这一条；Watch 仍未实现。
 - 下一项：最后一个 SQLite Provider——OpenCode，随后 Watch 与 P4。
+
+## 2026-12-14 · P3.10 OpenCode Provider（历史 Provider 全覆盖）
+
+- 任务与基线：起始 HEAD 为 c3db940。对照 `internal/history/opencode.go` 与 `opencode_test.go` 的三个用例（List、Find+Messages、Registry 集成）。
+- 实现：`src/history/opencode.rs`。列表 `WHERE time_archived=0 AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 300`，跳过标题为 `sidekick btw` 的一次性会话；`Find` 要求 `ses_` 前缀、查库拿 `directory`/`title` 并再次拒绝 btw；消息按 `message`（按 `time_created,id` 排序）与 `part`（同序）组装，`text`/`reasoning`/`tool` 三类部件中工具结果拆成独立 `ROLE_TOOL` 消息，模型名拼成 `provider/model`，最后统一做工具状态配对。
+- 与基线的差异（已在代码注释与本记录标注）：`context_usage` 在顶层 `providerID`/`modelID` 取不到时回退到 `model.providerID`/`model.modelID`。基线只读顶层，真实库里这两项在 `model` 对象内，会导致整行被跳过；这里选择更宽容的读法，行为差异仅限「能用时能显示出 provider/model」。
+- 注册表默认 Provider 变为 8 个，`supports_structured`/`providers` 断言同步；`UnsupportedTool` 用例改用 `unknown-agent`（所有基线 Provider 都已注册）。
+- 验证：`make verify` 退出 0；新增 `tests/history_opencode.rs` 3 项（列表过滤与 btw 隐藏、消息/部件拆解与工具配对、用量读取、Roots 优先级）。测试总数 142。
+- 未测/差异：Watch 未实现（基线是 900ms 轮询 part 计数）；`AllMessages` 与 `Messages` 未共用缓存（每次翻页重读库），后续与 Watch 一起优化。
+- 下一项：Watch（codex/claude/pi/grok/antigravity 的 JSONL 轮询 + devin/opencode 的 SQLite probe），随后 P4 Agent。
