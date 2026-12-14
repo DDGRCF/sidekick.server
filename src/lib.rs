@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Relay 认证（Ed25519 JWT、不透明令牌、限流），对照基线 `internal/auth`。
+pub mod auth;
 /// Bridge 层：终端屏幕解析、媒体与远程同步（对照基线 `internal/bridge`）。
 pub mod bridge;
 /// Bridge/Relay 的 TOML 配置加载、工作区校验与原子保存。

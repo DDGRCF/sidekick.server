@@ -550,3 +550,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/mux_zellij.rs` 7 项：ANSI/名字解析（ANSI 行、`[Created]`、EXITED、非法 SID）、11 个按键字节与非法键、列表两条回落路径、`start` 不支持、抓屏/停止错误映射、输入与「退出码 0 但会话缺失」、按键逐次调用与非法键提前拒绝。测试总数 421。
 - 未测/差异：真实 zellij 未联调；`writeBytes` 的字节序与基线一致但未验证 TUI 响应。
 - 下一项：`auth` 包（94 KB）——先摸清文件划分。
+
+## 2026-12-14 · P5.23 认证原语
+
+- 任务与基线：起始 HEAD 为 cfa082b。对照 `internal/auth/tokens.go`（`LoadOrCreateEd25519Key`、`IssueAccessToken`、`VerifyAccessToken`、`GenerateOpaqueToken`、`HashToken`、`RandomCode`）与 `ratelimit.go`。
+- 依赖决策：Go 用 `golang-jwt/jwt/v5`；离线无 JOSE crate 可用（`jsonwebtoken` 需 aws-lc 构建），因此手动按 RFC 7519 拼装 EdDSA JWT（base64url 头/载荷 + Ed25519 签名），语义与基线一致（`alg` 校验、签名校验、过期校验）。PEM 编码手写（标准 base64、64 列）。
+- 验证：`make verify` 退出 0。新增 `tests/auth_tokens.rs` 5 项：签发/校验（头字段、claims、过期、篡改载荷、他密钥、结构错误）、PEM 往返与 0600 权限、不透明令牌与随机码、令牌桶回满语义、过期清理与上限淘汰。测试总数 426。
+- 未测/差异：与真实 relay 的 JWT 互操作未联调（claims 字段名与 RFC 一致，`jti` 为 UUID 形状但非 v4 严格的随机位分布）；`server.go`（61 KB 路由）未开始。
+- 下一项：`auth/server.go` 的 HTTP 路由（先摸清 handle 列表与依赖）。
