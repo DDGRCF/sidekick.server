@@ -26,6 +26,7 @@ pub mod claude;
 pub mod codex;
 pub mod commands;
 pub mod driver;
+pub mod local_thinking;
 pub mod quota;
 pub mod standard;
 

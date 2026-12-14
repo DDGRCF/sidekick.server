@@ -297,3 +297,11 @@
 - 验证：`make verify` 退出 0。`tests/session.rs` 增加 1 项（首次写入、旧快照拒绝、广播 Config、关闭后拒绝），该文件 19 项，测试总数 195。
 - 未测：尚未把 `QuotaCache` 与各 Provider 的抓取函数接起来（`quota_opencode.go` 等仍是待迁移）。
 - 下一项：`local_thinking.go`（思考级别解析与覆盖优先级）与 `agent_default.go`（记住的模型/思考级别应用到新会话）。
+
+## 2026-12-14 · P4.11 本地思考级别与默认模型
+
+- 任务与基线：起始 HEAD 为 51b15b8。对照 `internal/runtime/local_thinking.go` 与 `local_thinking_test.go` 的六个用例，以及 `proc.go::thinkingLevelRank`、`runtime.go::CanonicalTool`。
+- 实现：`src/runtime/local_thinking.rs`。`local_config_paths` 复现各工具的候选文件与优先级（Claude 的项目 `settings.local.json` > 项目 `settings.json` > home 同名文件）；`read_config` 按扩展名分流 JSON/TOML 并统一成 JSON 值；`lookup_thinking_level` 支持 `modelSettings.<model>.<key>` 嵌套键且不会借用其它模型的级别；`normalize_level` 只接受已知级别（`off/none/minimal/low/medium/high/xhigh/max`），拼错即视为未配置；`resolve_local_default_thinking_level` 的优先级是「每工具覆盖 > 全局覆盖 > 配置文件 > RPC 报告值」；另补 `clamp_thinking_level`（`agent_default` 会用到）。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_thinking.rs` 7 项（各工具配置读取与坏 JSON、Claude 模型维度与项目优先级、默认级别优先级、覆盖与别名、模型查找、路径作用域、级别排序与夹取）。测试总数 202。
+- 未测/差异：`resolveLocalDefaultRuntimeMode`（`local_mode.go` 里的运行时模式解析）尚未迁移，属下一步 `agent_default` 的配套。
+- 下一项：`agent_default.go`（把记住的模型/思考级别应用到新会话）与 `local_mode.go` 的模式解析。

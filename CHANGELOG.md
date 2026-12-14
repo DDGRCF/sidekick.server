@@ -31,6 +31,7 @@
 - P4.8：新增命令目录（`src/runtime/commands.rs`），对齐基线 `commands.go`。`CommandSpec::parse_list` 兼容 Claude（`argumentHint`）、Pi/ACP（`input.hint`）三种声明形状；`to_slash_commands` 去掉前导 `/`、拒绝空名与含空白的名字、`input.hint` 优先于 `argumentHint`、来源固定 `PLUGIN`；`CommandCatalog` 提供整体替换（新声明为空即清空旧目录）与快照。
 - P4.9：新增额度快照缓存（`src/runtime/quota.rs`），对齐基线 `quota_cache.go`。注入式时钟；有快照且未过期直接返回，过期或缺失时在退避到期且无在途刷新时触发一次刷新（默认后台线程，调用方不阻塞）；刷新失败保留上一可用值并推进退避；`merge_newer` 只接受 `updated_unix_ms` 更大的观测。
 - P4.10：`SingleSession::set_quota` 把额度快照写进会话配置并广播 `Config` 事件；迟到的旧快照（`updated_unix_ms` 更小）与已关闭会话的写入都被拒绝，等价于基线的 `publishCachedQuota`。
+- P4.11：新增本地思考级别与默认模型解析（`src/runtime/local_thinking.rs`），对齐基线 `local_thinking.go`。按工具列出候选配置文件（项目内优先于 home），按扩展名读 JSON 或 TOML，`thinking_level_rank`/`normalize_level` 只接受运行时已知级别（拼错的配置项视为未配置）；Claude 支持 `modelSettings.<model>.effortLevel` 且不借用其它模型的级别；优先级为「每工具覆盖 > 全局覆盖 > Agent 配置文件 > RPC 报告值」；`clamp_thinking_level` 把请求级别夹到 Agent 支持的列表里。
 - 逻辑修复（审查发现）：codex 工具调用的 `call_id` 之前留空，导致工具结果配不上、状态永远 RUNNING；`Driver::encode_prompt` 改为返回 `Option`，需要请求 id 的 codex/ACP 返回 `None`，`AgentSession::send_prompt` 明确拒绝而不是写出缺 id 的非法请求；`AgentSession::start` 去掉与外层重复的 `now_ms` 参数，统一取 `LaunchSpec`；`history::watch` 相同错误只上报一次，避免会话被删后每轮刷屏。
 
 ### Docs
