@@ -558,3 +558,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_tokens.rs` 5 项：签发/校验（头字段、claims、过期、篡改载荷、他密钥、结构错误）、PEM 往返与 0600 权限、不透明令牌与随机码、令牌桶回满语义、过期清理与上限淘汰。测试总数 426。
 - 未测/差异：与真实 relay 的 JWT 互操作未联调（claims 字段名与 RFC 一致，`jti` 为 UUID 形状但非 v4 严格的随机位分布）；`server.go`（61 KB 路由）未开始。
 - 下一项：`auth/server.go` 的 HTTP 路由（先摸清 handle 列表与依赖）。
+
+## 2026-12-14 · P5.24 Noise 传输
+
+- 任务与基线：起始 HEAD 为 606690b。对照 `internal/noise/{noise,chunk,peers}.go`。
+- 依赖决策：Go 用 `flynn/noise`；这里用 `snow 0.9.6`（同样实现 XXpsk3/KK + ChaChaPoly + BLAKE2s），协议参数逐字对齐。
+- 实现：`src/noise/*`。踩坑：snow 的 `TransportState` 不是 Go 那样的 `(send, recv)` 两半，而是单个双向状态，`is_ready`/加密/解密都改成单一 `transport`；`HandshakeState` 需要 `take()` 出来操作再放回，避免同时可变借用；KK 是 2 条消息（XXpsk3 是 3 条），测试驱动改成「往复直到双方就绪」。
+- 验证：`make verify` 退出 0。新增 `tests/noise_transport.rs` 5 项：分块往返与三类错误、对端固定往返与权限/坏 JSON、XXpsk3 握手（双向公钥记录 + 双向传输 + 多包大帧）、KK 握手 + 长度校验、未握手/包类型/重复握手等守卫。测试总数 431。
+- 未测/差异：与 Android 端的 Noise 互通向量（`testdata/interop_vectors.json`）未逐条比对；`DecryptChunk` 的乱序到达依赖重组器按 msg_id 落位（基线同样不支持乱序）。
+- 下一项：`store` 包（30 KB，SQLite schema 与查询），之后 `auth/server.go`。

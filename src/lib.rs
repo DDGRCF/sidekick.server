@@ -29,6 +29,8 @@ pub mod local_rpc;
 pub mod logging;
 /// 终端复用器抽象（tmux / zellij），对照基线 `internal/mux`。
 pub mod mux;
+/// L2 Noise 传输（XXpsk3/KK、分块、对端固定），对照基线 `internal/noise`。
+pub mod noise;
 /// 原生 RPC Agent 进程的生命周期管理（驱动、子进程与事件落地）。
 pub mod runtime;
 /// 单会话事件状态机与订阅盖戳。
