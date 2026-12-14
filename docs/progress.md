@@ -526,3 +526,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_socket.rs` 5 项：JSON 契约（字段顺序/omitempty）、按键别名 14 项与未知键、单连接处理（成功/未知命令/坏 JSON，用内存 `Read+Write` 桩）、socket 绑定权限与重复绑定、端到端 `call_socket`（真实 unix socket + 线程）。测试总数 397。
 - 未测/差异：`ListenAndServe` 的上下文取消与 `onStop` 回调由服务层提供；JSON 里 `Session`/`Message`/`HistoryEntry` 目前以 `serde_json::Value` 承载，等这些帧实现序列化后改为强类型（P6 帧传输也会需要）。
 - 下一项：`runtime_bridge.go`（RPC 会话桥），然后 `service.go` 主干。
+
+## 2026-12-14 · P5.20 RPC 配置桥
+
+- 任务与基线：起始 HEAD 为 225efc2。对照 `runtime_bridge.go` 的 sideband 与校验部分（`controlPathForSession`、`siblingControlFile`、`GetSessionConfig` 的 pi 快照分支、`SetSessionConfig` 的命令写入与覆盖、`RespondRuntimeRequest` 的审批校验）。
+- 实现：`src/bridge/runtime_bridge.rs`。pi 快照解析保留「模型未声明级别 → 用全局列表、全局列表缺省 → 5 档兜底、当前模型级别提升为全局列表」三段语义；命令写入生成单行 JSON。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_runtime_bridge.rs` 7 项：兄弟文件名、状态记录取 control 路径（真实 `state::save`/`list`）、快照转配置两态、命令行两种、写入覆盖、审批决策三态、待处理查找与必填校验。测试总数 404。
+- 未测/差异：`GetSessionConfig` 的 history 回放/opencode 快照/额度合并，`SetSessionConfig` 的 Runtime 原生路径，`InterruptTurn` 的 tmux Ctrl-C 回退都依赖 `Service`，待主干迁移。
+- 下一项：`service.go`（50 KB，配置/审计/会话编排主干）——这会是最长的一次提交，先拆分接口面。
