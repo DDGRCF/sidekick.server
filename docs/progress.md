@@ -314,3 +314,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_agent_default.rs` 6 项与 `tests/runtime_local_mode.rs` 4 项，测试总数 212。
 - 未测/差异：尚未把这些计划接到真实会话（需要一个带 `set_config` 的会话抽象）；`local_mode.go` 里 `readJSONModeField` 对非字符串值的容忍度与基线一致（忽略），未额外覆盖。
 - 下一项：会话 `set_config`（模型/思考级别/运行时模式热更新）与 `btw.go`（旁路查询不污染主会话）。
+
+## 2026-12-14 · P4.13 /btw 旁路查询
+
+- 任务与基线：起始 HEAD 为 dce0b1f。对照 `internal/runtime/btw.go`（基线无 `btw_test.go`，行为以源码为准）。
+- 实现：`src/runtime/btw.rs`。命令识别 `/btw` / `/btw <问题>`；`tail_utf8_safe`/`head_utf8_safe` 按字符边界截断；`build_btw_prompt_transcript` 只取 user/assistant 的文本与工具调用（工具输入截 300 字节），并跳过历史 `/btw` 提问与「旁白」回答；上下文 40 KiB、历史 10 轮/12 KiB、引用 4 KiB；`build_btw_prompt` 顺序与基线一致；`btw_command_spec` 覆盖 pi/claude/codex/antigravity/omp/grok/opencode/devin（含 codex 的 `-m` 与 stdin `-`、opencode 的 `--title sidekick btw` 过滤标记）；`execute_btw` 走 `BtwRunner` 抽象，`ProcessRunner` 为真实实现（90s 超时、kill 后返回 TimedOut）。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_btw.rs` 10 项：命令识别、UTF-8 截断、转录过滤与容量、历史容量与标签、提示词各段、8 个工具的参数字面量、空问题/不支持工具、成功/空白/失败/超时/启动失败、回复渲染。测试总数 222。
+- 未测/差异：`handleOutOfBandBtw`（把结果写回消息、草稿与 running 状态）属于会话编排，待会话层接入；`ResolveToolBinary` 的路径解析暂以 `ProcessRunner::binaries` 覆盖表表达，等 `resolver` 迁移后统一。
+- 下一项：会话 `set_config` 热更新接线，然后各 Provider 额度抓取的运行期部分（`quota_opencode.go` 等）。

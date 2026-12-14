@@ -23,6 +23,7 @@ use crate::session::{SessionSpec, SingleSession};
 
 pub mod acp;
 pub mod agent_default;
+pub mod btw;
 pub mod claude;
 pub mod codex;
 pub mod commands;
