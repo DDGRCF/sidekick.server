@@ -5,7 +5,7 @@
 | 阶段 | 状态 | 证据或下一步 |
 |---|---|---|
 | P0 环境与清单 | 已完成 | make verify 通过。tests/contract.rs 检查 57 项帧清单。临时副本已验证 unsafe 和缺少公开文档均导致编译失败 |
-| P1 身份与状态 | 进行中 | P1.1 已完成路径规整与 SID 解析，P1.2 已完成 SID 生成与 17 个向量逐项验证（make verify 通过）；下一步 P1.3 状态与配置 |
+| P1 身份与状态 | 已完成 | P1.1 路径规整与 SID 解析、P1.2 SID 生成与 17 个向量、P1.3 状态/配置/日志/写锁均完成（make verify 通过）；下一步 P2 协议与订阅 |
 | P2 协议与订阅 | 未开始 | 帧清单尚无业务实现 |
 | P3 历史 | 未开始 | 先实现分页和固定样本 |
 | P4 Agent | 未开始 | 假进程优先 |
@@ -54,3 +54,17 @@
 - 审查版 make tree 和 make verify 均退出 0，清单 1、SID 10、文档 3，共 14 项通过，0 忽略。构建组内存峰值 225935360 字节。原始记录位于本机临时目录 /tmp/sk-pi.HZUM1l/final.log。
 - 隔离副本用独立 SHA-256 结果对照 1236 组组合，全部匹配。工具名为 1 到 99 个 a 或四组 Unicode 名，交叉四组目录与空、合法、非法三种实例号。另将一项 kind 改成 unknown，确认测试失败。仓库样本未修改。
 - 未测其他架构、真实客户端、状态与写锁。回退本提交可恢复 P1.1。下一轮 P1.3 交付状态、配置、日志和写锁，临时目录验证原子替换、锁竞争和同目录双实例恢复。
+
+## 2026-12-14 · P1.3 状态、配置、日志与写锁
+
+- 从 7c67274 开始整批执行。对照基线 `internal/state/state.go`、`events.go` 及两者测试、`internal/config/config.go` 与 `config_test.go`/`thinking_test.go`、`internal/logging/logging.go` 与测试、`internal/writerlock/writerlock.go` 与测试；固定样本用 `fixtures/state/state` 副本核对（样本、协议、SQL 与起始提交无差异）。先写五组失败测试串行 `make check`，以 E0432（缺少 config/logging/state/writerlock 模块）确认检测目标后才实现。
+- 状态（`src/state/mod.rs`）：`list`/`read` 有界读取（4 MiB 上限）、字段类型与旧格式（裸 conversation 字符串）拒绝、键与内容 SID 不一致及空白会话 id 拒绝、缺失目录返回空列表、目录按文件名预排序后稳定按修改时间降序；`save` 校验后以 0600 临时文件写满同步、旧版备份为 0600 `.bak`、原子重命名，失败原文件不变且无临时残留；空会话省略、空 provider 回填工具名、零值字段按 omitempty 省略。出口用例 `same_cwd_two_instances_restart_bind_by_instance_not_recency` 验证同目录双实例写入、重启重列表、B 重新绑定、未知实例不回退、B 损坏后 A 完好。`list_nvim_servers` 复现注册表对象/数组双形态、死 PID 与缺失路径过滤、运行时 `nvim.<pid>.0` socket 发现与 `/proc/<pid>/cwd` 补全（pid 存活以 `/proc` 存在性近似，隐藏命名空间为已知偏差）。
+- 事件（`src/state/events.rs`）：候选按修改时间优先，尾读至多 64 KiB 并丢弃截断首行，共享 `unknown` 文件按对话编号过滤，`antigravity`/`agy` 双向别名，活动分类与中文状态文本与基线一致，>15 分钟的 WORKING 降级 IDLE，RFC3339（含纳秒与时区偏移）与秒/毫秒数值时间戳均有注入时钟用例；活动枚举提供 proto 数值映射。
+- 配置（`src/config.rs`）：TOML 按基线默认值整体覆盖、限额 ≤0 回落、路径字段展开 `~`（仅基线列明项）、思考等级未知值原样保留、`RELAY_*` 覆盖逐项复现（含 `RELAY_REQUIRE_TOTP=0` 覆盖默认 true）、Go 时长解析（纳秒）及工作区软链逃逸拒绝。`save_bridge_workspaces` 以通用 TOML 表仅替换 workspaces 并保留未知字段与嵌套表，0600 临时文件同步后原子重命名、新建目录 0700，损坏的既有文件拒绝改写并原样保留。解析错误展示不含任何配置值（密钥文件类型错误用测试锁定）。
+- 日志与锁：`src/logging.rs` 无全局状态，显式写入器、注入时钟，级别未知回退 info、格式大小写不敏感、低于阈值丢弃、debug 时记录含来源 file:line（无函数名，与基线差异已在模块文档注明），`redact_query` 对三类凭据路径丢弃查询串。`src/writerlock.rs` 路径与 Lua 逐字节一致（含 sha256("abc") 已知摘要断言），探测/申请共用不阻塞独占 flock，竞争返回 AlreadyHeld，显式 unlock 与析构释放均有用例，另以 Rust 子进程验证跨进程探测与崩溃释放。
+- 依赖：经 `make lock-update` 定向锁定新增 15 包。生产新增 toml 1.2.3（无构建脚本、无过程宏，经通用表 API）与 rustix 1.1.6（启用 fs、process、std，构建脚本探测编译功能与目标架构；其系统调用封装内部含 unsafe，业务层只用安全签名），serde_json 1.0.157 转生产。未引入 tracing/serde 派生。锁内 indexmap 与 windows 系列未进 Linux 目标编译树；逐项审查见[技术栈 P1.3 记录](tech-stack.md)。未宣称依赖树零 unsafe。
+- Pi 初版验证：串行 `make verify` 退出 0（fmt、check、Clippy -D warnings、test、docs 同 guard 串行），共 50 项通过、0 失败、0 忽略（清单 1、SID 10、config 8、logging 4、state 10、state_events 3、writerlock 5、doctest 9），其中新增 30 项集成测试。最终复跑构建组峰值 80805888 字节（缓存命中；首次完整 verify 为 105463808 字节）。原始日志在工作树上一层 `/tmp/sk-p13.kMLsi1/p13-verify-final.log` 等。`git diff --check`（含 `--cached` 为空）通过，proto/migrations/fixtures 与起始提交无差异，样本与基线逐字节一致。
+- 未测与偏差：未在真实 Neovim/Android、真实 Bridge/Relay 或生产状态目录运行（按边界禁止）；`TestList` 在同刻样本下不断言相对次序（Go 用例的次序依赖检出修改时间），列表仍复现「文件名预排序 + 稳定按修改时间降序」算法；日志无进程全局 logger 与来源函数名。回退本提交可恢复 P1.2。
+- 审查版复现并修复备份跟随符号链接误写、锁路径越界和时长解析边界。状态、备份、配置共用原子写入，失败只清理本次创建的文件。绝对路径校验省去逐项环境与目录查询。进程存活使用信号 0，跨进程竞争用管道握手并检查异常退出释放锁，移除外部 flock 和 sleep。补充敏感日志字段测试。
+- 从暂存区导出独立副本，以空 target 串行运行 make verify，退出 0，53 项通过、0 失败、0 忽略，峰值 285290496 字节。临时记录位于 /tmp/sk-p13.kMLsi1/clean.log。
+- 下一项：P2。先按帧清单与基线 gen/字段号建纯 Rust 编解码边界（Hello/Ack/Error/GetMessages/SessionEvent），订阅快照与后续事件同序交接，本地 socket 0600 与有界队列；出口 V2、V3。

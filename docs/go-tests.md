@@ -142,12 +142,12 @@
 | `internal/bridge/workspace_manage_test.go` | `TestBrowseHostDirsAllowsConfiguredWorkspaceAndBlocksEscapes` | 待迁移 |
 | `internal/bridge/workspace_manage_test.go` | `TestAddWorkspaceCreatesDirPersistsConfigAndUpdatesValidation` | 待迁移 |
 | `internal/bridge/workspace_manage_test.go` | `TestAddWorkspaceValidationErrors` | 待迁移 |
-| `internal/config/config_test.go` | `TestLoadBridgeAndValidate` | 待迁移 |
-| `internal/config/config_test.go` | `TestLoadRelayEnvOverrides` | 待迁移 |
-| `internal/config/config_test.go` | `TestSaveBridgeWorkspacesPreservesFields` | 待迁移 |
-| `internal/config/thinking_test.go` | `TestLoadBridgeThinkingFields` | 待迁移 |
-| `internal/config/thinking_test.go` | `TestSaveBridgeWorkspacesPreservesThinkingFields` | 待迁移 |
-| `internal/config/thinking_test.go` | `TestLoadBridgeKeepsUnknownThinkingLevelForRuntimeToDrop` | 待迁移 |
+| `internal/config/config_test.go` | `TestLoadBridgeAndValidate` | `tests/config.rs::load_bridge_defaults_and_validate_workspace` |
+| `internal/config/config_test.go` | `TestLoadRelayEnvOverrides` | `tests/config.rs::load_relay_env_overrides_and_durations`（环境覆盖逐项，含 `RELAY_REQUIRE_TOTP=0` 覆盖默认 true） |
+| `internal/config/config_test.go` | `TestSaveBridgeWorkspacesPreservesFields` | `tests/config.rs::save_bridge_workspaces_preserves_all_fields_atomically`（保留未知字段与嵌套表、权限 0600/0700、无临时残留、空路径拒绝） |
+| `internal/config/thinking_test.go` | `TestLoadBridgeThinkingFields` | `tests/config.rs::load_bridge_thinking_fields_and_unknown_level_kept_verbatim` |
+| `internal/config/thinking_test.go` | `TestSaveBridgeWorkspacesPreservesThinkingFields` | `tests/config.rs::save_bridge_workspaces_preserves_all_fields_atomically`（含思考字段保留断言） |
+| `internal/config/thinking_test.go` | `TestLoadBridgeKeepsUnknownThinkingLevelForRuntimeToDrop` | `tests/config.rs::load_bridge_thinking_fields_and_unknown_level_kept_verbatim`（`turbo` 原样保留） |
 | `internal/e2etest/e2e_features_test.go` | `TestE2EFilesCommandsMediaUploadAndHandoverOverNoiseWSS` | 待迁移 |
 | `internal/e2etest/e2e_features_test.go` | `TestE2EChatStreamingDraftOverNoiseWSS` | 待迁移 |
 | `internal/e2etest/e2e_test.go` | `TestFullInProcessE2E` | 待迁移 |
@@ -182,10 +182,10 @@
 | `internal/history/window_test.go` | `TestTranscriptCacheBudget` | 待迁移 |
 | `internal/history/window_test.go` | `TestTranscriptWindowSparse` | 待迁移 |
 | `internal/launch/launch_test.go` | `TestLauncherPrepareAndCleanup` | 待迁移 |
-| `internal/logging/logging_test.go` | `TestParseLevel` | 待迁移 |
-| `internal/logging/logging_test.go` | `TestSetupJSONEmitsStructuredRecords` | 待迁移 |
-| `internal/logging/logging_test.go` | `TestSetupTextFormat` | 待迁移 |
-| `internal/logging/logging_test.go` | `TestRedactQueryDropsCredentialParams` | 待迁移 |
+| `internal/logging/logging_test.go` | `TestParseLevel` | `tests/logging.rs::parse_level_matches_go` |
+| `internal/logging/logging_test.go` | `TestSetupJSONEmitsStructuredRecords` | `tests/logging.rs::json_setup_filters_levels_and_includes_source_at_debug`（显式持有写入器代替进程全局 logger，source 含 file/line） |
+| `internal/logging/logging_test.go` | `TestSetupTextFormat` | `tests/logging.rs::text_setup_format` |
+| `internal/logging/logging_test.go` | `TestRedactQueryDropsCredentialParams` | `tests/logging.rs::redact_query_matches_go` |
 | `internal/mux/tmux_test.go` | `TestTmuxLifecycleAndExactTarget` | 待迁移 |
 | `internal/mux/tmux_test.go` | `TestTmuxListMarksDeadPane` | 待迁移 |
 | `internal/mux/zellij_test.go` | `TestStripANSI` | 待迁移 |
@@ -321,14 +321,14 @@
 | `internal/sid/sid_test.go` | `TestNormalizeCwdVectors` | `tests/sid.rs::matches_neovim_vectors`、`normalize_cwd_is_lexical`、`normalize_cwd_rejects_missing_inputs` |
 | `internal/sid/sid_test.go` | `TestSIDVectors` | `tests/sid.rs::matches_neovim_vectors`（读取样本 9 条 sid 并生成后解析核对）、`parse_sid_accepts_without_and_with_instance`、`parse_sid_hash_length_follows_tool_byte_length`、`generate_sid_round_trips_through_parse_sid`、`generate_sid_passes_invalid_instance_through_like_go`、`generate_sid_rejects_missing_tool_and_bad_cwd_inputs` |
 | `internal/sid/sid_test.go` | `TestParseInvalid` | `tests/sid.rs::parse_sid_rejects_go_invalid_cases`、`parse_sid_rejects_wrong_lengths_and_instance_shapes` |
-| `internal/state/events_test.go` | `TestReadNativeActivity` | 待迁移 |
-| `internal/state/state_test.go` | `TestList` | 待迁移 |
-| `internal/state/state_test.go` | `TestRecordFields` | 待迁移 |
-| `internal/state/state_test.go` | `TestRejectOldSessionFormats` | 待迁移 |
-| `internal/state/state_test.go` | `TestListMissingDir` | 待迁移 |
-| `internal/state/state_test.go` | `TestSaveAndListNvimServers` | 待迁移 |
-| `internal/state/state_test.go` | `TestRead` | 待迁移 |
+| `internal/state/events_test.go` | `TestReadNativeActivity` | `tests/state_events.rs::native_activity_matches_go_cases`、`native_activity_extra_paths_and_pi_dir`、`native_activity_classification_and_timestamp_edges`（活动枚举对应 proto 数值） |
+| `internal/state/state_test.go` | `TestList` | `tests/state.rs::list_matches_go_fixture_keys_and_fields`（有效集合一致；同刻样本不断言相对次序） |
+| `internal/state/state_test.go` | `TestRecordFields` | `tests/state.rs::list_matches_go_fixture_keys_and_fields` |
+| `internal/state/state_test.go` | `TestRejectOldSessionFormats` | `tests/state.rs::read_validates_key_and_rejects_old_or_corrupt`、`reject_mismatched_instance_and_blank_conversation_id` |
+| `internal/state/state_test.go` | `TestListMissingDir` | `tests/state.rs::list_missing_dir_is_empty_and_file_dir_errors` |
+| `internal/state/state_test.go` | `TestSaveAndListNvimServers` | `tests/state.rs::save_atomic_permissions_backup_and_failure_preserves_original`、`list_nvim_servers_filters_dead_and_discovers_runtime_sockets`、`list_nvim_servers_accepts_slice_form_and_missing_file` |
+| `internal/state/state_test.go` | `TestRead` | `tests/state.rs::read_validates_key_and_rejects_old_or_corrupt` |
 | `internal/store/store_test.go` | `TestStoreCRUDAndTokenFamilyRevocation` | 待迁移 |
-| `internal/writerlock/writerlock_test.go` | `TestStatusFreeActiveUnknown` | 待迁移 |
-| `internal/writerlock/writerlock_test.go` | `TestHeldByChildProcess` | 待迁移 |
-| `internal/writerlock/writerlock_test.go` | `TestPathMatchesLuaScheme` | 待迁移 |
+| `internal/writerlock/writerlock_test.go` | `TestStatusFreeActiveUnknown` | `tests/writerlock.rs::status_free_active_unknown_lifecycle`、`held_unknown_on_unstatable_path` |
+| `internal/writerlock/writerlock_test.go` | `TestHeldByChildProcess` | `tests/writerlock.rs::held_by_child_flock_process`（Rust 子进程握手，验证竞争和异常退出释放） |
+| `internal/writerlock/writerlock_test.go` | `TestPathMatchesLuaScheme` | `tests/writerlock.rs::path_matches_lua_scheme` |

@@ -2,8 +2,93 @@
 //!
 //! 首个迁移单元为会话身份。此包暂不启动服务、不访问用户状态。
 //! 已提供 SID 路径规整、哈希生成与解析。
+//!
+//! P1.3 增补状态、配置、日志与单写者锁的探测/解析/写入边界：
+//! 状态与配置的读写均以显式注入的 home/环境为准，写入采用
+//! 「临时文件 + 同步 + 原子重命名」，且不依赖进程全局状态。
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Bridge/Relay 的 TOML 配置加载、工作区校验与原子保存。
+pub mod config;
+/// 结构化日志（级别过滤、文本/JSON 输出）与查询参数脱敏。
+pub mod logging;
 /// 会话身份 SID 的路径规整、生成与解析。
 pub mod sid;
+/// sidekick.nvim 持久化会话状态与原生事件活动。
+pub mod state;
+/// 跨进程单写者文件锁（flock）的路径、探测与持有。
+pub mod writerlock;
+
+use std::env;
+mod atomic;
+
+/// 读取环境变量，缺失时为空字符串（与 Go `os.Getenv` 一致）。
+pub(crate) fn env_str(name: &str) -> String {
+    env::var(name).unwrap_or_default()
+}
+
+/// 当前用户的 home 目录（`$HOME`），缺失时为空字符串。
+pub(crate) fn home_from_env() -> String {
+    env_str("HOME")
+}
+
+/// 读取内核记录的真实用户标识，无需挂载 procfs。
+pub(crate) fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+/// 按 Go `filepath.Clean` 语义词法清理 Unix 路径。
+///
+/// 空字符串清理为 `.`；绝对路径下根目录的 `..` 被消除，相对路径保留
+/// 前导 `..`；重复斜线、`.` 组件与尾斜线被清除。不访问文件系统。
+pub(crate) fn clean_path(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_owned();
+    }
+    let rooted = path.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match stack.last() {
+                Some(&"..") | None if !rooted => stack.push(".."),
+                Some(_) => {
+                    stack.pop();
+                }
+                None => {}
+            },
+            other => stack.push(other),
+        }
+    }
+    if rooted {
+        if stack.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else if stack.is_empty() {
+        ".".to_owned()
+    } else {
+        stack.join("/")
+    }
+}
+
+/// 按 Go `filepath.Join` 语义拼接并清理（空元素忽略，绝对段不替换前序）。
+pub(crate) fn join_clean(parts: &[&str]) -> String {
+    let mut joined = String::new();
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(part);
+    }
+    if joined.is_empty() {
+        String::new()
+    } else {
+        clean_path(&joined)
+    }
+}

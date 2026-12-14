@@ -6,7 +6,7 @@
 |---|---|---|
 | P1.1 身份 | std::path、借用字符串 | 注入工作目录和 home，按 Unix 路径做词法规整，禁止查询文件系统或改变进程目录 |
 | P1.2 向量 | sha2 0.11.3、serde_json 1.0.157 | 已引入并精确锁定：SHA-256 复用库实现（`default-features=false`，仅固定输出摘要），JSON 只启用默认的 `std` 功能，只在测试中读取 `serde_json::Value`，17 个向量全部逐项验证、未知 kind 失败 |
-| P1.3 配置和日志 | serde 1.0.230、toml 1.2.3、tracing 0.1.44 | 先核对配置格式，按需启用派生。结构化日志只允许显式列出的元数据 |
+| P1.3 配置和日志 | toml 1.2.3、rustix 1.1.6（仅 `fs`）、serde_json 1.0.157（转生产） | 已引入并精确锁定：TOML 经通用表解析/编码（无派生宏），写锁经 rustix 安全 flock 接口。日志未引入 tracing：以标准库显式写入器复现基线的级别过滤、文本/JSON 格式与脱敏，属性仅限显式列出的元数据，避免全局状态与额外依赖面 |
 | P2 事件与进程内通信 | Tokio 1.54.2 | 先用单线程运行时和有界通道，仅按需开启 rt、sync、time、net、io-util。每进程共享运行时，同会话事件串行，禁止每个 token 建任务 |
 | P2 线协议 | Prost 0.14.6、prost-build、[protox](https://docs.rs/protox/latest/protox/) | 独立生成步骤用 protox 编译描述符，交给 compile_fds，固定生成器并复现零差异。生成代码通过工作区 lint。沿用现有帧，无需 gRPC |
 | P3 历史 | std::io::BufRead、serde_json、SQLite | 读行设字节上限，分页与索引分离。同步磁盘操作通过限并发的阻塞任务执行，超时后仍计入并发配额直到实际退出 |
@@ -40,3 +40,15 @@
 | 其余锁定项 | libc、serde、serde_derive、syn、quote、proc-macro2、unicode-ident 未进入本次目标的编译树。启用其他目标或派生宏前需复查 |
 
 本次编译树中 zmij 为 MIT，memchr 为 Unlicense 或 MIT，其余为 MIT 或 Apache-2.0。未启用过程宏或外部 C 构建。以上记录限定在依赖用途、构建脚本与 unsafe 边界，不代表对依赖所有源码完成安全审计。
+
+## P1.3 依赖审查记录
+
+本轮按 Cargo.lock 和 Linux x86_64 的 make tree 核对，经 `make lock-update` 定向更新后锁定新增 15 个包。生产依赖新增 toml 1.2.3（默认功能，经通用 `toml::Table`/`Value` 解析与编码，不启用派生宏）与 rustix 1.1.6（`default-features=false`，启用 `fs`、`process` 与 `std`），serde_json 1.0.157 由仅测试转为生产依赖（状态 JSON、事件尾读与日志 JSON 转义），sha2 不变。日志未引入 tracing，以标准库实现基线的结构化输出与脱敏。换目标平台、版本或功能集后重新审查。
+
+| 范围 | 功能和边界 |
+|---|---|
+| toml、toml_parser、toml_writer、toml_datetime、serde_spanned、winnow、serde_core | TOML 配置与工作区保存的解析/编码、日期时间值与跨度。五者均无构建脚本；toml_parser、winnow 等内部有 unsafe（字符串/字节扫描），业务层只经通用表 API 读写已知的字符串、整数、布尔、数组与表 |
+| rustix、bitflags、linux-raw-sys | 安全接口的 flock（探测与持有写锁）、错误与位标志、Linux 原始系统调用类型。rustix 构建脚本读取 target 环境变量，允许通过 rustc 或其包装器探测编译功能；linux-raw-sys 与 rustix 大量内部使用 unsafe 与内联汇编封装系统调用，业务层使用安全接口完成文件锁、真实 UID 和信号 0 存活探测。未启用 `use-libc` 后端 |
+| 锁内未进本次目标编译树项 | errno、libc、windows-sys、windows-link 为 rustix 的其他平台后端依赖；indexmap、hashbrown、equivalent 为 toml 的 `preserve_order` 可选依赖（默认关闭，经 `std` 的可选关联进入锁记录）。本次 Linux 目标未编译它们，启用其他目标或功能前需复查 |
+
+本次编译树中 winnow 为 MIT，其余新增项为 MIT 或 Apache-2.0，rustix 与 linux-raw-sys 为 Apache-2.0 WITH LLVM exception 或 Apache-2.0 或 MIT。未启用过程宏或外部 C 构建。以上记录限定在依赖用途、构建脚本与 unsafe 边界，不代表对依赖所有源码完成安全审计；尤其 rustix/linux-raw-sys 的系统调用封装按「经审查的边界」对待，业务层不自写 unsafe。

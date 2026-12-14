@@ -2,11 +2,11 @@
 
 目标是用 Rust 实现 Bridge、Relay 和开发工具，保持当前 Android 与 Neovim 的协议和用户行为。通过同一负载下的正确性、内存、延迟和构建成本对比，再决定是否替换 Go。
 
-**已完成实验环境和会话 ID 模块（P0 至 P1.2）。没有可用的 Bridge 或 Relay，不能部署。** 下一步做 P1.3 状态与配置。不要一次生成整个服务。
+**已完成实验环境、会话 ID 与状态/配置模块（P0 至 P1.3）。没有可用的 Bridge 或 Relay，不能部署。** 下一步做 P2 协议与订阅。不要一次生成整个服务。
 
 ## 技术栈
 
-固定 Rust 1.100.1 和 Edition 2024。已按阶段引入 `sha2`（SID 生成）与仅测试用的 `serde_json`，后续按阶段验证 Tokio、Prost、Axum、rustls 和 snow。SQLite 与 TLS 后端须单独审查。详见[技术栈与依赖准入](docs/tech-stack.md)。
+固定 Rust 1.100.1 和 Edition 2024。已按阶段引入 `sha2`（SID 生成）、`serde_json`（状态 JSON 与事件尾读）、`toml`（配置）与`rustix`（文件锁和进程探测），后续按阶段验证 Tokio、Prost、Axum、rustls 和 snow。SQLite 与 TLS 后端须单独审查。详见[技术栈与依赖准入](docs/tech-stack.md)。
 
 ## 开始工作
 
