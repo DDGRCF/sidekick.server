@@ -503,8 +503,9 @@ impl Driver for ClaudeDriver {
         events
     }
 
-    fn encode_prompt(&mut self, text: &str) -> String {
-        self.prompt_line(text)
+    fn encode_prompt(&mut self, text: &str) -> Option<String> {
+        // Claude 的 user 行不需要请求 id，可以直接写入。
+        Some(self.prompt_line(text))
     }
 
     fn encode_interrupt(&mut self) -> Option<String> {

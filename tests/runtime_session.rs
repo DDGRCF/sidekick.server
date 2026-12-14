@@ -105,8 +105,8 @@ impl Driver for FakeDriver {
         }
     }
 
-    fn encode_prompt(&mut self, text: &str) -> String {
-        format!("prompt {text}")
+    fn encode_prompt(&mut self, text: &str) -> Option<String> {
+        Some(format!("prompt {text}"))
     }
 
     fn encode_interrupt(&mut self) -> Option<String> {
@@ -138,7 +138,6 @@ fn start(script: &str, child: RecordingChild) -> Arc<AgentSession> {
         Box::new(FakeDriver),
         Box::new(child),
         output,
-        NOW,
     )
 }
 
@@ -184,7 +183,6 @@ fn prompts_interrupts_and_close_write_expected_lines() -> TResult {
         Box::new(FakeDriver),
         Box::new(child.clone()),
         output,
-        NOW,
     );
     // EOF 会关闭会话：这里直接验证关闭后的错误语义。
     wait_closed(&agent)?;
@@ -200,7 +198,6 @@ fn prompts_interrupts_and_close_write_expected_lines() -> TResult {
         Box::new(FakeDriver),
         Box::new(child2.clone()),
         output,
-        NOW,
     );
     agent2.send_prompt("first")?;
     agent2.interrupt()?;
@@ -227,7 +224,6 @@ fn requests_are_opened_and_resolved() -> TResult {
         Box::new(FakeDriver),
         Box::new(child),
         output,
-        NOW,
     );
     let session = agent.session();
     let subscription = session.subscribe_window(0, 0, false);
@@ -290,7 +286,6 @@ fn seeded_history_is_visible_before_any_event() -> TResult {
         Box::new(FakeDriver),
         Box::new(child),
         output,
-        NOW,
     );
     let session = agent.session();
     let messages = session.messages(0, 10);
@@ -348,8 +343,8 @@ impl Driver for RpcDriver {
         Vec::new()
     }
 
-    fn encode_prompt(&mut self, text: &str) -> String {
-        text.to_owned()
+    fn encode_prompt(&mut self, text: &str) -> Option<String> {
+        Some(text.to_owned())
     }
 }
 
@@ -363,7 +358,6 @@ fn rpc_request_resolves_from_response_line() -> TResult {
         Box::new(RpcDriver),
         Box::new(child.clone()),
         output,
-        NOW,
     );
     let id = agent.next_request_id();
     assert_eq!(id, 1, "首个请求 id 为 1");
@@ -405,7 +399,6 @@ fn rpc_request_times_out_and_closed_session_rejects() -> TResult {
         Box::new(RpcDriver),
         Box::new(child),
         output,
-        NOW,
     );
     let id = agent.next_request_id();
     let result = agent.rpc_request("{\"id\":1}", id, Duration::from_millis(50));
@@ -431,7 +424,6 @@ fn pending_requests_fail_when_process_exits() -> TResult {
         Box::new(RpcDriver),
         Box::new(RecordingChild::default()),
         output,
-        NOW,
     );
     let id = agent.next_request_id();
     let requester = {
@@ -448,5 +440,39 @@ fn pending_requests_fail_when_process_exits() -> TResult {
         }
         other => return Err(format!("期望进程退出错误，实际 {other:?}").into()),
     }
+    Ok(())
+}
+
+/// 需要请求 id 的驱动必须由编排层发送提示，直接 send_prompt 要被拒绝。
+struct OrchestratedOnlyDriver;
+
+impl Driver for OrchestratedOnlyDriver {
+    fn on_line(&mut self, _line: &str) -> Vec<DriverEvent> {
+        Vec::new()
+    }
+
+    fn encode_prompt(&mut self, _text: &str) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn orchestrated_driver_rejects_direct_prompt() -> TResult {
+    let (reader, writer) = std::io::pipe()?;
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(reader));
+    let agent = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(OrchestratedOnlyDriver),
+        Box::new(RecordingChild::default()),
+        output,
+    );
+    match agent.send_prompt("hi") {
+        Err(RuntimeError::Unsupported(message)) => {
+            assert!(message.contains("编排层"), "{message}");
+        }
+        other => return Err(format!("期望 Unsupported，实际 {other:?}").into()),
+    }
+    drop(writer);
+    agent.close("done");
     Ok(())
 }

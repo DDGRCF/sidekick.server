@@ -33,7 +33,10 @@ pub trait Driver: Send {
     fn on_line(&mut self, line: &str) -> Vec<DriverEvent>;
 
     /// 把用户提示编码成要写入 stdin 的一行。
-    fn encode_prompt(&mut self, text: &str) -> String;
+    ///
+    /// 返回 `None` 表示该驱动必须通过编排层（带请求 id 并用 `rpc_request` 等待
+    /// 响应）发送提示，直接写一行会产生缺 id 的非法请求。
+    fn encode_prompt(&mut self, text: &str) -> Option<String>;
 
     /// 取消当前轮次；不支持时返回 `None`。
     fn encode_interrupt(&mut self) -> Option<String> {

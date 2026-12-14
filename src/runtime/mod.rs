@@ -29,8 +29,6 @@ pub mod standard;
 
 /// 单行输出上限（与基线 scanner 缓冲一致）。
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
-/// 关闭时等待进程退出的上限。
-pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 运行时错误（边界处转成协议错误或本地 RPC 错误）。
 #[derive(Debug)]
@@ -163,8 +161,8 @@ impl AgentSession {
         driver: Box<dyn driver::Driver>,
         writer: Box<dyn ChildProcess>,
         mut output: Box<dyn BufRead + Send>,
-        now_ms: i64,
     ) -> Arc<Self> {
+        let now_ms = spec.now_ms;
         let session = Arc::new(SingleSession::new(spec.session_spec(), now_ms));
         if !spec.initial_messages.is_empty() {
             session.seed_messages(spec.initial_messages.clone(), now_ms);
@@ -403,6 +401,11 @@ impl AgentSession {
         let line = {
             let mut driver = lock(&self.driver);
             driver.encode_prompt(text)
+        };
+        let Some(line) = line else {
+            return Err(RuntimeError::Unsupported(
+                "该驱动必须通过编排层发送提示".to_owned(),
+            ));
         };
         self.write_line(&line)
     }

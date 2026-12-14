@@ -264,10 +264,10 @@ impl CodexDriver {
                 self.calls.insert(call_id.clone(), false);
                 self.status = "运行工具…".to_owned();
                 events.push(DriverEvent::Message(Box::new(crate::frames::Message {
-                    id: call_id,
+                    id: call_id.clone(),
                     role: Role::Assistant,
                     parts: vec![Part::ToolCall(ToolCallPart {
-                        call_id: String::new(),
+                        call_id,
                         name,
                         input_json: input,
                         status: ToolCallStatus::Running,
@@ -400,12 +400,10 @@ impl CodexSession {
         mode: RuntimeMode,
         timeout: std::time::Duration,
     ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
-        let now_ms = spec.now_ms;
         let resume = spec.resume_conversation.clone();
         let cwd = spec.cwd.clone();
         let driver = CodexDriver::new(mode);
-        let agent =
-            crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout, now_ms);
+        let agent = crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout);
 
         let initialize_id = agent.next_request_id();
         if let Err(err) = agent.rpc_request(
@@ -731,10 +729,9 @@ impl Driver for CodexDriver {
         events
     }
 
-    fn encode_prompt(&mut self, text: &str) -> String {
-        // 请求 id 由调用方通过 `turn_start_line` 生成；这里给出不带 id 的兜底，
-        // 正常路径由 `CodexSession::send_prompt` 使用 rpc_request。
-        self.turn_start_line(0, text)
+    fn encode_prompt(&mut self, _text: &str) -> Option<String> {
+        // turn/start 是请求：必须由 CodexSession 分配 id 并用 rpc_request 等待响应。
+        None
     }
 
     fn encode_interrupt(&mut self) -> Option<String> {

@@ -87,6 +87,7 @@ where
     let thread_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
         let mut previous_ids: Vec<String> = Vec::new();
+        let mut last_error: Option<String> = None;
         let mut sent: std::collections::HashMap<u64, [u8; 32]> = std::collections::HashMap::new();
         let mut initialised = false;
         loop {
@@ -95,6 +96,7 @@ where
             }
             match load() {
                 Ok(messages) => {
+                    last_error = None;
                     let ids: Vec<String> =
                         messages.iter().map(|message| message.id.clone()).collect();
                     let prefix_matches = ids.len() >= previous_ids.len()
@@ -139,8 +141,13 @@ where
                     initialised = true;
                 }
                 Err(err) => {
-                    if sender.send(WatchEvent::Error(err.to_string())).is_err() {
-                        return;
+                    let text = err.to_string();
+                    // 同一错误只发一次：文件被删或库被移走后不该每轮刷屏。
+                    if last_error.as_deref() != Some(text.as_str()) {
+                        if sender.send(WatchEvent::Error(text.clone())).is_err() {
+                            return;
+                        }
+                        last_error = Some(text);
                     }
                     // 读失败不等于历史变了：保持既有基线，等下一轮重试。
                     initialised = true;

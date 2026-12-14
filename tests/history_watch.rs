@@ -197,3 +197,24 @@ fn watch_stops_after_close() -> TResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn watch_reports_same_error_once() -> TResult {
+    let dir = temp_dir("err")?;
+    // 文件不存在：每次 load 都失败，但错误只应上报一次。
+    let missing = dir.join("missing.jsonl");
+    let watch = sidekick_core::history::watch::watch_messages(
+        move || sidekick_core::history::codex::parse_codex_file(&missing).map(|parsed| parsed.msgs),
+        Duration::from_millis(10),
+    );
+    match watch.recv_timeout(Duration::from_secs(2)) {
+        Some(WatchEvent::Error(_)) => {}
+        other => return Err(format!("期望错误事件，实际 {other:?}").into()),
+    }
+    // 后续同一错误必须被抑制（返回 None 或 Reset 都算没刷屏）。
+    let second = watch.recv_timeout(Duration::from_millis(200));
+    assert!(second.is_none(), "同一错误不应重复上报: {second:?}");
+    watch.close();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

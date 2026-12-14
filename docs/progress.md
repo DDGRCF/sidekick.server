@@ -252,3 +252,15 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_acp.rs` 6 项（工具规格与 `agy` 别名、握手请求行、会话响应与 prompt/cancel 行、思考/正文/工具更新、权限选项映射与未知决策、用量与响应识别）。测试总数 180。
 - 未测/差异：未实现 `session/load` 的回放捕获（`beginReplayCapture`/`recordReplayText`）、`available_commands_update` 的命令表、`_x.ai/*` Grok 专用通知与模型上下文窗口推断、`AcpSession` 编排层；真实二进制联调未做。
 - 下一项：`AcpSession`/`ClaudeSession` 编排 + 各工具的模型与额度能力（`quota*.go`、`commands.go`、`agent_default.go`），再进入 P5 桥接层。
+
+## 2026-12-14 · 目录结构与逻辑审查（ponytail）
+
+- 范围：`src/`（含 `history/`、`runtime/`）、`tests/`、`fixtures/`、`docs/`、`tools/` 与 README。按「正确 → 安全 → 负载 → 测试 → 精简」读连接代码，不只看 diff。
+- 结构结论：分层合理（身份 → 状态/配置 → 协议/会话 → 历史 → 运行时），`tests/` 与被测模块基本一一对应；不拆 crate 符合 AGENTS 的「先用模块划分」。发现并处理三处结构问题：README 缺目录说明（已补「目录结构」一节）、`fixtures/history/` 下三份重复且未被引用的样本目录（已删）、`runtime/acp.rs` 与 `runtime/mod.rs` 有未使用的公开辅助与常量（已删）。
+- 逻辑必修（已修）：
+  1. codex `item/started` 生成的 `ToolCallPart.call_id` 被留空，而结果消息用的是 item id → 工具结果永远配不上、状态停在 RUNNING。已回填并加回归断言。
+  2. `Driver::encode_prompt` 返回 `String`，codex/ACP 只能用 id=0 拼 `turn/start`/`session/prompt`，直接调 `AgentSession::send_prompt` 会写出缺 id 的非法请求。改为返回 `Option`：需要请求 id 的驱动返回 `None`，`send_prompt` 明确报 Unsupported；新增用例锁定该行为。
+  3. `AgentSession::start(..., now_ms)` 与 `LaunchSpec.now_ms` 双入口，易漂移。去掉参数，统一用 spec。
+  4. `history::watch` 读失败每轮上报，会话被删后会持续刷错误事件。改为同一错误只发一次，新增用例。
+- 记录未改（判断为非问题或已记录）：`config::expand_home` 与 `history::expand_home` 语义不同（前者空 home 报错、后者原样返回），分别对应基线的不同调用点，保留两份并在文档说明；`AcpSpec::for_tool` 目前只被测试使用，留给下一步的 `AcpSession` 编排；`fixtures/bridge/devin_capture.txt` 与 `fixtures/noise/` 为尚未迁移的 P5/P6 用例保留的基线样本。
+- 验证：`make verify` 退出 0（1.100.1 + `pipefail`），测试 182 项通过。

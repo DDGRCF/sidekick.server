@@ -14,8 +14,8 @@
 use serde_json::{Value, json};
 
 use crate::frames::{
-    Message, Part, Role, RuntimeRequest, RuntimeRequestKind, RuntimeRequestOption, SessionConfig,
-    StreamingDraft, TextPart, ThinkingPart, ToolCallPart, ToolCallStatus, ToolResultPart,
+    Message, Part, Role, RuntimeRequest, RuntimeRequestKind, RuntimeRequestOption, StreamingDraft,
+    ToolCallPart, ToolCallStatus, ToolResultPart,
 };
 use crate::runtime::DriverEvent;
 use crate::runtime::driver::Driver;
@@ -567,40 +567,12 @@ impl Driver for AcpDriver {
         events
     }
 
-    fn encode_prompt(&mut self, text: &str) -> String {
-        self.prompt_line("", text)
+    fn encode_prompt(&mut self, _text: &str) -> Option<String> {
+        // session/prompt 是请求：由 AcpSession 分配 id 并等待响应。
+        None
     }
 
     fn encode_interrupt(&mut self) -> Option<String> {
         Some(self.cancel_line())
     }
-}
-
-/// 会话结束（ACP 的 `session/prompt` 响应或进程退出）时收尾草稿。
-pub fn turn_finished_events(driver: &AcpDriver) -> Vec<DriverEvent> {
-    vec![
-        DriverEvent::Draft(Box::new(StreamingDraft {
-            active: false,
-            ..driver.current_draft()
-        })),
-        DriverEvent::Config(Box::new(SessionConfig {
-            is_running: false,
-            model: driver.model.clone(),
-            ..Default::default()
-        })),
-    ]
-}
-
-/// 便于测试与编排层复用的纯文本消息构造。
-pub fn text_part(text: &str) -> Part {
-    Part::Text(TextPart {
-        text: text.to_owned(),
-    })
-}
-
-/// 便于测试与编排层复用的思考部件构造。
-pub fn thinking_part(text: &str) -> Part {
-    Part::Thinking(ThinkingPart {
-        text: text.to_owned(),
-    })
 }
