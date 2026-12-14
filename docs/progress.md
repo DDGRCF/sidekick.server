@@ -164,3 +164,12 @@
 - 验证：`make verify` 退出 0；新增 `tests/history_devin.rs` 3 项（主链与死分支、隐藏会话过滤、工具配对与分页；摘要缓存失效；Roots 与缺库行为）。测试总数 135。
 - 未测/差异：Watch 未实现（基线是 120ms 轮询 + 廉价 probe，待 P5 接入消费方后补）；`message_nodes` 的 `row_id` 增量缓存未做，列表每次按需读主链。
 - 下一项：antigravity（summaries.db + brain 日志）与 opencode（SQLite + JSON）两个 Provider，之后是 Watch 与 P4。
+
+## 2026-12-14 · P3.9 Antigravity Provider
+
+- 任务与基线：起始 HEAD 为 646b6c4。对照 `internal/history/antigravity.go` 与 `history_test.go` 的 `createTestAntigravityRoot`、`TestRegistryAndAntigravity`、`TestAntigravityOrderingAndToolResultPairing`、`TestAntigravityDeduplicatesStepIndexAndDefersToolCompletionUntilGeneric`。
+- 实现：`src/history/antigravity.rs`。列表优先 `conversation_summaries.db`（只读 + 3 秒 busy timeout；`parent_conversation_id` 非空的子会话不进列表；`step_count>0` 作消息数；标题空时用 `preview`），数据库缺失时回落 `brain/` 目录扫描并用 transcript 解析结果。transcript 解析先按行收集记录并对同一 `step_index` 做**原位替换**（保留首次出现位置），再跑状态机：`USER_INPUT`/`USER_EXPLICIT` 清洗 `<USER_REQUEST>` 与元数据块；`PLANNER_RESPONSE` 输出思考/正文并把每个 tool_call 记为 RUNNING；`GENERIC` 按 `unpaired` 队列配对，错误行把状态置 FAILED 并把错误文本并入输出；`SYSTEM_MESSAGE` 在无待配对调用时收尾剩余后台调用；`CHECKPOINT` 跳过。工具状态改在消息创建后统一回写（此前直接改局部 map 导致状态丢失，已修）。时间戳支持 RFC3339 与空格分隔格式（无时区按 UTC）。`workspace_uris` 解析 `file://` 与百分号编码。
+- 缓存：transcript 走 `TranscriptCache` + `AntigravityState`（记录累积、快照时重跑状态机），因此追加行与快照替换都能增量处理。
+- 验证：`make verify` 退出 0；新增 `tests/history_antigravity.rs` 4 项（summaries 列表与子会话过滤、固定 transcript 的消息与工具配对、step 快照原位替换、时间戳与 Roots、错误结果与未配对调用收尾）。测试总数 139。
+- 未测/差异：`TestAntigravityBackgroundRunningGenericFinalizesOnSubsequentStep` 的完整断言只覆盖到「下一步收尾」这一条；Watch 仍未实现。
+- 下一项：最后一个 SQLite Provider——OpenCode，随后 Watch 与 P4。

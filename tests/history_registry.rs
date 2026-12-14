@@ -222,7 +222,15 @@ fn find_and_unsupported_tool_errors() -> TResult {
     }
     assert_eq!(
         registry.providers(),
-        vec!["codex", "claude", "pi", "omp", "grok", "devin"]
+        vec![
+            "codex",
+            "claude",
+            "pi",
+            "omp",
+            "grok",
+            "devin",
+            "antigravity"
+        ]
     );
     let _ = fs::remove_dir_all(&root);
     Ok(())

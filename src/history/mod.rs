@@ -10,6 +10,7 @@
 
 use serde_json::Value;
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod devin;

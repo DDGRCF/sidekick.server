@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::frames::{HistoryEntry, Message};
+use crate::history::antigravity::AntigravityParser;
 use crate::history::claude::ClaudeParser;
 use crate::history::codex::CodexParser;
 use crate::history::devin::DevinParser;
@@ -43,7 +44,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 用默认 Provider 集合构造（当前阶段：codex、claude、pi、omp、grok、devin）。
+    /// 用默认 Provider 集合构造（当前阶段：codex、claude、pi、omp、grok、devin、antigravity）。
     pub fn new(cfgs: HashMap<String, ToolCfg>) -> Self {
         Self::with_parsers(
             vec![
@@ -53,6 +54,7 @@ impl Registry {
                 Box::new(TreeJsonlParser::omp()),
                 Box::new(GrokParser),
                 Box::new(DevinParser),
+                Box::new(AntigravityParser),
             ],
             cfgs,
         )
