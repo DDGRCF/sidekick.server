@@ -408,3 +408,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_chat_trace.rs` 5 项：标识截断（含中文）、seq 极值、env 解析、统计窗口落盘字段与空窗口静默、verbose 对 Debug 级别的影响。测试总数 298。
 - 未测/差异：`dispatch.go`/`service.go`/`remote.go` 的调用点待迁移；`qr.go` 仍因缺离线 crate 未做。
 - 下一项：`dispatch.go`（帧分派）——先看它对 Service 的耦合面。
+
+## 2026-12-14 · P5.6 帧串行化分派
+
+- 任务与基线：起始 HEAD 为 5cf4d7f。对照 `internal/bridge/dispatch.go` 与 `dispatch_test.go`（顺序保持、慢键不阻塞）。
+- 实现：`src/bridge/dispatch.rs`。用 `Arc<Mutex<HashMap<String, Vec<DispatchJob>>>>` + 活跃键列表表达 Go 的 `keyQueue` 单排空者语义；排空线程在队列空时移除键并退出（删除只在空队列发生，故并发 `dispatch` 不会丢任务）；`frame_order_key` 与基线逐条对应，含 `\x00` 分隔与 `trim`。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_dispatch.rs` 4 项：4 键×50 任务顺序保持、慢键阻塞时其它键与空键照常完成且第二个同键任务不抢跑、7 类会话帧键、agent-default/start/upload 键形状 + 紧急帧空键。测试总数 302。
+- 未测/差异：`dispatch.go` 与 Noise 读循环的接线要等 `service.go`/`noise` 迁移。
+- 下一项：`service.go` 骨架（配置校验、审计、帧路由入口），这是 bridge 剩余大部分模块的依赖点。

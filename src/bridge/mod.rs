@@ -6,5 +6,6 @@
 pub mod agent_defaults;
 pub mod chat_trace;
 pub mod dialog;
+pub mod dispatch;
 pub mod prose_tail;
 pub mod streaming_draft;
