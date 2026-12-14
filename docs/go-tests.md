@@ -152,14 +152,14 @@
 | `internal/e2etest/e2e_features_test.go` | `TestE2EChatStreamingDraftOverNoiseWSS` | 待迁移 |
 | `internal/e2etest/e2e_test.go` | `TestFullInProcessE2E` | 待迁移 |
 | `internal/history/codex_event_msg_test.go` | `TestCodexOnlyResponseItemsAdvanceSequence` | 待迁移 |
-| `internal/history/fast_index_test.go` | `TestCleanUserPromptAndCodexSystemFilter` | 部分：`tests/history_core.rs::clean_user_prompt_strips_harness_envelopes`（清洗规则）；Codex List/Find/Messages 部分待 P3.2 |
-| `internal/history/fast_index_test.go` | `TestFastCodexLargeFileSummaryAndFind` | 待迁移 |
+| `internal/history/fast_index_test.go` | `TestCleanUserPromptAndCodexSystemFilter` | `tests/history_core.rs::clean_user_prompt_strips_harness_envelopes`（清洗规则）、`tests/history_codex.rs::codex_filters_harness_envelopes_and_keeps_dialogue`（Codex List/Find/Messages 与 user+assistant 计数） |
+| `internal/history/fast_index_test.go` | `TestFastCodexLargeFileSummaryAndFind` | `tests/history_codex.rs::codex_large_file_uses_head_tail_summary` |
 | `internal/history/grok_incremental_test.go` | `TestGrokIncrementalEquivalence` | 待迁移 |
 | `internal/history/grok_incremental_test.go` | `TestGrokIncrementalPendingAndPartial` | 待迁移 |
 | `internal/history/history_test.go` | `TestProvidersTable` | 待迁移 |
 | `internal/history/history_test.go` | `TestCodexWatchAppendAndTruncateReset` | 待迁移 |
 | `internal/history/history_test.go` | `TestDevinWatchMainChainSwitchReset` | 待迁移 |
-| `internal/history/history_test.go` | `TestRegistryAndAntigravity` | 待迁移 |
+| `internal/history/history_test.go` | `TestRegistryAndAntigravity` | 部分：`tests/history_registry.rs::find_and_unsupported_tool_errors`、`list_history_sorts_filters_and_pages`（注册表聚合/定位）；Antigravity Provider 待 P3.3 |
 | `internal/history/history_test.go` | `TestAntigravityOrderingAndToolResultPairing` | 待迁移 |
 | `internal/history/history_test.go` | `TestPaginateMessagesBeforeWindow` | `tests/history_core.rs::paginate_mirrors_go_window_cases` |
 | `internal/history/history_test.go` | `TestGetMessagesPageLatestSeqAbove500AndCache` | 待迁移 |
@@ -179,7 +179,7 @@
 | `internal/history/opencode_test.go` | `TestOpenCodeFindAndMessages` | 待迁移 |
 | `internal/history/opencode_test.go` | `TestOpenCodeRegistryIntegration` | 待迁移 |
 | `internal/history/stream_watch_test.go` | `TestAntigravityWatchEmitsInPlaceStepUpdates` | 待迁移 |
-| `internal/history/window_test.go` | `TestTranscriptCacheBudget` | 待迁移：解析结果 LRU（含 inode/offset 增量状态）属 P3.2 |
+| `internal/history/window_test.go` | `TestTranscriptCacheBudget` | 待迁移：解析结果 LRU（含 inode/offset 增量状态）属 P3.3 |
 | `internal/history/window_test.go` | `TestTranscriptWindowSparse` | `tests/history_core.rs::paginate_handles_sparse_sequences_and_limit_caps` |
 | `internal/launch/launch_test.go` | `TestLauncherPrepareAndCleanup` | 待迁移 |
 | `internal/logging/logging_test.go` | `TestParseLevel` | `tests/logging.rs::parse_level_matches_go` |

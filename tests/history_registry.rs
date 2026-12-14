@@ -1,0 +1,223 @@
+//! 注册表：聚合列表、游标分页、TTL 缓存、定位与 GetMessagesPage 语义。
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use sidekick_core::history::registry::Registry;
+use sidekick_core::history::{HistoryError, ToolCfg};
+
+type TResult = Result<(), Box<dyn std::error::Error>>;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sk-reg-{tag}-{unique}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn write_codex(path: &Path, id: &str, cwd: &str, ts: &str, text: &str) -> TResult {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = format!(
+        "{}\n{}\n",
+        format_args!(
+            r#"{{"timestamp":"{ts}","type":"session_meta","payload":{{"id":"{id}","cwd":"{cwd}"}}}}"#
+        ),
+        format_args!(
+            r#"{{"timestamp":"{ts}","type":"response_item","payload":{{"type":"message","id":"m1","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}}}"#
+        )
+    );
+    fs::write(path, body)?;
+    Ok(())
+}
+
+fn registry(root: &Path) -> Registry {
+    let cfg = ToolCfg::with_root(root.to_string_lossy().to_string());
+    Registry::new(HashMap::from([("codex".to_owned(), cfg)]))
+}
+
+#[test]
+fn list_history_sorts_filters_and_pages() -> TResult {
+    let root = temp_dir("list")?;
+    write_codex(
+        &root.join("2026/11/23/rollout-a.jsonl"),
+        "conv-a",
+        "/tmp/ws",
+        "2026-11-23T10:00:00Z",
+        "older",
+    )?;
+    write_codex(
+        &root.join("2026/11/24/rollout-b.jsonl"),
+        "conv-b",
+        "/tmp/ws",
+        "2026-11-24T10:00:00Z",
+        "newer",
+    )?;
+    write_codex(
+        &root.join("2026/11/25/rollout-c.jsonl"),
+        "conv-c",
+        "/tmp/other",
+        "2026-11-25T10:00:00Z",
+        "elsewhere",
+    )?;
+
+    let registry = registry(&root);
+    assert!(registry.supports_structured("codex"));
+    // 别名必须与正式名等价（当前 antigravity 尚未注册，两者同为 false）。
+    assert_eq!(
+        registry.supports_structured("agy"),
+        registry.supports_structured("antigravity")
+    );
+    assert!(!registry.supports_structured("claude"));
+
+    // 全部工具、全部 cwd、按 updated 降序；limit=2 分页。
+    let (page, next) = registry.list_history("", "", 2, "", 1_000);
+    let ids: Vec<&str> = page
+        .iter()
+        .filter_map(|entry| entry.conversation.as_ref().map(|c| c.id.as_str()))
+        .collect();
+    assert_eq!(ids, vec!["conv-c", "conv-b"]);
+    assert!(!next.is_empty(), "还有第二页");
+
+    let (page2, next2) = registry.list_history("", "", 2, &next, 1_000);
+    let ids2: Vec<&str> = page2
+        .iter()
+        .filter_map(|entry| entry.conversation.as_ref().map(|c| c.id.as_str()))
+        .collect();
+    assert_eq!(ids2, vec!["conv-a"]);
+    assert!(next2.is_empty(), "末页无游标");
+
+    // cwd 过滤只保留同目录会话。
+    let (same_cwd, _) = registry.list_history("codex", "/tmp/ws", 10, "", 2_000);
+    assert_eq!(same_cwd.len(), 2);
+
+    // limit 0 取默认，上限 200。
+    let (all, _) = registry.list_history("", "", 0, "", 3_000);
+    assert_eq!(all.len(), 3);
+
+    // 非法游标按 0 处理，不 panic。
+    let (fallback, _) = registry.list_history("", "", 1, "!!!not-base64", 4_000);
+    assert_eq!(fallback.len(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn list_cache_respects_ttl_and_invalidation() -> TResult {
+    let root = temp_dir("cache")?;
+    write_codex(
+        &root.join("rollout-a.jsonl"),
+        "conv-a",
+        "/tmp/ws",
+        "2026-11-23T10:00:00Z",
+        "hello",
+    )?;
+    let registry = registry(&root);
+    let (first, _) = registry.list_history("codex", "", 10, "", 10_000);
+    assert_eq!(first.len(), 1);
+
+    // TTL 内删除文件仍返回缓存结果。
+    fs::remove_dir_all(&root)?;
+    let (cached, _) = registry.list_history("codex", "", 10, "", 10_500);
+    assert_eq!(cached.len(), 1, "2 秒内应命中缓存");
+
+    // TTL 过期后重新枚举（文件已删除）。
+    let (expired, _) = registry.list_history("codex", "", 10, "", 12_100);
+    assert!(expired.is_empty(), "过期后应重新扫描");
+
+    // 重建文件，但 TTL 内仍是空结果（缓存刚在 12_100 刷新）。
+    write_codex(
+        &root.join("rollout-a.jsonl"),
+        "conv-a",
+        "/tmp/ws",
+        "2026-11-23T10:00:00Z",
+        "hello",
+    )?;
+    let (still_cached, _) = registry.list_history("codex", "", 10, "", 12_300);
+    assert!(still_cached.is_empty(), "TTL 内沿用上次扫描结果");
+
+    // 显式失效立即生效。
+    registry.invalidate_list_cache();
+    let (again, _) = registry.list_history("codex", "", 10, "", 12_400);
+    assert_eq!(again.len(), 1);
+
+    fs::remove_dir_all(&root)?;
+    registry.invalidate_list_cache();
+    let (after_invalidate, _) = registry.list_history("codex", "", 10, "", 12_500);
+    assert!(after_invalidate.is_empty(), "invalidate 后必须重新枚举");
+    Ok(())
+}
+
+#[test]
+fn get_messages_page_reports_latest_seq_beyond_page_cap() -> TResult {
+    let root = temp_dir("latest")?;
+    let path = root.join("rollout-big.jsonl");
+    let mut body = String::from(
+        r#"{"timestamp":"2026-12-01T00:00:00Z","type":"session_meta","payload":{"id":"pi-big-1","cwd":"/tmp/proj"}}"#,
+    );
+    body.push('\n');
+    for index in 1..=550 {
+        body.push_str(&format!(
+            r#"{{"timestamp":"2026-12-01T00:00:01Z","type":"response_item","payload":{{"type":"message","id":"m{index}","role":"user","content":[{{"type":"input_text","text":"msg {index}"}}]}}}}"#
+        ));
+        body.push('\n');
+    }
+    fs::write(&path, body)?;
+
+    let registry = registry(&root);
+    let (messages, more, latest, cwd) =
+        registry.get_messages_page("codex", "pi-big-1", 0, 0, 40)?;
+    assert_eq!(messages.len(), 40);
+    assert!(more);
+    assert_eq!(latest, 550, "尾页最新序号");
+    assert_eq!(cwd, "/tmp/proj");
+
+    // 增量同步在 latest=550 时不能把 latest 报小（否则客户端会误判 reset）。
+    let (idle, idle_more, idle_latest, _) =
+        registry.get_messages_page("codex", "pi-big-1", 550, 0, 500)?;
+    assert!(idle.is_empty());
+    assert!(!idle_more);
+    assert_eq!(idle_latest, 550);
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn find_and_unsupported_tool_errors() -> TResult {
+    let root = temp_dir("find")?;
+    write_codex(
+        &root.join("rollout-a.jsonl"),
+        "conv-a",
+        "/tmp/ws",
+        "2026-11-23T10:00:00Z",
+        "hello",
+    )?;
+    let registry = registry(&root);
+    let (handle, parser) = registry.find("codex", "conv-a")?;
+    assert_eq!(handle.conversation_id, "conv-a");
+    assert_eq!(handle.cwd, "/tmp/ws");
+    assert_eq!(parser.provider(), "codex");
+
+    match registry.find("codex", "missing") {
+        Err(HistoryError::NotFound) => {}
+        Err(other) => return Err(format!("期望 NotFound, 实际 {other}").into()),
+        Ok(_) => return Err("期望 NotFound, 实际成功".into()),
+    }
+    match registry.find("claude", "conv-a") {
+        Err(HistoryError::UnsupportedTool(tool)) => assert_eq!(tool, "claude"),
+        Err(other) => return Err(format!("期望 UnsupportedTool, 实际 {other}").into()),
+        Ok(_) => return Err("期望 UnsupportedTool, 实际成功".into()),
+    }
+    assert_eq!(registry.providers(), vec!["codex"]);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

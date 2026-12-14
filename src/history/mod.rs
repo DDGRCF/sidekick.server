@@ -10,6 +10,184 @@
 
 use serde_json::Value;
 
+pub mod codex;
+pub mod jsonl;
+pub mod media;
+pub mod registry;
+pub mod tool_status;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// 历史层错误。接口边界把它们转成协议错误码或本地 RPC 错误。
+#[derive(Debug)]
+pub enum HistoryError {
+    /// 在配置的根目录下找不到该会话。
+    NotFound,
+    /// 文件系统读写失败。
+    Io(std::io::Error),
+    /// 文件内容不符合该 Provider 的格式。
+    Parse(String),
+    /// 工具没有结构化历史解析器。
+    UnsupportedTool(String),
+}
+
+impl std::fmt::Display for HistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "conversation not found"),
+            Self::Io(err) => write!(f, "io error: {err}"),
+            Self::Parse(message) => write!(f, "parse error: {message}"),
+            Self::UnsupportedTool(tool) => write!(f, "unsupported history tool {tool:?}"),
+        }
+    }
+}
+
+impl std::error::Error for HistoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for HistoryError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// 一个具体会话的存储位置（`Path` 只在本地使用，不对外发送）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Handle {
+    /// Provider 名（`codex`/`claude`/`pi`/…）。
+    pub provider: String,
+    /// Provider 侧的会话 id。
+    pub conversation_id: String,
+    /// 会话文件（或数据库）路径。
+    pub path: PathBuf,
+    /// 会话工作目录。
+    pub cwd: String,
+    /// 是否可在原位续聊。
+    pub resumable: bool,
+}
+
+/// 列表摘要缓存项（按 provider+路径缓存，按大小与修改时间失效）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedSummary {
+    /// 命中时的文件大小。
+    pub size: i64,
+    /// 命中时的修改时间（Unix 纳秒）。
+    pub mod_nano: i64,
+    /// 解析出的会话 id（可能为空）。
+    pub id: String,
+    /// 解析出的 cwd。
+    pub cwd: String,
+    /// 生成的列表条目（id 为空时为 None）。
+    pub entry: Option<crate::frames::HistoryEntry>,
+}
+
+/// 列表摘要缓存：只保存按文件大小+修改时间校验后的摘要，不做隐式全局状态。
+#[derive(Debug, Default)]
+pub struct SummaryCache {
+    inner: Mutex<HashMap<String, CachedSummary>>,
+}
+
+impl SummaryCache {
+    /// 创建空缓存。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 读取缓存项；文件已变化（大小或修改时间不同）则视为未命中。
+    pub fn get(&self, key: &str, size: i64, mod_nano: i64) -> Option<CachedSummary> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = guard.get(key)?;
+        if cached.size == size && cached.mod_nano == mod_nano {
+            Some(cached.clone())
+        } else {
+            None
+        }
+    }
+
+    /// 写入缓存项。
+    pub fn put(
+        &self,
+        key: String,
+        size: i64,
+        mod_nano: i64,
+        id: &str,
+        cwd: &str,
+        entry: Option<crate::frames::HistoryEntry>,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(
+            key,
+            CachedSummary {
+                size,
+                mod_nano,
+                id: id.to_owned(),
+                cwd: cwd.to_owned(),
+                entry,
+            },
+        );
+    }
+}
+
+/// 一个 Provider 的历史解析接口。
+///
+/// 实现者只依赖注入的根目录与缓存，不读隐式全局状态；`watch` 等实时能力
+/// 在实现增量解析后单独加。
+pub trait Parser: Send + Sync {
+    /// Provider 名（用于注册表键与 `tool` 字段）。
+    fn provider(&self) -> &'static str;
+    /// 该 Provider 的候选根目录（按顺序尝试）。
+    fn roots(&self, cfg: &ToolCfg) -> Vec<PathBuf>;
+    /// 枚举根目录下的会话列表。
+    ///
+    /// # Errors
+    /// 根目录不可读或解析失败时返回错误；单个损坏文件应被跳过。
+    fn list(
+        &self,
+        root: &Path,
+        cache: &SummaryCache,
+    ) -> Result<Vec<crate::frames::HistoryEntry>, HistoryError>;
+    /// 在根目录下定位会话。
+    ///
+    /// # Errors
+    /// 找不到时返回 [`HistoryError::NotFound`]。
+    fn find(
+        &self,
+        root: &Path,
+        conv_id: &str,
+        cache: &SummaryCache,
+    ) -> Result<Handle, HistoryError>;
+    /// 读取会话消息窗口。
+    ///
+    /// # Errors
+    /// 文件不可读或解析失败时返回错误。
+    fn messages(
+        &self,
+        handle: &Handle,
+        after_seq: u64,
+        before_seq: u64,
+        limit: u32,
+    ) -> Result<(Vec<crate::frames::Message>, bool), HistoryError>;
+}
+
+/// 工具名归一化：`agy` 是 `antigravity` 的别名。
+pub fn normalize_tool(tool: &str) -> &str {
+    if tool == "agy" { "antigravity" } else { tool }
+}
+
 /// `HistoryEntry.preview` 的最大字符数（与基线 `MaxPreviewRunes` 一致）。
 pub const MAX_PREVIEW_RUNES: usize = 160;
 /// 工具输出保留的最大字节数（与基线 `MaxToolOutputBytes` 一致）。
@@ -22,6 +200,8 @@ pub struct ToolCfg {
     pub root: String,
     /// 环境覆盖，优先于进程环境。
     pub env: std::collections::BTreeMap<String, String>,
+    /// 用于展开 `~` 的 home 目录（注入，便于测试与隔离）。
+    pub home: String,
 }
 
 impl ToolCfg {
@@ -30,6 +210,7 @@ impl ToolCfg {
         Self {
             root: root.into(),
             env: std::collections::BTreeMap::new(),
+            home: String::new(),
         }
     }
 }

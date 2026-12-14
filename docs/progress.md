@@ -98,3 +98,13 @@
 - 验证：`make verify` 退出 0。新增 8 项测试（`tests/history_core.rs`），覆盖基线分页四类游标、缺号序列、limit 上限、ANSI/Markdown/160 字符封顶、64 KiB UTF-8 边界截断、RFC3339 与秒/毫秒归一化、最后预览跳过工具与思考部件、harness 信封清洗（含 `<USER_REQUEST>` 优先、`permissions instructions`、`t3_code_*`）。
 - 未测：尚未实现 Provider（List/Find/Messages/Watch）、Registry 聚合与解析缓存，因此 `TestProvidersTable`、`TestTranscriptCacheBudget`、`TestCleanUserPromptAndCodexSystemFilter` 的解析部分仍待迁移。
 - 下一项：P3.2（Codex Provider + Registry）。先按 `internal/history/codex.go`、`codex_incremental.go`、`registry.go`、`fast_index.go` 的摘要与句柄缓存语义实现，再用 `internal/history/testdata/codex` 固定样本与 `fast_index_test.go` 的两条断言验收。
+
+## 2026-12-14 · P3.2 Codex Provider 与注册表
+
+- 任务与基线：起始 HEAD 为 aeabe75。对照基线 `internal/history/codex.go`、`codex_incremental.go`、`tool_status.go`、`fast_index.go`（文件扫描与头尾摘要）、`registry.go`，以及 `fast_index_test.go` 两个用例、`history_test.go::TestRegistryAndAntigravity`、`TestGetMessagesPageLatestSeqAbove500AndCache`。
+- 实现：`src/history/codex.rs` 复现逐行状态机（session_meta 给 id/cwd、turn_context 给模型、只有 response_item 消耗序号、通知事件不占号），消息/思考/工具调用/工具输出的归一化与基一致；用户消息经 `clean_user_prompt` 过滤注入信封；工具输出按 64 KiB 截断并在 UA 前标记 `truncated`。列表摘要按大小分流：≤256 KiB 整份解析，否则只读头 128 KiB + 尾 96 KiB，且头段负责标题、尾段负责预览；`updated_ms` 缺失时回落到文件修改时间，`created_ms` 缺失时回落到 `updated_ms`，估算条数取 `size/2048` 与预览条数的较大值。`Find` 分两趟：文件名含会话 id 的走头部 32 KiB/10 行；其余优先命中摘要缓存，否则同样读头部。
+- `src/history/jsonl.rs` 用 `read_dir` 递归代替 `WalkDir`，头尾读取用 `take` 限流并按行首对齐丢弃半行；`src/history/media.rs` 自带 base64 解码，只接受 `image/*` 的 base64，用 SHA-256 前 12 字节做媒体 id；`src/history/tool_status.rs` 按时间顺序配对，在途调用保持 RUNNING、错误结果转 FAILED、无结果调用在对话推进时收尾 COMPLETED。
+- `src/history/registry.rs`：列表按 2 秒 TTL 缓存（时钟注入，`invalidate_list_cache` 可显式失效）、`cwd` 过滤、`limit` 默认 50/上限 200、base64url 无填充游标分页；`find` 按 Root 顺序尝试；`get_messages_page` 复现「窗口非空且未给 before 时取窗口末条 seq，否则在 after 命中空页时回读 1 条尾部」的 latest 语义，避免 >500 条会话的假 reset。
+- 与基线的已知差异：没有进程级全局缓存（摘要缓存与列表缓存都挂在 `Registry` 实例上）；聚合列表串行遍历 Provider 而非并发 goroutine（当前只注册 codex）；`Find` 尚未加基线那层句柄缓存；解析结果 LRU 与增量 offset 解析未实现，因此 `Messages` 每次整份重解析。
+- 验证：`make verify` 退出 0。新增 `tests/history_codex.rs`（9 项：harness 过滤、大文件头尾摘要、工具配对与 70 KiB 截断、not found、分页窗口、Roots 注入、基线固定样本逐字段、媒体部件、工具状态收尾）与 `tests/history_registry.rs`（4 项：排序/过滤/分页/非法游标、TTL 与失效、latest 序号 >500、unsupported tool）。基线固定样本存于 `fixtures/history/codex/`，与 `internal/history/testdata/codex/...` 逐字节一致。
+- 下一项：P3.3 增量解析与 Watch（LRU 缓存、半行追加、截断重置），随后按 Provider 推进 claude/pi/omp/grok/antigravity/opencode/devin。

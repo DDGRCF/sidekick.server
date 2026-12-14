@@ -1,0 +1,383 @@
+//! Codex rollout 解析：harness 过滤、大文件头/尾摘要、列表/定位/分页与工具状态配对。
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use sidekick_core::frames::{Part, Role, ToolCallStatus};
+use sidekick_core::history::codex::{CodexParser, parse_codex_file};
+use sidekick_core::history::tool_status::reconcile_tool_call_statuses;
+use sidekick_core::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg};
+
+type TResult = Result<(), Box<dyn std::error::Error>>;
+type TDir = Result<PathBuf, Box<dyn std::error::Error>>;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_dir(tag: &str) -> TDir {
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sk-hist-{tag}-{unique}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn write(path: &Path, text: &str) -> TResult {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// 基线 `TestCleanUserPromptAndCodexSystemFilter` 的等价断言。
+#[test]
+fn codex_filters_harness_envelopes_and_keeps_dialogue() -> TResult {
+    let root = temp_dir("clean")?;
+    let lines = [
+        r#"{"timestamp":"2026-11-26T10:00:00Z","type":"session_meta","payload":{"id":"clean-1","cwd":"/home/r/Scripts/demo"}}"#,
+        r#"{"timestamp":"2026-11-26T10:00:01Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are Codex..."}]}}"#,
+        r#"{"timestamp":"2026-11-26T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context><cwd>/home/r</cwd></environment_context>"}]}}"#,
+        r#"{"timestamp":"2026-11-26T10:00:03Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Real user question"}]}}"#,
+        r#"{"timestamp":"2026-11-26T10:00:04Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Clean answer."}]}}"#,
+    ];
+    write(
+        &root.join("rollout-20261126-clean-1.jsonl"),
+        &format!("{}\n", lines.join("\n")),
+    )?;
+
+    let parser = CodexParser;
+    let cache = SummaryCache::new();
+    let entries = parser.list(&root, &cache)?;
+    assert_eq!(entries.len(), 1, "entries={entries:?}");
+    assert_eq!(entries[0].title, "Real user question");
+    assert_eq!(entries[0].tool, "codex");
+    assert_eq!(
+        entries[0].conversation.as_ref().map(|c| c.id.as_str()),
+        Some("clean-1")
+    );
+
+    let handle = parser.find(&root, "clean-1", &cache)?;
+    assert_eq!(handle.cwd, "/home/r/Scripts/demo");
+    let (messages, more) = parser.messages(&handle, 0, 0, 50)?;
+    assert!(!more);
+    assert_eq!(messages.len(), 2, "只保留 user+assistant: {messages:?}");
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(messages[0].seq, 1);
+    assert_eq!(messages[1].role, Role::Assistant);
+    assert_eq!(messages[1].seq, 2);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// 基线 `TestFastCodexLargeFileSummaryAndFind` 的等价断言。
+#[test]
+fn codex_large_file_uses_head_tail_summary() -> TResult {
+    let root = temp_dir("large")?;
+    let mut text = String::new();
+    text.push_str(r#"{"timestamp":"2026-11-26T10:00:00Z","type":"session_meta","payload":{"id":"large-999","cwd":"/home/r/Scripts/demo"}}"#);
+    text.push('\n');
+    text.push_str(r#"{"timestamp":"2026-11-26T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Big rollout title"}]}}"#);
+    text.push('\n');
+    let pad = "x".repeat(4096);
+    for _ in 0..80 {
+        text.push_str(&format!(
+            r#"{{"timestamp":"2026-11-26T10:00:02Z","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c1","output":"{pad}"}}}}"#
+        ));
+        text.push('\n');
+    }
+    text.push_str(r#"{"timestamp":"2026-11-26T10:05:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Final tail preview"}]}}"#);
+    text.push('\n');
+    let path = root.join("rollout-large-999.jsonl");
+    write(&path, &text)?;
+
+    let parser = CodexParser;
+    let cache = SummaryCache::new();
+    let entries = parser.list(&root, &cache)?;
+    assert_eq!(entries.len(), 1, "entries={entries:?}");
+    assert_eq!(entries[0].title, "Big rollout title");
+    assert_eq!(entries[0].preview, "Final tail preview");
+    assert!(
+        entries[0].updated_unix_ms >= entries[0].created_unix_ms,
+        "updated 不能早于 created"
+    );
+    let handle = parser.find(&root, "large-999", &cache)?;
+    assert_eq!(handle.path, path);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn codex_messages_pair_tool_results_and_truncate_output() -> TResult {
+    let root = temp_dir("tools")?;
+    let big = "y".repeat(70 * 1024);
+    let lines = [
+        r#"{"timestamp":"2026-11-26T10:00:00Z","type":"session_meta","payload":{"id":"conv-tools","cwd":"/tmp/ws"}}"#.to_owned(),
+        r#"{"timestamp":"2026-11-26T10:00:01Z","type":"turn_context","payload":{"model":"gpt-5-codex"}}"#.to_owned(),
+        r#"{"timestamp":"2026-11-26T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"run tests"}]}}"#.to_owned(),
+        r#"{"timestamp":"2026-11-26T10:00:03Z","type":"response_item","payload":{"type":"custom_tool_call","id":"c1","call_id":"call-1","name":"shell","input":{"cmd":"cargo test"}}}"#.to_owned(),
+        format!(
+            r#"{{"timestamp":"2026-11-26T10:00:04Z","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"call-1","output":"{big}"}}}}"#
+        ),
+        r#"{"timestamp":"2026-11-26T10:00:05Z","type":"notification","payload":{"type":"usage"}}"#.to_owned(),
+        r#"{"timestamp":"2026-11-26T10:00:06Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking hard"}]}}"#.to_owned(),
+        r#"{"timestamp":"2026-11-26T10:00:07Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"all green"}]}}"#.to_owned(),
+    ];
+    let path = root.join("rollout-conv-tools.jsonl");
+    write(&path, &format!("{}\n", lines.join("\n")))?;
+
+    let parsed = parse_codex_file(&path)?;
+    assert_eq!(parsed.id, "conv-tools");
+    assert_eq!(parsed.msgs.len(), 5, "通知事件不占序号: {:?}", parsed.msgs);
+    // 序号必须连续（notification 不消耗序号）。
+    for (index, message) in parsed.msgs.iter().enumerate() {
+        assert_eq!(message.seq, index as u64 + 1);
+    }
+    assert_eq!(parsed.msgs[0].model, "gpt-5-codex", "turn_context 生效");
+    // 工具调用先 RUNNING，收到结果后 COMPLETED。
+    match &parsed.msgs[1].parts[0] {
+        Part::ToolCall(call) => {
+            assert_eq!(call.call_id, "call-1");
+            assert_eq!(call.name, "shell");
+            assert_eq!(call.status, ToolCallStatus::Completed);
+            assert_eq!(call.input_json, r#"{"cmd":"cargo test"}"#);
+        }
+        other => return Err(format!("期望工具调用: {other:?}").into()),
+    }
+    match &parsed.msgs[2].parts[0] {
+        Part::ToolResult(result) => {
+            assert!(result.truncated, "70 KiB 输出必须截断");
+            assert_eq!(result.output.len(), 64 * 1024);
+        }
+        other => return Err(format!("期望工具结果: {other:?}").into()),
+    }
+    match &parsed.msgs[3].parts[0] {
+        Part::Thinking(thinking) => assert_eq!(thinking.text, "thinking hard"),
+        other => return Err(format!("期望思考部件: {other:?}").into()),
+    }
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn codex_find_reports_not_found() -> TResult {
+    let root = temp_dir("missing")?;
+    write(
+        &root.join("rollout-x.jsonl"),
+        r#"{"timestamp":"2026-11-26T10:00:00Z","type":"session_meta","payload":{"id":"other","cwd":"/tmp"}}"#,
+    )?;
+    let parser = CodexParser;
+    let cache = SummaryCache::new();
+    match parser.find(&root, "nope", &cache) {
+        Err(HistoryError::NotFound) => {}
+        other => return Err(format!("期望 NotFound: {other:?}").into()),
+    }
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn reconcile_closes_dangling_calls_and_fails_on_error_results() -> TResult {
+    let mut messages = vec![
+        sidekick_core::frames::Message {
+            seq: 1,
+            role: Role::Assistant,
+            parts: vec![Part::ToolCall(sidekick_core::frames::ToolCallPart {
+                call_id: "c1".to_owned(),
+                name: "shell".to_owned(),
+                input_json: "{}".to_owned(),
+                status: ToolCallStatus::Pending,
+            })],
+            ..Default::default()
+        },
+        sidekick_core::frames::Message {
+            seq: 2,
+            role: Role::Tool,
+            parts: vec![Part::ToolResult(sidekick_core::frames::ToolResultPart {
+                call_id: "c1".to_owned(),
+                output: "boom".to_owned(),
+                is_error: true,
+                truncated: false,
+            })],
+            ..Default::default()
+        },
+        // 无结果的调用在对话继续时收尾为 COMPLETED。
+        sidekick_core::frames::Message {
+            seq: 3,
+            role: Role::Assistant,
+            parts: vec![Part::ToolCall(sidekick_core::frames::ToolCallPart {
+                call_id: "c2".to_owned(),
+                name: "grep".to_owned(),
+                input_json: "{}".to_owned(),
+                status: ToolCallStatus::Pending,
+            })],
+            ..Default::default()
+        },
+        sidekick_core::frames::Message {
+            seq: 4,
+            role: Role::Assistant,
+            parts: vec![Part::Text(sidekick_core::frames::TextPart {
+                text: "done".to_owned(),
+            })],
+            ..Default::default()
+        },
+    ];
+    reconcile_tool_call_statuses(&mut messages);
+    match &messages[0].parts[0] {
+        Part::ToolCall(call) => assert_eq!(call.status, ToolCallStatus::Failed),
+        other => return Err(format!("期望工具调用: {other:?}").into()),
+    }
+    match &messages[2].parts[0] {
+        Part::ToolCall(call) => assert_eq!(call.status, ToolCallStatus::Completed),
+        other => return Err(format!("期望工具调用: {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_messages_respect_pagination_window() -> TResult {
+    let root = temp_dir("page")?;
+    let mut lines = vec![
+        r#"{"timestamp":"2026-11-26T10:00:00Z","type":"session_meta","payload":{"id":"conv-page","cwd":"/tmp/ws"}}"#.to_owned(),
+    ];
+    for index in 1..=30 {
+        lines.push(format!(
+            r#"{{"timestamp":"2026-11-26T10:00:0{}Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"msg {index}"}}]}}}}"#,
+            index % 10
+        ));
+    }
+    let path = root.join("rollout-conv-page.jsonl");
+    write(&path, &format!("{}\n", lines.join("\n")))?;
+
+    let parser = CodexParser;
+    let handle = Handle {
+        provider: "codex".to_owned(),
+        conversation_id: "conv-page".to_owned(),
+        path: path.clone(),
+        cwd: "/tmp/ws".to_owned(),
+        resumable: true,
+    };
+    let (tail, more) = parser.messages(&handle, 0, 0, 10)?;
+    assert_eq!(tail.len(), 10);
+    assert!(more);
+    assert_eq!(tail.first().map(|m| m.seq), Some(21));
+    assert_eq!(tail.last().map(|m| m.seq), Some(30));
+
+    let (back, more) = parser.messages(&handle, 0, 21, 10)?;
+    assert_eq!(back.first().map(|m| m.seq), Some(11));
+    assert_eq!(back.last().map(|m| m.seq), Some(20));
+    assert!(more);
+
+    let (forward, more) = parser.messages(&handle, 25, 0, 10)?;
+    assert_eq!(forward.len(), 5);
+    assert!(!more);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn tool_cfg_root_and_home_drive_codex_roots() {
+    let mut cfg = ToolCfg::with_root("/explicit");
+    assert_eq!(CodexParser.roots(&cfg), vec![PathBuf::from("/explicit")]);
+    cfg = ToolCfg::default();
+    cfg.home = "/home/r".to_owned();
+    assert_eq!(
+        CodexParser.roots(&cfg),
+        vec![PathBuf::from("/home/r/.codex/sessions")]
+    );
+    cfg.env
+        .insert("CODEX_HOME".to_owned(), "~/codex".to_owned());
+    assert_eq!(
+        CodexParser.roots(&cfg),
+        vec![PathBuf::from("/home/r/codex/sessions")]
+    );
+}
+
+/// 与基线固定样本逐字段对照（`internal/history/testdata/codex/...`）。
+#[test]
+fn codex_baseline_fixture_parses_to_normalized_messages() -> TResult {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/history/codex/rollout-20261123-codex-conv-1.jsonl");
+    let parsed = parse_codex_file(&path)?;
+    assert_eq!(parsed.id, "codex-conv-1");
+    assert_eq!(parsed.cwd, "/home/r/Scripts/demo");
+    assert_eq!(parsed.created_ms, 1_795_428_000_000);
+    assert_eq!(parsed.updated_ms, 1_795_428_007_000);
+    assert_eq!(parsed.title, "Explain main.go please");
+    assert_eq!(
+        parsed.msgs.len(),
+        5,
+        "event_msg 不产生消息: {:?}",
+        parsed.msgs
+    );
+    for (index, message) in parsed.msgs.iter().enumerate() {
+        assert_eq!(message.seq, index as u64 + 1);
+        assert_eq!(message.model, "gpt-5.3-codex");
+    }
+    assert_eq!(parsed.msgs[0].role, Role::User);
+    match &parsed.msgs[1].parts[0] {
+        Part::Thinking(thinking) => assert_eq!(thinking.text, "Reading main.go first"),
+        other => return Err(format!("期望思考部件: {other:?}").into()),
+    }
+    match &parsed.msgs[2].parts[0] {
+        Part::ToolCall(call) => {
+            assert_eq!(call.call_id, "call_1");
+            assert_eq!(call.name, "read_file");
+            assert_eq!(call.input_json, r#"{"path":"main.go"}"#);
+            assert_eq!(call.status, ToolCallStatus::Completed);
+        }
+        other => return Err(format!("期望工具调用: {other:?}").into()),
+    }
+    match &parsed.msgs[3].parts[0] {
+        Part::ToolResult(result) => {
+            assert_eq!(result.call_id, "call_1");
+            assert_eq!(result.output, "package main");
+            assert!(!result.truncated);
+        }
+        other => return Err(format!("期望工具结果: {other:?}").into()),
+    }
+    assert_eq!(parsed.msgs[4].role, Role::Assistant);
+    assert_eq!(
+        sidekick_core::history::last_preview(&parsed.msgs),
+        "It prints hello."
+    );
+    Ok(())
+}
+
+#[test]
+fn media_part_accepts_base64_data_uri_only_for_images() -> TResult {
+    // 1x1 透明 PNG。
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/AH3n0gAAAAASUVORK5CYII=";
+    let uri = format!("data:image/png;base64,{png}");
+
+    let Some(part) = sidekick_core::history::media::build_data_media_part(&uri, "", "") else {
+        return Err("应生成媒体部件".into());
+    };
+    match part {
+        Part::Media(media) => {
+            assert_eq!(media.mime_type, "image/png");
+            assert_eq!(media.filename, "image.png");
+            assert_eq!(media.media_id.len(), 24, "12 字节十六进制");
+            assert_eq!(media.sha256_plain.len(), 32);
+            assert!(!media.thumbnail.is_empty());
+        }
+        other => return Err(format!("期望媒体部件: {other:?}").into()),
+    }
+    // 非图片 mime 与非 base64 data URI 一律拒绝。
+    assert!(
+        sidekick_core::history::media::build_data_media_part("data:text/plain;base64,aGk=", "", "")
+            .is_none()
+    );
+    assert!(
+        sidekick_core::history::media::build_data_media_part("data:image/png,rawtext", "", "")
+            .is_none()
+    );
+    assert!(sidekick_core::history::media::build_data_media_part("", "", "").is_none());
+    // 非法 base64 拒绝。
+    assert!(
+        sidekick_core::history::media::build_data_media_part("data:image/png;base64,!!!", "", "")
+            .is_none()
+    );
+    Ok(())
+}

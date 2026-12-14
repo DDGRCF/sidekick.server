@@ -1,0 +1,8 @@
+{"timestamp":"2026-11-23T10:00:00Z","type":"session_meta","payload":{"id":"codex-conv-1","cwd":"/home/r/Scripts/demo","originator":"codex_cli_rs","cli_version":"0.1.0"}}
+{"timestamp":"2026-11-23T10:00:01Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.3-codex"}}
+{"timestamp":"2026-11-23T10:00:02Z","type":"response_item","payload":{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"Explain **main.go** please"}]}}
+{"timestamp":"2026-11-23T10:00:03Z","type":"response_item","payload":{"type":"reasoning","id":"r1","summary":[{"type":"summary_text","text":"Reading main.go first"}]}}
+{"timestamp":"2026-11-23T10:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","id":"tc1","call_id":"call_1","name":"read_file","input":"{\"path\":\"main.go\"}","status":"completed"}}
+{"timestamp":"2026-11-23T10:00:05Z","type":"response_item","payload":{"type":"custom_tool_call_output","id":"to1","call_id":"call_1","output":"package main"}}
+{"timestamp":"2026-11-23T10:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"total":42}}}
+{"timestamp":"2026-11-23T10:00:07Z","type":"response_item","payload":{"type":"message","id":"m2","role":"assistant","content":[{"type":"output_text","text":"It prints hello."}]}}
