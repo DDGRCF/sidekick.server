@@ -33,6 +33,8 @@ pub mod logging;
 pub mod mux;
 /// L2 Noise 传输（XXpsk3/KK、分块、对端固定），对照基线 `internal/noise`。
 pub mod noise;
+/// Relay 的 WSS 设备路由中心，对照基线 `internal/relayhub`。
+pub mod relayhub;
 /// 原生 RPC Agent 进程的生命周期管理（驱动、子进程与事件落地）。
 pub mod runtime;
 /// 单会话事件状态机与订阅盖戳。

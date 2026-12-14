@@ -591,3 +591,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/agentstream_adapters.rs` 7 项：sideband 路径四态、行解析、块拼接与思考截断、Pi 全流程（开始/思考/双块正文/工具/结束/去重）、噪声与 `message_end`/`text_end`、Codex 生命周期九步、结构化批量翻译（含默认模型回填与便捷入口等价）。测试总数 451。
 - 未测/差异：`watchPiSidebandFile`/`watchCodexEventMsgs` 的 40–60ms 轮询与 45ms 草稿节流由调用方实现（历史 `watch.rs` 已有同款轮询模式）。
 - 下一项：`bridge/service.go` 主干（依赖面最大，先做结构梳理）。
+
+## 2026-12-14 · P5.28 Relay 路由中心
+
+- 任务与基线：起始 HEAD 为 d1da92d。对照 `internal/relayhub/hub.go`（`ServeGin` 的握手/登记、`writeLoop`/`pingLoop` 之外的路由与广播逻辑）。
+- 实现：`src/relayhub/mod.rs`（`Hub` + `PeerEntry` + `PeerTransport` 抽象）。踩坑：relay 的设备 id 本身就是 UUID 文本，路由按 UUID→id 查表；测试初版用了 `bridge-1` 这类非 UUID 名称导致 4404，已改为真实 UUID。
+- 验证：`make verify` 退出 0。新增 `tests/relayhub_routing.rs` 10 项：UUID 互转、握手三态、对端列表、在线转发（含帧头改写）、非法路由三态、离线通知与吊销、慢消费者断开、状态广播范围、登记/替换/吊销幂等、控制帧。测试总数 461。
+- 未测/差异：WebSocket 接受/读写/心跳与 Gin 中间件接线未迁移（需要 WS 依赖与服务骨架）；离线推送的 `push.Sender` 未迁移。
+- 下一项：`auth/server.go`（HTTP 路由）或 `bridge/service.go`，两者都依赖尚未迁移的 HTTP/WS 骨架。
