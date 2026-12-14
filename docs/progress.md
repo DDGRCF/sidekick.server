@@ -281,3 +281,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_commands.rs` 3 项（三种 Provider 声明形状与清空、非法名字与 hint 优先级、整体替换与快照隔离）。测试总数 190。
 - 未测/差异：尚未接到各驱动（Claude initialize 响应、Pi/ACP `available_commands_update`）与 `list_commands` RPC；Pi 的「每分钟最多刷新一次」节流未实现（需要挂到 Pi 驱动上）。
 - 下一项：额度与模型能力（`quota*.go`、`context_opencode.go`、`local_thinking.go`），再做 `agent_default.go` 与 `btw.go`。
+
+## 2026-12-14 · P4.9 额度快照缓存
+
+- 任务与基线：起始 HEAD 为 90a3ebf。对照 `internal/runtime/quota_cache.go`（TTL/退避/单飞）与 `quota_cache_test.go` 的四个用例。
+- 实现：`src/runtime/quota.rs`。`QuotaCache::new(clock)` 注入时钟（返回 Unix 毫秒），`get(ttl, retry_after, background, fetch)` 复现基线策略：缺失或过期才刷新；失败过的刷新同样受退避约束（上次尝试早于上次成功或已过退避）；`in_flight` 保证同一时刻只有一个刷新，后台模式起线程且立即返回旧快照；失败只更新退避、不清空旧值。`merge_newer` 只接受更新的 `updated_unix_ms`。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_quota.rs` 4 项（首次不阻塞 + 抖动期单飞、失败保留旧值并退避、TTL 过期刷新、最新观测优先）。测试总数 194。
+- 未测/差异：尚未接到具体 Provider 的额度抓取（`quota_opencode.go`/`quota_claude*.go`/`quota_devin_http.go`）与 `publishCachedQuota`（把缓存快照推进会话配置）——后者需要 `SingleSession` 增加额度字段，下一轮做。
+- 下一项：把额度接进会话（`publishCachedQuota` 等价物）与 `local_thinking.go` 的思考级别解析，再做 `agent_default.go`。

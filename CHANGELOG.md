@@ -29,6 +29,7 @@
 - 结构审查：README 增加「目录结构」一节（每层职责、命名与归属约定、新增 Provider/驱动的落点）；删除 `fixtures/history/` 下三份未被引用的重复样本目录；`src/runtime/acp.rs` 移除未使用的 `text_part`/`thinking_part`/`turn_finished_events`，`src/runtime/mod.rs` 移除未使用的 `CLOSE_TIMEOUT`。
 - P4.7：新增 `AcpSession` 与 `ClaudeSession` 编排层（`src/runtime/acp.rs`、`claude.rs`）。ACP：`initialize` →（grok `authenticate`）→（antigravity `initialized` 通知）→ `session/load`（恢复）或 `session/new`，响应缺 `sessionId` 时关闭并报错；`send_prompt` 用请求 id 等 `session/prompt` 响应并在成功后收尾草稿与运行态；`interrupt` 发 `session/cancel`；`respond` 用原 `optionId` 回权限。Claude：启动时尽力发 `initialize`（失败不阻断，与基线一致）并按模式切换权限模式；`send_prompt` 直接写 `user` 行；`interrupt` 走控制请求并等待响应；`respond` 回 `control_response` 后从待回复表移除。
 - P4.8：新增命令目录（`src/runtime/commands.rs`），对齐基线 `commands.go`。`CommandSpec::parse_list` 兼容 Claude（`argumentHint`）、Pi/ACP（`input.hint`）三种声明形状；`to_slash_commands` 去掉前导 `/`、拒绝空名与含空白的名字、`input.hint` 优先于 `argumentHint`、来源固定 `PLUGIN`；`CommandCatalog` 提供整体替换（新声明为空即清空旧目录）与快照。
+- P4.9：新增额度快照缓存（`src/runtime/quota.rs`），对齐基线 `quota_cache.go`。注入式时钟；有快照且未过期直接返回，过期或缺失时在退避到期且无在途刷新时触发一次刷新（默认后台线程，调用方不阻塞）；刷新失败保留上一可用值并推进退避；`merge_newer` 只接受 `updated_unix_ms` 更大的观测。
 - 逻辑修复（审查发现）：codex 工具调用的 `call_id` 之前留空，导致工具结果配不上、状态永远 RUNNING；`Driver::encode_prompt` 改为返回 `Option`，需要请求 id 的 codex/ACP 返回 `None`，`AgentSession::send_prompt` 明确拒绝而不是写出缺 id 的非法请求；`AgentSession::start` 去掉与外层重复的 `now_ms` 参数，统一取 `LaunchSpec`；`history::watch` 相同错误只上报一次，避免会话被删后每轮刷屏。
 
 ### Docs

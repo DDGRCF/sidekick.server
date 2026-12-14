@@ -26,6 +26,7 @@ pub mod claude;
 pub mod codex;
 pub mod commands;
 pub mod driver;
+pub mod quota;
 pub mod standard;
 
 /// 单行输出上限（与基线 scanner 缓冲一致）。
