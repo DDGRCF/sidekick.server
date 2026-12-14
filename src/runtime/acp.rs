@@ -522,6 +522,214 @@ fn extract_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
+/// ACP 会话编排：initialize →（grok authenticate）→（antigravity initialized）
+/// → `session/load`（恢复）或 `session/new`。
+pub struct AcpSession {
+    agent: std::sync::Arc<crate::runtime::AgentSession>,
+    timeout: std::time::Duration,
+}
+
+impl AcpSession {
+    /// 启动并完成握手。
+    ///
+    /// # Errors
+    /// 握手请求失败、恢复的会话不存在或进程提前退出时返回错误。
+    pub fn start(
+        spec: crate::runtime::LaunchSpec,
+        acp: AcpSpec,
+        child: Box<dyn crate::runtime::ChildProcess>,
+        stdout: Box<dyn std::io::BufRead + Send>,
+        timeout: std::time::Duration,
+    ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
+        let resume = spec.resume_conversation.clone();
+        let cwd = spec.cwd.clone();
+        let agent =
+            crate::runtime::AgentSession::start(spec, Box::new(AcpDriver::new(acp)), child, stdout);
+        let initialize_id = agent.next_request_id();
+        if let Err(err) = agent.rpc_request(
+            &AcpDriver::initialize_line(&initialize_id.to_string()),
+            initialize_id,
+            timeout,
+        ) {
+            agent.close("acp initialize failed");
+            return Err(err);
+        }
+        if acp.authenticate {
+            let id = agent.next_request_id();
+            if let Err(err) =
+                agent.rpc_request(&AcpDriver::authenticate_line(&id.to_string()), id, timeout)
+            {
+                agent.close("acp authenticate failed");
+                return Err(err);
+            }
+        }
+        if acp.send_initialized {
+            let _ = agent.write_raw(&AcpDriver::initialized_line());
+        }
+
+        let id = agent.next_request_id();
+        let line = if resume.is_empty() {
+            AcpDriver::session_new_line(&id.to_string(), &cwd)
+        } else {
+            AcpDriver::session_load_line(&id.to_string(), &resume, &cwd)
+        };
+        let response = match agent.rpc_request(&line, id, timeout) {
+            Ok(response) => response,
+            Err(err) => {
+                agent.close("acp session request failed");
+                return Err(err);
+            }
+        };
+        if response.get("error").is_some() {
+            agent.close("acp session request rejected");
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "{} session: {}",
+                acp.tool, response["error"]
+            )));
+        }
+        let applied = agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AcpDriver>())
+                .and_then(|driver| driver.apply_session_response(&response))
+        });
+        if applied.is_none() {
+            agent.close("acp session response missing id");
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "{} session response missing sessionId",
+                acp.tool
+            )));
+        }
+        Ok(std::sync::Arc::new(Self { agent, timeout }))
+    }
+
+    /// 受管的会话状态机。
+    pub fn agent(&self) -> std::sync::Arc<crate::runtime::AgentSession> {
+        std::sync::Arc::clone(&self.agent)
+    }
+
+    /// 会话 id。
+    pub fn session_id(&self) -> String {
+        self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AcpDriver>())
+                .map(|driver| driver.session_id().to_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    /// 发送一轮输入（`session/prompt`，等待响应表示本轮结束）。
+    ///
+    /// # Errors
+    /// 会话已关闭、请求失败、超时或被 Agent 拒绝时返回错误。
+    pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
+        let id = self.agent.next_request_id();
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AcpDriver>())
+                .map(|driver| driver.prompt_line(&id.to_string(), text))
+        });
+        let Some(line) = line else {
+            return Err(crate::runtime::RuntimeError::Unsupported(
+                "acp 驱动缺失".to_owned(),
+            ));
+        };
+        let response = self.agent.rpc_request(&line, id, self.timeout)?;
+        if let Some(error) = response.get("error") {
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "session/prompt: {error}"
+            )));
+        }
+        // 本轮结束：收尾草稿并清运行态。
+        self.agent.apply(self.turn_finished_events(), 0);
+        Ok(())
+    }
+
+    /// 取消当前轮次（`session/cancel` 通知）。
+    ///
+    /// # Errors
+    /// 会话已关闭或写入失败时返回错误。
+    pub fn interrupt(&self) -> Result<(), crate::runtime::RuntimeError> {
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AcpDriver>())
+                .map(|driver| driver.cancel_line())
+        });
+        let Some(line) = line else {
+            return Err(crate::runtime::RuntimeError::Unsupported(
+                "acp 驱动缺失".to_owned(),
+            ));
+        };
+        self.agent.write_raw(&line)
+    }
+
+    /// 回复权限请求。
+    ///
+    /// # Errors
+    /// 请求不存在、决策无法映射或写入失败时返回错误。
+    pub fn respond(
+        &self,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<(), crate::runtime::RuntimeError> {
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AcpDriver>())
+                .and_then(|driver| driver.permission_response_line(request_id, decision))
+        });
+        let Some(line) = line else {
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "unknown permission request {request_id}"
+            )));
+        };
+        self.agent.write_raw(&line)?;
+        self.agent.with_driver(|driver| {
+            if let Some(driver) = driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AcpDriver>())
+            {
+                driver.forget_permission(request_id);
+            }
+        });
+        Ok(())
+    }
+
+    /// 关闭会话与子进程。
+    pub fn close(&self, reason: &str) {
+        self.agent.close(reason);
+    }
+
+    fn turn_finished_events(&self) -> Vec<DriverEvent> {
+        self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AcpDriver>())
+                .map(|driver| {
+                    vec![
+                        DriverEvent::Draft(Box::new(StreamingDraft {
+                            active: false,
+                            text: driver.text.clone(),
+                            thinking: driver.thinking.trim().to_owned(),
+                            status: String::new(),
+                            model: driver.model.clone(),
+                            ..Default::default()
+                        })),
+                        DriverEvent::Config(Box::new(crate::frames::SessionConfig {
+                            is_running: false,
+                            model: driver.model.clone(),
+                            ..Default::default()
+                        })),
+                    ]
+                })
+                .unwrap_or_default()
+        })
+    }
+}
+
 impl Driver for AcpDriver {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)

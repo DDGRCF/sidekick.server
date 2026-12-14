@@ -204,3 +204,119 @@ fn usage_update_and_response_identification() -> TResult {
     );
     Ok(())
 }
+
+/// 把写入转成通道的假进程，测试线程据此产生响应。
+struct ChannelChild {
+    sender: std::sync::mpsc::Sender<String>,
+}
+
+impl sidekick_core::runtime::ChildProcess for ChannelChild {
+    fn write_line(&mut self, line: &str) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        self.sender
+            .send(line.to_owned())
+            .map_err(|_| sidekick_core::runtime::RuntimeError::Closed)
+    }
+
+    fn kill(&mut self) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        Ok(())
+    }
+}
+
+fn launch(resume: &str) -> sidekick_core::runtime::LaunchSpec {
+    sidekick_core::runtime::LaunchSpec {
+        sid: "opencode abc 12345678".to_owned(),
+        tool: "opencode".to_owned(),
+        cwd: "/tmp/ws".to_owned(),
+        instance_id: "12345678".to_owned(),
+        resume_conversation: resume.to_owned(),
+        initial_messages: Vec::new(),
+        now_ms: 1_700_000_000_000,
+    }
+}
+
+/// 启动 ACP 会话的结果：会话句柄 + responder 线程。
+type AcpBoot = (
+    std::sync::Arc<sidekick_core::runtime::acp::AcpSession>,
+    std::thread::JoinHandle<Result<(), String>>,
+);
+
+/// 启动 ACP 会话；responder 线程按方法名回响应。
+fn boot_acp(resume: &str) -> Result<AcpBoot, Box<dyn std::error::Error>> {
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write;
+        while let Ok(line) = receiver.recv() {
+            let Some(value) = serde_json::from_str::<serde_json::Value>(&line).ok() else {
+                continue;
+            };
+            let method = value["method"].as_str().unwrap_or("").to_owned();
+            let id = value["id"].clone();
+            let reply = match method.as_str() {
+                "initialize" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1}}}}"
+                )),
+                "session/new" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-new\",\"model\":\"gpt-5\"}}}}"
+                )),
+                "session/load" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-resumed\"}}}}"
+                )),
+                "session/prompt" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+                )),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .map_err(|err| err.to_string())?;
+            }
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    });
+    let session = sidekick_core::runtime::acp::AcpSession::start(
+        launch(resume),
+        AcpSpec::OPENCODE,
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        std::time::Duration::from_secs(2),
+    )?;
+    Ok((session, responder))
+}
+
+#[test]
+fn acp_session_orchestrates_session_new_and_prompt() -> TResult {
+    let (session, responder) = boot_acp("")?;
+    assert_eq!(session.session_id(), "ses-new");
+    session.send_prompt("do it")?;
+    // 本轮结束后必须落「未在运行」。
+    assert!(!session.agent().session().config().is_running);
+    session.close("done");
+    drop(responder);
+    Ok(())
+}
+
+#[test]
+fn acp_session_resume_uses_session_load() -> TResult {
+    let (session, responder) = boot_acp("ses-old")?;
+    assert_eq!(session.session_id(), "ses-resumed");
+    session.close("done");
+    drop(responder);
+    Ok(())
+}
+
+#[test]
+fn acp_session_respond_requires_known_request() -> TResult {
+    let (session, responder) = boot_acp("")?;
+    match session.respond("missing", "accept") {
+        Err(sidekick_core::runtime::RuntimeError::Unsupported(message)) => {
+            assert!(message.contains("missing"), "{message}");
+        }
+        other => return Err(format!("期望 Unsupported，实际 {other:?}").into()),
+    }
+    session.close("done");
+    drop(responder);
+    Ok(())
+}

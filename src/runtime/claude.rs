@@ -369,6 +369,156 @@ impl ClaudeDriver {
     }
 }
 
+/// Claude 会话编排：启动后发 `initialize` 控制请求（失败不致命，与基线一致），
+/// 必要时切换权限模式。提示是普通 `user` 行，不需要等待响应。
+pub struct ClaudeSession {
+    agent: std::sync::Arc<crate::runtime::AgentSession>,
+    timeout: std::time::Duration,
+    control_seq: std::sync::atomic::AtomicU64,
+}
+
+impl ClaudeSession {
+    /// 启动会话并尽力完成握手。
+    ///
+    /// # Errors
+    /// 进程无法启动或输出端不可读时返回错误；握手失败只记录，不阻断会话。
+    pub fn start(
+        spec: crate::runtime::LaunchSpec,
+        child: Box<dyn crate::runtime::ChildProcess>,
+        stdout: Box<dyn std::io::BufRead + Send>,
+        mode: RuntimeMode,
+        timeout: std::time::Duration,
+    ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
+        let agent = crate::runtime::AgentSession::start(
+            spec,
+            Box::new(ClaudeDriver::new(mode)),
+            child,
+            stdout,
+        );
+        let session = Self {
+            agent,
+            timeout,
+            control_seq: std::sync::atomic::AtomicU64::new(0),
+        };
+        // 初始化失败只会少拿模型与能力信息，不影响后续对话（基线同样忽略）。
+        let initialize_id = session.next_control_id("init");
+        let _ = session.agent.rpc_request_key(
+            &ClaudeDriver::initialize_line(&initialize_id),
+            &initialize_id,
+            timeout,
+        );
+        if ClaudeDriver::permission_mode(mode).is_some() {
+            let mode_id = session.next_control_id("mode");
+            if let Some(line) = ClaudeDriver::permission_mode_line(&mode_id, mode) {
+                // 切换失败沿用基线的「忽略」语义：会话仍然可用。
+                let _ = session.agent.rpc_request_key(&line, &mode_id, timeout);
+            }
+        }
+        Ok(std::sync::Arc::new(session))
+    }
+
+    /// 受管的会话状态机。
+    pub fn agent(&self) -> std::sync::Arc<crate::runtime::AgentSession> {
+        std::sync::Arc::clone(&self.agent)
+    }
+
+    /// 会话 id（`system/init` 行给出，可能为空）。
+    pub fn session_id(&self) -> String {
+        self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
+                .map(|driver| driver.session_id().to_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    /// 最近一轮用量。
+    pub fn usage(&self) -> ClaudeUsage {
+        self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
+                .map(|driver| driver.usage().clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// 发送一轮输入（写入 `user` 行，流式结果由事件推送）。
+    ///
+    /// # Errors
+    /// 会话已关闭或写入失败时返回错误。
+    pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
+                .map(|driver| driver.prompt_line(text))
+        });
+        let Some(line) = line else {
+            return Err(crate::runtime::RuntimeError::Unsupported(
+                "claude 驱动缺失".to_owned(),
+            ));
+        };
+        self.agent.write_raw(&line)
+    }
+
+    /// 中断当前轮次（`interrupt` 控制请求）。
+    ///
+    /// # Errors
+    /// 会话已关闭、写入失败或对方未响应时返回错误。
+    pub fn interrupt(&self) -> Result<(), crate::runtime::RuntimeError> {
+        let id = self.next_control_id("interrupt");
+        let line = ClaudeDriver::interrupt_line(&id);
+        self.agent.rpc_request_key(&line, &id, self.timeout)?;
+        Ok(())
+    }
+
+    /// 回复权限/提问请求。
+    ///
+    /// # Errors
+    /// 请求不存在或写入失败时返回错误。
+    pub fn respond(
+        &self,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<(), crate::runtime::RuntimeError> {
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
+                .and_then(|driver| driver.control_response_line(request_id, decision))
+        });
+        let Some(line) = line else {
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "unknown control request {request_id}"
+            )));
+        };
+        self.agent.write_raw(&line)?;
+        self.agent.with_driver(|driver| {
+            if let Some(driver) = driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
+            {
+                driver.forget_control(request_id);
+            }
+        });
+        Ok(())
+    }
+
+    /// 关闭会话与子进程。
+    pub fn close(&self, reason: &str) {
+        self.agent.close(reason);
+    }
+
+    fn next_control_id(&self, kind: &str) -> String {
+        let seq = self
+            .control_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("sidekick-{kind}-{seq}")
+    }
+}
+
 impl Driver for ClaudeDriver {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)

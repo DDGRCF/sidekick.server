@@ -211,3 +211,95 @@ fn control_response_lines_are_recognised_by_request_id() -> TResult {
     );
     Ok(())
 }
+
+/// 把写入转成通道的假进程。
+struct ChannelChild {
+    sender: std::sync::mpsc::Sender<String>,
+}
+
+impl sidekick_core::runtime::ChildProcess for ChannelChild {
+    fn write_line(&mut self, line: &str) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        self.sender
+            .send(line.to_owned())
+            .map_err(|_| sidekick_core::runtime::RuntimeError::Closed)
+    }
+
+    fn kill(&mut self) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        Ok(())
+    }
+}
+
+fn launch() -> sidekick_core::runtime::LaunchSpec {
+    sidekick_core::runtime::LaunchSpec {
+        sid: "claude abc 12345678".to_owned(),
+        tool: "claude".to_owned(),
+        cwd: "/tmp/ws".to_owned(),
+        instance_id: "12345678".to_owned(),
+        resume_conversation: String::new(),
+        initial_messages: Vec::new(),
+        now_ms: 1_700_000_000_000,
+    }
+}
+
+#[test]
+fn claude_session_sends_prompt_and_reports_usage() -> TResult {
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    // 只回 initialize 与 interrupt 的控制响应，其余（user 行）不需要响应。
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write;
+        while let Ok(line) = receiver.recv() {
+            let Some(value) = serde_json::from_str::<serde_json::Value>(&line).ok() else {
+                continue;
+            };
+            if value["type"] == "control_request" {
+                let request_id = value["request_id"].as_str().unwrap_or("").to_owned();
+                writer
+                    .write_all(
+                        format!(
+                            "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{request_id}\"}}}}\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .map_err(|err| err.to_string())?;
+                writer.flush().map_err(|err| err.to_string())?;
+            }
+        }
+        Ok(())
+    });
+    let session = sidekick_core::runtime::claude::ClaudeSession::start(
+        launch(),
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        RuntimeMode::ApprovalRequired,
+        std::time::Duration::from_secs(2),
+    )?;
+    session.send_prompt("hello")?;
+    session.interrupt()?;
+    assert_eq!(session.usage().total(), 0, "还没收到 result 行");
+    session.close("done");
+    drop(responder);
+    Ok(())
+}
+
+#[test]
+fn claude_session_respond_rejects_unknown_request() -> TResult {
+    let (reader, writer) = std::io::pipe()?;
+    let (sender, _receiver) = std::sync::mpsc::channel::<String>();
+    let session = sidekick_core::runtime::claude::ClaudeSession::start(
+        launch(),
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        RuntimeMode::ApprovalRequired,
+        std::time::Duration::from_millis(50),
+    )?;
+    match session.respond("nope", "allow") {
+        Err(sidekick_core::runtime::RuntimeError::Unsupported(message)) => {
+            assert!(message.contains("nope"), "{message}");
+        }
+        other => return Err(format!("期望 Unsupported，实际 {other:?}").into()),
+    }
+    session.close("done");
+    drop(writer);
+    Ok(())
+}

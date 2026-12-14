@@ -264,3 +264,12 @@
   4. `history::watch` 读失败每轮上报，会话被删后会持续刷错误事件。改为同一错误只发一次，新增用例。
 - 记录未改（判断为非问题或已记录）：`config::expand_home` 与 `history::expand_home` 语义不同（前者空 home 报错、后者原样返回），分别对应基线的不同调用点，保留两份并在文档说明；`AcpSpec::for_tool` 目前只被测试使用，留给下一步的 `AcpSession` 编排；`fixtures/bridge/devin_capture.txt` 与 `fixtures/noise/` 为尚未迁移的 P5/P6 用例保留的基线样本。
 - 验证：`make verify` 退出 0（1.100.1 + `pipefail`），测试 182 项通过。
+
+## 2026-12-14 · P4.7 AcpSession / ClaudeSession 编排
+
+- 任务与基线：起始 HEAD 为 10a4510。对照 `internal/runtime/acp_rpc.go` 的 `startACPRPC`（15s 初始化超时、grok 的 `authenticate cached_token`、antigravity 的 `initialized` 通知、`session/load` 恢复失败必须关闭）与 `claude_rpc.go` 的 `startClaudeRPC`（10s 初始化、initialize 失败不致命、按模式 `set_permission_mode`）。
+- ACP：`AcpSession::start` 用 `rpc_request` 串握手，`apply_session_response` 取 `sessionId`/`model`，缺 id 时报错并关闭；`send_prompt` 等 `session/prompt` 响应后把草稿收尾为 inactive 并置 `is_running=false`；`interrupt` 发 `session/cancel` 通知（不需要响应）；`respond` 用原 JSON-RPC id 与映射到的 `optionId` 回权限，未知请求报错。
+- Claude：`ClaudeSession::start` 先发 `initialize` 控制请求（失败只丢模型/能力信息，不阻断，与基线一致），`permission_mode` 有映射时再发切换；`send_prompt` 直接写 `user` 行（流式结果由事件推送）；`interrupt` 用字符串键等控制响应；`respond` 回 `control_response` 并从待回复表移除。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_acp.rs` 3 项（session/new + prompt 收尾、session/load 恢复、未知权限请求拒绝）与 `tests/runtime_claude.rs` 2 项（prompt/interrupt 写入与用量初值、未知控制请求拒绝）。测试总数 187。
+- 未测/差异：ACP 的 `session/load` 回放捕获、`available_commands_update` 命令表、Grok `_x.ai/*` 通知与模型窗口推断、Claude 的 compact 与模型切换仍未实现；真实二进制联调未做（边界内不跑）。
+- 下一项：模型/额度能力（`quota*.go`、`context_opencode.go`）与命令能力（`commands.go`），再做 `agent_default.go` 与旁路查询（`btw.go`）。
