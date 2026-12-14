@@ -485,3 +485,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_handover.rs` 6 项：截断与备注上限、引用 id 两态、引用文件内容/落盘/权限（含无状态目录）、消息上下文（6 轮上限、单轮上限、空输入）、捕获上下文（剥 ANSI、末 20 行、超长取尾）、去重键语义。测试总数 361。
 - 未测/差异：`handoverSession` 的目标会话创建、提示词拼接与审计依赖 `Service`/`RemoteHandler`，待主干迁移；`resolveHandoverSource` 的 `ListSessions`+`state.List` 回退逻辑同。
 - 下一项：`btw_compact.go`（旁白压缩）、`operations.go`（幂等操作）、`proc_conv.go`。
+
+## 2026-12-14 · P5.15 操作去重与 fd 反查
+
+- 任务与基线：起始 HEAD 为 b685ef8。对照 `internal/bridge/operations.go`（`opRegistry`）与 `proc_conv.go` 全部函数。
+- 实现：`src/bridge/operations.rs` 用 `Mutex<HashMap<String, Arc<EntryState>>>` + `Condvar` 表达 Go 的 `done` channel 语义，时钟由调用方注入（`now_ms`/`ttl_ms`/`timeout_ms`）；结果类型用 `Arc<dyn Any>` 承载、由调用方 `do_once::<T>` 断言（`T: Clone` 以便重建 Arc）。`src/bridge/proc_conv.rs` 用 `/proc/<pid>/task/<tid>/children` 做广度优先遍历，`/proc/<pid>/fd` 读链接后按工具解析。
+- 踩坑：`Arc<T>` → `Arc<dyn Any + Send + Sync>` 的 unsize 强转必须先绑定为 `Arc<T>` 局部变量再赋给 trait 对象，否则 `Arc::clone` 会按目标类型推断而编译失败。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_operations.rs` 7 项：TTL 内只执行一次/过期重执行、失败不缓存且重试执行、`ttl=0` 只做在途共享、并发在途共享（线程 + 通道协调）、`invalidate_session` 失效、七种 fd 路径解析（含 `(deleted)` 与未知工具）、安全 token 与 pid 助手（含不存在 pid）。测试总数 368。
+- 未测/差异：`operations.go` 与 `handover`/`switch-terminal`/`start` 的调用点待 `service.rs`；`resolveConvIDFromPID` 的真实 Provider 进程未联调。
+- 下一项：`btw_compact.go`、`push_watcher.go`、`workspace_context.go`/`workspace_index.go`，然后 `service.rs` 主干。

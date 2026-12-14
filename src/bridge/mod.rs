@@ -11,6 +11,8 @@ pub mod dispatch;
 pub mod handover;
 pub mod media;
 pub mod media_upload;
+pub mod operations;
+pub mod proc_conv;
 pub mod prose_tail;
 pub mod pty_stream;
 pub mod streaming_draft;
