@@ -18,6 +18,17 @@
 
 日常验证使用 --frozen，禁止隐式改锁和联网解析。缺少新包的索引时，先审查依赖，再为本次变更新增受同一 guard 约束的定向锁更新任务（当前为 `lock-update = cargo update -p sidekick-core`，须先离线 `make lock` 失败并记录，再定向更新、`make fetch`、`make tree` 审查）。不得删除锁文件或无差别升级。测试本身仍需隔离网络并使用本地模拟。
 
+## 工具链必须显式命中 1.100.1
+
+`rust-toolchain.toml` 固定 1.100.1，但只有 `~/.cargo/bin` 在 `PATH` 前面时才会通过 rustup 命中；否则会落到系统包（本机为 `/usr/bin/rustc` 1.100.0），构建直接以 `sidekick-core@0.0.0 requires rustc 1.100.1` 失败。命令行里先确认再跑：
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+rustc --version   # 必须是 1.100.1
+```
+
+另外 `make verify 2>&1 | tail` 这类管道会把失败藏起来（退出码取的是 `tail`）。需要结论时用 `set -o pipefail`，或直接看 `$?`，不要只看最后几行输出。
+
 ## 资源预算
 
 - 启动前 MemAvailable 至少 3 GiB。不足就暂停。每次只启动一个 make，固定 scope 名防止第二次并发。

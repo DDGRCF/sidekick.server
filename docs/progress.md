@@ -238,3 +238,9 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_claude.rs` 6 项（控制请求行形状、流式增量到提交、工具调用与结果、权限往返与未知请求拒绝、result 的用量与错误、`control_response` 识别）。测试总数 174。
 - 未测/差异：`ClaudeSession` 编排（spawn 参数 + initialize 控制请求 + 恢复）尚未落地；`set_permission_mode` 的实际发送时机、compact 与模型切换未实现；真实 `claude` 二进制联调未做（按边界不在本机跑）。
 - 下一项：ACP 系驱动（opencode/antigravity/devin/grok 共用 ACP，`internal/runtime/acp_rpc.go`），随后补 `ClaudeSession`/`AcpSession` 编排与额度、命令能力等共用模块。
+
+## 2026-12-14 · 工具链与门禁陷阱（P4.5 期间发现）
+
+- 现象：一次 `make verify 2>&1 | tail -3` 报告 `sidekick-core@0.0.0 requires rustc 1.100.1`，而同一时间 `make lint` 通过。原因是 `PATH` 里没有 `~/.cargo/bin` 时 cargo 落到系统包 `/usr/bin/rustc`（1.100.0），与 `rust-toolchain.toml` 的 1.100.1 不符。
+- 陷阱：命令用管道接 `tail` 时，shell 的退出码取的是 `tail`，失败会被掩盖。本轮一次提交就是这样在「verify 失败」的情况下完成的（提交后用显式 `PATH` + `set -o pipefail` 复验为通过）。
+- 处置：`docs/build.md` 增加「工具链必须显式命中 1.100.1」一节，写明 `export PATH="$HOME/.cargo/bin:$PATH"` 与 `set -o pipefail` 要求；此后每次验证都显式设置。复验结果：`make verify` 退出 0，测试 174 项通过，构建峰值 691089408 字节。
