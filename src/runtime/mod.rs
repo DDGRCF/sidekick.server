@@ -28,10 +28,16 @@ pub mod claude;
 pub mod codex;
 pub mod commands;
 pub mod driver;
+pub mod http;
 pub mod local_mode;
 pub mod local_thinking;
 pub mod quota;
+pub mod quota_acp;
+pub mod quota_claude;
+pub mod quota_devin;
+pub mod quota_opencode;
 pub mod standard;
+pub mod timefmt;
 
 /// 单行输出上限（与基线 scanner 缓冲一致）。
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;

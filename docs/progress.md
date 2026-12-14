@@ -322,3 +322,15 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_btw.rs` 10 项：命令识别、UTF-8 截断、转录过滤与容量、历史容量与标签、提示词各段、8 个工具的参数字面量、空问题/不支持工具、成功/空白/失败/超时/启动失败、回复渲染。测试总数 222。
 - 未测/差异：`handleOutOfBandBtw`（把结果写回消息、草稿与 running 状态）属于会话编排，待会话层接入；`ResolveToolBinary` 的路径解析暂以 `ProcessRunner::binaries` 覆盖表表达，等 `resolver` 迁移后统一。
 - 下一项：会话 `set_config` 热更新接线，然后各 Provider 额度抓取的运行期部分（`quota_opencode.go` 等）。
+
+## 2026-12-14 · P4.14 Provider 额度抓取
+
+- 任务与基线：起始 HEAD 为 4add127。对照 `quota_opencode.go`、`quota_devin_http.go`、`quota_claude.go`、`quota_claude_oauth.go`、`quota_acp.go`。
+- 基础设施：`src/runtime/http.rs` 定义 `HttpRequest`/`HttpResponse`/`HttpTransport`，默认实现 `CurlTransport` 调系统 `curl`（`--max-time`、`--write-out "\n%{http_code}"` 取状态码、响应体按上限截断）；`src/runtime/timefmt.rs` 实现 RFC3339（含小数秒与 `±HH:MM` 偏移）→ Unix 秒、Unix 秒解析与 `月-日` 格式化（Howard Hinnant 算法），不引入日期库。
+- OpenCode：`OPENCODE_DATA` > `XDG_DATA_HOME/opencode` > `~/.local/share/opencode`，读 `opencode-go.key`，浏览器 UA 绕过 Cloudflare，`rolling/weekly/monthly` → `5h/7d/30d`，按 `used_percent` 降序（稳定排序），Plan 留空。
+- Devin：`~/.local/share/devin/credentials.toml`，POST Connect `GetUserStatus`（api key 在 `metadata`），`flexInt64` 同时接受数字与字符串，`hideDailyQuota`/`hideWeeklyQuota` 隐藏窗口，`overageBalanceMicros` 生成「溢出余额 %.2f」，全空返回 `None`。
+- Claude：两种用量形态（按窗口名索引的对象 / 条目数组），`utilization` 0..1 自动乘 100，`resets_at|resetsAt|reset_at|reset` 兼容 RFC3339 与数字，输出顺序固定 5h → 1d → 7d；`expiresAt` 过期或返回 401 时用 refresh token 换新令牌，`persist_tokens` 只改 OAuth 三字段、保留其它字段、0600 原子 rename。
+- Grok：`resolve_binary`（覆盖表 > `~/.grok/bin/grok`）→ `agent stdio` 发 initialize（id=1）→ `_x.ai/billing`（id=2），跳过服务器通知；`parse_billing_json` 产出 `weekly` 窗口（随用随付占上限，未知上限报 0）、`周期自 MM-DD`、`预付`、`随用随付` 摘要。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_quota_fetch.rs` 11 项，全部用桩传输（不联网）：HTTP 助手与 curl 参数、时间解析/格式化、OpenCode key/排序/403、Devin 凭据与两种 planStatus、Devin POST 形状、Claude 两种形态与坏负载、Claude 令牌写回与权限、Claude 过期刷新链路、Grok billing 三态、Grok 缺二进制与失败路径。测试总数 233。
+- 未测/差异：`CurlTransport` 的真实网络行为未跑（CI 无网络）；`quotaCache` 的 TTL/失败重试接线已在 `runtime/quota.rs`，尚未把这些 `fetch_*` 注册进去；`usage.go` 里的额度汇总（`clampPercent` 之外）仍未迁移。
+- 下一项：把四个 `fetch_*` 注册进额度缓存与 Provider 选择，然后 `usage.go`/`proc.go` 剩余部分。
