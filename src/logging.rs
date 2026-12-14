@@ -99,6 +99,8 @@ pub enum LogValue<'a> {
     I64(i64),
     /// 无符号整数。
     U64(u64),
+    /// 32 位无符号整数（计数用短写）。
+    U32(u32),
     /// 布尔值。
     Bool(bool),
     /// 浮点数；非有限值在 JSON 中输出为 null、文本中输出为 NaN/inf。
@@ -142,6 +144,7 @@ impl LogValue<'_> {
             Self::Str(s) => serde_json::Value::String(s.to_owned()),
             Self::I64(v) => serde_json::Value::Number(v.into()),
             Self::U64(v) => serde_json::Value::Number(v.into()),
+            Self::U32(v) => serde_json::Value::Number(v.into()),
             Self::Bool(v) => serde_json::Value::Bool(v),
             Self::F64(v) => serde_json::Number::from_f64(v)
                 .map_or(serde_json::Value::Null, serde_json::Value::Number),
@@ -154,6 +157,7 @@ impl LogValue<'_> {
             Self::Str(s) => s.to_owned(),
             Self::I64(v) => v.to_string(),
             Self::U64(v) => v.to_string(),
+            Self::U32(v) => v.to_string(),
             Self::Bool(v) => v.to_string(),
             Self::F64(v) => {
                 if v.is_nan() {

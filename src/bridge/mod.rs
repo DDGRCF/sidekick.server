@@ -4,6 +4,7 @@
 //! 远程同步。每个子模块都保持可离线测试（不联网、不依赖真实终端）。
 
 pub mod agent_defaults;
+pub mod chat_trace;
 pub mod dialog;
 pub mod prose_tail;
 pub mod streaming_draft;

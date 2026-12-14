@@ -400,3 +400,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_agent_defaults.rs` 5 项：空存储与路径、两种字段名读取、坏 JSON、set/clear 往返 + 无残留临时文件 + 0600 权限、只读目录下三类操作的失败回滚。测试总数 293。
 - 未测/差异：`qr.go` 依赖 `github.com/boombuler/barcode`（离线缓存无对应 crate），暂未迁移；`leases.go` 依赖 `Service`/backends，待 `service.rs`。
 - 下一项：`chat_trace.go`（诊断日志）与 `dispatch.go`（帧分派），然后 `service.rs` 骨架。
+
+## 2026-12-14 · P5.5 串线诊断日志
+
+- 任务与基线：起始 HEAD 为 d8b5d1c。对照 `internal/bridge/chat_trace.go`。
+- 实现：`src/bridge/chat_trace.rs`。`ChatTrace` 注入 `logging::Logger`（不搞全局状态，便于断言输出）；`chat_trace_verbose` 解析 4 种真值写法；`debug` 在 verbose 时提升到 Info；`short_id` 按字节截断但只在字符边界切（基线 `id[:12]` 会切出非法 UTF-8）；`seq_of` 与 `RpcTraceWindow` 逐条对齐。`logging::LogValue` 新增 `U32` 变体（JSON/文本两条分支都补）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_chat_trace.rs` 5 项：标识截断（含中文）、seq 极值、env 解析、统计窗口落盘字段与空窗口静默、verbose 对 Debug 级别的影响。测试总数 298。
+- 未测/差异：`dispatch.go`/`service.go`/`remote.go` 的调用点待迁移；`qr.go` 仍因缺离线 crate 未做。
+- 下一项：`dispatch.go`（帧分派）——先看它对 Service 的耦合面。
