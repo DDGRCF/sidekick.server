@@ -5,8 +5,13 @@
 //! 调用方用 [`StdChild::try_stderr`] 非阻塞取走并写日志。
 
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::runtime::{ChildProcess, RuntimeError};
 
@@ -36,6 +41,8 @@ impl StdChild {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // 独立进程组：Close 时能连同孙进程一起终止（基线 `Setpgid`）。
+            .process_group(0)
             .envs(env.iter().map(|(key, value)| (key.clone(), value.clone())));
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();
@@ -105,13 +112,41 @@ impl ChildProcess for StdChild {
 
     fn kill(&mut self) -> Result<(), RuntimeError> {
         self.stdin = None;
+        match self.child.try_wait() {
+            // 已经退出：只需回收。
+            Ok(Some(_)) => {
+                let _ = self.child.wait();
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(err) => return Err(err.into()),
+        }
+        let group = Pid::from_raw(self.child.id() as i32);
+        if let Some(group) = group {
+            // 先礼后兵：SIGTERM 整个进程组，超时再 SIGKILL（基线 1s + 500ms）。
+            let _ = kill_process_group(group, Signal::TERM);
+            if wait_bounded(
+                &mut self.child,
+                Duration::from_secs(1),
+                Duration::from_millis(20),
+            ) {
+                return Ok(());
+            }
+            let _ = kill_process_group(group, Signal::KILL);
+            if wait_bounded(
+                &mut self.child,
+                Duration::from_millis(500),
+                Duration::from_millis(10),
+            ) {
+                return Ok(());
+            }
+        }
+        // 进程组信号无效时退回单进程。
         match self.child.kill() {
             Ok(()) => {}
-            // 进程已经退出。
             Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {}
             Err(err) => return Err(err.into()),
         }
-        // 回收僵尸进程。
         let _ = self.child.wait();
         Ok(())
     }
@@ -120,6 +155,22 @@ impl ChildProcess for StdChild {
 impl Drop for StdChild {
     fn drop(&mut self) {
         let _ = self.kill();
+    }
+}
+
+/// 在截止时间内轮询子进程退出；退出（或已回收）返回 `true`。
+fn wait_bounded(child: &mut Child, total: Duration, step: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(step);
     }
 }
 

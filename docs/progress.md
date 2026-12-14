@@ -358,3 +358,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_compact.rs` 11 项：token 单位、字符截断、完成文案、自动批准三维矩阵、模式字符串、级别夹取、压缩全生命周期（含 Busy/Closed/失败路径/改写信道）、`next_id` 单调。测试总数 261。
 - 未测/差异：`stdioProc`（长驻子进程的 spawn/写行/读行/close）与 `sessionBase` 里依赖 `Manager` 的部分仍未迁移；`proc.go` 的 `subscriber`（队列软上限 4096）已由 `session.rs` 的 `Subscription` 表达。
 - 下一项：`proc.go` 的 stdio 进程封装（`stdio_proc`）接线到驱动层，然后 P5。
+
+## 2026-12-14 · P4.18 stdio 进程组终止
+
+- 任务与基线：起始 HEAD 为 6043d17。对照 `proc.go::stdioProc`（`startStdioProc` 的 `Setpgid`、`close` 的「SIGTERM 整组 → 1s → SIGKILL → 500ms」）。
+- 结论：`stdio_proc` 的 spawn/写行/读行/close 语义已由 `src/runtime/standard.rs::StdChild` 覆盖，唯一缺口是**进程组终止**（基线连带孙进程，我们只杀直接子进程）。本轮只补这一处，不新建重复抽象。
+- 实现：spawn 加 `Command::process_group(0)`（`std::os::unix::process::CommandExt`），`kill` 改为 `try_wait` 回收 → `rustix::process::kill_process_group(SIGTERM)` → `wait_bounded(1s)` → `kill_process_group(SIGKILL)` → `wait_bounded(500ms)` → 退回 `Child::kill`。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_stdio.rs` 5 项（真实子进程，非网络）：`cat` 双向往返（含中文）、进程组终止连带孙进程（`/proc/<pid>` 消失）、退出后重复 kill 幂等、关闭后写入失败、stderr 逐行收集。测试总数 266。
+- 未测/差异：`Setpgid` 与 Windows 无对应实现（本项目仅 Linux，与基线一致）；`pi_extension.ts` 属于 Pi 扩展脚本，非 Rust 运行时逻辑，尚未处理。
+- 下一项：P5 摸底 `bridge/`（575 KB，最大模块），先出文件清单与协议面，再按「协议 → 状态 → 媒体」顺序迁移。
