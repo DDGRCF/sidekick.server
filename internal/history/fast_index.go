@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	sidekickv1 "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -82,8 +83,10 @@ func storeHandleCache(provider, root, convID string, h Handle) {
 }
 
 const transcriptCacheCapacity = 16
+const transcriptCacheBudget = 24 << 20
 
 type cachedParsedTranscript struct {
+	cost    int64
 	key     string
 	size    int64
 	modNano int64
@@ -96,6 +99,7 @@ type cachedParsedTranscript struct {
 }
 
 type transcriptLRUCache struct {
+	used  int64
 	mu    sync.Mutex
 	items map[string]*list.Element
 	order *list.List
@@ -122,62 +126,33 @@ func (c *transcriptLRUCache) get(key string, size, modNano int64) ([]*sidekickv1
 }
 
 func (c *transcriptLRUCache) put(key string, size, modNano int64, msgs []*sidekickv1.Message, extra []string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if el, ok := c.items[key]; ok {
-		entry := el.Value.(*cachedParsedTranscript)
-		entry.size = size
-		entry.modNano = modNano
-		entry.msgs = msgs
-		entry.extra = extra
-		c.order.MoveToFront(el)
-		return
-	}
-	if c.order.Len() >= transcriptCacheCapacity {
-		oldest := c.order.Back()
-		if oldest != nil {
-			c.order.Remove(oldest)
-			delete(c.items, oldest.Value.(*cachedParsedTranscript).key)
-		}
-	}
-	entry := &cachedParsedTranscript{
-		key:     key,
-		size:    size,
-		modNano: modNano,
-		msgs:    msgs,
-		extra:   extra,
-	}
-	c.items[key] = c.order.PushFront(entry)
+	c.putIncremental(key, size, modNano, 0, 0, nil, msgs, extra, nil)
 }
 
 func (c *transcriptLRUCache) putIncremental(key string, size, modNano int64, inode uint64, offset int64, anchor []byte, msgs []*sidekickv1.Message, extra []string, state incrementalParser) {
+	// Estimate decoded payload and object overhead outside the shared lock.
+	cost := int64(len(anchor) + len(key))
+	for _, msg := range msgs {
+		cost += int64(proto.Size(msg) + 160 + 128*len(msg.GetParts()))
+	}
+	for _, id := range extra {
+		cost += int64(16 + len(id))
+	}
+	entry := &cachedParsedTranscript{key: key, size: size, modNano: modNano, inode: inode, offset: offset, anchor: anchor, msgs: msgs, extra: extra, state: state, cost: cost}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if el, ok := c.items[key]; ok {
-		entry := el.Value.(*cachedParsedTranscript)
-		entry.size = size
-		entry.modNano = modNano
-		entry.inode = inode
-		entry.offset = offset
-		entry.anchor = anchor
-		entry.msgs = msgs
-		entry.extra = extra
-		entry.state = state
-		c.order.MoveToFront(el)
-		return
-	}
-	if c.order.Len() >= transcriptCacheCapacity {
-		oldest := c.order.Back()
-		if oldest != nil {
-			c.order.Remove(oldest)
-			delete(c.items, oldest.Value.(*cachedParsedTranscript).key)
-		}
-	}
-	entry := &cachedParsedTranscript{
-		key: key, size: size, modNano: modNano, inode: inode, offset: offset, anchor: anchor,
-		msgs: msgs, extra: extra, state: state,
+	if el := c.items[key]; el != nil {
+		c.used -= el.Value.(*cachedParsedTranscript).cost
+		c.order.Remove(el)
 	}
 	c.items[key] = c.order.PushFront(entry)
+	c.used += cost
+	// Keep one oversized hot transcript to avoid re-parsing it on every page.
+	for c.order.Len() > 1 && (c.order.Len() > transcriptCacheCapacity || c.used > transcriptCacheBudget) {
+		oldest := c.order.Remove(c.order.Back()).(*cachedParsedTranscript)
+		c.used -= oldest.cost
+		delete(c.items, oldest.key)
+	}
 }
 
 func (c *transcriptLRUCache) entry(key string) (cachedParsedTranscript, bool) {

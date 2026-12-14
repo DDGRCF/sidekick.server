@@ -541,6 +541,7 @@ func (b *sessionBase) seedMessages(msgs []*sidekickv1.Message) {
 	if len(b.messages) > 0 {
 		return
 	}
+	b.messages = make([]*sidekickv1.Message, 0, len(msgs))
 	for _, m := range msgs {
 		cp := proto.Clone(m).(*sidekickv1.Message)
 		cp.Seq = uint64(len(b.messages) + 1)

@@ -144,9 +144,16 @@ type opencodePartRow struct {
 	Data      string
 }
 
-// Messages assembles the transcript from `message` + `part` rows.
+// AllMessages loads the transcript once for runtime resume instead of
+// loading and decoding the database once per 500-message page.
+func (OpenCodeParser) AllMessages(ctx context.Context, h Handle) ([]*sidekickv1.Message, error) {
+	return loadOpencodeMessages(ctx, h.Path, h.ConversationID)
+}
+
+// Messages returns one page of messages around the given cursors, plus whether more
+// history remains outside the page.
 func (p OpenCodeParser) Messages(ctx context.Context, h Handle, afterSeq, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool, error) {
-	msgs, err := loadOpencodeMessages(ctx, h.Path, h.ConversationID)
+	msgs, err := p.AllMessages(ctx, h)
 	if err != nil {
 		return nil, false, err
 	}
@@ -370,7 +377,7 @@ func (p OpenCodeParser) Watch(ctx context.Context, h Handle) (<-chan Event, erro
 				continue
 			}
 			lastSig = sig
-			msgs, err := loadOpencodeMessages(ctx, h.Path, h.ConversationID)
+			msgs, err := p.AllMessages(ctx, h)
 			if err != nil {
 				continue
 			}

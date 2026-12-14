@@ -1691,3 +1691,16 @@ for line in sys.stdin:
 	waitRuntimeEvent(t, pCh, 3*time.Second, func(e Event) bool { return e.Config != nil && !e.Config.IsRunning })
 	waitForRuntimeFile(t, filepath.Join(ws, "pi-ok"), time.Second)
 }
+
+type bulkHistoryParser struct{ pagingTestParser }
+
+func (bulkHistoryParser) AllMessages(context.Context, history.Handle) ([]*sidekickv1.Message, error) {
+	return []*sidekickv1.Message{{Seq: 1, Id: "bulk"}}, nil
+}
+
+func TestResumeUsesBulkHistoryReader(t *testing.T) {
+	msgs, err := loadAllHistoryMessages(context.Background(), bulkHistoryParser{}, history.Handle{})
+	if err != nil || len(msgs) != 1 || msgs[0].Id != "bulk" {
+		t.Fatalf("unexpected history: %v %v", msgs, err)
+	}
+}

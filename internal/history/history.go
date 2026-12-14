@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -89,7 +91,8 @@ func TruncateOutput(s string) (string, bool) {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut], true
+	// Detach the cached prefix from potentially multi-megabyte tool output.
+	return strings.Clone(s[:cut]), true
 }
 
 // ParseTimestamp normalizes RFC3339 strings, unix seconds, or unix milliseconds to unix ms.
@@ -142,35 +145,19 @@ func paginateMessagesBefore(msgs []*sidekickv1.Message, afterSeq, beforeSeq uint
 	if limit > 500 {
 		limit = 500
 	}
-	if beforeSeq > 0 || (afterSeq == 0 && beforeSeq == 0) {
-		return tailPage(msgs, beforeSeq, limit)
-	}
-	var filtered []*sidekickv1.Message
-	for _, m := range msgs {
-		if m.Seq > afterSeq {
-			filtered = append(filtered, m)
+	// Messages are ordered by sequence. Copy only the requested window so a
+	// small page cannot keep the entire transcript's backing array alive.
+	if beforeSeq != 0 || afterSeq == 0 {
+		end := len(msgs)
+		if beforeSeq != 0 {
+			end = sort.Search(len(msgs), func(i int) bool { return msgs[i].Seq >= beforeSeq })
 		}
+		start := max(0, end-int(limit))
+		return slices.Clone(msgs[start:end]), start > 0
 	}
-	if uint32(len(filtered)) > limit {
-		return filtered[:limit], true
-	}
-	return filtered, false
-}
-
-// tailPage returns up to limit messages with seq < beforeSeq (all of them when beforeSeq is 0),
-// oldest-first. The bool reports whether older messages remain before the returned window.
-func tailPage(msgs []*sidekickv1.Message, beforeSeq uint64, limit uint32) ([]*sidekickv1.Message, bool) {
-	eligible := make([]*sidekickv1.Message, 0, len(msgs))
-	for _, m := range msgs {
-		if beforeSeq == 0 || m.Seq < beforeSeq {
-			eligible = append(eligible, m)
-		}
-	}
-	if uint32(len(eligible)) <= limit {
-		return eligible, false
-	}
-	start := len(eligible) - int(limit)
-	return eligible[start:], true
+	start := sort.Search(len(msgs), func(i int) bool { return msgs[i].Seq > afterSeq })
+	end := min(len(msgs), start+int(limit))
+	return slices.Clone(msgs[start:end]), end < len(msgs)
 }
 
 func lastPreview(msgs []*sidekickv1.Message) string {

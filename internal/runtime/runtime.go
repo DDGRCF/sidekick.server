@@ -218,6 +218,11 @@ func randomInstanceID() string {
 }
 
 func loadAllHistoryMessages(ctx context.Context, p history.Parser, h history.Handle) ([]*sidekickv1.Message, error) {
+	if reader, ok := p.(interface {
+		AllMessages(context.Context, history.Handle) ([]*sidekickv1.Message, error)
+	}); ok {
+		return reader.AllMessages(ctx, h)
+	}
 	// The first page is the tail. Its more flag points *backward*. Reading
 	// forward from that tail and reseeding at 1 reuses old phone cursors.
 	var out []*sidekickv1.Message
