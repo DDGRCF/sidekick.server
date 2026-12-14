@@ -418,3 +418,32 @@ fn rpc_request_times_out_and_closed_session_rejects() -> TResult {
     drop(writer);
     Ok(())
 }
+
+#[test]
+fn pending_requests_fail_when_process_exits() -> TResult {
+    let (reader, writer) = std::io::pipe()?;
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(reader));
+    let agent = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(RpcDriver),
+        Box::new(RecordingChild::default()),
+        output,
+        NOW,
+    );
+    let id = agent.next_request_id();
+    let requester = {
+        let agent = Arc::clone(&agent);
+        std::thread::spawn(move || agent.rpc_request("{\"id\":1}", id, Duration::from_secs(10)))
+    };
+    // 不写响应，直接关闭管道模拟进程退出。
+    std::thread::sleep(Duration::from_millis(50));
+    drop(writer);
+    let result = requester.join().map_err(|_| "请求线程 panic")?;
+    match result {
+        Err(RuntimeError::Unsupported(message)) => {
+            assert!(message.contains("进程已退出"), "{message}");
+        }
+        other => return Err(format!("期望进程退出错误，实际 {other:?}").into()),
+    }
+    Ok(())
+}

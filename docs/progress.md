@@ -208,5 +208,6 @@
 - 任务与基线：起始 HEAD 为 1bf4cd3。对照 `internal/runtime/codex_rpc.go` 的 `call`（按 id 关联响应、12s 初始化超时）与 `failPending`（进程退出时唤醒全部等待者）。真实驱动（codex app-server、ACP）都需要同步请求，而 P4.1 的 `Driver` 只有「行 → 事件」翻译，不够用。
 - 实现：`AgentSession` 增加 `pending`（id → 结果通道）与 `next_id`；`Driver::response_id` 默认 `None`，实现者按需把响应行标识出来。读线程先问驱动「这行是响应吗」，是则把 JSON 交给等待者（无等待者直接丢弃，迟到/重复响应属正常），否则才走 `on_line` 事件路径。调用方用 `next_request_id()` 拿 id、`rpc_request(line, id, timeout)` 等待结果；超时会清理等待项，会话关闭后直接返回 `Closed`。
 - 验证：`make verify` 退出 0。`tests/runtime_session.rs` 增加 2 项（响应行解析并返回 result；超时错误与关闭后拒绝），该文件合计 9 项，测试总数 157。
-- 未测：进程退出时主动失败所有等待者（基线的 `failPending`）尚未实现——当前依赖 `rpc_request` 自身的超时；下一轮接入 codex 驱动时一并补。
+- 进程退出/会话关闭时的 `fail_pending` 已补齐（读线程 EOF 与 `close_with_reason` 都会唤醒等待者），新增用例覆盖「不写响应直接关管道」时请求立即失败而不是等超时。
+- 未测：真实 codex app-server 二进制尚未接入。
 - 下一项：Codex app-server 驱动（初始化、thread/start|resume、turn/start|interrupt、通知翻译、审批与异步提问）。

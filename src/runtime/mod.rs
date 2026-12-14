@@ -234,7 +234,8 @@ impl AgentSession {
                     break;
                 }
             }
-            // 读到 EOF：进程已退出，收尾。
+            // 读到 EOF：进程已退出，先唤醒所有等待响应的调用方，再收尾。
+            agent_thread.fail_pending("进程已退出");
             agent_thread.apply(
                 vec![DriverEvent::Closed(Box::new(SessionClosed {
                     reason: "process exited".to_owned(),
@@ -307,6 +308,17 @@ impl AgentSession {
                     self.close_with_reason(&format!("驱动错误: {message}"), now_ms);
                 }
             }
+        }
+    }
+
+    /// 唤醒所有等待响应的调用方（进程退出或会话关闭时调用）。
+    pub fn fail_pending(&self, reason: &str) {
+        let waiters: Vec<_> = {
+            let mut pending = lock(&self.pending);
+            pending.drain().map(|(_, sender)| sender).collect()
+        };
+        for sender in waiters {
+            let _ = sender.send(Err(reason.to_owned()));
         }
     }
 
@@ -395,6 +407,7 @@ impl AgentSession {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.fail_pending(reason);
         if let Some(mut child) = lock(&self.writer).take() {
             let _ = child.kill();
         }
