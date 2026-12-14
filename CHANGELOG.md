@@ -11,6 +11,7 @@
 - P2 复审：`decode_fields` 的字段号不再静默截断（新增 `CodecError::FieldNumberOverflow`，按 protobuf 上限 2^29-1 拒绝）；订阅队列硬上限触顶时在队尾放置去重的 `Event::Reset`，`rpc_watch` 收到后写 reset 帧并重拉尾部快照，删掉无人读取的 `resync_required`；本地控制面读请求行改为 4 MiB 有界读取，超限直接断开而不是在内存里攒完整行。
 - P3 起步：新增历史模块基础设施 `src/history/mod.rs`（与 Provider 无关的纯逻辑）。预览按「去 ANSI → 去 Markdown 标记 → 折叠空白 → 160 字符封顶」实现；工具输出在 64 KiB 处按 UTF-8 字符边界截断；时间戳把 RFC3339（含小数秒与时区偏移）、Unix 秒、Unix 毫秒统一为毫秒；消息窗口分页复现基线的前进/后退两种游标语义（limit 0 取 100、上限 500、缺号按 seq 比较）；`clean_user_prompt` 剥掉 environment_context/system-reminder/permissions instructions/t3_code_* 等 harness 信封并优先取 `<USER_REQUEST>` 正文。根目录与环境全部注入，不读隐式全局状态。
 - P3.2：新增 Codex rollout 解析器（`src/history/codex.rs`）、JSONL 枚举与有界读取（`src/history/jsonl.rs`）、工具调用状态配对（`src/history/tool_status.rs`）、内联图片转媒体部件（`src/history/media.rs`，自带 base64 解码与 SHA-256 媒体 id）与注册表（`src/history/registry.rs`）。列表摘要按文件大小分流：256 KiB 以内整份解析，超过则只读头 128 KiB + 尾 96 KiB 生成标题/预览/时间戳/估算条数；`Find` 先按文件名命中再按头部 `session_meta` 与摘要缓存复核。注册表提供跨 Provider 聚合（2 秒 TTL、cwd 过滤、base64url 游标分页）、定位，以及一次定位返回窗口/更多标记/最新序号/cwd 的 `get_messages_page`。
+- P3.3：新增 Claude Code 解析器（`src/history/claude.rs`）。标题优先取 `summary` 记录、缺失时回落首条用户文本；`isMeta`/`isSidechain` 记录丢弃；只含 `tool_result` 的 user 记录归为 `ROLE_TOOL`，含文本的混合记录保持 `ROLE_USER`，用户文本经 harness 清洗；`thinking`/`tool_use`/`tool_result`/`image` 块归一化，工具输出 64 KiB 截断；大文件仍走头 128 KiB + 尾 96 KiB 摘要。注册表默认 Provider 增加 claude。
 
 ### Docs
 - 记录 Rust 1.100.1 技术栈、分阶段依赖审查与受限 make tree 入口。

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::frames::{HistoryEntry, Message};
+use crate::history::claude::ClaudeParser;
 use crate::history::codex::CodexParser;
 use crate::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg, normalize_tool};
 
@@ -37,9 +38,9 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 用默认 Provider 集合构造（当前阶段只有 codex）。
+    /// 用默认 Provider 集合构造（当前阶段：codex、claude）。
     pub fn new(cfgs: HashMap<String, ToolCfg>) -> Self {
-        Self::with_parsers(vec![Box::new(CodexParser)], cfgs)
+        Self::with_parsers(vec![Box::new(CodexParser), Box::new(ClaudeParser)], cfgs)
     }
 
     /// 用指定 Provider 集合构造（顺序即聚合顺序）。

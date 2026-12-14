@@ -156,7 +156,7 @@
 | `internal/history/fast_index_test.go` | `TestFastCodexLargeFileSummaryAndFind` | `tests/history_codex.rs::codex_large_file_uses_head_tail_summary` |
 | `internal/history/grok_incremental_test.go` | `TestGrokIncrementalEquivalence` | 待迁移 |
 | `internal/history/grok_incremental_test.go` | `TestGrokIncrementalPendingAndPartial` | 待迁移 |
-| `internal/history/history_test.go` | `TestProvidersTable` | 待迁移 |
+| `internal/history/history_test.go` | `TestProvidersTable` | 部分：`tests/history_codex.rs`、`tests/history_claude.rs` 覆盖 codex 与 claude 的 List/Find/Messages；其余 Provider 待迁移 |
 | `internal/history/history_test.go` | `TestCodexWatchAppendAndTruncateReset` | 待迁移 |
 | `internal/history/history_test.go` | `TestDevinWatchMainChainSwitchReset` | 待迁移 |
 | `internal/history/history_test.go` | `TestRegistryAndAntigravity` | 部分：`tests/history_registry.rs::find_and_unsupported_tool_errors`、`list_history_sorts_filters_and_pages`（注册表聚合/定位）；Antigravity Provider 待 P3.3 |

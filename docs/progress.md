@@ -108,3 +108,12 @@
 - 与基线的已知差异：没有进程级全局缓存（摘要缓存与列表缓存都挂在 `Registry` 实例上）；聚合列表串行遍历 Provider 而非并发 goroutine（当前只注册 codex）；`Find` 尚未加基线那层句柄缓存；解析结果 LRU 与增量 offset 解析未实现，因此 `Messages` 每次整份重解析。
 - 验证：`make verify` 退出 0。新增 `tests/history_codex.rs`（9 项：harness 过滤、大文件头尾摘要、工具配对与 70 KiB 截断、not found、分页窗口、Roots 注入、基线固定样本逐字段、媒体部件、工具状态收尾）与 `tests/history_registry.rs`（4 项：排序/过滤/分页/非法游标、TTL 与失效、latest 序号 >500、unsupported tool）。基线固定样本存于 `fixtures/history/codex/`，与 `internal/history/testdata/codex/...` 逐字节一致。
 - 下一项：P3.3 增量解析与 Watch（LRU 缓存、半行追加、截断重置），随后按 Provider 推进 claude/pi/omp/grok/antigravity/opencode/devin。
+
+## 2026-12-14 · P3.3 Claude Provider
+
+- 任务与基线：起始 HEAD 为 5761abe。对照 `internal/history/claude.go` 与 `testdata/claude/-home-r-Scripts-demo/claude-conv-1.jsonl`（已复制为 `fixtures/history/claude/claude-conv-1.jsonl`，逐字节一致）。
+- 实现要点：`summary` 记录优先做标题；`isMeta`/`isSidechain` 记录直接丢弃；user 记录里只含 `tool_result` 的归为 `ROLE_TOOL`（否则多步助手回合会被拆散、工具调用配不上结果），同时含文本的混合记录保持 `ROLE_USER` 并把文本过一遍 harness 清洗；`thinking`/`tool_use`/`tool_result`/`image(base64)` 块归一化，工具输出 64 KiB 截断；无 summary 时标题回落到首条用户文本，无 id 时回落到文件名；大文件依旧头 128 KiB + 尾 96 KiB 摘要，且小文件必须至少有一条消息才产出条目（与基线一致）。
+- 注册表默认 Provider 变为 codex + claude，`providers()`、`supports_structured`、`find` 的 UnsupportedTool 用例随之调整。
+- 验证：`make verify` 退出 0；新增 `tests/history_claude.rs` 5 项（固定样本逐字段与工具配对、List/Find/Messages/分页、harness 与 meta 过滤、混合 user 记录分类、Roots 注入）。测试总数 118。
+- 未测/差异：仍未实现增量解析与 Watch（每次整份重解析），大文件摘要路径按基线简化分类（不重分类 TOOL），`Find` 未使用句柄缓存。
+- 下一项：继续 Provider（pi、omp、grok、antigravity、opencode、devin），随后补增量解析与 Watch。
