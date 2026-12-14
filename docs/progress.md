@@ -289,3 +289,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_quota.rs` 4 项（首次不阻塞 + 抖动期单飞、失败保留旧值并退避、TTL 过期刷新、最新观测优先）。测试总数 194。
 - 未测/差异：尚未接到具体 Provider 的额度抓取（`quota_opencode.go`/`quota_claude*.go`/`quota_devin_http.go`）与 `publishCachedQuota`（把缓存快照推进会话配置）——后者需要 `SingleSession` 增加额度字段，下一轮做。
 - 下一项：把额度接进会话（`publishCachedQuota` 等价物）与 `local_thinking.go` 的思考级别解析，再做 `agent_default.go`。
+
+## 2026-12-14 · P4.10 额度入会话
+
+- 任务与基线：起始 HEAD 为 4575f01。对照 `internal/runtime/quota_cache_test.go::TestSessionQuotaPushJoinsDashboardRefresh` 与 `sessionBase.setQuota`：缓存快照要推进会话配置，且旧值不能覆盖新值。
+- 实现：`SingleSession::set_quota(quota)`——已关闭返回 false；`updated_unix_ms` 更小的旧快照返回 false；否则写入 `config.quota` 并广播 `Config` 事件（订阅者据此刷新面板）。
+- 验证：`make verify` 退出 0。`tests/session.rs` 增加 1 项（首次写入、旧快照拒绝、广播 Config、关闭后拒绝），该文件 19 项，测试总数 195。
+- 未测：尚未把 `QuotaCache` 与各 Provider 的抓取函数接起来（`quota_opencode.go` 等仍是待迁移）。
+- 下一项：`local_thinking.go`（思考级别解析与覆盖优先级）与 `agent_default.go`（记住的模型/思考级别应用到新会话）。

@@ -735,3 +735,48 @@ fn sample_message_pub(seq: u64) -> Message {
         ..Default::default()
     }
 }
+
+#[test]
+fn set_quota_keeps_newest_observation_and_broadcasts() -> TResult {
+    let session = new_session();
+    let sub = session.subscribe_window(0, 0, false);
+    // 先塞入一个较新的快照。
+    let newer = sidekick_core::frames::QuotaInfo {
+        plan: "Pro".to_owned(),
+        updated_unix_ms: 20,
+        ..Default::default()
+    };
+    assert!(session.set_quota(newer.clone()), "首次必须写入");
+    // 迟到的旧快照被拒绝。
+    let older = sidekick_core::frames::QuotaInfo {
+        plan: "Free".to_owned(),
+        updated_unix_ms: 10,
+        ..Default::default()
+    };
+    assert!(!session.set_quota(older), "旧快照必须被拒绝");
+    assert_eq!(
+        session
+            .config()
+            .quota
+            .as_ref()
+            .map(|quota| quota.plan.clone()),
+        Some("Pro".to_owned())
+    );
+
+    // 配置事件要广播出去（订阅者能看到 running/model 等最新状态）。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_config = false;
+    while !saw_config && Instant::now() < deadline {
+        if let Some(ev) = recv_event(&sub, Duration::from_millis(50))
+            && matches!(ev, sidekick_core::session::Event::Config(_))
+        {
+            saw_config = true;
+        }
+    }
+    assert!(saw_config, "额度更新必须广播 Config 事件");
+
+    // 关闭后不再接受写入。
+    session.close("done", NOW);
+    assert!(!session.set_quota(newer));
+    Ok(())
+}

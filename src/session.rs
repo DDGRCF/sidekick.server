@@ -654,6 +654,26 @@ impl SingleSession {
         lock(&self.inner).closed
     }
 
+    /// 记录额度快照：只有更新的观测才覆盖，并广播配置事件。
+    ///
+    /// 迟到的旧快照（`updated_unix_ms` 更小）会被丢弃，避免面板被改回旧值。
+    /// 返回是否真的写入。
+    pub fn set_quota(&self, quota: crate::frames::QuotaInfo) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.closed {
+            return false;
+        }
+        if let Some(existing) = &inner.config.quota
+            && existing.updated_unix_ms >= quota.updated_unix_ms
+        {
+            return false;
+        }
+        inner.config.quota = Some(Box::new(quota));
+        let config = inner.config.clone();
+        emit_locked(&mut inner, Event::Config(Box::new(config)));
+        true
+    }
+
     /// 标记是否正在停止：停止期间的新激活草稿被丢弃（基线 stopping 语义）。
     pub fn set_stopping(&self, stopping: bool) {
         lock(&self.inner).stopping = stopping;
