@@ -193,3 +193,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/history_watch.rs` 3 项（Codex 追加只发新增、截断必发 Reset；Devin SQLite 追加子节点并推进 main_chain_id 后收到新消息；close 后句柄释放）与 `src/history/watch.rs` 内 3 项单元测试（首轮发全量、追加/截断、错误不终止、同 seq 改写重发）。测试总数 148。
 - 未测/差异：SQLite Provider 未做基线那种「廉价 probe」（devin 的 MAX(row_id)、opencode 的 COUNT/MAX(time_updated)），当前每轮直接读主链，轮询成本略高；真实 nvim/Android 客户端联调属 P5。
 - 下一项：P4（原生 Agent 与对话），先做假进程 + 驱动接口，再按 Provider 逐个接入。
+
+## 2026-12-14 · P4.1 原生 Agent 进程生命周期与假驱动
+
+- 任务与基线：起始 HEAD 为 4e90b4e。对照 `internal/runtime/runtime.go` 的 `Session` 接口（ID/Tool/Cwd/Config/SendPrompt/Interrupt/RespondRequest/Messages/SubscribeWindow/Close）与 `internal/agentstream` 的适配器契约，按 `docs/migration.md` P4 的要求先搭「可回放固定事件的假进程」。
+- 实现：`src/runtime/mod.rs` + `driver.rs` + `standard.rs`。`LaunchSpec` 收齐 SID/工具/cwd/实例号/恢复会话/预置历史；`AgentSession::start(spec, driver, child, output, now_ms)` 起读线程按行消费输出（`read_bounded_line` 上限 16 MiB，超限报错并关闭），每行交给驱动翻译成 `DriverEvent`，再统一落 `SingleSession`（Message→append_message、Draft→update_draft_coalesced、Config→update_config+set_running、Request→open/resolve_request、Updated→set_conversation_id+活动态、Reset→flush_draft_now、Closed/Error→关闭并 kill）。`send_prompt`/`interrupt` 由驱动编码后写入；`close()` 先发关闭帧再 kill 再落终态，`Drop` 同样保证回收。`standard::StdChild` 用标准库起进程并把 stdout 交给读线程、stderr 逐行收集。
+- 与基线的差异：没有常驻 Tokio 运行时，读线程是普通线程、写入用互斥锁串行；`Reset` 在会话层等价于「冲刷未提交草稿」（真正的历史重拉由客户端按 reset 帧处理）。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_session.rs` 7 项：脚本事件落地（含配置与终态）、握手/提示/中断/关闭帧的写入内容与 kill、请求打开与解决、驱动错误关闭并回收、超长行关闭会话、预置历史与恢复会话 id、部件保真。测试总数 155。
+- 未测/差异：真实 Provider 驱动（codex app-server、claude stream-json、pi rpc、ACP）尚未接入；`CLOSE_TIMEOUT` 目前只用于 kill 后的 wait，没有单独的优雅退出等待。
+- 下一项：P4.2 Codex 驱动（`internal/runtime/codex_rpc.go`）：JSON-RPC 初始化、线程/轮次、同步与异步提问、活跃轮次追答与审批重复响应。

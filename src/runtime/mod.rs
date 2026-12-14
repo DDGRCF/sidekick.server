@@ -1,0 +1,417 @@
+//! 原生 RPC Agent 进程的生命周期管理（对照基线 `internal/runtime/runtime.go`
+//! 的 `Session` 接口与 `internal/agentstream` 的适配器契约）。
+//!
+//! 这一层只负责「进程所有权 + 行协议 + 事件落到会话状态机」：
+//! - 进程由 [`AgentSession`](crate::runtime::AgentSession) 独占持有，`close()` 或析构时一定会 kill 并回收；
+//! - 子进程输出按行读取，单行有上限，超过即视为协议错误并关闭会话；
+//! - 驱动（[`driver::Driver`](crate::runtime::driver::Driver)）只做「一行 → 事件」与「事件 → 一行」的翻译，
+//!   不碰进程、不碰状态机，方便用假驱动回放固定事件；
+//! - 事件统一交给 P2 的 [`crate::session::SingleSession`]，序号、草稿合并、
+//!   待决请求与订阅广播都沿用既有实现。
+//!
+//! 与基线的差异：没有常驻 Tokio 运行时——读线程是普通线程，写入用互斥锁串行化。
+
+use std::io::BufRead;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::frames::{
+    Message, Part, Role, RuntimeRequest, SessionClosed, SessionConfig, StreamingDraft,
+};
+use crate::session::{SessionSpec, SingleSession};
+
+pub mod driver;
+pub mod standard;
+
+/// 单行输出上限（与基线 scanner 缓冲一致）。
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// 关闭时等待进程退出的上限。
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 运行时错误（边界处转成协议错误或本地 RPC 错误）。
+#[derive(Debug)]
+pub enum RuntimeError {
+    /// 进程写入失败。
+    Io(std::io::Error),
+    /// 会话已经关闭或未启动。
+    Closed,
+    /// 驱动无法编码该请求。
+    Unsupported(String),
+}
+
+impl std::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "io error: {err}"),
+            Self::Closed => write!(f, "session is closed"),
+            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for RuntimeError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// 启动一个原生 Agent 会话所需的参数。
+#[derive(Clone, Debug)]
+pub struct LaunchSpec {
+    /// 会话 SID。
+    pub sid: String,
+    /// 工具名（`codex`/`claude`/`pi`/…）。
+    pub tool: String,
+    /// 工作目录。
+    pub cwd: String,
+    /// 会话实例号。
+    pub instance_id: String,
+    /// 要恢复的会话 id（空表示新会话）。
+    pub resume_conversation: String,
+    /// 恢复时要预置的历史消息（按主链顺序）。
+    pub initial_messages: Vec<Message>,
+    /// 灵动时间（Unix 毫秒，注入以便测试）。
+    pub now_ms: i64,
+}
+
+impl LaunchSpec {
+    /// 转成会话状态机需要的规格。
+    pub fn session_spec(&self) -> SessionSpec {
+        SessionSpec {
+            sid: self.sid.clone(),
+            tool: self.tool.clone(),
+            cwd: self.cwd.clone(),
+            instance_id: self.instance_id.clone(),
+            conversation_id: self.resume_conversation.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// 子进程写端（可在测试中替换）。
+pub trait ChildProcess: Send {
+    /// 写入一行（实现负责补换行）。
+    ///
+    /// # Errors
+    /// 管道已关闭或写入失败时返回错误。
+    fn write_line(&mut self, line: &str) -> Result<(), RuntimeError>;
+
+    /// 终止进程（幂等）。
+    ///
+    /// # Errors
+    /// 发送信号失败时返回错误。
+    fn kill(&mut self) -> Result<(), RuntimeError>;
+}
+
+/// 一条会话事件（驱动事件落到状态机之前的形态）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum DriverEvent {
+    /// 已提交消息。
+    Message(Box<Message>),
+    /// 流式草稿。
+    Draft(Box<StreamingDraft>),
+    /// 会话配置（含运行状态）。
+    Config(Box<SessionConfig>),
+    /// 阻塞式运行时请求（审批/提问）。
+    Request(Box<RuntimeRequest>),
+    /// 会话元数据（对话 id、状态文本等）。
+    Updated(Box<crate::frames::Session>),
+    /// 历史被重写，客户端应清空缓存。
+    Reset,
+    /// 进程结束。
+    Closed(Box<SessionClosed>),
+    /// 驱动层错误（记录后关闭会话）。
+    Error(String),
+}
+
+/// 一个受管的原生 Agent 会话。
+pub struct AgentSession {
+    inner: Arc<SingleSession>,
+    writer: Mutex<Option<Box<dyn ChildProcess>>>,
+    driver: Mutex<Box<dyn driver::Driver>>,
+    closed: AtomicBool,
+}
+
+impl AgentSession {
+    /// 启动会话：注册驱动、写入首帧（如果有）、起读线程。
+    ///
+    /// `output` 是子进程的标准输出；测试可以传内存中的脚本行。
+    pub fn start(
+        spec: LaunchSpec,
+        driver: Box<dyn driver::Driver>,
+        writer: Box<dyn ChildProcess>,
+        mut output: Box<dyn BufRead + Send>,
+        now_ms: i64,
+    ) -> Arc<Self> {
+        let session = Arc::new(SingleSession::new(spec.session_spec(), now_ms));
+        if !spec.initial_messages.is_empty() {
+            session.seed_messages(spec.initial_messages.clone(), now_ms);
+        }
+        let agent = Arc::new(Self {
+            inner: Arc::clone(&session),
+            writer: Mutex::new(Some(writer)),
+            driver: Mutex::new(driver),
+            closed: AtomicBool::new(false),
+        });
+
+        // 驱动握手帧（例如 codex 的 initialize）。
+        let handshake = {
+            let mut driver = lock(&agent.driver);
+            driver.handshake()
+        };
+        if let Some(line) = handshake
+            && let Err(err) = agent.write_line(&line)
+        {
+            agent.apply(vec![DriverEvent::Error(err.to_string())], now_ms);
+        }
+
+        let agent_thread = Arc::clone(&agent);
+        std::thread::spawn(move || {
+            let mut raw: Vec<u8> = Vec::new();
+            loop {
+                raw.clear();
+                // 有界读取：超过上限即视为协议错误，避免无限累积。
+                let read = match read_bounded_line(&mut output, &mut raw, MAX_LINE_BYTES) {
+                    Ok(0) => break,
+                    Ok(count) => count,
+                    Err(_) => break,
+                };
+                if read > MAX_LINE_BYTES {
+                    agent_thread.apply(
+                        vec![DriverEvent::Error(format!(
+                            "驱动单行输出超过 {MAX_LINE_BYTES} 字节"
+                        ))],
+                        now_ms,
+                    );
+                    break;
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let events = {
+                    let mut driver = lock(&agent_thread.driver);
+                    driver.on_line(trimmed)
+                };
+                let fatal = events
+                    .iter()
+                    .any(|event| matches!(event, DriverEvent::Error(_) | DriverEvent::Closed(_)));
+                agent_thread.apply(events, now_ms);
+                if fatal {
+                    break;
+                }
+            }
+            // 读到 EOF：进程已退出，收尾。
+            agent_thread.apply(
+                vec![DriverEvent::Closed(Box::new(SessionClosed {
+                    reason: "process exited".to_owned(),
+                }))],
+                now_ms,
+            );
+        });
+
+        agent
+    }
+
+    /// 会话状态机（供上层读取快照、订阅、分页）。
+    pub fn session(&self) -> Arc<SingleSession> {
+        Arc::clone(&self.inner)
+    }
+
+    /// 是否已经关闭。
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.inner.is_closed()
+    }
+
+    /// 把驱动事件落到状态机。
+    pub fn apply(&self, events: Vec<DriverEvent>, now_ms: i64) {
+        for event in events {
+            match event {
+                DriverEvent::Message(message) => {
+                    self.inner.append_message(
+                        message.role,
+                        &message.id,
+                        &message.model,
+                        message.parts,
+                        now_ms,
+                    );
+                }
+                DriverEvent::Draft(draft) => {
+                    self.inner.update_draft_coalesced(*draft, now_ms);
+                }
+                DriverEvent::Config(config) => {
+                    let running = config.is_running;
+                    self.inner.update_config(*config, now_ms);
+                    self.inner.set_running(running, now_ms);
+                }
+                DriverEvent::Request(request) => {
+                    if request.resolved {
+                        self.inner.resolve_request(&request.request_id, now_ms);
+                    } else {
+                        self.inner.open_request(*request, now_ms);
+                    }
+                }
+                DriverEvent::Updated(session) => {
+                    if let Some(conversation) = &session.conversation
+                        && !conversation.id.is_empty()
+                    {
+                        self.inner.set_conversation_id(&conversation.id, now_ms);
+                    }
+                    self.inner.set_running(
+                        session.activity == crate::frames::SessionActivity::Working,
+                        now_ms,
+                    );
+                }
+                DriverEvent::Reset => {
+                    // 序列号由状态机维护：重写历史时客户端会拿 reset 帧重新拉取，
+                    // 这里只需把未提交草稿落盘，避免旧草稿盖住新内容。
+                    self.inner.flush_draft_now();
+                }
+                DriverEvent::Closed(closed) => {
+                    self.close_with_reason(&closed.reason, now_ms);
+                }
+                DriverEvent::Error(message) => {
+                    self.close_with_reason(&format!("驱动错误: {message}"), now_ms);
+                }
+            }
+        }
+    }
+
+    /// 发送用户提示。
+    ///
+    /// # Errors
+    /// 会话已关闭或驱动无法编码时返回错误。
+    pub fn send_prompt(&self, text: &str) -> Result<(), RuntimeError> {
+        if self.is_closed() {
+            return Err(RuntimeError::Closed);
+        }
+        let line = {
+            let mut driver = lock(&self.driver);
+            driver.encode_prompt(text)
+        };
+        self.write_line(&line)
+    }
+
+    /// 中断当前轮次。
+    ///
+    /// # Errors
+    /// 会话已关闭、驱动不支持中断或写入失败时返回错误。
+    pub fn interrupt(&self) -> Result<(), RuntimeError> {
+        if self.is_closed() {
+            return Err(RuntimeError::Closed);
+        }
+        let line = {
+            let mut driver = lock(&self.driver);
+            driver
+                .encode_interrupt()
+                .ok_or_else(|| RuntimeError::Unsupported("interrupt".to_owned()))?
+        };
+        self.write_line(&line)
+    }
+
+    /// 关闭会话：先发关闭帧，再 kill 进程，最后落终态。
+    pub fn close(&self, reason: &str) {
+        let line = {
+            let mut driver = lock(&self.driver);
+            driver.encode_close()
+        };
+        if let Some(line) = line {
+            let _ = self.write_line(&line);
+        }
+        if let Some(mut child) = lock(&self.writer).take() {
+            let _ = child.kill();
+        }
+        self.close_with_reason(reason, 0);
+    }
+
+    fn close_with_reason(&self, reason: &str, now_ms: i64) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(mut child) = lock(&self.writer).take() {
+            let _ = child.kill();
+        }
+        self.inner.close(reason, now_ms);
+    }
+
+    fn write_line(&self, line: &str) -> Result<(), RuntimeError> {
+        let mut guard = lock(&self.writer);
+        let Some(child) = guard.as_mut() else {
+            return Err(RuntimeError::Closed);
+        };
+        child.write_line(line)
+    }
+}
+
+impl Drop for AgentSession {
+    fn drop(&mut self) {
+        if let Some(mut child) = lock(&self.writer).take() {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// 读一行，最多 `limit + 1` 字节；返回实际读取字节数（0 表示 EOF）。
+fn read_bounded_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let take = available
+            .len()
+            .min(limit.saturating_add(1).saturating_sub(total));
+        if let Some(newline) = available[..take].iter().position(|byte| *byte == b'\n') {
+            out.extend_from_slice(&available[..=newline]);
+            let consumed = newline + 1;
+            reader.consume(consumed);
+            return Ok(total + consumed);
+        }
+        out.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if total > limit {
+            return Ok(total);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 把纯文本消息部件组装成一条消息（测试与假驱动用）。
+pub fn text_message(id: &str, role: Role, text: &str, model: &str, created_ms: i64) -> Message {
+    Message {
+        id: id.to_owned(),
+        role,
+        parts: vec![Part::Text(crate::frames::TextPart {
+            text: text.to_owned(),
+        })],
+        model: model.to_owned(),
+        created_unix_ms: created_ms,
+        ..Default::default()
+    }
+}

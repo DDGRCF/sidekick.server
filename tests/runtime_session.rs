@@ -1,0 +1,321 @@
+//! 原生 Agent 会话：握手、事件落地、提示编码、关闭与进程退出收尾。
+#![forbid(unsafe_code)]
+
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sidekick_core::frames::{
+    Part, Role, RuntimeRequest, SessionClosed, SessionConfig, StreamingDraft,
+};
+use sidekick_core::runtime::driver::Driver;
+use sidekick_core::runtime::{
+    AgentSession, ChildProcess, DriverEvent, LaunchSpec, RuntimeError, text_message,
+};
+use sidekick_core::session::SubscriptionRecv;
+
+type TResult = Result<(), Box<dyn std::error::Error>>;
+const NOW: i64 = 1_700_000_000_000;
+
+/// 记录写入内容的假进程。
+#[derive(Clone, Default)]
+struct RecordingChild {
+    written: Arc<Mutex<Vec<String>>>,
+    killed: Arc<Mutex<bool>>,
+}
+
+impl RecordingChild {
+    fn lines(&self) -> Vec<String> {
+        match self.written.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn killed(&self) -> bool {
+        self.killed.lock().map(|guard| *guard).unwrap_or(false)
+    }
+}
+
+impl ChildProcess for RecordingChild {
+    fn write_line(&mut self, line: &str) -> Result<(), RuntimeError> {
+        match self.written.lock() {
+            Ok(mut guard) => {
+                guard.push(line.to_owned());
+                Ok(())
+            }
+            Err(_) => Err(RuntimeError::Closed),
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), RuntimeError> {
+        if let Ok(mut guard) = self.killed.lock() {
+            *guard = true;
+        }
+        Ok(())
+    }
+}
+
+/// 逐行回放的假驱动：每行是一个前缀 + 文本，便于断言协议映射。
+#[derive(Default)]
+struct FakeDriver;
+
+impl Driver for FakeDriver {
+    fn handshake(&mut self) -> Option<String> {
+        Some("hello".to_owned())
+    }
+
+    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+        let Some((kind, rest)) = line.split_once(' ') else {
+            return Vec::new();
+        };
+        match kind {
+            "msg" => vec![DriverEvent::Message(Box::new(text_message(
+                "m1",
+                Role::Assistant,
+                rest,
+                "fake-1",
+                NOW,
+            )))],
+            "draft" => vec![DriverEvent::Draft(Box::new(StreamingDraft {
+                active: true,
+                text: rest.to_owned(),
+                ..Default::default()
+            }))],
+            "config" => vec![DriverEvent::Config(Box::new(SessionConfig {
+                is_running: rest == "running",
+                ..Default::default()
+            }))],
+            "ask" => vec![DriverEvent::Request(Box::new(RuntimeRequest {
+                request_id: rest.to_owned(),
+                title: "approve?".to_owned(),
+                ..Default::default()
+            }))],
+            "answered" => vec![DriverEvent::Request(Box::new(RuntimeRequest {
+                request_id: rest.to_owned(),
+                resolved: true,
+                ..Default::default()
+            }))],
+            "reset" => vec![DriverEvent::Reset],
+            "boom" => vec![DriverEvent::Error(rest.to_owned())],
+            "bye" => vec![DriverEvent::Closed(Box::new(SessionClosed {
+                reason: rest.to_owned(),
+            }))],
+            _ => Vec::new(),
+        }
+    }
+
+    fn encode_prompt(&mut self, text: &str) -> String {
+        format!("prompt {text}")
+    }
+
+    fn encode_interrupt(&mut self) -> Option<String> {
+        Some("interrupt".to_owned())
+    }
+
+    fn encode_close(&mut self) -> Option<String> {
+        Some("close".to_owned())
+    }
+}
+
+fn spec(resume: &str, seed: Vec<sidekick_core::frames::Message>) -> LaunchSpec {
+    LaunchSpec {
+        sid: "fake abc 12345678".to_owned(),
+        tool: "fake".to_owned(),
+        cwd: "/tmp/ws".to_owned(),
+        instance_id: "12345678".to_owned(),
+        resume_conversation: resume.to_owned(),
+        initial_messages: seed,
+        now_ms: NOW,
+    }
+}
+
+fn start(script: &str, child: RecordingChild) -> Arc<AgentSession> {
+    let output: Box<dyn std::io::BufRead + Send> =
+        Box::new(Cursor::new(script.as_bytes().to_vec()));
+    AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(FakeDriver),
+        Box::new(child),
+        output,
+        NOW,
+    )
+}
+
+fn wait_closed(agent: &Arc<AgentSession>) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if agent.is_closed() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err("等待会话关闭超时".into())
+}
+
+#[test]
+fn receives_scripted_events_into_session_state() -> TResult {
+    let child = RecordingChild::default();
+    let agent = start(
+        "msg hello\nconfig running\ndraft partial\nmsg done\nbye script-end\n",
+        child.clone(),
+    );
+    wait_closed(&agent)?;
+    // 握手帧必须写出。
+    assert_eq!(child.lines().first().map(String::as_str), Some("hello"));
+
+    let session = agent.session();
+    let messages = session.messages(0, 10);
+    assert_eq!(messages.len(), 2, "msgs={messages:?}");
+    assert_eq!(messages[0].seq, 1);
+    assert_eq!(messages[0].role, Role::Assistant);
+    assert_eq!(messages[1].seq, 2);
+    assert!(session.is_closed(), "脚本结束时必须落终态");
+    Ok(())
+}
+
+#[test]
+fn prompts_interrupts_and_close_write_expected_lines() -> TResult {
+    let child = RecordingChild::default();
+    // 脚本立即 EOF：会话会在读线程里关闭，测试前先复用写出路径。
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(Cursor::new(Vec::new()));
+    let agent = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(FakeDriver),
+        Box::new(child.clone()),
+        output,
+        NOW,
+    );
+    // EOF 会关闭会话：这里直接验证关闭后的错误语义。
+    wait_closed(&agent)?;
+    assert!(matches!(agent.send_prompt("hi"), Err(RuntimeError::Closed)));
+    assert!(matches!(agent.interrupt(), Err(RuntimeError::Closed)));
+
+    // 再用一个不 EOF 的脚本验证正常写入。
+    let child2 = RecordingChild::default();
+    let (reader, writer) = std::io::pipe()?;
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(reader));
+    let agent2 = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(FakeDriver),
+        Box::new(child2.clone()),
+        output,
+        NOW,
+    );
+    agent2.send_prompt("first")?;
+    agent2.interrupt()?;
+    agent2.close("user closed");
+    let lines = child2.lines();
+    assert_eq!(lines[0], "hello");
+    assert!(lines.iter().any(|line| line == "prompt first"));
+    assert!(lines.iter().any(|line| line == "interrupt"));
+    assert!(lines.iter().any(|line| line == "close"));
+    assert!(child2.killed(), "close 必须 kill 子进程");
+    drop(writer);
+    Ok(())
+}
+
+#[test]
+fn requests_are_opened_and_resolved() -> TResult {
+    // 脚本：打开请求 -> 解决请求 -> 退出。
+    let script = "ask req-1\nanswered req-1\n";
+    let child = RecordingChild::default();
+    let (reader, writer) = std::io::pipe()?;
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(std::io::BufReader::new(reader));
+    let agent = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(FakeDriver),
+        Box::new(child),
+        output,
+        NOW,
+    );
+    let session = agent.session();
+    let subscription = session.subscribe_window(0, 0, false);
+    // 脚本由测试线程按需推进。
+    use std::io::Write;
+    let mut writer = writer;
+    writer.write_all(script.as_bytes())?;
+    writer.flush()?;
+    drop(writer);
+
+    // 会话可能已经关闭，但订阅队列里的事件仍可取出：一直读到队列结束。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_request = 0;
+    while Instant::now() < deadline && saw_request < 2 {
+        match subscription.recv_timeout(Duration::from_millis(50)) {
+            SubscriptionRecv::Event(sidekick_core::session::Event::Request(_)) => saw_request += 1,
+            SubscriptionRecv::Event(_) => {}
+            SubscriptionRecv::Timeout => {}
+            SubscriptionRecv::Closed => break,
+        }
+    }
+    assert!(saw_request >= 2, "请求与解决都应广播: {saw_request}");
+    assert!(
+        session.pending_requests().is_empty(),
+        "解决后不应残留待决请求"
+    );
+    drop(agent);
+    Ok(())
+}
+
+#[test]
+fn driver_error_closes_session_and_kills_child() -> TResult {
+    let child = RecordingChild::default();
+    let agent = start("boom driver exploded\n", child.clone());
+    wait_closed(&agent)?;
+    assert!(child.killed(), "驱动错误必须回收进程");
+    Ok(())
+}
+
+#[test]
+fn oversized_line_closes_session() -> TResult {
+    // 超过 16 MiB 的单行必须关闭会话而不是无限吃内存。
+    let mut script = String::from("msg ");
+    script.push_str(&"x".repeat(sidekick_core::runtime::MAX_LINE_BYTES + 16));
+    script.push('\n');
+    let child = RecordingChild::default();
+    let agent = start(&script, child.clone());
+    wait_closed(&agent)?;
+    assert!(child.killed());
+    Ok(())
+}
+
+#[test]
+fn seeded_history_is_visible_before_any_event() -> TResult {
+    let seed = vec![text_message("seed-1", Role::User, "resume me", "", NOW)];
+    let output: Box<dyn std::io::BufRead + Send> = Box::new(Cursor::new(Vec::new()));
+    let child = RecordingChild::default();
+    let agent = AgentSession::start(
+        spec("conv-1", seed),
+        Box::new(FakeDriver),
+        Box::new(child),
+        output,
+        NOW,
+    );
+    let session = agent.session();
+    let messages = session.messages(0, 10);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].seq, 1);
+    assert_eq!(
+        session.conversation_id(),
+        "conv-1",
+        "恢复的会话 id 必须绑定"
+    );
+    wait_closed(&agent)?;
+    Ok(())
+}
+
+#[test]
+fn parts_are_preserved_for_message_events() -> TResult {
+    let script = "msg preserve me\n";
+    let child = RecordingChild::default();
+    let agent = start(script, child);
+    wait_closed(&agent)?;
+    let messages = agent.session().messages(0, 10);
+    assert_eq!(messages.len(), 1);
+    match &messages[0].parts[0] {
+        Part::Text(text) => assert_eq!(text.text, "preserve me"),
+        other => return Err(format!("期望文本部件: {other:?}").into()),
+    }
+    Ok(())
+}

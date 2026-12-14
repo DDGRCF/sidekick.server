@@ -23,6 +23,8 @@ pub mod history;
 pub mod local_rpc;
 /// 结构化日志（级别过滤、文本/JSON 输出）与查询参数脱敏。
 pub mod logging;
+/// 原生 RPC Agent 进程的生命周期管理（驱动、子进程与事件落地）。
+pub mod runtime;
 /// 单会话事件状态机与订阅盖戳。
 pub mod session;
 /// 会话身份 SID 的路径规整、生成与解析。

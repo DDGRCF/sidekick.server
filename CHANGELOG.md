@@ -20,6 +20,7 @@
 - P3.9：新增 Antigravity CLI（`agy`）解析器（`src/history/antigravity.rs`）。列表优先读 `conversation_summaries.db`（只读、busy timeout，按 `parent_conversation_id` 过滤子会话，`step_count` 作消息数），缺库时回落扫 `brain/` 目录；transcript 的同一 `step_index` 后续快照**原位替换**（保留首次出现顺序），`PLANNER_RESPONSE` 的工具调用先登记 RUNNING、由 `GENERIC` 行配对成完成/失败（RUNNING 的后台命令保留到下一步收尾），`SYSTEM_MESSAGE` 在调用全配对后收尾剩余后台调用，`CHECKPOINT` 不产出消息。时间戳同时接受 RFC3339 与 `YYYY-MM-DD HH:MM:SS[.frac][±HH:MM]`；`workspace_uris` 的 `file://` 前缀与百分号编码会解码成 cwd。注册表默认 Provider 增加 antigravity（`agy` 别名）。
 - P3.10：新增 OpenCode SQLite 解析器（`src/history/opencode.rs`），历史模块至此覆盖基线全部 8 个 Provider（codex、claude、pi、omp、grok、devin、antigravity、opencode）。列表只取未归档且无父会话的行（上限 300），隐藏 `/btw` 一次性会话；`Find` 要求 `ses_` 前缀并同样拒绝 btw；消息按 `message` + `part` 组装，工具 part 的结果拆成独立 `ROLE_TOOL` 消息交给共享配对逻辑结算状态，模型名拼成 `provider/model`。另提供 `context_usage` 读取最近一次非空 token 用量（顶层取不到时回退 `model.providerID/model.modelID`，比基线更宽容，已在进度文档标注差异）。
 - P3.11：新增消息订阅（`src/history/watch.rs`）与 `Parser::watch`，8 个 Provider 全部接入。纯轮询实现（默认 120ms，与 Devin 基线节奏一致），不引入 fsnotify/inotify 依赖；语义与基线对齐：消息 id 前缀被改写或数量变少时先发 `Reset`，其余情况只补发新增或摘要变化的已提交消息，并在消息量足够时回看 16 条以捕捉同 seq 改写；读取失败发 `Error` 事件后继续下一轮而不是终止。`WatchReceiver` 丢弃或 `close()` 后后台线程退出。
+- P4.1：新增原生 Agent 进程生命周期层（`src/runtime/`）。`AgentSession` 独占子进程，独占读线程按行读取输出（单行上限 16 MiB，超限即关闭会话），驱动（`Driver`）只做「行 ↔ 事件」翻译、不碰进程与状态机；事件统一落到 P2 的 `SingleSession`，因此序号、草稿合并、待决请求与订阅广播沿用既有实现。关闭路径统一：先发关闭帧 → kill 子进程 → 落 `Closed` 终态；`Drop` 也保证回收。`standard::StdChild` 提供标准库子进程（stdin 写、stdout 交读线程、stderr 逐行收集）。
 
 ### Docs
 - 记录 Rust 1.100.1 技术栈、分阶段依赖审查与受限 make tree 入口。
