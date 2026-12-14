@@ -416,3 +416,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_dispatch.rs` 4 项：4 键×50 任务顺序保持、慢键阻塞时其它键与空键照常完成且第二个同键任务不抢跑、7 类会话帧键、agent-default/start/upload 键形状 + 紧急帧空键。测试总数 302。
 - 未测/差异：`dispatch.go` 与 Noise 读循环的接线要等 `service.go`/`noise` 迁移。
 - 下一项：`service.go` 骨架（配置校验、审计、帧路由入口），这是 bridge 剩余大部分模块的依赖点。
+
+## 2026-12-14 · P5.7 工作区媒体库存与分块
+
+- 任务与基线：起始 HEAD 为 c5a748e。对照 `internal/bridge/media.go`（`MediaStore`、`GetChunk`、`registerBytes`、`putItemLocked`、`resolveWorkspaceMediaOpt`、`isInsideAllowlistedWorkspace`、`extractImageCandidates`、`detectImageMime`、`mimeTypeForMediaExt`、`fitBounds`、`kindFromMedia`）。
+- 实现：`src/bridge/media.rs`。`get_chunk` 支持内存与文件两种来源（文件用 `seek`+循环 `read`，读不满时按实际值收尾）；LRU 同时受条数与字节数约束；`put_item` 重复写入时保持 order 唯一；`hash_file_sha256_cached` 在 stat 变化或缓存超过 1024 条时重算/清空。路径解析顺序与基线一致；`is_subpath` 用词法规整（`normalize`）判断，白名单判断前先 `canonicalize`。正则因 `regex` 关闭 unicode 特性，改用 `[^) \t\n]` 与 `[^A-Za-z0-9_]`（等价 Go 的 `\s`/`\b` 语义，避免 `\d`/`\s` 需要 unicode-perl）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_media.rs` 11 项：扩展名白名单、子路径包含、MIME/类型推断（含三种魔数）、缩略图边界、候选提取（显式 vs 裸路径、`.apk` 不成卡、普通链接不重复）、条目 id、登记去重与分块（默认/小块/尾块/越界/缺失）、磁盘文件分块、LRU 裁剪、工作区白名单解析（内部/外部/`.apk` 两态/`data:`/URL）、上限读取与哈希缓存。测试总数 313。
+- 未测/差异：**缩略图生成与尺寸探测未做**——基线的 `makeThumbnail`/`image.DecodeConfig` 需要图像解码，离线缓存有 `image 0.25.10`，下一步加入并按 `MaxThumbnailBytes`/`ThumbnailMaxDim`/36M 像素上限复现；`EnrichMessages` 与 `mediaEntry` 元数据下发依赖 `media.go` 后半段与消息层，待接入。`media_upload.go`（分块上传状态机）尚未迁移。
+- 下一项：`image` 依赖 + `make_thumbnail`/`register_bytes` 尺寸，然后 `media_upload.rs`。

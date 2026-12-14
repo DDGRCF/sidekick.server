@@ -1,0 +1,310 @@
+//! 工作区媒体：路径白名单、分块下发、LRU、候选提取与类型推断。
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use sidekick_core::bridge::media::{
+    MediaStore, detect_image_mime, entry_sha_id, extract_image_candidates, fit_bounds,
+    is_attachable_media_ext, is_inside_allowlisted_workspace, is_subpath, kind_from_media,
+    mime_type_for_ext, normalize, read_file_capped,
+};
+use sidekick_core::frames::MediaKind;
+
+type TResult = Result<(), Box<dyn std::error::Error>>;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_root(tag: &str) -> PathBuf {
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("sk-media-{tag}-{unique}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn write_file(path: &Path, body: &[u8]) -> TResult {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, body)?;
+    Ok(())
+}
+
+#[test]
+fn extension_whitelist_matches_baseline() {
+    for extension in [
+        ".png", ".JPEG", ".webp", ".gif", ".mp4", ".mov", ".webm", ".mkv", ".mp3",
+    ] {
+        assert!(
+            is_attachable_media_ext(&extension.to_lowercase()),
+            "{extension}"
+        );
+    }
+    // .apk / .pdf 只有显式投递才成卡。
+    for extension in [".apk", ".pdf", ".txt", ".json"] {
+        assert!(!is_attachable_media_ext(extension), "{extension}");
+    }
+}
+
+#[test]
+fn subpath_containment() {
+    assert!(is_subpath(Path::new("/repo"), Path::new("/repo")));
+    assert!(is_subpath(Path::new("/repo"), Path::new("/repo/a/b")));
+    assert!(!is_subpath(Path::new("/repo"), Path::new("/repo2")));
+    assert!(!is_subpath(Path::new("/repo"), Path::new("/etc/passwd")));
+    assert_eq!(normalize(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+}
+
+#[test]
+fn media_types_and_mimes() {
+    assert_eq!(mime_type_for_ext(".png"), "image/png");
+    assert_eq!(
+        mime_type_for_ext(".apk"),
+        "application/vnd.android.package-archive"
+    );
+    assert_eq!(mime_type_for_ext(".unknown"), "application/octet-stream");
+
+    assert_eq!(
+        kind_from_media(MediaKind::Unspecified, "image/png", "a.png"),
+        MediaKind::Image
+    );
+    assert_eq!(
+        kind_from_media(MediaKind::Unspecified, "video/mp4", "a.mp4"),
+        MediaKind::Video
+    );
+    assert_eq!(
+        kind_from_media(MediaKind::Unspecified, "audio/mpeg", "a.mp3"),
+        MediaKind::Audio
+    );
+    // 显式类型优先。
+    assert_eq!(
+        kind_from_media(MediaKind::Video, "image/png", "a.png"),
+        MediaKind::Video
+    );
+
+    assert_eq!(detect_image_mime("a.png", b"ignored"), "image/png");
+    assert_eq!(
+        detect_image_mime("noext", &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/png"
+    );
+    assert_eq!(
+        detect_image_mime("noext", &[0xFF, 0xD8, 0xFF]),
+        "image/jpeg"
+    );
+    assert_eq!(
+        detect_image_mime("noext", b"RIFFxxxxWEBPxxxx"),
+        "image/webp"
+    );
+    assert_eq!(
+        detect_image_mime("noext", b"plain"),
+        "application/octet-stream"
+    );
+}
+
+#[test]
+fn thumbnail_bounds() {
+    assert_eq!(fit_bounds(100, 50, 320), (100, 50));
+    assert_eq!(fit_bounds(640, 320, 320), (320, 160));
+    assert_eq!(fit_bounds(320, 640, 320), (160, 320));
+    assert_eq!(fit_bounds(1000, 1, 320), (320, 1));
+}
+
+#[test]
+fn candidates_prefer_explicit_delivery() {
+    let text = "看这里 ![shot](file:///tmp/shot.png) 和 [log](file:///tmp/app.log)\n\
+还有裸路径 ./a/b.jpg 与 /tmp/c.webm，以及不认识的 ./x.apk";
+    let candidates = extract_image_candidates(text);
+    let explicit: Vec<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate.deliver)
+        .map(|candidate| candidate.path.as_str())
+        .collect();
+    assert_eq!(explicit, vec!["file:///tmp/shot.png"]);
+    let bare: Vec<&str> = candidates
+        .iter()
+        .filter(|candidate| !candidate.deliver)
+        .map(|candidate| candidate.path.as_str())
+        .collect();
+    assert!(bare.contains(&"./a/b.jpg"), "候选：{bare:?}");
+    assert!(bare.contains(&"/tmp/c.webm"), "候选：{bare:?}");
+    // .apk 不会被裸路径捕获。
+    assert!(!bare.iter().any(|path| path.ends_with(".apk")));
+    // 普通链接的目标不重复计为裸路径。
+    assert!(!bare.iter().any(|path| path.contains("app.log")));
+}
+
+#[test]
+fn entry_ids_are_short_hex() {
+    let sum: Vec<u8> = (0..32).collect();
+    assert_eq!(entry_sha_id(&sum), "000102030405060708090a0b");
+    assert_eq!(entry_sha_id(&[0xAB]), "ab");
+}
+
+#[test]
+fn register_and_serve_chunks() -> TResult {
+    let store = MediaStore::new(&[], "");
+    let payload: Vec<u8> = (0..1024).map(|index| (index % 251) as u8).collect();
+    let entry = store.register_bytes(&payload, "image/png", "shot.png");
+    assert_eq!(entry.size_bytes, 1024);
+    assert_eq!(entry.mime_type, "image/png");
+    assert_eq!(entry.kind, MediaKind::Image);
+    assert_eq!(entry.sha256.len(), 32);
+    // 重复登记同一负载返回既有条目。
+    let again = store.register_bytes(&payload, "text/plain", "other.bin");
+    assert_eq!(again.mime_type, "image/png", "已登记条目不应被覆盖");
+
+    let id = entry_sha_id(&entry.sha256);
+    // 默认分块。
+    let first = store.get_chunk(&id, 0, 0)?.ok_or("应有条目")?;
+    assert_eq!(first.total_size, 1024);
+    assert_eq!(first.data.len(), 1024, "默认块小于总量时应一次读完");
+    assert!(first.eof);
+
+    // 显式小块。
+    let small = store.get_chunk(&id, 100, 400)?.ok_or("应有条目")?;
+    assert_eq!(small.data.len(), 400);
+    assert_eq!(small.next_offset, 500);
+    assert!(!small.eof);
+    assert_eq!(&small.data[..], &payload[100..500]);
+
+    // 末尾块。
+    let tail = store.get_chunk(&id, 1000, 400)?.ok_or("应有条目")?;
+    assert_eq!(tail.data.len(), 24);
+    assert!(tail.eof);
+
+    // 越界与不存在。
+    assert!(store.get_chunk(&id, 2048, 0).is_err());
+    assert!(store.get_chunk(&id, 0, 0).is_ok());
+    assert!(store.get_chunk("missing", 0, 0)?.is_none());
+    assert!(store.get_chunk("", 0, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn file_backed_chunks_read_from_disk() -> TResult {
+    let root = temp_root("disk");
+    let path = root.join("file.bin");
+    let payload: Vec<u8> = (0..5000).map(|index| (index % 97) as u8).collect();
+    write_file(&path, &payload)?;
+
+    let store = MediaStore::new(&[], "");
+    let sum = sidekick_core::bridge::media::hash_file_sha256(&path)?;
+    let id = entry_sha_id(&sum);
+    store.put_item(
+        &id,
+        sidekick_core::bridge::media::MediaEntry {
+            file_path: path.to_string_lossy().to_string(),
+            size_bytes: payload.len() as u64,
+            mime_type: "application/octet-stream".to_owned(),
+            sha256: sum,
+            ..Default::default()
+        },
+    );
+    let chunk = store.get_chunk(&id, 1024, 512)?.ok_or("应有条目")?;
+    assert_eq!(chunk.data, payload[1024..1536]);
+    assert!(!chunk.eof);
+    let tail = store.get_chunk(&id, 4800, 512)?.ok_or("应有条目")?;
+    assert_eq!(tail.data.len(), 200);
+    assert!(tail.eof);
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn lru_eviction_bounds_items() -> TResult {
+    let store = MediaStore::new(&[], "");
+    for index in 0..300u32 {
+        let payload = index.to_le_bytes();
+        store.register_bytes(&payload, "application/octet-stream", "a.bin");
+    }
+    assert_eq!(
+        store.item_count(),
+        sidekick_core::bridge::media::MAX_CACHED_MEDIA,
+        "条目数应被裁到上限"
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_resolution_requires_allowlist() -> TResult {
+    let root = temp_root("resolve");
+    let workspace = root.join("ws");
+    std::fs::create_dir_all(&workspace)?;
+    let inside = workspace.join("pics").join("a.png");
+    write_file(&inside, b"png-bytes")?;
+    let outside = root.join("secret.png");
+    write_file(&outside, b"secret")?;
+    let apk = workspace.join("app.apk");
+    write_file(&apk, b"apk-bytes")?;
+
+    let store = MediaStore::new(&[workspace.to_string_lossy().to_string()], "");
+    // 相对路径 + 会话 cwd。
+    let resolved = store
+        .resolve_workspace_media(&workspace.to_string_lossy(), "pics/a.png", false)
+        .ok_or("应解析出工作区图片")?;
+    assert!(resolved.0.ends_with("a.png"));
+    assert_eq!(resolved.1, 9);
+
+    // 白名单外一律拒绝。
+    assert!(
+        store
+            .resolve_workspace_media("", &outside.to_string_lossy(), false)
+            .is_none()
+    );
+    // 非白名单扩展名需要显式投递。
+    assert!(
+        store
+            .resolve_workspace_media("", &apk.to_string_lossy(), false)
+            .is_none()
+    );
+    assert!(
+        store
+            .resolve_workspace_media("", &apk.to_string_lossy(), true)
+            .is_some()
+    );
+    // data: 与 URL 直接拒绝。
+    assert!(
+        store
+            .resolve_workspace_media("", "data:image/png;base64,xx", true)
+            .is_none()
+    );
+    assert!(
+        store
+            .resolve_workspace_media("", "https://x.test/a.png", false)
+            .is_none()
+    );
+
+    assert!(is_inside_allowlisted_workspace(
+        &[workspace.to_string_lossy().to_string()],
+        &inside,
+        ""
+    ));
+    assert!(!is_inside_allowlisted_workspace(
+        &[workspace.to_string_lossy().to_string()],
+        &outside,
+        ""
+    ));
+    assert!(!is_inside_allowlisted_workspace(&[], &inside, ""));
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn capped_reads_and_hash_cache() -> TResult {
+    let root = temp_root("capped");
+    let path = root.join("big.bin");
+    write_file(&path, &[7u8; 100])?;
+    let capped = read_file_capped(&path, 10)?;
+    assert_eq!(capped.len(), 11, "读到上限+1 以便判断超限");
+    assert!(read_file_capped(&root.join("missing"), 10).is_err());
+
+    let store = MediaStore::new(&[], "");
+    let first = store.hash_file_sha256_cached(&path, 100, 1)?;
+    let second = store.hash_file_sha256_cached(&path, 100, 1)?;
+    assert_eq!(first, second);
+    // stat 变了就重新计算。
+    let third = store.hash_file_sha256_cached(&path, 100, 2)?;
+    assert_eq!(first, third);
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
