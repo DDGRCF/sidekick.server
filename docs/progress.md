@@ -442,3 +442,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_media_upload.rs` 8 项：文件名清洗、分块提交（0600 权限、`.gitignore`、库存可读、相对路径）、帧字段/偏移/溢出/缺失工作区拒绝、哈希不匹配与不完整 eof 与 total_size 变化、中途偏移跳变、`upload_workspace` 匹配与 10 分钟回收（暂存文件清理）、`侧软链接逃逸拒绝（外部目录不落文件）、并发上限。测试总数 323。
 - 未测/差异：与 Noise 读循环/帧路由的接线待 `service.rs`；基线「先 MkdirAll 再校验」的顺序被保留（外部可能留下空目录，但不落文件），已在测试中注明。
 - 下一项：`workspace_browse.rs`/`workspace_manage.rs`（工作区浏览与管理），之后 `pty_stream.rs`。
+
+## 2026-12-14 · P5.10 工作区浏览
+
+- 任务与基线：起始 HEAD 为 095034a。对照 `internal/bridge/workspace_browse.go` 全部函数与常量。
+- 实现：`src/bridge/workspace_browse.rs`（不依赖 `Service`，工作区列表与 home 由调用方传入）。排序、截断标记、分页 `next_offset`/`eof`/`truncated` 语义逐条对齐；`sniffBinary` 用 `read_at` 读 8 KiB 判 NUL。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_workspace_browse.rs` 7 项：路径解析四类拒绝、绝对路径白名单映射、列目录排序（目录优先/大小写不敏感/逃逸软链接跳过/非目录与缺失错误）、1000 条截断、文本与二进制分块（默认块、越界、非文件、缺失、空 rel）、2 MiB 内联上限与下载哨兵（含 1 MiB 夹取与跨上限续读）、绝对链接跨工作区解析。测试总数 330。
+- 未测/差异：`resolveSessionOrWorkspace` 的会话根查找依赖 `Service`，暂由调用方传入 root；`workspace_manage.go`（工作区增删/校验）尚未迁移。
+- 下一项：`workspace_manage.rs`，随后 `pty_stream.rs`。
