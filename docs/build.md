@@ -2,16 +2,17 @@
 
 ## 唯一日常入口
 
-在 Linux 仓库根目录使用 GNU Make、systemd 用户管理器和 cgroup v2。Rust 1.96.0、rustfmt、Clippy 需预先就绪。先运行 `rustup component list --toolchain 1.96.0 --installed` 查看组件。禁用编辑器后台全工作区检查和保存时自动构建。CI 也要设置同等限制，缺少隔离能力时停止。
+在 Linux 仓库根目录使用 GNU Make、systemd 用户管理器和 cgroup v2。Rust 1.100.1、rustfmt、Clippy 需预先就绪。先运行 `rustup component list --toolchain 1.100.1 --installed` 查看组件。禁用编辑器后台全工作区检查和保存时自动构建。CI 也要设置同等限制，缺少隔离能力时停止。
 
 | 任务 | 命令 | 用途 |
 |---|---|---|
 | 日常 | `make check` | 静态检查全部目标，优先使用 |
 | 格式 | `make fmt` | 只检查，按差异编辑源码 |
+| 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |
 | 测试 | `make test` | 串行测试与 doctest |
 | 文档 | `make docs` | 构建本项目文档，不生成依赖文档 |
-| 交接 | `make verify` | 依次完成上面五项，首个失败即停止 |
+| 交接 | `make verify` | 依次检查格式、编译、Clippy、测试和文档，首个失败即停止 |
 | 依赖 | `make lock`、`make fetch` | 仅在有意改依赖时离线生成锁并审查差异，再按锁下载 |
 
 日常验证使用 --frozen，禁止隐式改锁和联网解析。缺少新包的索引时，先审查依赖，再为本次变更新增受同一 guard 约束的定向锁更新任务。不得删除锁文件或无差别升级。测试本身仍需隔离网络并使用本地模拟。

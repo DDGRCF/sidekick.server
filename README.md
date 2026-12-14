@@ -4,6 +4,10 @@
 
 **当前只完成了 P0 实验环境。没有可用的 Bridge 或 Relay，不能部署。** 第一个实现任务是 P1 会话身份。不要一次生成整个服务。
 
+## 技术栈
+
+固定 Rust 1.100.1 和 Edition 2024。起步只用标准库，后续按阶段验证 Tokio、Prost、Axum、rustls 和 snow。SQLite 与 TLS 后端须单独审查。详见[技术栈与依赖准入](docs/tech-stack.md)。
+
 ## 开始工作
 
 1. 阅读 [AI 执行规则](AGENTS.md) 和 [低内存构建](docs/build.md)。

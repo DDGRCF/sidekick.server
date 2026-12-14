@@ -1,6 +1,6 @@
 # One cgroup per run. A second invocation fails instead of doubling the budget.
 .NOTPARALLEL:
-.PHONY: check verify fetch lock test docs fmt lint
+.PHONY: check verify fetch lock test docs fmt lint tree
 .DEFAULT_GOAL := check
 
 guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
@@ -15,9 +15,10 @@ test = cargo test --workspace --frozen
 docs = cargo doc --workspace --no-deps --document-private-items --frozen
 lock = cargo generate-lockfile --offline
 fetch = cargo fetch --locked
+tree = cargo tree --workspace --frozen -e features
 verify = $(fmt) && $(check) && $(lint) && $(test) && $(docs)
 
-check verify fetch lock test docs fmt lint:
+check verify fetch lock test docs fmt lint tree:
 	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\

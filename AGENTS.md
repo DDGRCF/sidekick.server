@@ -4,7 +4,7 @@
 
 ## 编译纪律
 
-- 先看 docs/build.md。只用受限的 make 入口，禁止并行启动构建、后台自动 check、直接运行裸 cargo、自动重试 OOM 或擅自提高上限。耗时验证放后台，一个任务结束后再启动下一个。
+- 先看 docs/build.md 和 docs/tech-stack.md。只用受限的 make 入口，禁止并行启动构建、后台自动 check、直接运行裸 cargo、自动重试 OOM 或擅自提高上限。耗时验证放后台，一个任务结束后再启动下一个。
 - 当前 crate 为 sidekick-core。先用模块划分，出现真实的依赖隔离需求再拆 crate。新增成员必须继承 workspace 的 edition、rust-version、publish 和 lints，检查 Cargo.lock 差异。
 - 程序、测试、生成器都用稳定版 Rust。每个 crate 根包含模块文档和 `#![forbid(unsafe_code)]`。禁止 unsafe 块、unsafe impl、FFI 逃生口、关闭 lint 或引入旧语言服务。生成的 Rust 同样受约束。禁止全局 allow。不能满足时记录阻塞。
 - 依赖按最小功能集启用，逐项写明用途、许可证、编译成本和安全边界。工作区 forbid 不会检查第三方源码。逐项审查传递依赖、过程宏、build.rs、原生库和 unsafe 使用，未审查的依赖不能合入。不得宣称整个依赖树已零 unsafe。
