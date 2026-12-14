@@ -318,9 +318,9 @@
 | `internal/runtime/usage_btw_test.go` | `TestACPSetConfigAppliesResultConfigOptions` | 待迁移 |
 | `internal/runtime/usage_btw_test.go` | `TestReadAntigravityTranscriptSnapshot` | 待迁移 |
 | `internal/runtime/usage_btw_test.go` | `TestReadCodexAndClaudeTranscriptSnapshot` | 待迁移 |
-| `internal/sid/sid_test.go` | `TestNormalizeCwdVectors` | 待迁移 |
-| `internal/sid/sid_test.go` | `TestSIDVectors` | 待迁移 |
-| `internal/sid/sid_test.go` | `TestParseInvalid` | 待迁移 |
+| `internal/sid/sid_test.go` | `TestNormalizeCwdVectors` | `tests/sid.rs::normalize_cwd_matches_fixture_vectors`、`normalize_cwd_is_lexical`、`normalize_cwd_rejects_missing_inputs` |
+| `internal/sid/sid_test.go` | `TestSIDVectors` | `tests/sid.rs::parse_sid_accepts_without_and_with_instance`、`parse_sid_hash_length_follows_tool_byte_length`（仅解析样本 SID 字符串；哈希生成待 P1.2）|
+| `internal/sid/sid_test.go` | `TestParseInvalid` | `tests/sid.rs::parse_sid_rejects_go_invalid_cases`、`parse_sid_rejects_wrong_lengths_and_instance_shapes` |
 | `internal/state/events_test.go` | `TestReadNativeActivity` | 待迁移 |
 | `internal/state/state_test.go` | `TestList` | 待迁移 |
 | `internal/state/state_test.go` | `TestRecordFields` | 待迁移 |

@@ -5,7 +5,7 @@
 | 阶段 | 状态 | 证据或下一步 |
 |---|---|---|
 | P0 环境与清单 | 已完成 | make verify 通过。tests/contract.rs 检查 57 项帧清单。临时副本已验证 unsafe 和缺少公开文档均导致编译失败 |
-| P1 身份与状态 | 待开始 | 先做 P1.1，仅实现路径规整与解析，保留哈希生成给 P1.2 |
+| P1 身份与状态 | 进行中 | P1.1 已完成路径规整与 SID 解析（make verify 通过）；下一步 P1.2 做哈希生成的依赖审查与实现 |
 | P2 协议与订阅 | 未开始 | 帧清单尚无业务实现 |
 | P3 历史 | 未开始 | 先实现分页和固定样本 |
 | P4 Agent | 未开始 | 假进程优先 |
@@ -34,3 +34,14 @@
 - 从 2e52de6 升级实验工作区工具链到 Rust 1.100.1，补充技术栈及 make tree，保留单任务和 cgroup 上限。无业务行为变更。
 - make tree 与 make verify 均退出 0。未引入外部 crate，1 项清单测试通过，0 忽略，验证峰值 209432576 字节。逐字节比对基线的 16 份样本、协议和两份 SQL，19 项一致。
 - 后续候选库尚未接入或通过审查。回退本次工具链与文档提交可恢复原版本。
+
+## 2026-12-14 · P1.1 路径规整与 SID 解析
+
+- 任务与基线：起始 HEAD 为 2e52de6（其后工具链改动由负责人另行提交，本轮未触碰 Makefile、Cargo.toml、rust-toolchain.toml）。对照基线 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3 的 `internal/sid/sid.go`、`internal/sid/sid_test.go` 与 `fixtures/sid/vectors.json`；样本与基线逐字节一致（`git show` 后 `cmp`）。
+- 首次失败：先写入 `tests/sid.rs`，串行运行 `make check` 以 E0432（未找到 `sidekick_core::sid`）失败，确认测试检测目标行为后才实现最小模块。
+- 实现：新增 `src/sid.rs`，`normalize_cwd(cwd, home, current_dir)` 显式注入虚拟 home `/home/r` 与样本 `nvim_cwd`，按词法规则展开 `~`/`~/`、补全相对路径、清除 `.`/`..`/重复斜线/尾斜线，不访问文件系统、不解析符号链接、不要求路径存在，文档明示路径规整不能替代文件授权检查；`parse_sid` 按工具名 UTF-8 字节长度校验小写十六进制哈希与可选 8 位实例号，返回借用切片的 `ParsedSid`。覆盖空值、根目录、相对路径、`~`、`~foo` 不展开、空格、Unicode、尾斜线、缺失注入参数与 Go 的 `TestParseInvalid` 全部用例。未实现哈希生成（留待 P1.2）。
+- 依赖与安全：无第三方依赖，`make tree` 仅显示 `sidekick-core v0.0.0`，Cargo.lock 无变化；新增代码无 `unsafe`，单文件模块、借用返回、无全局 `allow`。
+- 初版通过后，审查版移除手写 JSON 解析器，按样本列出八项路径用例，统一用单个字符串规整路径，实例号改用 Option。make verify 退出 0，清单 1、SID 7、文档 2，共 10 项通过，0 忽略，峰值 61538304 字节。隔离副本额外对照路径组合与样本中的所有 SID，均通过。回退本提交即可恢复工具链骨架。
+- 文档：更新本文件与 `CHANGELOG.md` 的 Unreleased，并在 `docs/go-tests.md` 映射 `TestNormalizeCwdVectors`、`TestParseInvalid` 两个用例；`TestSIDVectors` 仅解析部分由本轮测试覆盖，生成部分待 P1.2。
+- 未测项：SID 哈希生成与 17 个样本全量逐条对照（含 Lua 下标 0/负值与 16 字节边界）属 P1.2；V1 的状态、锁与同目录双实例绑定属 P1.3；真实符号链接仅作词法断言（按 V1 不创建样本路径）；未运行服务、真实 Neovim/Android 或运行时基准。
+- 下一项：P1.2。先审查 SHA-256 依赖（无审查通过的依赖不得合入），按工具名 UTF-8 字节长度计算截取范围，复现 Lua 下标语义与 8 位小写实例号，逐条读完 17 个样本且不跳过未知 kind。
