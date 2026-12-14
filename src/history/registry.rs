@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use crate::frames::{HistoryEntry, Message};
 use crate::history::claude::ClaudeParser;
 use crate::history::codex::CodexParser;
-use crate::history::pi::PiParser;
+use crate::history::tree::TreeJsonlParser;
 use crate::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg, normalize_tool};
 
 /// 聚合列表缓存有效期（毫秒），与基线 `historyListCacheTTL` 一致。
@@ -39,13 +39,14 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 用默认 Provider 集合构造（当前阶段：codex、claude、pi）。
+    /// 用默认 Provider 集合构造（当前阶段：codex、claude、pi、omp）。
     pub fn new(cfgs: HashMap<String, ToolCfg>) -> Self {
         Self::with_parsers(
             vec![
                 Box::new(CodexParser),
                 Box::new(ClaudeParser),
-                Box::new(PiParser),
+                Box::new(TreeJsonlParser::pi()),
+                Box::new(TreeJsonlParser::omp()),
             ],
             cfgs,
         )

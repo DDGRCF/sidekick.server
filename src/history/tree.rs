@@ -1,8 +1,12 @@
-//! Pi agent v3 树状 JSONL 解析（对照基线 `internal/history/pi.go`）。
+//! 树状 JSONL 解析（Pi / Oh My Pi，对照基线 `internal/history/pi.go` 与 `omp.go`）。
 //!
-//! Pi 的记录是树而不是线性流：每个 `message` 节点带 `parentId`，会话可能有分叉。
+//! 这类记录是树而不是线性流：每个 `message` 节点带 `parentId`，会话可能有分叉。
 //! 只有「从最后一个消息节点沿 `parentId` 回溯到根」这条链才是主链，分叉节点
-//! 必须丢弃。根目录还会读 `settings.json` 的 `sessionDir`。
+//! 必须丢弃。Pi 的根目录还会读 `settings.json` 的 `sessionDir`。
+//!
+//! 同一套解析逻辑用 [`TreeJsonlParser`] 参数化 Provider 名与根目录规则，避免
+//! 每个 Provider 复制一份。[`TreeJsonlParser::pi`] 与 [`TreeJsonlParser::omp`]
+//! 是两个现成实例。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,9 +34,36 @@ const LIST_MAX_SCAN_FILES: usize = 250;
 const HEADER_BYTES: i64 = 32 * 1024;
 const HEADER_LINES: usize = 6;
 
-/// Pi 解析器。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PiParser;
+/// 树状 JSONL Provider 解析器（Provider 名 + 根目录规则）。
+#[derive(Clone, Copy, Debug)]
+pub struct TreeJsonlParser {
+    provider: &'static str,
+    roots: fn(&ToolCfg) -> Vec<PathBuf>,
+}
+
+impl TreeJsonlParser {
+    /// Pi agent（`~/.pi/agent/sessions`，受 `PI_CODING_AGENT_*` 与 settings.json 影响）。
+    pub fn pi() -> Self {
+        Self {
+            provider: "pi",
+            roots: pi_roots,
+        }
+    }
+
+    /// Oh My Pi（`~/.omp/agent/sessions`，受 `OMP_SESSION_DIR` 影响）。
+    pub fn omp() -> Self {
+        Self {
+            provider: "omp",
+            roots: omp_roots,
+        }
+    }
+}
+
+impl Default for TreeJsonlParser {
+    fn default() -> Self {
+        Self::pi()
+    }
+}
 
 /// 一个树节点（`session`/`title`/`message`/`model_change` 等）。
 #[derive(Clone, Debug, Default)]
@@ -82,7 +113,7 @@ impl PiNode {
 
 /// 一次性解析结果。
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct PiParsed {
+pub struct TreeParsed {
     /// 会话 id（`type=session` 的 `id`）。
     pub id: String,
     /// 会话工作目录。
@@ -103,10 +134,10 @@ pub struct PiParsed {
 ///
 /// # Errors
 /// 文件读取失败时返回 `Io` 错误。
-pub fn parse_pi_file(path: &Path) -> Result<PiParsed, HistoryError> {
+pub fn parse_tree_file(path: &Path) -> Result<TreeParsed, HistoryError> {
     let bytes = std::fs::read(path)?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut parsed = PiParsed::default();
+    let mut parsed = TreeParsed::default();
     let mut nodes: HashMap<String, PiNode> = HashMap::new();
     let mut last_message_id = String::new();
 
@@ -174,7 +205,7 @@ pub fn parse_pi_file(path: &Path) -> Result<PiParsed, HistoryError> {
 
     let mut seq = 0u64;
     for node in &chain {
-        let Some(message) = convert_pi_node(node) else {
+        let Some(message) = convert_tree_node(node) else {
             continue;
         };
         seq += 1;
@@ -205,7 +236,7 @@ pub fn parse_pi_file(path: &Path) -> Result<PiParsed, HistoryError> {
 }
 
 /// 把一个 message 节点转成归一化消息。
-fn convert_pi_node(node: &PiNode) -> Option<Message> {
+fn convert_tree_node(node: &PiNode) -> Option<Message> {
     let message = node.message.as_ref()?;
     let mut ts = parse_timestamp(&node.timestamp);
     let message_ts = parse_timestamp(message.get("timestamp").unwrap_or(&Value::Null));
@@ -219,7 +250,7 @@ fn convert_pi_node(node: &PiNode) -> Option<Message> {
         "toolResult" | "tool" => Role::Tool,
         _ => return None,
     };
-    let mut parts = parse_pi_parts(
+    let mut parts = parse_tree_parts(
         message.get("content"),
         role == Role::Tool,
         message
@@ -265,7 +296,7 @@ fn convert_pi_node(node: &PiNode) -> Option<Message> {
 }
 
 /// 解析 `message.content`：字符串或内容块数组。
-fn parse_pi_parts(
+fn parse_tree_parts(
     content: Option<&Value>,
     is_tool_result: bool,
     tool_call_id: &str,
@@ -377,7 +408,46 @@ fn parse_pi_parts(
     parts
 }
 
-fn read_pi_header_meta(path: &Path) -> (String, String) {
+/// Pi 的根目录：`PI_CODING_AGENT_SESSION_DIR` → `settings.json:sessionDir` →
+/// `PI_CODING_AGENT_DIR` → `~/.pi/agent/sessions`。
+fn pi_roots(cfg: &ToolCfg) -> Vec<PathBuf> {
+    if !cfg.root.is_empty() {
+        return vec![PathBuf::from(expand_home(&cfg.root, &cfg.home))];
+    }
+    let session_dir = env_or(cfg, "PI_CODING_AGENT_SESSION_DIR");
+    if !session_dir.is_empty() {
+        return vec![PathBuf::from(expand_home(&session_dir, &cfg.home))];
+    }
+    let mut agent_dir = expand_home("~/.pi/agent", &cfg.home);
+    let configured = env_or(cfg, "PI_CODING_AGENT_DIR");
+    if !configured.is_empty() {
+        agent_dir = expand_home(&configured, &cfg.home);
+    }
+    let settings_path = Path::new(&agent_dir).join("settings.json");
+    if let Ok(raw) = std::fs::read(&settings_path)
+        && let Ok(settings) = serde_json::from_slice::<Value>(&raw)
+        && let Some(dir) = settings.get("sessionDir").and_then(Value::as_str)
+        && !dir.is_empty()
+    {
+        return vec![PathBuf::from(expand_home(dir, &cfg.home))];
+    }
+    vec![Path::new(&agent_dir).join("sessions")]
+}
+
+/// Oh My Pi 的根目录：`OMP_SESSION_DIR` → `~/.omp/agent/sessions`。
+fn omp_roots(cfg: &ToolCfg) -> Vec<PathBuf> {
+    if !cfg.root.is_empty() {
+        return vec![PathBuf::from(expand_home(&cfg.root, &cfg.home))];
+    }
+    let session_dir = env_or(cfg, "OMP_SESSION_DIR");
+    if !session_dir.is_empty() {
+        return vec![PathBuf::from(expand_home(&session_dir, &cfg.home))];
+    }
+    let agent_dir = expand_home("~/.omp/agent", &cfg.home);
+    vec![Path::new(&agent_dir).join("sessions")]
+}
+
+fn read_tree_header_meta(path: &Path) -> (String, String) {
     let Ok(lines) = read_header_lines(path, HEADER_BYTES, HEADER_LINES) else {
         return (String::new(), String::new());
     };
@@ -393,37 +463,41 @@ fn read_pi_header_meta(path: &Path) -> (String, String) {
     (String::new(), String::new())
 }
 
-fn build_entry(
-    id: &str,
-    cwd: &str,
-    title: &str,
+/// 列表条目的字段集合（避免 build_entry 参数过多）。
+struct EntrySpec<'a> {
+    id: &'a str,
+    cwd: &'a str,
+    title: &'a str,
     created_ms: i64,
     updated_ms: i64,
     message_count: u32,
-    preview_text: String,
-) -> HistoryEntry {
+    preview: String,
+}
+
+fn build_entry(provider: &str, spec: EntrySpec<'_>) -> HistoryEntry {
     HistoryEntry {
         conversation: Some(Box::new(Conversation {
-            id: id.to_owned(),
-            provider: "pi".to_owned(),
+            id: spec.id.to_owned(),
+            provider: provider.to_owned(),
             resumable: true,
         })),
-        tool: "pi".to_owned(),
-        cwd: cwd.to_owned(),
-        title: title.to_owned(),
-        created_unix_ms: created_ms,
-        updated_unix_ms: updated_ms,
-        message_count,
-        preview: preview_text,
+        tool: provider.to_owned(),
+        cwd: spec.cwd.to_owned(),
+        title: spec.title.to_owned(),
+        created_unix_ms: spec.created_ms,
+        updated_unix_ms: spec.updated_ms,
+        message_count: spec.message_count,
+        preview: spec.preview,
         ..Default::default()
     }
 }
 
-fn parse_pi_summary(
+fn parse_tree_summary(
+    provider: &str,
     meta: &FileMeta,
     cache: &SummaryCache,
 ) -> Result<Option<(HistoryEntry, String, String)>, HistoryError> {
-    let key = format!("pi\u{0}{}", meta.path.display());
+    let key = format!("{provider}\u{0}{}", meta.path.display());
     if let Some(cached) = cache.get(&key, meta.size, meta.mod_nano) {
         return Ok(cached
             .entry
@@ -434,18 +508,21 @@ fn parse_pi_summary(
     let mut id = String::new();
     let mut cwd = String::new();
     if meta.size <= FULL_PARSE_LIMIT {
-        let parsed = parse_pi_file(&meta.path)?;
+        let parsed = parse_tree_file(&meta.path)?;
         id = parsed.id.clone();
         cwd = parsed.cwd.clone();
         if !parsed.id.is_empty() {
             entry = Some(build_entry(
-                &parsed.id,
-                &parsed.cwd,
-                &parsed.title,
-                parsed.created_ms,
-                parsed.updated_ms,
-                parsed.msgs.len() as u32,
-                last_preview(&parsed.msgs),
+                provider,
+                EntrySpec {
+                    id: &parsed.id,
+                    cwd: &parsed.cwd,
+                    title: &parsed.title,
+                    created_ms: parsed.created_ms,
+                    updated_ms: parsed.updated_ms,
+                    message_count: parsed.msgs.len() as u32,
+                    preview: last_preview(&parsed.msgs),
+                },
             ));
         }
     } else {
@@ -490,7 +567,7 @@ fn parse_pi_summary(
                         }
                     }
                     "message" => {
-                        let Some(message) = convert_pi_node(&node) else {
+                        let Some(message) = convert_tree_node(&node) else {
                             continue;
                         };
                         if capture_title
@@ -521,13 +598,16 @@ fn parse_pi_summary(
         if !id.is_empty() {
             let est_count = u32::try_from((meta.size / 2048).max(1)).unwrap_or(u32::MAX);
             entry = Some(build_entry(
-                &id,
-                &cwd,
-                &title,
-                created_ms,
-                updated_ms,
-                est_count,
-                last_preview(&preview_msgs),
+                provider,
+                EntrySpec {
+                    id: &id,
+                    cwd: &cwd,
+                    title: &title,
+                    created_ms,
+                    updated_ms,
+                    message_count: est_count,
+                    preview: last_preview(&preview_msgs),
+                },
             ));
         }
     }
@@ -535,40 +615,20 @@ fn parse_pi_summary(
     Ok(entry.map(|entry| (entry, id, cwd)))
 }
 
-impl Parser for PiParser {
+impl Parser for TreeJsonlParser {
     fn provider(&self) -> &'static str {
-        "pi"
+        self.provider
     }
 
     fn roots(&self, cfg: &ToolCfg) -> Vec<PathBuf> {
-        if !cfg.root.is_empty() {
-            return vec![PathBuf::from(expand_home(&cfg.root, &cfg.home))];
-        }
-        let session_dir = env_or(cfg, "PI_CODING_AGENT_SESSION_DIR");
-        if !session_dir.is_empty() {
-            return vec![PathBuf::from(expand_home(&session_dir, &cfg.home))];
-        }
-        let mut agent_dir = expand_home("~/.pi/agent", &cfg.home);
-        let configured = env_or(cfg, "PI_CODING_AGENT_DIR");
-        if !configured.is_empty() {
-            agent_dir = expand_home(&configured, &cfg.home);
-        }
-        let settings_path = Path::new(&agent_dir).join("settings.json");
-        if let Ok(raw) = std::fs::read(&settings_path)
-            && let Ok(settings) = serde_json::from_slice::<Value>(&raw)
-            && let Some(dir) = settings.get("sessionDir").and_then(Value::as_str)
-            && !dir.is_empty()
-        {
-            return vec![PathBuf::from(expand_home(dir, &cfg.home))];
-        }
-        vec![Path::new(&agent_dir).join("sessions")]
+        (self.roots)(cfg)
     }
 
     fn list(&self, root: &Path, cache: &SummaryCache) -> Result<Vec<HistoryEntry>, HistoryError> {
         let files = collect_recent_jsonl(root, LIST_MAX_SCAN_FILES)?;
         let mut entries = Vec::with_capacity(files.len());
         for meta in &files {
-            match parse_pi_summary(meta, cache) {
+            match parse_tree_summary(self.provider, meta, cache) {
                 Ok(Some((entry, _, _))) => entries.push(entry),
                 Ok(None) => {}
                 Err(_) => continue,
@@ -589,16 +649,16 @@ impl Parser for PiParser {
             if !meta.name.contains(conv_id) {
                 continue;
             }
-            let (id, cwd) = read_pi_header_meta(&meta.path);
+            let (id, cwd) = read_tree_header_meta(&meta.path);
             if id == conv_id {
-                return Ok(make_handle(conv_id, meta, cwd));
+                return Ok(make_handle(self.provider, conv_id, meta, cwd));
             }
         }
         for meta in &files {
-            let key = format!("pi\u{0}{}", meta.path.display());
+            let key = format!("{}\u{0}{}", self.provider, meta.path.display());
             if let Some(cached) = cache.get(&key, meta.size, meta.mod_nano) {
                 if cached.id == conv_id {
-                    return Ok(make_handle(conv_id, meta, cached.cwd));
+                    return Ok(make_handle(self.provider, conv_id, meta, cached.cwd));
                 }
                 if cached.size == meta.size
                     && cached.mod_nano == meta.mod_nano
@@ -607,9 +667,9 @@ impl Parser for PiParser {
                     continue;
                 }
             }
-            let (id, cwd) = read_pi_header_meta(&meta.path);
+            let (id, cwd) = read_tree_header_meta(&meta.path);
             if id == conv_id {
-                return Ok(make_handle(conv_id, meta, cwd));
+                return Ok(make_handle(self.provider, conv_id, meta, cwd));
             }
         }
         Err(HistoryError::NotFound)
@@ -622,14 +682,14 @@ impl Parser for PiParser {
         before_seq: u64,
         limit: u32,
     ) -> Result<(Vec<Message>, bool), HistoryError> {
-        let parsed = parse_pi_file(&handle.path)?;
+        let parsed = parse_tree_file(&handle.path)?;
         Ok(paginate(&parsed.msgs, after_seq, before_seq, limit))
     }
 }
 
-fn make_handle(conv_id: &str, meta: &FileMeta, cwd: String) -> Handle {
+fn make_handle(provider: &str, conv_id: &str, meta: &FileMeta, cwd: String) -> Handle {
     Handle {
-        provider: "pi".to_owned(),
+        provider: provider.to_owned(),
         conversation_id: conv_id.to_owned(),
         path: meta.path.clone(),
         cwd,

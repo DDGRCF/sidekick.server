@@ -126,3 +126,12 @@
 - 验证：`make verify` 退出 0；新增 `tests/history_pi.rs` 4 项（固定样本主链与工具配对、List/Find/Messages、title 节点与 harness 清洗、Roots 优先级），测试总数 122。
 - 未测/差异：仍无增量解析与 Watch；Pi 的 Watch 需要用 `chain_ids` 判断分叉切换（Reset），留待 Watch 阶段一并用 `chain_ids` 实现。
 - 下一项：omp（Pi 变体）与 grok，随后评估 SQLite 依赖（antigravity/opencode/devin 需要）的准入审查。
+
+## 2026-12-14 · P3.5 树状解析器参数化与 omp
+
+- 任务与基线：起始 HEAD 为 dd7910d。对照 `internal/history/omp.go`（Pi 的变体，`listTreeJSONL`/`findTreeJSONL`/`messagesTreeJSONL` 复用）。
+- 重构：`src/history/pi.rs` 改为 `src/history/tree.rs`，引入 `TreeJsonlParser { provider, roots: fn(&ToolCfg) -> Vec<PathBuf> }`，把 Provider 名与根目录规则参数化，主链回溯、标题清洗、工具结果合并等逻辑只保留一份。`pi_roots` 与 `omp_roots` 作为两个根目录规则函数，`TreeJsonlParser::pi()` / `TreeJsonlParser::omp()` 为现成实例。`build_entry` 改为接收 `EntrySpec` 结构体（此前 8 个参数触发 `too_many_arguments`）。
+- 注册表默认 Provider 变为 codex、claude、pi、omp，注册表测试断言同步更新。
+- 验证：`make verify` 退出 0；`tests/history_pi.rs` 增加 1 项（omp 的 Provider 名、根目录优先级与共用解析器），该文件合计 5 项，测试总数 123。
+- 未测/差异：与 Pi 相同的增量/Watch 缺口；omp 未单独取固定样本，共用 Pi 样本验证解析器本身。
+- 下一项：grok（JSONL 变体），随后是三个 SQLite Provider（antigravity、opencode、devin），需要先做 SQLite 依赖准入审查。

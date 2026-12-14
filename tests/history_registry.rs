@@ -218,7 +218,7 @@ fn find_and_unsupported_tool_errors() -> TResult {
         Err(other) => return Err(format!("期望 UnsupportedTool, 实际 {other}").into()),
         Ok(_) => return Err("期望 UnsupportedTool, 实际成功".into()),
     }
-    assert_eq!(registry.providers(), vec!["codex", "claude", "pi"]);
+    assert_eq!(registry.providers(), vec!["codex", "claude", "pi", "omp"]);
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::frames::{Part, Role, ToolCallStatus};
-use sidekick_core::history::pi::{PiParser, parse_pi_file};
+use sidekick_core::history::tree::{TreeJsonlParser, parse_tree_file};
 use sidekick_core::history::{HistoryError, Parser, SummaryCache, ToolCfg};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
@@ -25,7 +25,7 @@ fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
 fn pi_baseline_fixture_flattens_main_chain() -> TResult {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/history/pi/2026-11-23_pi-conv-1.jsonl");
-    let parsed = parse_pi_file(&path)?;
+    let parsed = parse_tree_file(&path)?;
     assert_eq!(parsed.id, "pi-conv-1");
     assert_eq!(parsed.cwd, "/home/r/Scripts/demo");
     assert_eq!(parsed.created_ms, 1_795_435_200_000);
@@ -78,7 +78,7 @@ fn pi_list_find_and_messages() -> TResult {
     fs::create_dir_all(&project)?;
     fs::copy(&fixture, project.join("2026-11-23_pi-conv-1.jsonl"))?;
 
-    let parser = PiParser;
+    let parser = TreeJsonlParser::pi();
     let cache = SummaryCache::new();
     let entries = parser.list(&root, &cache)?;
     assert_eq!(entries.len(), 1);
@@ -112,7 +112,7 @@ fn pi_title_node_wins_and_harness_prompt_is_cleaned() -> TResult {
         r#"{"type":"message","id":"n2","parentId":"n1","timestamp":"2026-11-23T12:00:03Z","message":{"role":"assistant","model":"gpt-5.1","content":"plain answer"}}"#,
     ];
     fs::write(&path, format!("{}\n", lines.join("\n")))?;
-    let parsed = parse_pi_file(&path)?;
+    let parsed = parse_tree_file(&path)?;
     assert_eq!(parsed.title, "Rename this");
     assert_eq!(parsed.msgs.len(), 1, "纯注入的 user 消息要丢弃");
     assert_eq!(parsed.msgs[0].role, Role::Assistant);
@@ -132,7 +132,10 @@ fn pi_roots_honor_env_and_settings() -> TResult {
         ..Default::default()
     };
     // 默认 ~/.pi/agent/sessions。
-    assert_eq!(PiParser.roots(&cfg), vec![root.join(".pi/agent/sessions")]);
+    assert_eq!(
+        TreeJsonlParser::pi().roots(&cfg),
+        vec![root.join(".pi/agent/sessions")]
+    );
     // PI_CODING_AGENT_DIR 指向的 settings.json 里的 sessionDir 优先。
     let agent = root.join("agent");
     fs::create_dir_all(&agent)?;
@@ -145,7 +148,7 @@ fn pi_roots_honor_env_and_settings() -> TResult {
         agent.to_string_lossy().to_string(),
     );
     assert_eq!(
-        PiParser.roots(&cfg),
+        TreeJsonlParser::pi().roots(&cfg),
         vec![PathBuf::from("/custom/sessions")]
     );
     // PI_CODING_AGENT_SESSION_DIR 优先级最高。
@@ -154,12 +157,39 @@ fn pi_roots_honor_env_and_settings() -> TResult {
         "/explicit/sessions".to_owned(),
     );
     assert_eq!(
-        PiParser.roots(&cfg),
+        TreeJsonlParser::pi().roots(&cfg),
         vec![PathBuf::from("/explicit/sessions")]
     );
     // 显式 root 覆盖一切。
     let cfg = ToolCfg::with_root("/explicit");
-    assert_eq!(PiParser.roots(&cfg), vec![PathBuf::from("/explicit")]);
+    assert_eq!(
+        TreeJsonlParser::pi().roots(&cfg),
+        vec![PathBuf::from("/explicit")]
+    );
     let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn omp_roots_and_provider_name() -> TResult {
+    let parser = TreeJsonlParser::omp();
+    assert_eq!(parser.provider(), "omp");
+    let mut cfg = ToolCfg {
+        home: "/home/r".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        parser.roots(&cfg),
+        vec![PathBuf::from("/home/r/.omp/agent/sessions")]
+    );
+    cfg.env
+        .insert("OMP_SESSION_DIR".to_owned(), "/explicit/omp".to_owned());
+    assert_eq!(parser.roots(&cfg), vec![PathBuf::from("/explicit/omp")]);
+
+    // omp 与 pi 共用解析器：同一份固定样本产出相同的消息链。
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/history/pi/2026-11-23_pi-conv-1.jsonl");
+    let parsed = parse_tree_file(&path)?;
+    assert_eq!(parsed.chain_ids, vec!["n1", "n2", "n3", "n4"]);
     Ok(())
 }

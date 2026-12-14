@@ -13,6 +13,7 @@
 - P3.2：新增 Codex rollout 解析器（`src/history/codex.rs`）、JSONL 枚举与有界读取（`src/history/jsonl.rs`）、工具调用状态配对（`src/history/tool_status.rs`）、内联图片转媒体部件（`src/history/media.rs`，自带 base64 解码与 SHA-256 媒体 id）与注册表（`src/history/registry.rs`）。列表摘要按文件大小分流：256 KiB 以内整份解析，超过则只读头 128 KiB + 尾 96 KiB 生成标题/预览/时间戳/估算条数；`Find` 先按文件名命中再按头部 `session_meta` 与摘要缓存复核。注册表提供跨 Provider 聚合（2 秒 TTL、cwd 过滤、base64url 游标分页）、定位，以及一次定位返回窗口/更多标记/最新序号/cwd 的 `get_messages_page`。
 - P3.3：新增 Claude Code 解析器（`src/history/claude.rs`）。标题优先取 `summary` 记录、缺失时回落首条用户文本；`isMeta`/`isSidechain` 记录丢弃；只含 `tool_result` 的 user 记录归为 `ROLE_TOOL`，含文本的混合记录保持 `ROLE_USER`，用户文本经 harness 清洗；`thinking`/`tool_use`/`tool_result`/`image` 块归一化，工具输出 64 KiB 截断；大文件仍走头 128 KiB + 尾 96 KiB 摘要。注册表默认 Provider 增加 claude。
 - P3.4：新增 Pi agent v3 树状 JSONL 解析器（`src/history/pi.rs`）。按 `parentId` 从最后一个消息节点回溯主链，分叉节点丢弃；`type=title` 节点优先做标题；`model_change` 等非消息节点不消耗序号；`toolResult` 角色的内容合并为单个工具结果部件（字符串或文本块数组），用户文本经 harness 清洗。根目录依次取 `PI_CODING_AGENT_SESSION_DIR`、`settings.json` 的 `sessionDir`、`PI_CODING_AGENT_DIR` 与默认 `~/.pi/agent/sessions`。注册表默认 Provider 增加 pi；`json_string`/`flatten_tool_result` 提为模块级共享函数，codex/claude 改为复用。
+- P3.5：树状 JSONL 解析器参数化（`src/history/tree.rs` 取代 `pi.rs`）。`TreeJsonlParser` 用「Provider 名 + 根目录规则」两个字段复用同一套主链解析，新增 Oh My Pi（`omp`，根目录 `OMP_SESSION_DIR` → `~/.omp/agent/sessions`）实例，注册表默认 Provider 增加 omp；`build_entry` 改为接收字段结构体，避免参数膨胀。
 
 ### Docs
 - 记录 Rust 1.100.1 技术栈、分阶段依赖审查与受限 make tree 入口。

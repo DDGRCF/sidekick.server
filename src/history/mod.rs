@@ -14,9 +14,9 @@ pub mod claude;
 pub mod codex;
 pub mod jsonl;
 pub mod media;
-pub mod pi;
 pub mod registry;
 pub mod tool_status;
+pub mod tree;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
