@@ -1,59 +1,31 @@
-VERSION ?= dev
-LDFLAGS := -X main.version=$(VERSION)
-BIN := bin
-NPM ?= npm
-RELAY_HOST ?= jdserver
-GO_JOBS ?= 2
+# One cgroup per run. A second invocation fails instead of doubling the budget.
+.NOTPARALLEL:
+.PHONY: check verify fetch lock test docs fmt lint
+.DEFAULT_GOAL := check
 
-.PHONY: all admin-ui generate build deploy-relay test lint tidy clean
+guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
+	-p MemoryHigh=1G -p MemoryMax=1536M -p MemorySwapMax=0 \
+	-p CPUQuota=100% -p TasksMax=96 \
+	nice -n 15 env CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 \
+	RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=1
+check = cargo check --workspace --all-targets --frozen
+fmt = cargo fmt --all -- --check
+lint = cargo clippy --workspace --all-targets --frozen -- -D warnings
+test = cargo test --workspace --frozen
+docs = cargo doc --workspace --no-deps --document-private-items --frozen
+lock = cargo generate-lockfile --offline
+fetch = cargo fetch --locked
+verify = $(fmt) && $(check) && $(lint) && $(test) && $(docs)
 
-all: build
-
-# admin-ui builds the Next.js static export and stages it for go:embed.
-# Incremental: next build only re-runs when _admin sources are newer than the export.
-ADMIN_SRC := $(shell find _admin/src -type f 2>/dev/null) _admin/next.config.ts \
-	_admin/package.json _admin/tsconfig.json _admin/postcss.config.mjs
-
-_admin/node_modules/.package-lock.json: _admin/package-lock.json
-	cd _admin && $(NPM) ci
-
-_admin/out/index.html: _admin/node_modules/.package-lock.json $(ADMIN_SRC)
-	cd _admin && $(NPM) run build
-
-internal/adminui/dist/index.html: _admin/out/index.html
-	rm -rf internal/adminui/dist
-	mkdir -p internal/adminui/dist
-	cp -a _admin/out/. internal/adminui/dist/
-	@touch internal/adminui/dist/.gitkeep $@
-
-admin-ui: internal/adminui/dist/index.html
-
-generate:
-	go tool -modfile=tools/go.mod buf generate
-
-build: admin-ui
-	GOMAXPROCS=$(GO_JOBS) go build -p $(GO_JOBS) -ldflags "$(LDFLAGS)" -o $(BIN)/sidekick-bridge ./cmd/sidekick-bridge
-	GOMAXPROCS=$(GO_JOBS) go build -p $(GO_JOBS) -ldflags "$(LDFLAGS)" -o $(BIN)/sidekick-relay ./cmd/sidekick-relay
-
-deploy-relay: admin-ui
-	mkdir -p /tmp/sidekick-deploy
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOMAXPROCS=$(GO_JOBS) go build -p $(GO_JOBS) \
-	  -ldflags "-s -w -X main.version=$$(date +%Y%m%d)-$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" \
-	  -o /tmp/sidekick-deploy/sidekick-relay ./cmd/sidekick-relay
-	scp /tmp/sidekick-deploy/sidekick-relay $(RELAY_HOST):/usr/local/bin/.sidekick-relay.new
-	ssh $(RELAY_HOST) 'chmod 755 /usr/local/bin/.sidekick-relay.new && mv -f /usr/local/bin/.sidekick-relay.new /usr/local/bin/sidekick-relay && systemctl restart sidekick-relay && sleep 1 && systemctl is-active sidekick-relay'
-
-test:
-	GOMAXPROCS=$(GO_JOBS) go test -race -p $(GO_JOBS) -parallel $(GO_JOBS) ./...
-
-lint:
-	GOMAXPROCS=$(GO_JOBS) golangci-lint run --concurrency $(GO_JOBS)
-	cd _admin && $(NPM) run lint
-	go tool -modfile=tools/go.mod buf lint
-
-tidy:
-	go mod tidy
-	cd tools && go mod tidy
-
-clean:
-	rm -rf $(BIN) dist _admin/out _admin/.next internal/adminui/dist
+check verify fetch lock test docs fmt lint:
+	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
+		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
+	@$(guard) sh -ec '\
+		cg=/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup); \
+		test "$$(cat "$$cg/memory.max")" = 1610612736; \
+		test "$$(cat "$$cg/memory.high")" = 1073741824; \
+		test "$$(cat "$$cg/memory.swap.max")" = 0; \
+		test "$$(cat "$$cg/cpu.max")" = "100000 100000"; \
+		test "$$(cat "$$cg/pids.max")" = 96; \
+		$(strip $($@)) || exit $$?; \
+		echo "构建峰值（字节）"; cat "$$cg/memory.peak"'

@@ -1,0 +1,10 @@
+[build]
+jobs = 1
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,--threads=1"]
+
+[env]
+RUST_TEST_THREADS = { value = "1", force = true }
+RAYON_NUM_THREADS = { value = "1", force = true }
+CMAKE_BUILD_PARALLEL_LEVEL = { value = "1", force = true }

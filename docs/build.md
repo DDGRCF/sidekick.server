@@ -1,0 +1,46 @@
+# 低内存构建与故障处理
+
+## 唯一日常入口
+
+在 Linux 仓库根目录使用 GNU Make、systemd 用户管理器和 cgroup v2。Rust 1.96.0、rustfmt、Clippy 需预先就绪。先运行 `rustup component list --toolchain 1.96.0 --installed` 查看组件。禁用编辑器后台全工作区检查和保存时自动构建。CI 也要设置同等限制，缺少隔离能力时停止。
+
+| 任务 | 命令 | 用途 |
+|---|---|---|
+| 日常 | `make check` | 静态检查全部目标，优先使用 |
+| 格式 | `make fmt` | 只检查，按差异编辑源码 |
+| 质量 | `make lint` | Clippy，警告即失败 |
+| 测试 | `make test` | 串行测试与 doctest |
+| 文档 | `make docs` | 构建本项目文档，不生成依赖文档 |
+| 交接 | `make verify` | 依次完成上面五项，首个失败即停止 |
+| 依赖 | `make lock`、`make fetch` | 仅在有意改依赖时离线生成锁并审查差异，再按锁下载 |
+
+日常验证使用 --frozen，禁止隐式改锁和联网解析。缺少新包的索引时，先审查依赖，再为本次变更新增受同一 guard 约束的定向锁更新任务。不得删除锁文件或无差别升级。测试本身仍需隔离网络并使用本地模拟。
+
+## 资源预算
+
+- 启动前 MemAvailable 至少 3 GiB。不足就暂停。每次只启动一个 make，固定 scope 名防止第二次并发。
+- CPUQuota 为单核总量，nice 15，最多 96 个任务。Cargo 作业、测试线程、Rayon、CMake 并行为 1。开发构建关闭调试信息与增量编译，单代码生成单元，关闭发布 LTO。Linux x86_64 使用工具链默认 LLD 的单线程链接选项。
+- MemoryHigh 为 1 GiB，MemoryMax 为 1536 MiB，MemorySwapMax 为 0。限制覆盖本次命令和其子进程。超限可能结束构建。任务在编译前读取实际 cgroup 限值，不满足就退出。
+- 这些限制只作用于 Make 入口。裸 Cargo、IDE、另开终端运行的服务不会自动继承。测试时不同时运行 Android 构建、Go 基准或其他大型任务。
+
+## 观察和处理
+
+耗时任务在后台运行，使用唯一日志名并保留退出状态。
+
+```sh
+log=$(mktemp /tmp/sidekick-rust-verify.XXXXXX)
+make verify >"$log" 2>&1 &
+job=$!
+echo "$job $log"
+# 运行中查看，结束后 scope 会消失
+systemctl --user show sidekick-rust-build.scope -p MemoryCurrent -p MemoryPeak -p TasksCurrent -p ControlGroup
+# 在同一 shell 中收取结果
+wait "$job"
+```
+
+需要中止时只停止自己创建的 `sidekick-rust-build.scope`。禁止清系统缓存、关闭系统 swap、调整全局 OOM 参数或停掉用户的 Agent。
+
+1. 记录最后一个目标、错误、可用内存、峰值与退出码。137 只说明进程被杀，结合 cgroup 的 memory.events 和日志判断是否 OOM。
+2. 若已存在 scope，等待原任务完成。若 systemd、控制器、链接器或权限不可用，先修环境，不回退为无上限编译。
+3. 内存超限先减少默认 features、按包拆测试、移除重复代码生成，必要时拆分过大的模块。为定向检查增加沿用 guard 的 Make 目标。只在做出调整后重试。
+4. 同样限制下仍失败就记录阻塞。禁止自动提高上限、反复 clean 或切到 release 碰运气。

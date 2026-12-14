@@ -1,83 +1,22 @@
-# sidekick.server
+# Rust 实验分支执行规则
 
-Go backend for sidekick.nvim remote sync: `sidekick-bridge` (local daemon) and
-`sidekick-relay` (public relay). Shared protobuf protocol in `proto/`.
+在仓库根目录工作。用中文写交接、说明和文档。临时数据放在独立的 /tmp 子目录。不得收集真实聊天、凭据和终端输出。先读 README.md 和 docs/progress.md。每轮只做一个可验证的任务。
 
-## Commands
+## 编译纪律
 
-- `make generate` — regenerate protobuf Go code into `gen/` via `go tool -modfile=tools/go.mod buf generate`
-- `make build` — build `bin/sidekick-bridge` and `bin/sidekick-relay` (depends on `admin-ui`)
-- `make admin-ui` — `npm ci` + `next build` the admin console in `_admin/`, then stage the
-  static export into `internal/adminui/dist` for `go:embed`
-- `make test` — `go test -race ./...`
-- `make lint` — `golangci-lint run` + `next lint` (in `_admin`) + `go tool buf lint`
-- `make tidy` — `go mod tidy`
+- 先看 docs/build.md。只用受限的 make 入口，禁止并行启动构建、后台自动 check、直接运行裸 cargo、自动重试 OOM 或擅自提高上限。耗时验证放后台，一个任务结束后再启动下一个。
+- 当前 crate 为 sidekick-core。先用模块划分，出现真实的依赖隔离需求再拆 crate。新增成员必须继承 workspace 的 edition、rust-version、publish 和 lints，检查 Cargo.lock 差异。
+- 程序、测试、生成器都用稳定版 Rust。每个 crate 根包含模块文档和 `#![forbid(unsafe_code)]`。禁止 unsafe 块、unsafe impl、FFI 逃生口、关闭 lint 或引入旧语言服务。生成的 Rust 同样受约束。禁止全局 allow。不能满足时记录阻塞。
+- 依赖按最小功能集启用，逐项写明用途、许可证、编译成本和安全边界。工作区 forbid 不会检查第三方源码。逐项审查传递依赖、过程宏、build.rs、原生库和 unsafe 使用，未审查的依赖不能合入。不得宣称整个依赖树已零 unsafe。
 
-## Notes
+## 实现与文档
 
-- Codegen tools are pinned via `tool` directives in `tools/go.mod`; invoke them with
-  `go tool -modfile=tools/go.mod buf` / `go tool -modfile=tools/go.mod protoc-gen-go`.
-- Generated code under `gen/` is committed; never edit by hand.
-- `internal/sid` must match `lua/sidekick/cli/session/init.lua` byte-for-byte;
-  test vectors come from real Neovim via
-  `nvim --headless -u NONE --cmd 'set rtp^=<sidekick.nvim repo>' -l internal/sid/testdata/gen_vectors.lua`.
-- `internal/state` reads sidekick.nvim's `stdpath("state")/sidekick` JSON files.
+- 遵循 rustfmt、Clippy 和 Rust API Guidelines。类型用 UpperCamelCase，函数与模块用 snake_case，常量用 SCREAMING_SNAKE_CASE。优先私有可见性、借用和有界集合。区分 SessionId、ConversationId、MessageSeq、EventSeq 与 Revision。
+- 所有模块写 //!，公开项写 ///。公开函数说明输入、单位、返回值、边界和副作用。Result 补 # Errors，公开可用 API 提供能运行的 doctest。内部复杂逻辑记录不变量、锁顺序、取消及资源归属。改行为同步修改文档与测试。
+- 错误使用具体枚举和 Result，保留来源，在接口边界转换协议错误。生产路径禁止 unwrap、expect、panic、todo、unimplemented 和 dbg。测试返回 Result，断言写明预期。禁止靠空成功、睡眠、忽略测试或硬编码样本过关。
+- 每个任务定义所有者、取消路径、截止时间和队列上限。不能持锁跨 await，不能无限积压。只合并可替代的同轮草稿，提交消息、审批、关闭和重置必须可靠交付或显式触发恢复。
+- 测试优先使用注入的时钟、文件系统根目录、模拟子进程和回环端口。日志限元数据，禁止正文、路径中的隐私、令牌、私钥与原始工具参数。仅使用维护中的标准算法实现。
 
-## Deployment: jdserver
+## 完成定义
 
-Production relay runs on **jdserver** (`ssh jdserver` → `117.72.202.164`, Ubuntu 24.04,
-root, systemd). No Docker on that host — deploy the binary directly, not `deploy/docker-compose.yml`.
-
-| What | Where |
-|---|---|
-| Binary | `/usr/local/bin/sidekick-relay` |
-| Config | `/etc/sidekick-relay/relay.toml` (root:sidekick, 0640) |
-| State (SQLite + JWT key) | `/var/lib/sidekick-relay/` (sidekick:sidekick, 0750) |
-| Unit | `/etc/systemd/system/sidekick-relay.service` (hardened, 512M cap, `Type=simple`) |
-| Reverse proxy | Caddy 2.11.9 at `/etc/caddy/Caddyfile`, `systemctl reload caddy` |
-| Listen | relay binds `127.0.0.1:8080`; only Caddy is public |
-| Public URL | `https://117.72.202.164` (IP-only) |
-
-Deploy loop:
-
-```bash
-cd app/server
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-  -ldflags "-s -w -X main.version=$(date +%Y%m%d)" -o /tmp/deploy/sidekick-relay ./cmd/sidekick-relay
-scp /tmp/deploy/sidekick-relay jdserver:/usr/local/bin/.sidekick-relay.new
-ssh jdserver 'chmod 755 /usr/local/bin/.sidekick-relay.new && \
-  mv -f /usr/local/bin/.sidekick-relay.new /usr/local/bin/sidekick-relay && \
-  systemctl restart sidekick-relay && sleep 1 && systemctl is-active sidekick-relay'
-```
-
-`scp` directly over a running binary fails with "Text file busy" — always upload to a
-temp name and `mv` over it.
-
-### HTTPS without a domain (and why filing is irrelevant)
-
-ICP filing applies to **domain names**, not to HTTPS. JD Cloud returns 403 for any request
-whose `Host` header is an unregistered domain; plain IP hosts are passed through. So HTTPS
-on the bare IP works and needs no filing:
-
-- Let's Encrypt issues 6-day short-lived certs for **IP identifiers** via the `shortlived`
-  ACME profile. Caddy needs it explicitly, otherwise it uses its internal CA for IPs:
-  `tls { issuer acme { profile shortlived } }`.
-- `default_sni 117.72.202.164` in the global block is **required**: a bare-IP client
-  (curl, openssl) sends no SNI, and Caddy would otherwise fall back to the machine's internal
-  address (`172.16.0.9`) and fail with "no certificate available".
-- Do **not** try `sslip.io`/`nip.io`: those are unregistered domains, so the edge 403s the
-  ACME HTTP-01 challenge before Caddy ever sees it.
-
-### Host quirks (already worked around; keep them)
-
-- The JD Cloud resolver returns an unreachable IP for `github.com`. `/etc/hosts` pins
-  `20.6.7.17 github.com` and `140.82.113.3 github.com` so GitHub OAuth can work at all.
-  Backup: `/etc/hosts.bak.*`. Remove the pin only if the resolver is fixed.
-- GitHub release downloads stall (~2.5 MB of 40 MB) on that host; fetch binaries locally
-  and `scp` them.
-- No OAuth app is configured yet, so `gh_allowed_logins` / `admin_logins` hold `DDGRCF` but
-  `gh_client_id`/`gh_client_secret` are empty: nobody can log in remotely. The working path is
-  a loopback dev login over an SSH tunnel:
-  `ssh -L 18080:127.0.0.1:8080 root@117.72.202.164` → `http://127.0.0.1:18080/admin/ui/login/`.
-  `dev_login = true` is set for this reason; it is refused for anything arriving through Caddy
-  (proxy headers), so it cannot be reached from the public internet.
+先记录可复现的失败，再提交最小实现。运行 make verify，按 docs/verification.md 补足专项验证。每轮更新 docs/progress.md 与 CHANGELOG.md 的 Unreleased。报告未测项、风险、基线版本和下一步。测试失败或资源超限时保留证据，状态写阻塞。禁止自行部署、推送、修改 Go 主线或用生产连接做测试。

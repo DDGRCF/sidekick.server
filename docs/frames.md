@@ -1,0 +1,63 @@
+# V2 帧覆盖表
+
+按 `Frame.body` 枚举全部 57 个分支。逐项补充方向、处理函数与成功和失败测试。请求需验证 reply_to，事件需验证 id 与事件序号适用范围，响应需验证客户端解码。不要为通过验收返回空成功。
+
+| 编号 | 字段 | 类型 | 证据 |
+|---|---|---|---|
+| 10 | `hello` | `Hello` | 待迁移 |
+| 11 | `error` | `Error` | 待迁移 |
+| 12 | `ack` | `Ack` | 待迁移 |
+| 20 | `list_sessions` | `ListSessionsRequest` | 待迁移 |
+| 21 | `sessions` | `ListSessionsResponse` | 待迁移 |
+| 22 | `list_history` | `ListHistoryRequest` | 待迁移 |
+| 23 | `history` | `ListHistoryResponse` | 待迁移 |
+| 24 | `get_messages` | `GetMessagesRequest` | 待迁移 |
+| 25 | `messages` | `GetMessagesResponse` | 待迁移 |
+| 30 | `subscribe` | `SubscribeRequest` | 待迁移 |
+| 31 | `unsubscribe` | `UnsubscribeRequest` | 待迁移 |
+| 32 | `event` | `SessionEvent` | 待迁移 |
+| 40 | `input` | `InputRequest` | 待迁移 |
+| 41 | `keys` | `KeysRequest` | 待迁移 |
+| 42 | `start_session` | `StartSessionRequest` | 待迁移 |
+| 43 | `session_started` | `StartSessionResponse` | 待迁移 |
+| 44 | `stop_session` | `StopSessionRequest` | 待迁移 |
+| 50 | `presence` | `Presence` | 待迁移 |
+| 51 | `get_media` | `GetMediaRequest` | 待迁移 |
+| 52 | `media` | `GetMediaResponse` | 待迁移 |
+| 53 | `list_files` | `ListFilesRequest` | 待迁移 |
+| 54 | `files` | `ListFilesResponse` | 待迁移 |
+| 55 | `list_commands` | `ListCommandsRequest` | 待迁移 |
+| 56 | `commands` | `ListCommandsResponse` | 待迁移 |
+| 57 | `upload_media` | `UploadMediaRequest` | 待迁移 |
+| 58 | `upload_media_resp` | `UploadMediaResponse` | 待迁移 |
+| 59 | `handover_session` | `HandoverSessionRequest` | 待迁移 |
+| 60 | `handover_session_resp` | `HandoverSessionResponse` | 待迁移 |
+| 61 | `get_session_config` | `GetSessionConfigRequest` | 待迁移 |
+| 62 | `session_config` | `SessionConfig` | 待迁移 |
+| 63 | `set_session_config` | `SetSessionConfigRequest` | 待迁移 |
+| 64 | `respond_runtime_request` | `RespondRuntimeRequest` | 待迁移 |
+| 65 | `interrupt_turn` | `InterruptTurnRequest` | 待迁移 |
+| 66 | `get_workspace_context` | `GetWorkspaceContextRequest` | 待迁移 |
+| 67 | `workspace_context` | `WorkspaceContext` | 待迁移 |
+| 68 | `open_in_nvim` | `OpenInNvimRequest` | 待迁移 |
+| 69 | `open_in_nvim_resp` | `OpenInNvimResponse` | 待迁移 |
+| 70 | `list_dir` | `ListDirRequest` | 待迁移 |
+| 71 | `list_dir_resp` | `ListDirResponse` | 待迁移 |
+| 72 | `read_file` | `ReadFileRequest` | 待迁移 |
+| 73 | `read_file_resp` | `ReadFileResponse` | 待迁移 |
+| 74 | `btw_query` | `BtwQueryRequest` | 待迁移 |
+| 75 | `btw_query_resp` | `BtwQueryResponse` | 待迁移 |
+| 76 | `compact_session` | `CompactSessionRequest` | 待迁移 |
+| 77 | `compact_session_resp` | `CompactSessionResponse` | 待迁移 |
+| 78 | `browse_host_dirs` | `BrowseHostDirsRequest` | 待迁移 |
+| 79 | `browse_host_dirs_resp` | `BrowseHostDirsResponse` | 待迁移 |
+| 80 | `add_workspace` | `AddWorkspaceRequest` | 待迁移 |
+| 81 | `add_workspace_resp` | `AddWorkspaceResponse` | 待迁移 |
+| 82 | `pty_write` | `PtyWriteRequest` | 待迁移 |
+| 83 | `pty_resize` | `PtyResizeRequest` | 待迁移 |
+| 84 | `switch_to_terminal` | `SwitchToTerminalRequest` | 待迁移 |
+| 85 | `switch_to_terminal_resp` | `SwitchToTerminalResponse` | 待迁移 |
+| 86 | `get_agent_default` | `GetAgentDefaultRequest` | 待迁移 |
+| 87 | `agent_default_resp` | `AgentDefaultResponse` | 待迁移 |
+| 88 | `set_agent_default` | `SetAgentDefaultRequest` | 待迁移 |
+| 89 | `clear_agent_default` | `ClearAgentDefaultRequest` | 待迁移 |
