@@ -476,3 +476,12 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_creds.rs` 7 项：身份密钥持久化/权限/base64 长度/坏文件、设备与凭据往返 + 0600、URL 双向转换、设备登录轮询（202→200）与注册请求形状、刷新三态（401 致命 / 200 写回 / 500 可重试）、enrollment + poll、logout 删除本地状态并发出 DELETE。测试总数 355。
 - 未测/差异：真实 relay 交互未跑（属 P6 联调）；`http.Client` 的连接复用由 `CurlTransport` 进程级承担，未做连接池。
 - 下一项：`handover.go` 与 `btw_compact.go`，随后 `service.rs`/`remote.go` 主干。
+
+## 2026-12-14 · P5.14 会话交接
+
+- 任务与基线：起始 HEAD 为 443f8dc。对照 `handover.go` 的纯逻辑：`truncateUTF8`/`tailUTF8`、`refIDSafeRe`、`writeAgentReference`、`resolveHandoverSource`（需 Service，未搬）、`collectHandoverContext`、去重键。
+- 实现：`src/bridge/handover.rs`。上下文两路：结构化消息（最近 6 轮、单轮 600 字节、总 2400 字节）与终端捕获（剥 ANSI、`\r\n` 归一、去空行、末 20 行、超限取尾）。引用文件用 `sid::parse_sid` 取实例号，非法则 sha256 兜底。
+- 修正：初版多加了一条「纯规则线不构成上下文」的规则，核对基线后发现并不存在，已删除（保持镜像优先）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_handover.rs` 6 项：截断与备注上限、引用 id 两态、引用文件内容/落盘/权限（含无状态目录）、消息上下文（6 轮上限、单轮上限、空输入）、捕获上下文（剥 ANSI、末 20 行、超长取尾）、去重键语义。测试总数 361。
+- 未测/差异：`handoverSession` 的目标会话创建、提示词拼接与审计依赖 `Service`/`RemoteHandler`，待主干迁移；`resolveHandoverSource` 的 `ListSessions`+`state.List` 回退逻辑同。
+- 下一项：`btw_compact.go`（旁白压缩）、`operations.go`（幂等操作）、`proc_conv.go`。
