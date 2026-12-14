@@ -1,0 +1,2 @@
+ALTER TABLE devices ADD COLUMN push_endpoint TEXT NOT NULL DEFAULT '';
+ALTER TABLE devices ADD COLUMN push_kind TEXT NOT NULL DEFAULT '';

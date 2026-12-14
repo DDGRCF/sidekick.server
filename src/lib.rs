@@ -39,6 +39,8 @@ pub mod session;
 pub mod sid;
 /// sidekick.nvim 持久化会话状态与原生事件活动。
 pub mod state;
+/// Relay 的 SQLite 存储与迁移，对照基线 `internal/store`。
+pub mod store;
 /// 跨进程单写者文件锁（flock）的路径、探测与持有。
 pub mod writerlock;
 

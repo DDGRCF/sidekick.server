@@ -567,3 +567,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/noise_transport.rs` 5 项：分块往返与三类错误、对端固定往返与权限/坏 JSON、XXpsk3 握手（双向公钥记录 + 双向传输 + 多包大帧）、KK 握手 + 长度校验、未握手/包类型/重复握手等守卫。测试总数 431。
 - 未测/差异：与 Android 端的 Noise 互通向量（`testdata/interop_vectors.json`）未逐条比对；`DecryptChunk` 的乱序到达依赖重组器按 msg_id 落位（基线同样不支持乱序）。
 - 下一项：`store` 包（30 KB，SQLite schema 与查询），之后 `auth/server.go`。
+
+## 2026-12-14 · P5.25 Relay 存储
+
+- 任务与基线：起始 HEAD 为 8fa7b19。对照 `internal/store/store.go` 全部方法与两份迁移 SQL（逐字节复制到 `fixtures/migrations/`）。
+- 实现：`Store` 持 `Mutex<Connection>`（等价基线单写连接）+ 注入时钟；`queries.rs` 用同一 impl 提供 40 余个方法。刷新令牌轮换在「旧哈希已吊销」时先吊销整族并提交，再返回 `TokenReplay`（与基线一致）。
+- 验证：`make verify` 退出 0。新增 `tests/store_relay.rs` 8 项：迁移幂等 + 用户/TOTP/恢复码、OAuth state 与授权码三态、MFA 工单读写、设备码批准与消费、刷新令牌轮换/重放吊销族/过期、设备与推送端点/吊销、配对批准（含跨用户拒绝与过期）、审计分页。测试总数 439。
+- 未测/差异：`modernc.org/sqlite` 与 `rusqlite` 的极端并发/锁行为差异未压测；`auth/server.go` 的 HTTP 路由与 GitHub OAuth/TOTP 流程仍未迁移。
+- 下一项：`agentstream`（46 KB，Provider 适配器与译者）——bridge 的远端消息解析依赖它。
