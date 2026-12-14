@@ -220,3 +220,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_codex.rs` 7 项（握手请求行、thread 响应与缺 id、流式增量到提交、工具调用与结果、审批往返与解决、响应识别、turn 与 interrupt 行）。测试总数 165。
 - 未测：未接真实 `codex app-server` 二进制（需真实 codex 安装与登录态，按边界不在本机跑）；`CodexSession` 的线程级封装（initialize→thread→turn 的编排）尚未落地，当前只到驱动层。
 - 下一项：`CodexSession` 编排（用 `rpc_request` 串起握手与轮次）+ 审批回复路径，然后按同样套路推进 Claude（stream-json）与 ACP 系（opencode/antigravity/devin/grok）。
+
+## 2026-12-14 · P4.4 CodexSession 编排层
+
+- 任务与基线：起始 HEAD 为 bf0c609。对照 `internal/runtime/codex_rpc.go` 的 `startCodexRPC`（12s 初始化超时、`initialize` → `initialized` → `thread/resume` 或 `thread/start`、恢复失败必须关闭而不是新建）与 `SendPrompt`/`Interrupt`/`RespondRequest`。
+- 实现：`CodexSession::start` 用 `AgentSession::rpc_request` 完成握手并把 thread id/模型写回驱动；`send_prompt` 发 `turn/start` 并校验错误响应；`interrupt` 依赖 `turn/started` 通知记录的 turn id，没有轮次时返回明确错误；`respond` 用驱动里记的服务端请求表生成响应行、写回后从表里移除（未知 id 报错）。为此 `Driver` 增加 `as_any_mut`、`AgentSession` 增加 `write_raw`。
+- 验证：`make verify` 退出 0。`tests/runtime_codex.rs` 增加 3 项编排测试（握手 + 轮次 + 中断；resume 走 thread/resume；握手无法完成时返回错误且不留下会话），该文件累计 10 项，测试总数 168。
+- 未测/差异：审批回复走 `respond`，但「重复响应同一请求」的幂等性尚未单独测；models 列表、异步提问与 token 用量仍未实现（记录在案）。
+- 下一项：Claude stream-json 驱动（`internal/runtime/claude_rpc.go`），复用 P4.1–P4.4 的生命周期与请求关联。

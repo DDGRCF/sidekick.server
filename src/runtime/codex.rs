@@ -378,6 +378,184 @@ impl CodexDriver {
     }
 }
 
+/// Codex app-server 会话编排：用 JSON-RPC 请求把握手与轮次串起来。
+///
+/// 与基线的 `startCodexRPC` 对应：`initialize` → `initialized` →
+/// `thread/start`（新会话）或 `thread/resume`（恢复）。恢复失败时**不新建会话**，
+/// 直接关闭并返回错误。
+pub struct CodexSession {
+    agent: std::sync::Arc<crate::runtime::AgentSession>,
+    timeout: std::time::Duration,
+}
+
+impl CodexSession {
+    /// 启动并完成握手。
+    ///
+    /// # Errors
+    /// 握手请求失败、恢复的会话不存在（响应缺 thread id）、或进程提前退出时返回错误。
+    pub fn start(
+        spec: crate::runtime::LaunchSpec,
+        child: Box<dyn crate::runtime::ChildProcess>,
+        stdout: Box<dyn std::io::BufRead + Send>,
+        mode: RuntimeMode,
+        timeout: std::time::Duration,
+    ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
+        let now_ms = spec.now_ms;
+        let resume = spec.resume_conversation.clone();
+        let cwd = spec.cwd.clone();
+        let driver = CodexDriver::new(mode);
+        let agent =
+            crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout, now_ms);
+
+        let initialize_id = agent.next_request_id();
+        if let Err(err) = agent.rpc_request(
+            &CodexDriver::initialize_line(initialize_id),
+            initialize_id,
+            timeout,
+        ) {
+            agent.close("codex initialize failed");
+            return Err(err);
+        }
+        let _ = agent.write_raw(&CodexDriver::initialized_line());
+
+        let thread_id = agent.next_request_id();
+        let line = if resume.is_empty() {
+            CodexDriver::thread_start_line(thread_id, &cwd)
+        } else {
+            CodexDriver::thread_resume_line(thread_id, &resume)
+        };
+        let response = match agent.rpc_request(&line, thread_id, timeout) {
+            Ok(response) => response,
+            Err(err) => {
+                agent.close("codex thread request failed");
+                return Err(err);
+            }
+        };
+        if response.get("error").is_some() {
+            agent.close("codex thread request rejected");
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "codex thread: {}",
+                response["error"]
+            )));
+        }
+        let applied = agent.with_driver(|driver| {
+            let driver = driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<CodexDriver>());
+            match driver {
+                Some(driver) => driver.apply_thread_response(&response),
+                None => None,
+            }
+        });
+        if applied.is_none() {
+            agent.close("codex thread response missing id");
+            return Err(crate::runtime::RuntimeError::Unsupported(
+                "codex thread response missing thread id".to_owned(),
+            ));
+        }
+        Ok(std::sync::Arc::new(Self { agent, timeout }))
+    }
+
+    /// 受管的会话状态机。
+    pub fn agent(&self) -> std::sync::Arc<crate::runtime::AgentSession> {
+        std::sync::Arc::clone(&self.agent)
+    }
+
+    /// 当前 thread id。
+    pub fn thread_id(&self) -> String {
+        self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<CodexDriver>())
+                .map(|driver| driver.thread_id().to_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    /// 发送一轮用户输入（`turn/start`）。
+    ///
+    /// # Errors
+    /// 会话已关闭、请求失败或超时时返回错误。
+    pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
+        let id = self.agent.next_request_id();
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<CodexDriver>())
+                .map(|driver| driver.turn_start_line(id, text))
+                .unwrap_or_else(|| {
+                    CodexDriver::new(RuntimeMode::ApprovalRequired).turn_start_line(id, text)
+                })
+        });
+        let response = self.agent.rpc_request(&line, id, self.timeout)?;
+        if response.get("error").is_some() {
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "codex turn/start: {}",
+                response["error"]
+            )));
+        }
+        Ok(())
+    }
+
+    /// 中断当前轮次。
+    ///
+    /// # Errors
+    /// 没有进行中的轮次或写入失败时返回错误。
+    pub fn interrupt(&self) -> Result<(), crate::runtime::RuntimeError> {
+        let id = self.agent.next_request_id();
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<CodexDriver>())
+                .and_then(|driver| driver.interrupt_line(id))
+        });
+        let Some(line) = line else {
+            return Err(crate::runtime::RuntimeError::Unsupported(
+                "interrupt: 没有进行中的轮次".to_owned(),
+            ));
+        };
+        self.agent.rpc_request(&line, id, self.timeout)?;
+        Ok(())
+    }
+
+    /// 回复服务端请求（审批/提问）。
+    ///
+    /// # Errors
+    /// 请求不存在或写入失败时返回错误。
+    pub fn respond(
+        &self,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<(), crate::runtime::RuntimeError> {
+        let line = self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<CodexDriver>())
+                .and_then(|driver| driver.respond_line(request_id, decision))
+        });
+        let Some(line) = line else {
+            return Err(crate::runtime::RuntimeError::Unsupported(format!(
+                "unknown runtime request {request_id}"
+            )));
+        };
+        self.agent.write_raw(&line)?;
+        self.agent.with_driver(|driver| {
+            if let Some(driver) = driver
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<CodexDriver>())
+            {
+                driver.forget_request(request_id);
+            }
+        });
+        Ok(())
+    }
+
+    /// 关闭会话与子进程。
+    pub fn close(&self, reason: &str) {
+        self.agent.close(reason);
+    }
+}
+
 /// 把 `item/started` 的条目归一到工具名与参数 JSON。
 fn normalize_started_tool(item: &Value) -> (String, String) {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -417,6 +595,10 @@ fn normalize_started_tool(item: &Value) -> (String, String) {
 }
 
 impl Driver for CodexDriver {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn response_id(&mut self, line: &str) -> Option<u64> {
         let value: Value = serde_json::from_str(line).ok()?;
         if value.get("method").is_some() {

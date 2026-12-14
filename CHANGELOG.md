@@ -23,6 +23,7 @@
 - P4.1：新增原生 Agent 进程生命周期层（`src/runtime/`）。`AgentSession` 独占子进程，独占读线程按行读取输出（单行上限 16 MiB，超限即关闭会话），驱动（`Driver`）只做「行 ↔ 事件」翻译、不碰进程与状态机；事件统一落到 P2 的 `SingleSession`，因此序号、草稿合并、待决请求与订阅广播沿用既有实现。关闭路径统一：先发关闭帧 → kill 子进程 → 落 `Closed` 终态；`Drop` 也保证回收。`standard::StdChild` 提供标准库子进程（stdin 写、stdout 交读线程、stderr 逐行收集）。
 - P4.2：`AgentSession` 增加 JSON-RPC 请求/响应关联（`next_request_id` / `rpc_request` / `Driver::response_id`）。带 `id` 且含 `result`/`error` 的行交给正在等待的调用方，不再当成事件；迟到的响应被丢弃。进程退出或会话关闭时 `fail_pending` 立即唤醒所有等待者（对齐基线 `failPending`），不必等到超时。这是 codex app-server 与 ACP 驱动的前置能力。
 - P4.3：新增 Codex app-server 驱动（`src/runtime/codex.rs`）。提供 `initialize`/`initialized`/`thread/start`/`thread/resume`/`turn/start`/`turn/interrupt` 的请求行生成、thread 响应解析（thread id 与模型）、`turn/started`/`turn/completed`/`item/agentMessage|reasoning` 增量与完成、`item/started|completed` 的工具调用与结果消息、服务端请求（命令/文件/权限/提问审批）→ 运行时请求并可 `respond_line` 原样带回 JSON-RPC id、`serverRequest/resolved` 标记解决、限流与模型更新记录。`response_id` 只识别真正的响应行，服务端请求仍走事件路径。
+- P4.4：新增 `CodexSession` 编排层（`src/runtime/codex.rs`）。用 JSON-RPC 请求把 `initialize` → `initialized` → `thread/start`（新会话）/ `thread/resume`（恢复）串起来，恢复响应缺 thread id 时**不新建会话**而是关闭并报错；`send_prompt` 发 `turn/start` 并等待响应，`interrupt` 用通知里记录的 turn id 发 `turn/interrupt`，`respond` 把审批决定原样带回服务端请求的 JSON-RPC id 并从待决表移除。`Driver` 增加 `as_any_mut`，`AgentSession` 增加 `write_raw`，编排层据此读写驱动状态。
 
 ### Docs
 - 记录 Rust 1.100.1 技术栈、分阶段依赖审查与受限 make tree 入口。

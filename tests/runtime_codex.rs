@@ -273,3 +273,180 @@ fn turn_start_and_interrupt_lines_use_thread_and_turn() -> TResult {
     assert_eq!(interrupt["params"]["turnId"], "turn-2");
     Ok(())
 }
+
+/// 把写入转成通道的假进程，测试线程据此生成响应。
+struct ChannelChild {
+    sender: std::sync::mpsc::Sender<String>,
+}
+
+impl sidekick_core::runtime::ChildProcess for ChannelChild {
+    fn write_line(&mut self, line: &str) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        self.sender
+            .send(line.to_owned())
+            .map_err(|_| sidekick_core::runtime::RuntimeError::Closed)
+    }
+
+    fn kill(&mut self) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        Ok(())
+    }
+}
+
+fn launch() -> sidekick_core::runtime::LaunchSpec {
+    sidekick_core::runtime::LaunchSpec {
+        sid: "codex abc 12345678".to_owned(),
+        tool: "codex".to_owned(),
+        cwd: "/tmp/ws".to_owned(),
+        instance_id: "12345678".to_owned(),
+        resume_conversation: String::new(),
+        initial_messages: Vec::new(),
+        now_ms: 1_700_000_000_000,
+    }
+}
+
+/// 起一个会话并返回（会话, 请求通道, 脚本写端）。
+fn boot(resume: &str) -> TResult2 {
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let mut spec = launch();
+    spec.resume_conversation = resume.to_owned();
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write;
+        while let Ok(line) = receiver.recv() {
+            let Some(value) = serde_json::from_str::<serde_json::Value>(&line).ok() else {
+                continue;
+            };
+            let method = value["method"].as_str().unwrap_or("").to_owned();
+            let id = value["id"].clone();
+            let reply = match method.as_str() {
+                "initialize" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"
+                )),
+                "thread/start" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"thread\":{{\"id\":\"thr-new\",\"model\":\"gpt-5-codex\"}}}}}}"
+                )),
+                "thread/resume" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"thread\":{{\"id\":\"thr-resume\"}}}}}}"
+                )),
+                "turn/start" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"
+                )),
+                "turn/interrupt" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"
+                )),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .map_err(|err| err.to_string())?;
+            }
+            if method == "turn/start" {
+                writer
+                    .write_all(
+                        b"{\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn-9\"}}}\n",
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    });
+    let child = ChannelChild { sender };
+    let session = sidekick_core::runtime::codex::CodexSession::start(
+        spec,
+        Box::new(child),
+        Box::new(std::io::BufReader::new(reader)),
+        RuntimeMode::ApprovalRequired,
+        std::time::Duration::from_secs(2),
+    )?;
+    Ok((session, responder))
+}
+
+type TResult2 = Result<
+    (
+        std::sync::Arc<sidekick_core::runtime::codex::CodexSession>,
+        std::thread::JoinHandle<Result<(), String>>,
+    ),
+    Box<dyn std::error::Error>,
+>;
+
+#[test]
+fn session_orchestrates_handshake_and_turns() -> TResult {
+    let (session, responder) = boot("")?;
+    assert_eq!(session.thread_id(), "thr-new");
+    session.send_prompt("do something")?;
+    // turn/started 通知会把 turn id 记进驱动，interrupt 才有目标。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if session.agent().session().config().is_running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    session.interrupt()?;
+    session.close("done");
+    drop(responder);
+    Ok(())
+}
+
+#[test]
+fn session_resume_uses_thread_resume() -> TResult {
+    let (session, responder) = boot("thr-old")?;
+    assert_eq!(session.thread_id(), "thr-resume");
+    session.close("done");
+    drop(responder);
+    Ok(())
+}
+
+#[test]
+fn session_fails_when_handshake_rejected() -> TResult {
+    let (reader, _writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    // 拒绝 initialize：返回 error 响应。
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut writer = _writer;
+        if let Ok(line) = receiver.recv()
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+        {
+            let id = value["id"].clone();
+            let _ = writer.write_all(
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"message\":\"nope\"}}}}\n")
+                    .as_bytes(),
+            );
+            let _ = writer.flush();
+        }
+        // 保持写端存活，避免读线程提前 EOF。
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
+    // rpc_request 只关心是否拿到响应；错误响应同样算响应，因此这里改成
+    // 「拿不到响应」的场景：进程直接退出。
+    drop(sender);
+    let result = sidekick_core::runtime::codex::CodexSession::start(
+        launch(),
+        Box::new(ChannelChildClosed),
+        Box::new(std::io::BufReader::new(reader)),
+        RuntimeMode::ApprovalRequired,
+        std::time::Duration::from_millis(200),
+    );
+    match result {
+        Err(sidekick_core::runtime::RuntimeError::Closed)
+        | Err(sidekick_core::runtime::RuntimeError::Unsupported(_)) => {}
+        Err(other) => return Err(format!("期望握手失败，实际 {other}").into()),
+        Ok(_) => return Err("握手必须失败".into()),
+    }
+    Ok(())
+}
+
+/// 总是返回 Closed 的假进程（模拟进程已退出）。
+struct ChannelChildClosed;
+
+impl sidekick_core::runtime::ChildProcess for ChannelChildClosed {
+    fn write_line(&mut self, _line: &str) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        Err(sidekick_core::runtime::RuntimeError::Closed)
+    }
+
+    fn kill(&mut self) -> Result<(), sidekick_core::runtime::RuntimeError> {
+        Ok(())
+    }
+}

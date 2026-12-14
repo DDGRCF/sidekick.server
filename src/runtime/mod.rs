@@ -363,6 +363,17 @@ impl AgentSession {
         }
     }
 
+    /// 直接写一行（驱动编排层用来发通知或响应帧）。
+    ///
+    /// # Errors
+    /// 会话已关闭或写入失败时返回错误。
+    pub fn write_raw(&self, line: &str) -> Result<(), RuntimeError> {
+        if self.is_closed() {
+            return Err(RuntimeError::Closed);
+        }
+        self.write_line(line)
+    }
+
     /// 发送用户提示。
     ///
     /// # Errors

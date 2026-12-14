@@ -8,6 +8,11 @@ use crate::runtime::DriverEvent;
 
 /// 一个 Provider 的行协议驱动。
 pub trait Driver: Send {
+    /// 供编排层向下转型（例如 CodexSession 需要读写 thread/turn 状态）。
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
     /// 启动握手帧（例如 `initialize` 请求）；不需要握手时返回 `None`。
     fn handshake(&mut self) -> Option<String> {
         None
