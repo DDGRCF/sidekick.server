@@ -384,3 +384,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_prose_tail.rs` 5 项：辅助函数边界、Devin 完整链路（散文两段 + 状态行）、无输入框/无锚点两种安静路径、短噪声丢弃、Antigravity 四条路径（spinner/`●`/空闲/兜底/选择器页脚）。测试总数 279。
 - 未测/差异：真实 Devin/agy 终端捕获未跑；`streaming_draft.go` 的 `collapseSpace` 服务侧逻辑仍待迁移（本轮只搬了函数本身）。
 - 下一项：`streaming_draft.go`（草稿快照、committedTail 与工具调用判定）。
+
+## 2026-12-14 · P5.3 结构化草稿状态机
+
+- 任务与基线：起始 HEAD 为 7e5b1f4。对照 `internal/bridge/streaming_draft.go`（`liveStreamState`、`draftSnapshot`、digest、`isInteractiveSlashCommand`、`hasNonQuestionToolCall`、`hasInteractiveQuestionToolCall`、`extractMessagePlainText`）。
+- 实现：`src/bridge/streaming_draft.rs`。`LiveStreamState::{new,set_want_draft,want_draft,active_model,begin_prompt,on_agent_draft,on_committed_message}` 与基线逐条对应；`DraftSnapshot` 用 `PartialEq` 做去重；斜杠命令表 26 项照抄；摘要用 `sha2` 对 protobuf wire 编码求 SHA-256（我们的编码器按字段号顺序写出且省略默认值，等价于确定性 marshal）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_streaming_draft.rs` 9 项：命令分类、纯文本与工具判定、摘要稳定性、`begin_prompt` 去重、斜杠命令/未订阅两处跳过、草稿去重与模型回显、等价已提交抑制、轮次收尾（工具调用中间态不关、末条正文与交互提问都关、重复提交不再广播）、user 消息清空尾部。测试总数 288。
+- 未测/差异：`sendDraftEvent` 的 Revision/TurnId 盖章逻辑属于 `remote.go`（RemoteHandler），仍未迁移；`draft_stamp_test.go` 因此暂不可移植。
+- 下一项：`qr.go`、`leases.go`、`agent_defaults.go`（bridge 侧较小且独立），再进 `workspace_*`。

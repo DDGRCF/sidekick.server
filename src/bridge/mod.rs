@@ -5,3 +5,4 @@
 
 pub mod dialog;
 pub mod prose_tail;
+pub mod streaming_draft;
