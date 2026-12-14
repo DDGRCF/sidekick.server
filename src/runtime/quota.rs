@@ -15,7 +15,7 @@ use crate::frames::QuotaInfo;
 /// 注入式时钟。
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// 额度缓存。
+/// 额度缓存。克隆只复制句柄，共享同一份状态。
 pub struct QuotaCache {
     clock: Clock,
     inner: Arc<Mutex<State>>,
@@ -27,6 +27,15 @@ struct State {
     fetched_ms: Option<i64>,
     last_attempt_ms: Option<i64>,
     in_flight: bool,
+}
+
+impl Clone for QuotaCache {
+    fn clone(&self) -> Self {
+        Self {
+            clock: Arc::clone(&self.clock),
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl QuotaCache {

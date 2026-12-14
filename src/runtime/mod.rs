@@ -36,6 +36,7 @@ pub mod quota_acp;
 pub mod quota_claude;
 pub mod quota_devin;
 pub mod quota_opencode;
+pub mod quota_providers;
 pub mod standard;
 pub mod timefmt;
 

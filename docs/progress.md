@@ -334,3 +334,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/runtime_quota_fetch.rs` 11 项，全部用桩传输（不联网）：HTTP 助手与 curl 参数、时间解析/格式化、OpenCode key/排序/403、Devin 凭据与两种 planStatus、Devin POST 形状、Claude 两种形态与坏负载、Claude 令牌写回与权限、Claude 过期刷新链路、Grok billing 三态、Grok 缺二进制与失败路径。测试总数 233。
 - 未测/差异：`CurlTransport` 的真实网络行为未跑（CI 无网络）；`quotaCache` 的 TTL/失败重试接线已在 `runtime/quota.rs`，尚未把这些 `fetch_*` 注册进去；`usage.go` 里的额度汇总（`clampPercent` 之外）仍未迁移。
 - 下一项：把四个 `fetch_*` 注册进额度缓存与 Provider 选择，然后 `usage.go`/`proc.go` 剩余部分。
+
+## 2026-12-14 · P4.15 额度抓取接线
+
+- 任务与基线：起始 HEAD 为 943316f。基线每个 Provider 一个包级 `quotaCache`（`opencodeQuotaCache` 等），TTL 均 60s，Grok 另有 `grokQuotaFailureRetryAfter = 30s`。
+- 实现：`QuotaCache` 增加 `Clone`（共享 `Arc<Mutex<State>>`）；`src/runtime/quota_providers.rs` 提供 `cache_policy(tool) -> Option<(ttl_ms, retry_ms)>`、`ProviderQuotas`（按归一化工具名分通道，未支持的工具返回持久空缓存且从不调用 fetcher）、`get/peek/in_flight`、`fetch_for_tool`（opencode/devin/claude/grok 分派，其余 `None`）、`refresh`（同步抓取并写缓存）、`supports`、`default_home`、`data_dirs`。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_quota_providers.rs` 5 项：策略表、通道隔离与 TTL 行为、失败保留旧值并退避 30s、不支持的工具不触发 fetcher、`fetch_for_tool` 无凭据时零请求 + Claude 有凭据时解析（同时验证 `plan` 回落 `subscriptionType`）。测试总数 238。
+- 未测/差异：真实网络与真实 `grok` 二进制仍未跑；`QuotaSources.acp` 的二进制覆盖表目前写死为空表（真实路径解析等 `resolver` 迁移）。
+- 下一项：`usage.go` 剩余额度汇总与 `proc.go`（驱动/进程管理）迁移。
