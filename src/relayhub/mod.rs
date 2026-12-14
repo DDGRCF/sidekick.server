@@ -1,7 +1,7 @@
 //! Relay 的 `/ws/device` 路由中心（对照基线 `internal/relayhub`）。
 //!
 //! 只检查 L1 JSON 握手与二进制帧头的 16 字节目标 id，加密的 Noise 载荷原样转发。
-//! WebSocket 收发由注入的 [`PeerTransport`] 完成，因此路由与鉴权可以离线测试。
+//! WebSocket 收发由注入的 [`PeerTransport`](crate::relayhub::PeerTransport) 完成，因此路由与鉴权可以离线测试。
 
 use std::collections::BTreeMap;
 
