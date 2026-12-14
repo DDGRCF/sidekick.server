@@ -21,6 +21,7 @@ use crate::frames::{
 };
 use crate::session::{SessionSpec, SingleSession};
 
+pub mod claude;
 pub mod codex;
 pub mod driver;
 pub mod standard;
@@ -143,7 +144,10 @@ pub struct AgentSession {
     closed: AtomicBool,
     /// 等待 JSON-RPC 响应的调用方（id → 结果通道）。
     pending: Mutex<
-        std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
+        std::collections::HashMap<
+            String,
+            std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+        >,
     >,
     /// 下一个可用请求 id。
     next_id: std::sync::atomic::AtomicU64,
@@ -212,7 +216,7 @@ impl AgentSession {
                 // 响应行交给等待中的调用方；其余行交给驱动翻译成事件。
                 let response = {
                     let mut driver = lock(&agent_thread.driver);
-                    driver.response_id(trimmed)
+                    driver.response_key(trimmed)
                 };
                 if let Some(id) = response {
                     let value: Result<serde_json::Value, String> =
@@ -220,7 +224,7 @@ impl AgentSession {
                             Ok(value) => Ok(value),
                             Err(err) => Err(err.to_string()),
                         };
-                    deliver_response(&agent_thread, id, value);
+                    deliver_response(&agent_thread, &id, value);
                     continue;
                 }
                 let events = {
@@ -344,21 +348,34 @@ impl AgentSession {
         id: u64,
         timeout: Duration,
     ) -> Result<serde_json::Value, RuntimeError> {
+        self.rpc_request_key(line, &id.to_string(), timeout)
+    }
+
+    /// 以字符串键发送请求并等待响应（Claude 的 `request_id` 就是字符串）。
+    ///
+    /// # Errors
+    /// 会话已关闭、写入失败或超时未收到响应时返回错误。
+    pub fn rpc_request_key(
+        &self,
+        line: &str,
+        key: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, RuntimeError> {
         if self.is_closed() {
             return Err(RuntimeError::Closed);
         }
         let (sender, receiver) = std::sync::mpsc::channel();
-        lock(&self.pending).insert(id, sender);
+        lock(&self.pending).insert(key.to_owned(), sender);
         if let Err(err) = self.write_line(line) {
-            lock(&self.pending).remove(&id);
+            lock(&self.pending).remove(key);
             return Err(err);
         }
         match receiver.recv_timeout(timeout) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(message)) => Err(RuntimeError::Unsupported(message)),
             Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(RuntimeError::Unsupported(format!("等待响应 {id} 超时")))
+                lock(&self.pending).remove(key);
+                Err(RuntimeError::Unsupported(format!("等待响应 {key} 超时")))
             }
         }
     }
@@ -484,8 +501,8 @@ fn read_bounded_line<R: BufRead + ?Sized>(
 }
 
 /// 把响应交给等待者；没有等待者时丢弃（迟到或重复的响应属正常情况）。
-fn deliver_response(agent: &AgentSession, id: u64, value: Result<serde_json::Value, String>) {
-    let sender = lock(&agent.pending).remove(&id);
+fn deliver_response(agent: &AgentSession, id: &str, value: Result<serde_json::Value, String>) {
+    let sender = lock(&agent.pending).remove(id);
     if let Some(sender) = sender {
         let _ = sender.send(value);
     }

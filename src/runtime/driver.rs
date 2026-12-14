@@ -18,11 +18,12 @@ pub trait Driver: Send {
         None
     }
 
-    /// 如果该行是一个 JSON-RPC 响应（带 `id` 与 `result`/`error`），返回它的 id。
+    /// 如果该行是关于某个请求的响应，返回该请求的键。
     ///
-    /// 返回 `Some(id)` 的行会被会话交给正在等待该 id 的调用方，而不是当成事件；
+    /// Codex 用数字 JSON-RPC id，Claude 用字符串 `request_id`，所以键统一为字符串。
+    /// 返回 `Some(key)` 的行会被交给正在等待该键的调用方，而不是当成事件；
     /// 默认 `None` 表示该驱动没有请求/响应语义（纯事件流）。
-    fn response_id(&mut self, _line: &str) -> Option<u64> {
+    fn response_key(&mut self, _line: &str) -> Option<String> {
         None
     }
 

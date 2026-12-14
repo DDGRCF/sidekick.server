@@ -231,23 +231,23 @@ fn response_identification_separates_responses_from_requests() -> TResult {
     let mut driver = driver();
     // 响应行：带 result 与 id。
     assert_eq!(
-        driver.response_id(r#"{"jsonrpc":"2.0","id":5,"result":{}}"#),
-        Some(5)
+        driver.response_key(r#"{"jsonrpc":"2.0","id":5,"result":{}}"#),
+        Some("5".to_owned())
     );
     // 错误响应也算响应。
     assert_eq!(
-        driver.response_id(r#"{"jsonrpc":"2.0","id":6,"error":{"message":"x"}}"#),
-        Some(6)
+        driver.response_key(r#"{"jsonrpc":"2.0","id":6,"error":{"message":"x"}}"#),
+        Some("6".to_owned())
     );
     // 通知与服务端请求都不是响应。
     assert!(
         driver
-            .response_id(r#"{"method":"turn/started","params":{}}"#)
+            .response_key(r#"{"method":"turn/started","params":{}}"#)
             .is_none()
     );
     assert!(
         driver
-            .response_id(
+            .response_key(
                 r#"{"jsonrpc":"2.0","id":7,"method":"item/commandExecution/requestApproval"}"#
             )
             .is_none()

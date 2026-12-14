@@ -1,0 +1,517 @@
+//! Claude Code `stream-json` 驱动（对照基线 `internal/runtime/claude_rpc.go`）。
+//!
+//! Claude 的协议是「行 JSON + 控制通道」：
+//! - 用户输入是 `{"type":"user",...}` 行；中断、初始化、权限模式切换是
+//!   `control_request`（带字符串 `request_id`），对方用 `control_response` 回；
+//! - 权限询问是**对方发起的** `control_request`，客户端要回同样的
+//!   `request_id`；
+//! - 中间过程是 `stream_event`（content_block_delta 等），最终消息在
+//!   `assistant` / `user` 行里，`result` 行结束一轮。
+
+use serde_json::{Value, json};
+
+use crate::frames::{
+    Part, Role, RuntimeMode, RuntimeRequest, SessionConfig, StreamingDraft, TextPart, ThinkingPart,
+    ToolCallPart, ToolCallStatus, ToolResultPart,
+};
+use crate::runtime::DriverEvent;
+use crate::runtime::driver::Driver;
+
+/// 一轮结束时的用量信息。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeUsage {
+    /// 输入 token。
+    pub input_tokens: u64,
+    /// 输出 token。
+    pub output_tokens: u64,
+    /// 缓存读 token。
+    pub cache_read_tokens: u64,
+    /// 缓存写 token。
+    pub cache_creation_tokens: u64,
+}
+
+impl ClaudeUsage {
+    /// 本轮总用量。
+    pub fn total(&self) -> u64 {
+        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_creation_tokens
+    }
+}
+
+/// 待回复的权限/提问请求。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingControl {
+    /// 对方的 `request_id`（回响应必须原样带回）。
+    pub request_id: String,
+    /// 请求子类型（`can_use_tool`、`elicitation` 等）。
+    pub subtype: String,
+}
+
+/// Claude 驱动的翻译状态。
+pub struct ClaudeDriver {
+    mode: RuntimeMode,
+    session_id: String,
+    model: String,
+    thinking: String,
+    text: String,
+    status: String,
+    pending: std::collections::HashMap<String, PendingControl>,
+    usage: ClaudeUsage,
+    cost_usd: f64,
+    has_cost: bool,
+    control_seq: u64,
+}
+
+impl ClaudeDriver {
+    /// 以运行时模式创建驱动。
+    pub fn new(mode: RuntimeMode) -> Self {
+        Self {
+            mode,
+            session_id: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            text: String::new(),
+            status: String::new(),
+            pending: std::collections::HashMap::new(),
+            usage: ClaudeUsage::default(),
+            cost_usd: 0.0,
+            has_cost: false,
+            control_seq: 0,
+        }
+    }
+
+    /// 会话 id（`system/init` 行给出）。
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// 当前模型。
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// 最近一轮的用量。
+    pub fn usage(&self) -> &ClaudeUsage {
+        &self.usage
+    }
+
+    /// 最近一轮的成本（美元）；没有成本信息时返回 `None`。
+    pub fn cost_usd(&self) -> Option<f64> {
+        if self.has_cost {
+            Some(self.cost_usd)
+        } else {
+            None
+        }
+    }
+
+    /// 待回复的控制请求。
+    pub fn pending_controls(&self) -> Vec<PendingControl> {
+        self.pending.values().cloned().collect()
+    }
+
+    /// 组装 `initialize` 控制请求。
+    pub fn initialize_line(request_id: &str) -> String {
+        json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {"subtype": "initialize"},
+        })
+        .to_string()
+    }
+
+    /// 组装权限模式切换请求（`ApprovalRequired` 时不需要）。
+    pub fn permission_mode_line(request_id: &str, mode: RuntimeMode) -> Option<String> {
+        let mode_name = Self::permission_mode(mode)?;
+        Some(
+            json!({
+                "type": "control_request",
+                "request_id": request_id,
+                "request": {"subtype": "set_permission_mode", "mode": mode_name},
+            })
+            .to_string(),
+        )
+    }
+
+    /// 运行时模式 → Claude 权限模式名。
+    pub fn permission_mode(mode: RuntimeMode) -> Option<&'static str> {
+        match mode {
+            RuntimeMode::Unspecified | RuntimeMode::ApprovalRequired => None,
+            RuntimeMode::FullAccess => Some("bypassPermissions"),
+            RuntimeMode::AutoAcceptEdits => Some("acceptEdits"),
+            RuntimeMode::Auto => Some("acceptEdits"),
+            _ => None,
+        }
+    }
+
+    /// 组装一轮用户输入行。
+    pub fn prompt_line(&mut self, text: &str) -> String {
+        self.thinking.clear();
+        self.text.clear();
+        self.status.clear();
+        json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        })
+        .to_string()
+    }
+
+    /// 组装中断请求。
+    pub fn interrupt_line(request_id: &str) -> String {
+        json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {"subtype": "interrupt"},
+        })
+        .to_string()
+    }
+
+    /// 组装控制请求的响应（权限决定/提问回答）。
+    pub fn control_response_line(&self, request_id: &str, decision: &str) -> Option<String> {
+        let pending = self.pending.get(request_id)?;
+        Some(
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": pending.request_id,
+                    "response": {"behavior": decision},
+                },
+            })
+            .to_string(),
+        )
+    }
+
+    /// 从待回复表里移除（回应或对方撤回后）。
+    pub fn forget_control(&mut self, request_id: &str) {
+        self.pending.remove(request_id);
+    }
+
+    fn current_draft(&self) -> StreamingDraft {
+        StreamingDraft {
+            active: true,
+            text: self.text.clone(),
+            thinking: self.thinking.trim().to_owned(),
+            status: self.status.clone(),
+            model: self.model.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn push_draft(&self, events: &mut Vec<DriverEvent>) {
+        events.push(DriverEvent::Draft(Box::new(self.current_draft())));
+    }
+
+    fn config_event(&self, running: bool) -> DriverEvent {
+        DriverEvent::Config(Box::new(SessionConfig {
+            is_running: running,
+            model: self.model.clone(),
+            ..Default::default()
+        }))
+    }
+
+    /// 把内容块数组（`[{type:"text"|"thinking"|"tool_use"|"tool_result"}]`）转成部件。
+    fn content_parts(&mut self, content: &Value, events: &mut Vec<DriverEvent>) {
+        let Some(blocks) = content.as_array() else {
+            return;
+        };
+        let mut parts: Vec<Part> = Vec::new();
+        let mut results: Vec<ToolResultPart> = Vec::new();
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                "text" => {
+                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                    if !text.is_empty() {
+                        parts.push(Part::Text(TextPart {
+                            text: text.to_owned(),
+                        }));
+                    }
+                }
+                "thinking" => {
+                    let text = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+                    if !text.is_empty() {
+                        parts.push(Part::Thinking(ThinkingPart {
+                            text: text.to_owned(),
+                        }));
+                    }
+                }
+                "tool_use" => {
+                    parts.push(Part::ToolCall(ToolCallPart {
+                        call_id: block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        name: block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        input_json: block
+                            .get("input")
+                            .map(|input| input.to_string())
+                            .unwrap_or_default(),
+                        status: ToolCallStatus::Running,
+                    }));
+                }
+                "tool_result" => {
+                    let output = match block.get("content") {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .filter_map(|item| item.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    results.push(ToolResultPart {
+                        call_id: block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        output,
+                        is_error: block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        truncated: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            events.push(DriverEvent::Message(Box::new(crate::frames::Message {
+                role: Role::Assistant,
+                parts,
+                model: self.model.clone(),
+                ..Default::default()
+            })));
+        }
+        for result in results {
+            events.push(DriverEvent::Message(Box::new(crate::frames::Message {
+                id: format!("{}-result", result.call_id),
+                role: Role::Tool,
+                parts: vec![Part::ToolResult(result)],
+                model: self.model.clone(),
+                ..Default::default()
+            })));
+        }
+    }
+
+    fn handle_control_request(&mut self, value: &Value, events: &mut Vec<DriverEvent>) {
+        let request = value.get("request").unwrap_or(&Value::Null);
+        let subtype = request.get("subtype").and_then(Value::as_str).unwrap_or("");
+        let Some(request_id) = value.get("request_id").and_then(Value::as_str) else {
+            return;
+        };
+        let title = match subtype {
+            "can_use_tool" => "是否允许使用该工具？",
+            "elicitation" => "需要你的回答",
+            _ => "需要你的确认",
+        };
+        self.pending.insert(
+            request_id.to_owned(),
+            PendingControl {
+                request_id: request_id.to_owned(),
+                subtype: subtype.to_owned(),
+            },
+        );
+        events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+            request_id: request_id.to_owned(),
+            title: title.to_owned(),
+            detail: request.to_string(),
+            resolved: false,
+            ..Default::default()
+        })));
+        self.status = title.to_owned();
+        self.push_draft(events);
+    }
+
+    fn handle_stream_event(&mut self, event: &Value, events: &mut Vec<DriverEvent>) {
+        let Some(event_type) = event.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        match event_type {
+            "content_block_delta" => {
+                let delta = event.get("delta").unwrap_or(&Value::Null);
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            self.text.push_str(text);
+                            self.status = "正在生成回复…".to_owned();
+                            self.push_draft(events);
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                            self.thinking.push_str(text);
+                            self.status = "思考中…".to_owned();
+                            self.push_draft(events);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_start" => {
+                self.status = "思考中…".to_owned();
+                self.push_draft(events);
+            }
+            "message_stop" => {
+                self.status.clear();
+                events.push(DriverEvent::Draft(Box::new(StreamingDraft {
+                    active: false,
+                    ..self.current_draft()
+                })));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Driver for ClaudeDriver {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn response_key(&mut self, line: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(line).ok()?;
+        if value.get("type").and_then(Value::as_str) != Some("control_response") {
+            return None;
+        }
+        value
+            .get("response")
+            .and_then(|response| response.get("request_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(session_id) = value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            self.session_id = session_id.to_owned();
+        }
+        match kind {
+            "system" => {
+                let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if subtype == "init"
+                    && let Some(model) = value
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .filter(|model| !model.is_empty())
+                {
+                    self.model = model.to_owned();
+                }
+                if !self.session_id.is_empty() {
+                    events.push(DriverEvent::Updated(Box::new(crate::frames::Session {
+                        id: self.session_id.clone(),
+                        conversation: Some(Box::new(crate::frames::Conversation {
+                            id: self.session_id.clone(),
+                            provider: "claude".to_owned(),
+                            resumable: true,
+                        })),
+                        live: true,
+                        ..Default::default()
+                    })));
+                }
+            }
+            "control_request" => self.handle_control_request(&value, &mut events),
+            "stream_event" => {
+                let event = value.get("event").cloned().unwrap_or(Value::Null);
+                self.handle_stream_event(&event, &mut events);
+            }
+            "assistant" => {
+                let message = value.get("message").cloned().unwrap_or(Value::Null);
+                if let Some(model) = message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty())
+                {
+                    self.model = model.to_owned();
+                }
+                let content = message.get("content").cloned().unwrap_or(Value::Null);
+                self.content_parts(&content, &mut events);
+                self.thinking.clear();
+                self.text.clear();
+                events.push(DriverEvent::Draft(Box::new(StreamingDraft {
+                    active: false,
+                    ..self.current_draft()
+                })));
+            }
+            "user" => {
+                // Claude 把工具结果放在 role=user 的消息里。
+                let message = value.get("message").cloned().unwrap_or(Value::Null);
+                let content = message.get("content").cloned().unwrap_or(Value::Null);
+                self.content_parts(&content, &mut events);
+            }
+            "result" => {
+                if let Some(usage) = value.get("usage") {
+                    self.usage = ClaudeUsage {
+                        input_tokens: usage
+                            .get("input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        output_tokens: usage
+                            .get("output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        cache_read_tokens: usage
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        cache_creation_tokens: usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    };
+                }
+                if let Some(cost) = value.get("total_cost_usd").and_then(Value::as_f64) {
+                    self.cost_usd = cost;
+                    self.has_cost = true;
+                }
+                self.status.clear();
+                events.push(DriverEvent::Draft(Box::new(StreamingDraft {
+                    active: false,
+                    ..self.current_draft()
+                })));
+                events.push(self.config_event(false));
+                if value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    events.push(DriverEvent::Error(
+                        value
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or("claude 轮次失败")
+                            .to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        let _ = self.mode;
+        events
+    }
+
+    fn encode_prompt(&mut self, text: &str) -> String {
+        self.prompt_line(text)
+    }
+
+    fn encode_interrupt(&mut self) -> Option<String> {
+        self.control_seq += 1;
+        Some(Self::interrupt_line(&format!(
+            "sidekick-interrupt-{}",
+            self.control_seq
+        )))
+    }
+}

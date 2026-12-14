@@ -324,12 +324,15 @@ fn parts_are_preserved_for_message_events() -> TResult {
 struct RpcDriver;
 
 impl Driver for RpcDriver {
-    fn response_id(&mut self, line: &str) -> Option<u64> {
+    fn response_key(&mut self, line: &str) -> Option<String> {
         let value: serde_json::Value = serde_json::from_str(line).ok()?;
         if value.get("result").is_none() && value.get("error").is_none() {
             return None;
         }
-        value.get("id").and_then(serde_json::Value::as_u64)
+        value
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .map(|id| id.to_string())
     }
 
     fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {

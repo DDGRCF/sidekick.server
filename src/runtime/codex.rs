@@ -599,7 +599,7 @@ impl Driver for CodexDriver {
         Some(self)
     }
 
-    fn response_id(&mut self, line: &str) -> Option<u64> {
+    fn response_key(&mut self, line: &str) -> Option<String> {
         let value: Value = serde_json::from_str(line).ok()?;
         if value.get("method").is_some() {
             return None;
@@ -607,7 +607,10 @@ impl Driver for CodexDriver {
         if value.get("result").is_none() && value.get("error").is_none() {
             return None;
         }
-        value.get("id").and_then(Value::as_u64)
+        value
+            .get("id")
+            .and_then(Value::as_u64)
+            .map(|id| id.to_string())
     }
 
     fn handshake(&mut self) -> Option<String> {

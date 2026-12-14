@@ -228,3 +228,13 @@
 - 验证：`make verify` 退出 0。`tests/runtime_codex.rs` 增加 3 项编排测试（握手 + 轮次 + 中断；resume 走 thread/resume；握手无法完成时返回错误且不留下会话），该文件累计 10 项，测试总数 168。
 - 未测/差异：审批回复走 `respond`，但「重复响应同一请求」的幂等性尚未单独测；models 列表、异步提问与 token 用量仍未实现（记录在案）。
 - 下一项：Claude stream-json 驱动（`internal/runtime/claude_rpc.go`），复用 P4.1–P4.4 的生命周期与请求关联。
+
+## 2026-12-14 · P4.5 Claude stream-json 驱动
+
+- 任务与基线：起始 HEAD 为 d657489。对照 `internal/runtime/claude_rpc.go` 的启动参数（`--print --verbose --input-format stream-json --output-format stream-json --include-partial-messages --permission-prompts host`，恢复加 `--resume`）、控制通道（`sendControl`/`control_response`/`control_request`）、`handleStreamEvent`、`assistant`/`user`/`result` 分支与 usage/cost 记录。
+- 协议差异：Claude 的控制请求用字符串 `request_id`，而 Codex 用数字 id。为了不复制两套等待逻辑，`AgentSession` 的等待表改成字符串键并新增 `rpc_request_key`；`Driver::response_id(u64)` 改为 `response_key(String)`，Codex 实现把数字 id 转成字符串，Claude 实现解析 `control_response.response.request_id`。
+- 实现：`ClaudeDriver` 只做翻译与状态记录。`content_block_delta` 的 text/thinking 增量合成草稿（同时携带 thinking 与 text，与基线一致）；`message_start`/`message_stop` 控制草稿起止；`assistant` 行提交消息并清空流式缓冲，`user` 行里的 `tool_result` 块转成独立 `ROLE_TOOL` 消息；`control_request`（`can_use_tool`/`elicitation` 等）转成 `RuntimeRequest` 并记入待回复表，`control_response_line` 用原 `request_id` 回 `behavior`；`result` 行记录 usage 与成本并结束轮次，`is_error` 发错误事件。
+- 权限模式映射：`FullAccess → bypassPermissions`、`AutoAcceptEdits`/`Auto → acceptEdits`、`ApprovalRequired/Unspecified → 不切换`（与基线 `mapClaudePermissionMode` 同义）。
+- 验证：`make verify` 退出 0。新增 `tests/runtime_claude.rs` 6 项（控制请求行形状、流式增量到提交、工具调用与结果、权限往返与未知请求拒绝、result 的用量与错误、`control_response` 识别）。测试总数 174。
+- 未测/差异：`ClaudeSession` 编排（spawn 参数 + initialize 控制请求 + 恢复）尚未落地；`set_permission_mode` 的实际发送时机、compact 与模型切换未实现；真实 `claude` 二进制联调未做（按边界不在本机跑）。
+- 下一项：ACP 系驱动（opencode/antigravity/devin/grok 共用 ACP，`internal/runtime/acp_rpc.go`），随后补 `ClaudeSession`/`AcpSession` 编排与额度、命令能力等共用模块。
