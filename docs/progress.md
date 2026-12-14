@@ -518,3 +518,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_workspace_index.rs` 7 项：缓存 TTL、扫描跳过构建目录与截断、排序质量与子序列、内置命令表（各工具都有 `/compact`）、本地命令/技能/插件发现（含 slug 规则与去重）、markdown 元信息四态、`rpc_commands` 合并去重。测试总数 392。
 - 未测/差异：`ListFiles`/`ListCommands` 的会话根解析与缓存接线待 `Service`；`scanGitFiles` 的 2s 上下文超时未实现（进程会等 `git` 自行退出）。
 - 下一项：`socket.go`（本地 ctl socket）与 `runtime_bridge.go`（RPC 会话桥），随后 `service.go`。
+
+## 2026-12-14 · P5.19 ctl socket 协议
+
+- 任务与基线：起始 HEAD 为 32c8d4c。对照 `socket.go` 的结构体、`ParseKeys`、`CallSocket`、`ListenAndServe`/`handleConn`（分派部分依赖 `Service`）。
+- 实现：`src/bridge/socket.rs`（协议 + 按键 + 客户端 + 服务器骨架）。命令分派抽象成 `SocketDispatch`，服务层迁移后实现 `rpc_takeover`/`rpc_list`/`rpc_send`/`start`/`capture`/… 即可，无需改动协议层。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_socket.rs` 5 项：JSON 契约（字段顺序/omitempty）、按键别名 14 项与未知键、单连接处理（成功/未知命令/坏 JSON，用内存 `Read+Write` 桩）、socket 绑定权限与重复绑定、端到端 `call_socket`（真实 unix socket + 线程）。测试总数 397。
+- 未测/差异：`ListenAndServe` 的上下文取消与 `onStop` 回调由服务层提供；JSON 里 `Session`/`Message`/`HistoryEntry` 目前以 `serde_json::Value` 承载，等这些帧实现序列化后改为强类型（P6 帧传输也会需要）。
+- 下一项：`runtime_bridge.go`（RPC 会话桥），然后 `service.go` 主干。
