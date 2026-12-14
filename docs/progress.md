@@ -542,3 +542,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/mux_tmux.rs` 10 项：会话+panes 解析（非法 SID/dead/attached）、pane 信息与错误标记、按键映射、列表与无服务器空态、抓屏（命令参数/尺寸/光标）、找不到会话映射、`new-session` 参数与环境排序、粘贴+提交（含 stdin 正文）、导航+Enter 两段发送、resize/refresh/mouse/stop/attach/pane_info。测试总数 414。
 - 未测/差异：`zellij.go` 尚未迁移（下一步）；`Tmux::firstPaneID` 等真实服务器行为未联调。
 - 下一项：`src/mux/zellij.rs`。
+
+## 2026-12-14 · P5.22 zellij 后端
+
+- 任务与基线：起始 HEAD 为 afb5999。对照 `internal/mux/zellij.go` 全部方法。
+- 实现：`src/mux/zellij.rs`（复用 `MuxRunner` 抽象）。保留基线细节：`-ns` 失败回落、`(EXITED` 过滤、`[Created ` 截断、「stderr 有内容但退出码 0」也判断缺失会话、按键逐次写入并停顿。
+- 验证：`make verify` 退出 0。新增 `tests/mux_zellij.rs` 7 项：ANSI/名字解析（ANSI 行、`[Created]`、EXITED、非法 SID）、11 个按键字节与非法键、列表两条回落路径、`start` 不支持、抓屏/停止错误映射、输入与「退出码 0 但会话缺失」、按键逐次调用与非法键提前拒绝。测试总数 421。
+- 未测/差异：真实 zellij 未联调；`writeBytes` 的字节序与基线一致但未验证 TUI 响应。
+- 下一项：`auth` 包（94 KB）——先摸清文件划分。

@@ -6,6 +6,7 @@
 use crate::frames::{Backend as BackendKind, Key};
 
 pub mod tmux;
+pub mod zellij;
 
 /// 目标会话不存在。
 pub const ERR_NOT_FOUND: &str = "mux session not found";
