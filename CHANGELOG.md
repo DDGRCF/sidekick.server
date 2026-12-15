@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C4：`AddWorkspace`。可创建新目录（`parent_path` + `folder_name`，拒绝 `..`/含 `/` 名字）或登记现有目录；`register_workspace` 时追加到运行时工作区列表并写回配置文件（保留其他字段），写回失败回滚；`validate_workspace` 改为动态列表，新增目录立即对浏览/读取/索引/上下文生效。判据见 [设计文档](docs/design-v3.md#c4-添加工作区第五部分)。
+
 - C4：`OpenInNvim`。校验 cwd 后在 `state_dir` 匹配 nvim server；无实例返回 `opened=false` 与提示，有实例时生成 resume 命令与打开模板并执行 `nvim --server ... --remote-send`，失败上报 `UNAVAILABLE`；未做请求单飞与 `stop_remote_rpc` 交接。判据见 [设计文档](docs/design-v3.md#c4-在-nvim-中打开第四部分)。
 
 - D1：进程信号与优雅退出。`sidekick-relay` 的 SIGINT/SIGTERM 经 `signal-hook` 转成 `RelayState::shutdown()`（停止接入、连接 200 ms 内关闭、`wait_idle(5 s)` 后退出 0）；`sidekick-bridge` 信号走 `SocketServer::close()`，与 `ctl stop` 同一收尾路径。新增 `signal-hook 0.3.18` 依赖（仅二进制用，审查见 `docs/tech-stack.md`）与端到端 SIGTERM 测试。

@@ -972,3 +972,11 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（无 nvim 实例/越界 cwd、帧路由）。
 - 未测/差异：请求单飞去重、`stop_remote_rpc` 交接、nvim 返回结果解析未做。
 - 接力：C4 的 AddWorkspace；C3 的 PTY 流与 Handover/SwitchToTerminal；C2 的 Pi/OMP 驱动。
+
+## 2026-12-15 · C4 添加工作区
+
+- 身份：任务 C4（第七部分），起点提交 8614f7c。修改文件：`src/config.rs`（`validate_workspace_in`）、`src/local_rpc.rs`、`src/bridge/service.rs`（动态 workspaces/config_path/add_workspace）、`src/bridge/remote_handler.rs`、`src/bin/sidekick-bridge.rs`、`tests/bridge_add_workspace.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`BridgeService` 增加运行时 `workspaces` 与 `config_path`；`validate_workspace` 走动态快照；`AddWorkspace` 可创建目录（拒绝越界/非法名）或登记现有目录，登记时同步媒体白名单并写回 TOML（失败回滚）。
+- 证据：`make verify` 退出 0；新增 2 项测试（创建+登记+写回+重复去重、越界/非法名/空请求拒绝）。
+- 未测/差异：并发登记单飞与审计未做；配置写回是整表重写。
+- 接力：C3 的 PTY 流与 Handover/SwitchToTerminal；C2 的 Pi/OMP 驱动；D2 验收。

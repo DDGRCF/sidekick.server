@@ -692,28 +692,40 @@ impl BridgeConfig {
     /// 或不在工作区内时返回 [`ConfigError::Invalid`]（规范化 io 细节保留来源需
     /// 另行取用，本函数的拒绝不回显用户给定的路径）。
     pub fn validate_workspace(&self, cwd: &str, home: &str) -> Result<PathBuf, ConfigError> {
-        if cwd.is_empty() {
-            return Err(ConfigError::Invalid("empty cwd"));
-        }
-        if self.workspaces.is_empty() {
-            return Err(ConfigError::Invalid("no workspaces configured"));
-        }
-        let expanded = expand_home(cwd, home)?;
-        let resolved = std::fs::canonicalize(&expanded)
-            .map_err(|_| ConfigError::Invalid("cwd cannot be resolved"))?;
-        if !resolved.is_dir() {
-            return Err(ConfigError::Invalid("cwd is not an existing directory"));
-        }
-        for ws in &self.workspaces {
-            let Ok(ws_resolved) = std::fs::canonicalize(ws) else {
-                continue;
-            };
-            if resolved.starts_with(&ws_resolved) {
-                return Ok(resolved);
-            }
-        }
-        Err(ConfigError::Invalid("cwd is outside configured workspaces"))
+        validate_workspace_in(&self.workspaces, cwd, home)
     }
+}
+
+/// 按给定工作区列表校验 cwd（运行时可增删工作区，见 `AddWorkspace`）。
+///
+/// # Errors
+/// 空 cwd、无工作区、规范化失败、不是目录或不在工作区内时返回错误。
+pub fn validate_workspace_in(
+    workspaces: &[String],
+    cwd: &str,
+    home: &str,
+) -> Result<PathBuf, ConfigError> {
+    if cwd.is_empty() {
+        return Err(ConfigError::Invalid("empty cwd"));
+    }
+    if workspaces.is_empty() {
+        return Err(ConfigError::Invalid("no workspaces configured"));
+    }
+    let expanded = expand_home(cwd, home)?;
+    let resolved = std::fs::canonicalize(&expanded)
+        .map_err(|_| ConfigError::Invalid("cwd cannot be resolved"))?;
+    if !resolved.is_dir() {
+        return Err(ConfigError::Invalid("cwd is not an existing directory"));
+    }
+    for ws in workspaces {
+        let Ok(ws_resolved) = std::fs::canonicalize(ws) else {
+            continue;
+        };
+        if resolved.starts_with(&ws_resolved) {
+            return Ok(resolved);
+        }
+    }
+    Err(ConfigError::Invalid("cwd is outside configured workspaces"))
 }
 
 impl RelayConfig {

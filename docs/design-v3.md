@@ -220,3 +220,13 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **契约**：`LocalBackend::open_in_nvim`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `OpenInNvimResp`。
 - **行为**：先按 `validate_workspace` 校验 cwd；用 `matching_nvim_servers` 在 `state_dir` 里找匹配 server。没有实例时返回 `opened=false` + 提示文案（不是错误，客户端据此引导用户先开编辑器）。有实例时生成 resume 命令与 Lua 打开模板（`render_open_command`），执行 `nvim --server <sock> --remote-send`，失败按 `UNAVAILABLE` 上报。
 - **未完成**：请求去重单飞（并发/重试共享一次打开）、`stop_remote_rpc` 的交接语义、nvim 返回结果的解析（当前只看进程退出码）。
+
+## C4 添加工作区（第五部分）
+
+复现：`AddWorkspace` 落到 `_ => unsupported`，App 无法创建新目录并把它加入工作区列表。
+
+- **契约**：`LocalBackend::add_workspace`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `AddWorkspaceResp`。
+- **目录**：`folder_name` 非空时按 `parent_path` + 名字创建（`..`/`.`/含 `/` 拒绝、已存在返回 `created_dir=false`）；只给 `path` 时必须是允许根下的现有目录。
+- **登记**：`register_workspace` 且路径未登记时追加到运行时列表并同步媒体白名单；`with_config_path` 设置的配置文件会写回（保留其他 TOML 字段），写回失败回滚内存并上报 `INTERNAL`。
+- **运行时列表**：`validate_workspace` 改走动态 `workspaces` 快照，`AddWorkspace` 立即对新目录生效（含 `ListDir`/`ReadFile`/`ListFiles`/上下文/主机浏览）。
+- **未完成**：Go 的并发单飞（同一目录并发登记）与审计动作未做；写回是整表重写。

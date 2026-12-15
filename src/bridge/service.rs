@@ -94,6 +94,8 @@ pub struct BridgeService {
     starting: Starting,
     agent_defaults: Mutex<crate::bridge::agent_defaults::AgentDefaultStore>,
     media: crate::bridge::media::MediaStore,
+    workspaces: Mutex<Vec<String>>,
+    config_path: Mutex<Option<PathBuf>>,
 }
 
 impl BridgeService {
@@ -119,6 +121,7 @@ impl BridgeService {
                 crate::bridge::agent_defaults::AgentDefaultStore::empty(&state_dir)
             });
         let media = crate::bridge::media::MediaStore::new(&config.workspaces, &home);
+        let workspace_list = config.workspaces.clone();
         Ok(Self {
             state_dir,
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
@@ -127,8 +130,28 @@ impl BridgeService {
             agents: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashMap::new()),
             media,
+            workspaces: Mutex::new(workspace_list),
+            config_path: Mutex::new(None),
             agent_defaults: Mutex::new(agent_defaults),
         })
+    }
+
+    /// 记录 Bridge 配置文件路径，供 `AddWorkspace` 写回（未设置时只更新内存）。
+    pub fn with_config_path(self, path: PathBuf) -> Self {
+        *lock(&self.config_path) = Some(path);
+        self
+    }
+
+    fn workspaces_snapshot(&self) -> Vec<String> {
+        lock(&self.workspaces).clone()
+    }
+
+    fn resolve_workspace(
+        &self,
+        cwd: &str,
+        home: &str,
+    ) -> Result<PathBuf, crate::config::ConfigError> {
+        crate::config::validate_workspace_in(&self.workspaces_snapshot(), cwd, home)
     }
 
     // 固定按 agents → starting 加锁。仅保留占位跨磁盘读取与握手。
@@ -186,12 +209,7 @@ impl BridgeService {
         if !handle.resumable
             || handle.conversation_id != conv
             || handle.provider != tool
-            || self
-                .config
-                .validate_workspace(&handle.cwd, home)
-                .ok()
-                .as_deref()
-                != Some(workspace)
+            || self.resolve_workspace(&handle.cwd, home).ok().as_deref() != Some(workspace)
         {
             return Err(LocalError::forbidden(
                 "conversation does not belong to this workspace",
@@ -296,7 +314,8 @@ impl BridgeService {
 
 impl LocalBackend for BridgeService {
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
-        let workspaces = crate::bridge::service_logic::proto_workspaces(&self.config.workspaces);
+        let workspaces =
+            crate::bridge::service_logic::proto_workspaces(&self.workspaces_snapshot());
         let tools = self
             .config
             .tools
@@ -482,8 +501,7 @@ impl LocalBackend for BridgeService {
         }
         let home = crate::home_from_env();
         let cwd = self
-            .config
-            .validate_workspace(&request.cwd, &home)
+            .resolve_workspace(&request.cwd, &home)
             .map_err(|_| LocalError::forbidden("workspace unavailable"))?
             .to_string_lossy()
             .into_owned();
@@ -580,8 +598,7 @@ impl LocalBackend for BridgeService {
         }
         let home = crate::home_from_env();
         let workspace = self
-            .config
-            .validate_workspace(cwd, &home)
+            .resolve_workspace(cwd, &home)
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         let cwd = workspace.to_string_lossy().into_owned();
         let tool = crate::runtime::local_thinking::canonical_tool(tool);
@@ -902,8 +919,7 @@ impl LocalBackend for BridgeService {
     ) -> Result<crate::frames::ListDirResponse, LocalError> {
         let home = crate::home_from_env();
         let root = self
-            .config
-            .validate_workspace(&request.cwd, &home)
+            .resolve_workspace(&request.cwd, &home)
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         crate::bridge::workspace_browse::list_dir(&root, &request.rel_path)
             .map_err(map_browse_error)
@@ -915,12 +931,10 @@ impl LocalBackend for BridgeService {
     ) -> Result<crate::frames::ReadFileResponse, LocalError> {
         let home = crate::home_from_env();
         let root = self
-            .config
-            .validate_workspace(&request.cwd, &home)
+            .resolve_workspace(&request.cwd, &home)
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         let workspaces: Vec<String> = self
-            .config
-            .workspaces
+            .workspaces_snapshot()
             .iter()
             .map(|workspace| {
                 crate::bridge::workspace_manage::expand_path_with_home(workspace, &home)
@@ -960,8 +974,7 @@ impl LocalBackend for BridgeService {
             .ok_or_else(|| LocalError::not_found("session not found"))?;
         let home = crate::home_from_env();
         let workspace = self
-            .config
-            .validate_workspace(&cwd, &home)
+            .resolve_workspace(&cwd, &home)
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         self.media
             .receive_upload_chunk(
@@ -979,8 +992,7 @@ impl LocalBackend for BridgeService {
     ) -> Result<crate::frames::ListFilesResponse, LocalError> {
         let home = crate::home_from_env();
         let root = self
-            .config
-            .validate_workspace(&request.cwd, &home)
+            .resolve_workspace(&request.cwd, &home)
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         let (entries, truncated) =
             crate::bridge::workspace_index::scan_workspace_files(&root, 4000)
@@ -1006,8 +1018,7 @@ impl LocalBackend for BridgeService {
         use std::collections::BTreeMap;
         let home = crate::home_from_env();
         let root = self
-            .config
-            .validate_workspace(&request.cwd, &home)
+            .resolve_workspace(&request.cwd, &home)
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         let cwd = root.to_string_lossy().into_owned();
         let status =
@@ -1124,8 +1135,7 @@ impl LocalBackend for BridgeService {
     ) -> Result<crate::frames::OpenInNvimResponse, LocalError> {
         let home = crate::home_from_env();
         let workspace = self
-            .config
-            .validate_workspace(&request.cwd, &home)
+            .resolve_workspace(&request.cwd, &home)
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         let cwd = workspace.to_string_lossy().into_owned();
         let servers =
@@ -1165,6 +1175,87 @@ impl LocalBackend for BridgeService {
             nvim_server: server,
             resume_command: resume,
             message: String::new(),
+        })
+    }
+
+    fn add_workspace(
+        &self,
+        request: &crate::frames::AddWorkspaceRequest,
+    ) -> Result<crate::frames::AddWorkspaceResponse, LocalError> {
+        let home = crate::home_from_env();
+        let workspaces = self.workspaces_snapshot();
+        let (roots, home_resolved) =
+            crate::bridge::workspace_manage::allowed_host_browse_roots(&workspaces, &home)
+                .map_err(map_manage_error)?;
+        let folder = request.folder_name.trim();
+        let (target, created) = if !folder.is_empty() {
+            if folder.contains('/') || folder == "." || folder == ".." {
+                return Err(LocalError::invalid("invalid folder name"));
+            }
+            let parent_raw = request.parent_path.trim();
+            if parent_raw.is_empty() {
+                return Err(LocalError::invalid(
+                    "parent_path is required when creating a folder",
+                ));
+            }
+            let parent = crate::bridge::workspace_manage::resolve_allowed_host_dir(
+                &roots,
+                &home_resolved,
+                parent_raw,
+            )
+            .map_err(map_manage_error)?;
+            let candidate = std::path::Path::new(&parent).join(folder);
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => (candidate, true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    (candidate, false)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(LocalError::forbidden("permission denied creating folder"));
+                }
+                Err(_) => return Err(LocalError::internal("create folder")),
+            }
+        } else {
+            let raw = request.path.trim();
+            if raw.is_empty() {
+                return Err(LocalError::invalid("path or folder_name is required"));
+            }
+            let resolved = crate::bridge::workspace_manage::resolve_allowed_host_dir(
+                &roots,
+                &home_resolved,
+                raw,
+            )
+            .map_err(map_manage_error)?;
+            (std::path::PathBuf::from(resolved), false)
+        };
+        let resolved = std::fs::canonicalize(&target)
+            .map_err(|_| LocalError::internal("resolve workspace"))?;
+        let path = resolved.to_string_lossy().into_owned();
+        let mut added = false;
+        if request.register_workspace {
+            let mut current = lock(&self.workspaces);
+            if !current.iter().any(|workspace| workspace == &path) {
+                current.push(path.clone());
+                let config_path = lock(&self.config_path).clone();
+                if let Some(config_path) = config_path
+                    && let Err(error) =
+                        crate::config::save_bridge_workspaces(&config_path, &current)
+                {
+                    current.pop();
+                    return Err(LocalError::internal(format!(
+                        "persist workspace config: {error}"
+                    )));
+                }
+                self.media.set_workspaces(&current);
+                added = true;
+            }
+        }
+        let list = self.workspaces_snapshot();
+        Ok(crate::frames::AddWorkspaceResponse {
+            path,
+            workspaces: crate::bridge::service_logic::proto_workspaces(&list),
+            added,
+            created_dir: created,
         })
     }
 

@@ -553,6 +553,15 @@ pub trait LocalBackend: Send + Sync {
             "nvim open is not available in this backend",
         ))
     }
+    /// 添加工作区（AddWorkspace）：可创建目录并登记到配置。
+    fn add_workspace(
+        &self,
+        _request: &crate::frames::AddWorkspaceRequest,
+    ) -> Result<crate::frames::AddWorkspaceResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "add workspace is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None
