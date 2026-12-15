@@ -95,7 +95,7 @@ fn relay_info_and_request_id() -> TResult {
     let issued = server.issue_token_pair(&user.id, "");
     let body: serde_json::Value = serde_json::from_slice(&issued.body)?;
     let access = body["access_token"].as_str().ok_or("缺 access")?;
-    let mut request = get("/admin/users");
+    let mut request = get("/ws/device");
     request
         .headers
         .insert("authorization".to_owned(), format!("Bearer {access}"));

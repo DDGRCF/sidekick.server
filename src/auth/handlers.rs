@@ -267,6 +267,7 @@ impl AuthServer {
             "handle_totp_enroll" => Some(self.handle_totp_enroll(request)),
             "handle_totp_confirm" => Some(self.handle_totp_confirm(request)),
             "handle_totp_verify" => Some(self.handle_totp_verify(request)),
+            "handle_dev_login" => Some(self.handle_dev_login(request, peer_addr)),
             "handle_github_start" => Some(self.handle_github_start(request)),
             "handle_github_callback" => Some(self.handle_github_callback(request)),
             "handle_admin_users" => Some(self.handle_admin_users(auth)),
@@ -1898,5 +1899,40 @@ impl AuthServer {
             &client_ip(request),
         );
         json_response(200, &serde_json::json!({ "ok": true }))
+    }
+}
+
+impl AuthServer {
+    /// `POST /auth/dev/login`：仅回环直连、无代理头时签发管理员会话（开发用）。
+    pub fn handle_dev_login(&self, request: &HttpRequest, peer_addr: &str) -> HttpResponse {
+        if crate::auth::http::has_proxy_headers(&request.headers) {
+            return error_response(
+                403,
+                "dev_login_proxied",
+                "dev login must reach the relay directly, not through a reverse proxy",
+            );
+        }
+        let client = client_ip(request);
+        if !dev_login_available(self.config.dev_login, &client, peer_addr) {
+            return error_response(
+                403,
+                "dev_login_disabled",
+                "dev login is disabled or not a loopback client",
+            );
+        }
+        let login = self
+            .config
+            .admin_logins
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "dev".to_owned());
+        let Ok(user) = self
+            .store
+            .upsert_github_user(&uuid_v4(), 0, &login, &login, "")
+        else {
+            return error_response(500, "internal", "failed to upsert dev user");
+        };
+        self.audit(&user.id, "", "dev_login", &login, &client);
+        self.issue_token_pair(&user.id, "")
     }
 }

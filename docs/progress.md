@@ -743,3 +743,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_admin.rs` 4 项：非管理员 403 + 用户聚合字段省略、审计分页与 7 天直方图及非法 days 回落、分桶辅助函数边界、禁用回调计数与启用不触发、审计详情。测试总数 564。
 - 未测/差异：审计直方图按 UTC 分桶（基线用服务器本地时区）；`queries.rs` 新方法插在 `add_audit_event` 之后（文件末尾的 `scan_enrollment` 曾因编辑少了一个 `}`，已修复）。
 - 下一项：`bridge/service.rs` 实体（会话编排、mux/runtime/history 接线）。
+
+## 2026-12-14 · P5.47 开发免登录
+
+- 任务与基线：起始 HEAD 为 fdd0c4c。对照 `handleDevLogin` 与 `hasProxyHeaders`/`devLoginAvailable`。
+- 实现：`src/auth/handlers.rs` 的 `handle_dev_login`（invoke 接线）。
+- 验证：`make verify` 退出 0。新增 `tests/auth_dev_login.rs` 2 项：开关关闭/默认 dev 账号/管理员账号可访问 `/admin/users`、四种代理头与远程/伪造客户端拒绝。测试总数 566。
+- 未测/差异：`/ws/device` 仍返回 501（WebSocket 升级交给 relay 服务骨架）。
+- 下一项：relay 服务骨架（HTTP 监听 + WS 升级接线 `AuthServer` 与 `relayhub`）与 `bridge/service.rs` 实体。
