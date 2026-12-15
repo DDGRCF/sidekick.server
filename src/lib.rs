@@ -35,6 +35,8 @@ pub mod mux;
 pub mod net;
 /// L2 Noise 传输（XXpsk3/KK、分块、对端固定），对照基线 `internal/noise`。
 pub mod noise;
+/// 离线推送：端点校验、限流与 ntfy 文案。
+pub mod push;
 /// Bridge 侧出站 relay 连接状态机。
 pub mod relayclient;
 /// Relay 的 WSS 设备路由中心，对照基线 `internal/relayhub`。

@@ -615,3 +615,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/relayclient.rs` 10 项：小帧直通与 V2 补全、大帧压缩往返、7 种已压缩 MIME 跳过、坏 gzip 拒绝、短 id 与推送载荷、退避倍增/夹抖动/封顶/重置、控制帧丢弃目标、XXpsk3 三步配对+传输+失步、KK 重连三态与双向传输、二进制分发。测试总数 479。
 - 未测/差异：WebSocket 建连/刷新令牌/主动续期/连接写锁由服务层接线（`auth` 刷新与 `WsStream` 已分别就绪）；`SendFrame` 的高低优先级交错未搬（写锁顺序在服务层实现）。
 - 下一项：`auth/server.go` 路由与 OAuth/TOTP 纯逻辑，或 `bridge/service.go` 主干。
+
+## 2026-12-14 · P5.31 离线推送
+
+- 任务与基线：起始 HEAD 为 cf9e3db。对照 `internal/push/push.go` 的校验、归一化、限流与 ntfy 文案；真实 HTTP 投递留给服务层（请求描述已完整给出）。
+- 实现：`src/push/mod.rs`（`Notification`、`normalize_kind`、`normalize_event_kind`、`validate_endpoint`、`is_blocked_ip`、`Sender`、`build_request`、`format_ntfy`）。
+- 验证：`make verify` 退出 0。新增 `tests/push_offline.rs` 6 项：类型归一化、端点 SSRF 九种拒绝/两种放行、被禁与放行 IP、冷却（同键/跨类型/跨设备/3 秒/自定义/`test`）、两种投递请求组装与冷却返回 None、ntfy 五态文案。测试总数 485。
+- 未测/差异：DNS 解析阶段的私网拦截由传输层负责；Go 的 `http.Client` 重定向禁用与超时配置留给 curl 传输实现。
+- 下一项：`internal/auth/server.go`（61 KB）——先搬纯逻辑（TOTP、OAuth 状态/回跳校验、JWT 中间件、路由表），再按需接 HTTP 骨架。
