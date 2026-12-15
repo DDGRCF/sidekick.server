@@ -80,6 +80,7 @@ fn serve_bridge(args: &[String]) -> Result<(), Box<dyn Error>> {
     if let Ok(mut slot) = server_slot.lock() {
         *slot = Some(Arc::downgrade(&server));
     }
+    install_stop_signals(Arc::clone(&server_slot));
     if let Some(relay) = relay {
         let (start, ready) = std::sync::mpsc::sync_channel(1);
         let (stop, shutdown) = std::sync::mpsc::channel();
@@ -102,6 +103,23 @@ fn serve_bridge(args: &[String]) -> Result<(), Box<dyn Error>> {
         server.listen_and_serve()?;
     }
     Ok(())
+}
+
+/// SIGINT/SIGTERM → 关闭本地 socket 服务（relay worker 随 stop 通道退出）。
+fn install_stop_signals(slot: Arc<Mutex<Option<Weak<SocketServer>>>>) {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGINT, SIGTERM]) else {
+        eprintln!("sidekick-bridge: could not install signal handlers");
+        return;
+    };
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some()
+            && let Ok(slot) = slot.lock()
+            && let Some(server) = slot.as_ref().and_then(Weak::upgrade)
+        {
+            server.close();
+        }
+    });
 }
 
 fn request_control(args: &[String], command: &str) -> Result<(), Box<dyn Error>> {

@@ -956,3 +956,19 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（任意子路径返回未构建页且回显请求号、前缀边界 `/admin/uix` 404、方法无关）。
 - 未测/差异：真正的 `dist` 静态资源未嵌入（需要前端导出与 build 脚本）；管理界面本身未联调。
 - 接力：D1 剩余（CLI 入口完善、ctl 能力核对），C3 剩余（PTY 流与交接），C2 的 Pi/OMP 驱动。
+
+## 2026-12-15 · D1 进程信号与优雅退出
+
+- 身份：任务 D1（第三部分），起点提交 d11b341。修改文件：`Cargo.toml`（signal-hook）、`src/bin/{sidekick-relay,sidekick-bridge}.rs`、`tests/relay_signal.rs`、`docs/{tech-stack,design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`signal-hook =0.3.18`（仅二进制）注册 SIGINT/SIGTERM；relay 转 `RelayState::shutdown()`（停止接入、连接 200 ms 内 1001 关闭、`wait_idle(5s)` 后退出 0）；bridge 转 `SocketServer::close()`，与 ctl stop 同一路径。库层不依赖 signal-hook，依赖审查写入 tech-stack.md。
+- 证据：`make verify` 退出 0；`tests/relay_signal.rs` 启动真实 relay 进程、`kill -TERM` 后 10 s 内以 0 退出。
+- 未测/差异：bridge 信号未做端到端进程测试（依赖 ctl/socket 环境）；信号只处理首个 SIGINT/SIGTERM，第二次信号不强制终止。
+- 接力：D1 剩余（CLI/ctl 能力核对），C3 剩余（PTY 流与交接），C2 的 Pi/OMP 驱动。
+
+## 2026-12-15 · C4 在 nvim 中打开
+
+- 身份：任务 C4（第六部分），起点提交 d11b341。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/{bridge_service_browse,bridge_remote_runtime}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend::open_in_nvim` 默认 `UNSUPPORTED`；`BridgeService` 校验 cwd 后匹配 nvim server（无实例返回 `opened=false`），有实例时生成 resume 命令与 Lua 打开模板并执行 `nvim --server ... --remote-send`。
+- 证据：`make verify` 退出 0；新增 2 项测试（无 nvim 实例/越界 cwd、帧路由）。
+- 未测/差异：请求单飞去重、`stop_remote_rpc` 交接、nvim 返回结果解析未做。
+- 接力：C4 的 AddWorkspace；C3 的 PTY 流与 Handover/SwitchToTerminal；C2 的 Pi/OMP 驱动。

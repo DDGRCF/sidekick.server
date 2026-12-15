@@ -6,6 +6,10 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C4：`OpenInNvim`。校验 cwd 后在 `state_dir` 匹配 nvim server；无实例返回 `opened=false` 与提示，有实例时生成 resume 命令与打开模板并执行 `nvim --server ... --remote-send`，失败上报 `UNAVAILABLE`；未做请求单飞与 `stop_remote_rpc` 交接。判据见 [设计文档](docs/design-v3.md#c4-在-nvim-中打开第四部分)。
+
+- D1：进程信号与优雅退出。`sidekick-relay` 的 SIGINT/SIGTERM 经 `signal-hook` 转成 `RelayState::shutdown()`（停止接入、连接 200 ms 内关闭、`wait_idle(5 s)` 后退出 0）；`sidekick-bridge` 信号走 `SocketServer::close()`，与 `ctl stop` 同一收尾路径。新增 `signal-hook 0.3.18` 依赖（仅二进制用，审查见 `docs/tech-stack.md`）与端到端 SIGTERM 测试。
+
 - D1：管理端静态界面。`/admin/ui` 及其子路径在鉴权之前挂载，静态资源不做 bearer 校验；二进制暂未打包前端时返回与基线一致的「admin UI 未构建」页（不读文件系统，路径穿越无泄露）。判据见 [设计文档](docs/design-v3.md#d1-管理端静态界面)。
 
 - C4：主机目录浏览。`BrowseHostDirs` 经 `LocalBackend` 到 `BridgeService`：允许根 = home + 已登记工作区（解析软链接/去重/仅目录），越界返回 `FORBIDDEN`；只列目录、默认隐藏 `.` 目录，标记工作区与 git 仓库。判据见 [设计文档](docs/design-v3.md#c4-主机目录浏览第三部分)。

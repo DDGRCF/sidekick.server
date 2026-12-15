@@ -66,3 +66,11 @@ P3 的 Devin / Antigravity / OpenCode Provider 需要读 SQLite。基线规则�
 | 锁内未进本次目标编译树项 | errno、libc、windows-sys、windows-link 为 rustix 的其他平台后端依赖；indexmap、hashbrown、equivalent 为 toml 的 `preserve_order` 可选依赖（默认关闭，经 `std` 的可选关联进入锁记录）。本次 Linux 目标未编译它们，启用其他目标或功能前需复查 |
 
 本次编译树中 winnow 为 MIT，其余新增项为 MIT 或 Apache-2.0，rustix 与 linux-raw-sys 为 Apache-2.0 WITH LLVM exception 或 Apache-2.0 或 MIT。未启用过程宏或外部 C 构建。以上记录限定在依赖用途、构建脚本与 unsafe 边界，不代表对依赖所有源码完成安全审计；尤其 rustix/linux-raw-sys 的系统调用封装按「经审查的边界」对待，业务层不自写 unsafe。
+
+## D1 signal-hook 依赖审查（2026-12-15）
+
+- 版本：`signal-hook = "=0.3.18"`（精确锁定；传递依赖 `signal-hook-registry 1.4.9` 与 `libc`，均已在锁文件中）。
+- 用途：只在 `src/bin/sidekick-relay.rs` 与 `src/bin/sidekick-bridge.rs` 注册 SIGINT/SIGTERM，把信号转成 `RelayState::shutdown()` / `socket server.close()`；库层不依赖它。
+- unsafe 边界：`signal-hook` 内部有 `libc` FFI 与 unsafe（信号注册不可避免），业务层只调用安全的 `Signals::new`/`forever`；工作区仍 `forbid(unsafe_code)`。不宣称依赖树零 unsafe。
+- 拒绝方案：直接用 `libc::signal` 需要 `unsafe` 与被禁 FFI；`rustix` 只提供 `Signal` 类型与 `kill`，不提供安全 handler 注册。缓存已在 `~/.cargo/registry`，`cargo add --offline` 命中，`make tree` 复核无过程宏与构建脚本。
+- 限制：信号线程只在收到第一个信号时触发退出；仍在处理的子进程按各自超时结束（`wait_idle(5s)` 后进程退出，退出码 0）。

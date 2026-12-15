@@ -544,6 +544,15 @@ pub trait LocalBackend: Send + Sync {
             "host directory browsing is not available in this backend",
         ))
     }
+    /// 在 nvim 中打开会话（OpenInNvim）。
+    fn open_in_nvim(
+        &self,
+        _request: &crate::frames::OpenInNvimRequest,
+    ) -> Result<crate::frames::OpenInNvimResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "nvim open is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

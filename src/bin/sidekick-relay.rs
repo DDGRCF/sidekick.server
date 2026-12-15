@@ -47,6 +47,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     let signing = load_or_create_ed25519_key(Path::new(&config.jwt_key_path))?;
     let listener = TcpListener::bind(&config.listen)?;
     let state = RelayState::new(AuthServer::new(config, store, signing));
+    install_shutdown_signals(Arc::clone(&state));
     serve(listener, state)?;
     Ok(())
+}
+
+/// SIGINT/SIGTERM → 停止接入并等待连接退出；信号处理不触碰信号处理器内的锁。
+fn install_shutdown_signals(state: Arc<RelayState>) {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGINT, SIGTERM]) else {
+        eprintln!("sidekick-relay: could not install signal handlers");
+        return;
+    };
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            state.shutdown();
+        }
+    });
 }

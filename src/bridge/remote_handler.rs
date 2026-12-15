@@ -381,6 +381,15 @@ impl RemoteHandler {
                     )
                 }))
             }
+            FrameBody::OpenInNvim(request) => {
+                Some(self.backend.open_in_nvim(&request).map(|response| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::OpenInNvimResp(response),
+                    )
+                }))
+            }
             FrameBody::Presence(_) if reply_to == 0 => None,
             FrameBody::Presence(_) => Some(Ok(ack_frame(reply_to, self.next_event_id()))),
             _ => Some(Err(crate::local_rpc::LocalError::unsupported(

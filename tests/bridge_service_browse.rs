@@ -7,7 +7,7 @@ use sidekick_core::bridge::service::BridgeService;
 use sidekick_core::config::BridgeConfig;
 use sidekick_core::frames::{
     BrowseHostDirsRequest, ErrorCode, GetWorkspaceContextRequest, ListDirRequest, ListFilesRequest,
-    ReadFileRequest,
+    OpenInNvimRequest, ReadFileRequest,
 };
 use sidekick_core::local_rpc::LocalBackend;
 
@@ -299,6 +299,35 @@ fn browse_host_dirs_lists_children_and_rejects_outside() -> TResult {
             error.code()
         ),
         Ok(response) => return Err(format!("越界目录不应成功: {response:?}").into()),
+    }
+    let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
+    Ok(())
+}
+
+#[test]
+fn open_in_nvim_without_server_reports_not_opened() -> TResult {
+    let workspace = workspace()?;
+    let cwd = workspace.dir.to_string_lossy().into_owned();
+    let response = workspace.service.open_in_nvim(&OpenInNvimRequest {
+        session_id: "s1".to_owned(),
+        tool: "codex".to_owned(),
+        cwd: cwd.clone(),
+        conversation_id: "conv-1".to_owned(),
+        stop_remote_rpc: false,
+    })?;
+    assert!(!response.opened, "没有 nvim 实例时不能报告已打开");
+    assert!(response.nvim_server.is_empty());
+    assert!(!response.message.is_empty());
+    // 工作区外 cwd 被拒绝，而不是尝试启动 nvim。
+    match workspace.service.open_in_nvim(&OpenInNvimRequest {
+        session_id: "s1".to_owned(),
+        tool: "codex".to_owned(),
+        cwd: "/etc".to_owned(),
+        conversation_id: "conv-1".to_owned(),
+        stop_remote_rpc: false,
+    }) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::Forbidden),
+        Ok(response) => return Err(format!("工作区外 cwd 不应成功: {response:?}").into()),
     }
     let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
     Ok(())

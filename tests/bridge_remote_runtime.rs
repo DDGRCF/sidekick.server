@@ -225,6 +225,19 @@ impl LocalBackend for RuntimeBackend {
         })
     }
 
+    fn open_in_nvim(
+        &self,
+        request: &sidekick_core::frames::OpenInNvimRequest,
+    ) -> Result<sidekick_core::frames::OpenInNvimResponse, LocalError> {
+        self.record(&format!("open_in_nvim:{}:{}", request.tool, request.cwd));
+        Ok(sidekick_core::frames::OpenInNvimResponse {
+            opened: true,
+            nvim_server: "/tmp/nvim.sock".to_owned(),
+            resume_command: "codex resume conv-1".to_owned(),
+            message: String::new(),
+        })
+    }
+
     fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
         self.record("tool_quotas");
         vec![("codex".to_owned(), QuotaInfo::default())]
@@ -594,5 +607,36 @@ fn browse_host_dirs_frame_reaches_backend() -> TResult {
     }
     let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
     assert!(calls.iter().any(|call| call == "browse:/home:true"));
+    Ok(())
+}
+
+#[test]
+fn open_in_nvim_frame_reaches_backend() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::OpenInNvim(sidekick_core::frames::OpenInNvimRequest {
+            session_id: "s1".to_owned(),
+            tool: "codex".to_owned(),
+            cwd: "/tmp/ws".to_owned(),
+            conversation_id: "conv-1".to_owned(),
+            stop_remote_rpc: true,
+        }),
+    )))? {
+        FrameBody::OpenInNvimResp(response) => {
+            assert!(response.opened);
+            assert_eq!(response.nvim_server, "/tmp/nvim.sock");
+        }
+        other => return Err(format!("期望 OpenInNvimResp，得到 {other:?}").into()),
+    }
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "open_in_nvim:codex:/tmp/ws")
+    );
     Ok(())
 }

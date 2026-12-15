@@ -203,3 +203,20 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **挂载**：`dispatch` 在任何鉴权/管理员校验之前识别 `/admin/ui` 及其子路径（前缀边界按 `/` 判断，`/admin/uix` 不算），静态资源不参与 bearer 校验（与基线 `r.Any` 挂载一致）。
 - **缺少资源**：Rust 二进制暂未打包前端，所有路径返回与基线一致的「admin UI 未构建」说明页（`200 text/html`），不读文件系统，因此路径穿越不会泄露主机文件。
 - **未完成**：真正的 `dist` 资源嵌入（需要 `make admin-ui` 的静态导出与 build 脚本接入）；当前只保证路由可见与安全行为。
+
+## D1 进程信号与优雅退出
+
+复现：`sidekick-relay` 进程没有信号处理，SIGTERM 直接终止进程，既不停止接入也不等待连接收尾；bridge 的 ctl stop 有路径，但外部信号无效。
+
+- **relay**：SIGINT/SIGTERM 经 `signal-hook` 转到 `RelayState::shutdown()`；`serve` 停止 nonblocking accept、连接在 200 ms 读轮询内以 `1001 server shutting down` 关闭，`wait_idle(5 s)` 后进程正常退出（退出码 0）。
+- **bridge**：信号转到 `SocketServer::close()`，主线程的本地 socket 服务返回后 drop stop 通道，relay worker 退出；与 `ctl stop` 走同一收尾路径。
+- **依赖**：新增 `signal-hook =0.3.18`（仅二进制用，库层不依赖），审查记录见 [依赖准入](tech-stack.md#d1-signal-hook-依赖审查2026-12-15)。
+- **验收**：`tests/relay_signal.rs` 启动真实 relay 进程、等端口可用后 `kill -TERM`，断言 10 s 内以 0 退出。
+
+## C4 在 nvim 中打开（第四部分）
+
+复现：`OpenInNvim` 落到 `_ => unsupported`，App 的「在编辑器中打开」不可用。
+
+- **契约**：`LocalBackend::open_in_nvim`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `OpenInNvimResp`。
+- **行为**：先按 `validate_workspace` 校验 cwd；用 `matching_nvim_servers` 在 `state_dir` 里找匹配 server。没有实例时返回 `opened=false` + 提示文案（不是错误，客户端据此引导用户先开编辑器）。有实例时生成 resume 命令与 Lua 打开模板（`render_open_command`），执行 `nvim --server <sock> --remote-send`，失败按 `UNAVAILABLE` 上报。
+- **未完成**：请求去重单飞（并发/重试共享一次打开）、`stop_remote_rpc` 的交接语义、nvim 返回结果的解析（当前只看进程退出码）。
