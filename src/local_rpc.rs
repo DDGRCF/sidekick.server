@@ -562,6 +562,22 @@ pub trait LocalBackend: Send + Sync {
             "add workspace is not available in this backend",
         ))
     }
+    /// 打开 PTY 会话（STREAM_PTY 订阅前置）。
+    fn open_pty(&self, _id: &str) -> Result<(), LocalError> {
+        Err(LocalError::unsupported(
+            "pty sessions are not available in this backend",
+        ))
+    }
+
+    /// 非阻塞读取 PTY 输出；返回（数据, 列, 行）。
+    fn read_pty(&self, _id: &str, _max: usize) -> Result<Option<(Vec<u8>, u32, u32)>, LocalError> {
+        Err(LocalError::unsupported(
+            "pty sessions are not available in this backend",
+        ))
+    }
+
+    /// 关闭 PTY 会话。
+    fn close_pty(&self, _id: &str) {}
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

@@ -476,6 +476,25 @@ impl RemoteHandler {
         })
     }
 
+    /// 打开 PTY 会话（STREAM_PTY 订阅前置）。
+    pub(super) fn open_pty(&self, session_id: &str) -> Result<(), crate::local_rpc::LocalError> {
+        self.backend.open_pty(session_id)
+    }
+
+    /// 非阻塞读取 PTY 输出（失败时由调用方丢弃订阅）。
+    pub(super) fn read_pty(
+        &self,
+        session_id: &str,
+        max: usize,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>, crate::local_rpc::LocalError> {
+        self.backend.read_pty(session_id, max)
+    }
+
+    /// 关闭 PTY 会话（退订/断线）。
+    pub(crate) fn close_pty(&self, session_id: &str) {
+        self.backend.close_pty(session_id);
+    }
+
     /// 抓取一次屏幕供 STREAM_SCREEN 订阅轮询（失败时该轮跳过）。
     pub(super) fn capture_screen(&self, session_id: &str) -> Option<crate::frames::Screen> {
         self.backend.capture_screen(session_id, 2000).ok()

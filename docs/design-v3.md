@@ -230,3 +230,13 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **登记**：`register_workspace` 且路径未登记时追加到运行时列表并同步媒体白名单；`with_config_path` 设置的配置文件会写回（保留其他 TOML 字段），写回失败回滚内存并上报 `INTERNAL`。
 - **运行时列表**：`validate_workspace` 改走动态 `workspaces` 快照，`AddWorkspace` 立即对新目录生效（含 `ListDir`/`ReadFile`/`ListFiles`/上下文/主机浏览）。
 - **未完成**：Go 的并发单飞（同一目录并发登记）与审计动作未做；写回是整表重写。
+
+## C3 PTY 字节流（第三部分）
+
+复现：`STREAM_PTY` 之前直接返回 `UNSUPPORTED`，App 的原生终端渲染没有字节源。
+
+- **契约**：`LocalBackend` 增加 `open_pty`/`read_pty`/`close_pty`（默认 `UNSUPPORTED`/空）；`BridgeService` 用 `PtyAttachment` 为每个 `session_id` 打开真实 PTY（cwd 来自 live Agent 或状态记录并校验工作区，shell 由 `resolve_default_shell` 决定）。
+- **订阅**：`Subscribe` 的 `want_pty` 先 `open_pty`（失败回错误帧），再登记每会话一条 PTY 订阅；`Unsubscribe` 与连接 drop 都会 `close_pty`。
+- **读取**：20 ms 轮询 `read_pty`（每次最多 64 KiB），读到数据即发 `SessionEvent::PtyOutput{data, cols, rows}`（经 `ChatSeqTracker` 盖戳与 V3 校验）；读失败丢弃订阅。
+- **写入/尺寸**：`PtyWrite` 优先写 PTY（无 PTY 时回退到复用器字面粘贴）；`PtyResize` 优先 `PtyAttachment::resize`（`resolve_resize` 夹取），无 PTY 时回退 `resize-window`。
+- **未完成**：多观察者/写入所有者模型、本地 attach 计数（`PtyAttachCounts`）与断线释放策略、shell 注入与终端模式细节。

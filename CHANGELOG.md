@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C3：PTY 字节流。`STREAM_PTY` 可订阅：`LocalBackend::open_pty/read_pty/close_pty`（`BridgeService` 用 `PtyAttachment` 打开真实 PTY，cwd 校验工作区），20 ms 轮询发 `SessionEvent::PtyOutput`；`PtyWrite`/`PtyResize` 优先作用于 PTY、无 PTY 时回退复用器；退订与连接断开都会关闭 PTY。判据见 [设计文档](docs/design-v3.md#c3-pty-字节流第三部分)。
+
 - C4：`AddWorkspace`。可创建新目录（`parent_path` + `folder_name`，拒绝 `..`/含 `/` 名字）或登记现有目录；`register_workspace` 时追加到运行时工作区列表并写回配置文件（保留其他字段），写回失败回滚；`validate_workspace` 改为动态列表，新增目录立即对浏览/读取/索引/上下文生效。判据见 [设计文档](docs/design-v3.md#c4-添加工作区第五部分)。
 
 - C4：`OpenInNvim`。校验 cwd 后在 `state_dir` 匹配 nvim server；无实例返回 `opened=false` 与提示，有实例时生成 resume 命令与打开模板并执行 `nvim --server ... --remote-send`，失败上报 `UNAVAILABLE`；未做请求单飞与 `stop_remote_rpc` 交接。判据见 [设计文档](docs/design-v3.md#c4-在-nvim-中打开第四部分)。

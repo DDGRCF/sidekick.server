@@ -980,3 +980,11 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（创建+登记+写回+重复去重、越界/非法名/空请求拒绝）。
 - 未测/差异：并发登记单飞与审计未做；配置写回是整表重写。
 - 接力：C3 的 PTY 流与 Handover/SwitchToTerminal；C2 的 Pi/OMP 驱动；D2 验收。
+
+## 2026-12-15 · C3 PTY 字节流
+
+- 身份：任务 C3（第三部分），起点提交 fb2ee76。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`src/bridge/remote_handler/connection.rs`、`tests/bridge_pty_subscribe.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`BridgeService` 用 `PtyAttachment` 按 session 打开真实 PTY（cwd 校验工作区、shell 由 `resolve_default_shell` 决定）；订阅登记每会话一条，20 ms 轮询 `read_pty`（64 KiB）发 `PtyOutput`；`PtyWrite`/`PtyResize` 优先 PTY、无 PTY 回退复用器；退订/断线关闭 PTY。
+- 证据：`make verify` 退出 0；`tests/bridge_pty_subscribe.rs` 真实 PTY 跑通（订阅 Ack、写入 `echo pty-hello` 读到输出、resize Ack、退订后无输出）。
+- 未测/差异：多观察者/写入所有者、`PtyAttachCounts` 与断线释放策略、终端模式未做。
+- 接力：C3 的 Handover/SwitchToTerminal；C2 的 Pi/OMP 驱动；D2 验收。

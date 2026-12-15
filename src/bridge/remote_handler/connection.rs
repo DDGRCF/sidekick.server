@@ -13,6 +13,15 @@ static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 /// 屏幕轮询间隔：屏幕是渲染态，无需逐行推送。
 const SCREEN_POLL: Duration = Duration::from_millis(120);
 
+/// PTY 轮询间隔：原始字节流需要更低的延迟。
+const PTY_POLL: Duration = Duration::from_millis(20);
+
+/// 单条 STREAM_PTY 订阅。
+struct PtySubscription {
+    session_id: String,
+    last_at: Option<Instant>,
+}
+
 /// 单条 STREAM_SCREEN 订阅：按内容哈希去重并递增 revision。
 struct ScreenSubscription {
     session_id: String,
@@ -29,6 +38,7 @@ pub struct RemoteConnection {
     peer_id: String,
     subscriptions: VecDeque<RemoteSubscription>,
     screens: VecDeque<ScreenSubscription>,
+    ptys: VecDeque<PtySubscription>,
     /// 异步慢请求的已完成响应（读循环转成写帧）。
     outbox: VecDeque<Frame>,
     last_request: u64,
@@ -47,6 +57,7 @@ impl RemoteConnection {
             peer_id: connection_peer_id,
             subscriptions: VecDeque::new(),
             screens: VecDeque::new(),
+            ptys: VecDeque::new(),
             outbox: VecDeque::new(),
             last_request: 0,
         }
@@ -80,6 +91,17 @@ impl RemoteConnection {
             FrameBody::Subscribe(subscribe) => {
                 let reply_to = request.id;
                 let plan = crate::bridge::remote_logic::plan_subscribe(&subscribe.streams);
+                if plan.want_pty {
+                    if let Err(error) = self.handler.open_pty(&subscribe.session_id) {
+                        return Some(self.handler.error(reply_to, error.code(), error.message()));
+                    }
+                    self.ptys
+                        .retain(|sub| sub.session_id != subscribe.session_id);
+                    self.ptys.push_back(PtySubscription {
+                        session_id: subscribe.session_id.clone(),
+                        last_at: None,
+                    });
+                }
                 if plan.want_screen {
                     self.screens
                         .retain(|sub| sub.session_id != subscribe.session_id);
@@ -112,6 +134,9 @@ impl RemoteConnection {
                     .retain(|s| s.session_id != unsubscribe.session_id);
                 self.screens
                     .retain(|sub| sub.session_id != unsubscribe.session_id);
+                self.ptys
+                    .retain(|sub| sub.session_id != unsubscribe.session_id);
+                self.handler.close_pty(&unsubscribe.session_id);
                 Some(ack_frame(request.id, self.handler.next_event_id()))
             }
             _ => {
@@ -143,7 +168,64 @@ impl RemoteConnection {
     }
 
     pub(crate) fn has_subscriptions(&self) -> bool {
-        !self.subscriptions.is_empty() || !self.screens.is_empty()
+        !self.subscriptions.is_empty() || !self.screens.is_empty() || !self.ptys.is_empty()
+    }
+
+    /// 轮询 PTY 订阅：读到数据即发 `PtyOutput`，读失败丢弃该订阅。
+    fn next_pty_frame(&mut self) -> Result<Option<Frame>, &'static str> {
+        if self.ptys.is_empty() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        for _ in 0..self.ptys.len() {
+            let Some(mut sub) = self.ptys.pop_front() else {
+                break;
+            };
+            if sub
+                .last_at
+                .is_some_and(|at| now.duration_since(at) < PTY_POLL)
+            {
+                self.ptys.push_back(sub);
+                continue;
+            }
+            sub.last_at = Some(now);
+            let session_id = sub.session_id.clone();
+            self.ptys.push_back(sub);
+            match self.handler.read_pty(&session_id, 64 * 1024) {
+                Ok(Some((data, cols, rows))) => {
+                    let mut event = crate::frames::SessionEvent {
+                        session_id,
+                        event_seq: 0,
+                        kind: Some(crate::frames::SessionEventKind::PtyOutput(
+                            crate::frames::PtyOutput {
+                                data,
+                                cols,
+                                rows,
+                                attached_locally: false,
+                                reset: false,
+                            },
+                        )),
+                    };
+                    let stamped = {
+                        let mut tracker = lock(&self.handler.sequence_tracker);
+                        tracker.stamp_event(&self.peer_id, &mut event)
+                    };
+                    if !matches!(stamped, crate::bridge::remote_logic::EventStamp::Emitted) {
+                        return Err("peer capability changed during subscription");
+                    }
+                    let frame = crate::bridge::remote_frames::event_frame(event);
+                    frame
+                        .validate_v3()
+                        .map_err(|_| "internal pty event is missing V3 identity fields")?;
+                    return Ok(Some(frame));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.ptys.retain(|item| item.session_id != session_id);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// 轮询屏幕订阅：内容未变化不重复发送，revision 单调递增。
@@ -204,6 +286,9 @@ impl RemoteConnection {
         if let Some(frame) = self.outbox.pop_front() {
             return Ok(Some(frame));
         }
+        if let Some(frame) = self.next_pty_frame()? {
+            return Ok(Some(frame));
+        }
         if let Some(frame) = self.next_screen_frame()? {
             return Ok(Some(frame));
         }
@@ -262,6 +347,9 @@ impl RemoteConnection {
 
 impl Drop for RemoteConnection {
     fn drop(&mut self) {
+        for sub in &self.ptys {
+            self.handler.close_pty(&sub.session_id);
+        }
         self.handler.disconnect_peer(&self.peer_id);
     }
 }

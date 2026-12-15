@@ -96,6 +96,7 @@ pub struct BridgeService {
     media: crate::bridge::media::MediaStore,
     workspaces: Mutex<Vec<String>>,
     config_path: Mutex<Option<PathBuf>>,
+    ptys: Mutex<HashMap<String, Arc<crate::bridge::pty_stream::PtyAttachment>>>,
 }
 
 impl BridgeService {
@@ -132,6 +133,7 @@ impl BridgeService {
             media,
             workspaces: Mutex::new(workspace_list),
             config_path: Mutex::new(None),
+            ptys: Mutex::new(HashMap::new()),
             agent_defaults: Mutex::new(agent_defaults),
         })
     }
@@ -891,6 +893,12 @@ impl LocalBackend for BridgeService {
         if data.is_empty() {
             return Ok(());
         }
+        let pty = { lock(&self.ptys).get(id).cloned() };
+        if let Some(pty) = pty {
+            return pty
+                .write(data)
+                .map_err(|error| LocalError::new(error.code, error.message));
+        }
         // 复用器会话只能粘贴文本；控制字节需要真实 PTY（尚未接入）。
         if data
             .iter()
@@ -907,6 +915,23 @@ impl LocalBackend for BridgeService {
     }
 
     fn pty_resize(&self, id: &str, cols: u32, rows: u32, _force: bool) -> Result<(), LocalError> {
+        let pty = { lock(&self.ptys).get(id).cloned() };
+        if let Some(pty) = pty {
+            let (current_cols, current_rows, _) = pty.meta();
+            let decision = crate::bridge::pty_stream::resolve_resize(
+                cols,
+                rows,
+                current_cols,
+                current_rows,
+                0,
+                0,
+                _force,
+            );
+            return pty
+                .resize(decision)
+                .map(|_| ())
+                .map_err(|error| LocalError::new(error.code, error.message));
+        }
         let (cols, rows) = crate::bridge::pty_stream::clamp_pty_dimensions(cols, rows);
         self.mux
             .resize_window(id, cols, rows)
@@ -1257,6 +1282,66 @@ impl LocalBackend for BridgeService {
             added,
             created_dir: created,
         })
+    }
+
+    fn open_pty(&self, id: &str) -> Result<(), LocalError> {
+        let mut ptys = lock(&self.ptys);
+        if ptys.contains_key(id) {
+            return Ok(());
+        }
+        let cwd = resolve_session_cwd(&self.agents, &self.state_dir, id)
+            .ok_or_else(|| LocalError::not_found("session not found"))?;
+        let home = crate::home_from_env();
+        let workspace = self
+            .resolve_workspace(&cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        let shell_env = crate::env_str("SHELL");
+        let shell = crate::bridge::pty_stream::resolve_default_shell(
+            if shell_env.is_empty() {
+                None
+            } else {
+                Some(&shell_env)
+            },
+            |candidate| std::path::Path::new(candidate).exists(),
+        );
+        let pty = crate::bridge::pty_stream::PtyAttachment::open(
+            &shell,
+            &[],
+            &workspace,
+            &crate::bridge::pty_stream::pty_attach_env(&[]),
+            120,
+            40,
+        )
+        .map_err(|error| LocalError::new(error.code, error.message))?;
+        ptys.insert(id.to_owned(), Arc::new(pty));
+        Ok(())
+    }
+
+    fn read_pty(&self, id: &str, max: usize) -> Result<Option<(Vec<u8>, u32, u32)>, LocalError> {
+        let pty = { lock(&self.ptys).get(id).cloned() };
+        let Some(pty) = pty else {
+            return Ok(None);
+        };
+        let mut buffer = vec![0u8; max.max(1)];
+        match pty.read_chunk(&mut buffer) {
+            Ok(Some(read)) => {
+                buffer.truncate(read);
+                let (cols, rows, _) = pty.meta();
+                Ok(Some((buffer, cols, rows)))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                lock(&self.ptys).remove(id);
+                pty.close();
+                Err(LocalError::new(error.code, error.message))
+            }
+        }
+    }
+
+    fn close_pty(&self, id: &str) {
+        if let Some(pty) = lock(&self.ptys).remove(id) {
+            pty.close();
+        }
     }
 
     fn validate_tool(&self, tool: &str) -> bool {
