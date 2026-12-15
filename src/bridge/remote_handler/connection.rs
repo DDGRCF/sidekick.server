@@ -17,7 +17,8 @@ pub struct RemoteConnection {
     handler: Arc<RemoteHandler>,
     peer_id: String,
     subscriptions: VecDeque<RemoteSubscription>,
-
+    /// 异步慢请求的已完成响应（读循环转成写帧）。
+    outbox: VecDeque<Frame>,
     last_request: u64,
 }
 
@@ -33,7 +34,7 @@ impl RemoteConnection {
             handler,
             peer_id: connection_peer_id,
             subscriptions: VecDeque::new(),
-
+            outbox: VecDeque::new(),
             last_request: 0,
         }
     }
@@ -84,8 +85,32 @@ impl RemoteConnection {
                     .retain(|s| s.session_id != unsubscribe.session_id);
                 Some(ack_frame(request.id, self.handler.next_event_id()))
             }
-            _ => self.handler.process(&self.peer_id, request),
+            _ => {
+                if crate::bridge::remote_handler::dispatch::is_slow(body)
+                    && let Some(dispatcher) = self.handler.dispatcher()
+                {
+                    return match dispatcher.submit(&self.peer_id, request.clone()) {
+                        Ok(()) => None,
+                        Err(error) => Some(self.handler.error(
+                            request.id,
+                            error.code(),
+                            error.message(),
+                        )),
+                    };
+                }
+                self.handler.process(&self.peer_id, request)
+            }
         }
+    }
+
+    /// 连接实例键（`peer_id#N`），用于匹配异步结果与取消。
+    pub fn instance(&self) -> &str {
+        &self.peer_id
+    }
+
+    /// 读循环把分发器结果放回本连接的出站队列。
+    pub fn push_response(&mut self, frame: Frame) {
+        self.outbox.push_back(frame);
     }
 
     pub(crate) fn has_subscriptions(&self) -> bool {
@@ -94,6 +119,9 @@ impl RemoteConnection {
 
     /// 从已安装订阅中公平轮询下一条事件；超时返回 `None`。
     pub fn next_event(&mut self, timeout: Duration) -> Result<Option<Frame>, &'static str> {
+        if let Some(frame) = self.outbox.pop_front() {
+            return Ok(Some(frame));
+        }
         let deadline = Instant::now().checked_add(timeout);
         loop {
             if self.subscriptions.is_empty() {

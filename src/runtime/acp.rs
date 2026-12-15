@@ -695,7 +695,7 @@ impl AcpSession {
     }
 
     /// Bridge 仅等待管道写入，完整轮次交给读取线程收尾，以便继续接收审批。
-    pub(crate) fn submit_prompt(&self, text: &str) -> Result<(), super::RuntimeError> {
+    pub fn submit_prompt(&self, text: &str) -> Result<(), super::RuntimeError> {
         let id = self.agent.next_request_id().to_string();
         let line = self
             .agent

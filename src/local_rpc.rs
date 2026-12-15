@@ -122,6 +122,7 @@ pub fn error_code_name(code: ErrorCode) -> String {
         ErrorCode::Unavailable => "ERROR_CODE_UNAVAILABLE".to_owned(),
         ErrorCode::Unsupported => "ERROR_CODE_UNSUPPORTED".to_owned(),
         ErrorCode::Internal => "ERROR_CODE_INTERNAL".to_owned(),
+        ErrorCode::TimedOut => "ERROR_CODE_TIMED_OUT".to_owned(),
         ErrorCode::Unknown(value) => value.to_string(),
     }
 }

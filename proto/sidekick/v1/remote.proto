@@ -125,6 +125,10 @@ enum ErrorCode {
   ERROR_CODE_UNAVAILABLE = 4;
   ERROR_CODE_UNSUPPORTED = 5;
   ERROR_CODE_INTERNAL = 6;
+  // Slow request exceeded its budget (disk parse, startup handshake or a
+  // long child process). The operation may still finish server-side; clients
+  // must not infer that input was undelivered.
+  ERROR_CODE_TIMED_OUT = 7;
 }
 
 message Error {

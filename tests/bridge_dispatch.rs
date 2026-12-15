@@ -1,239 +1,367 @@
-//! 帧分派：同键 FIFO、异键并发、空键并发与顺序键分类。
+//! 慢请求分发：不阻塞读循环、队满、超时与断连取消。
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use sidekick_core::bridge::dispatch::{FrameDispatcher, frame_order_key};
+use sidekick_core::bridge::remote_handler::{Dispatcher, RemoteConnection, RemoteHandler};
+use sidekick_core::bridge::remote_logic::CHAT_IDENTITY_CAP;
 use sidekick_core::frames::{
-    CompactSessionRequest, Frame, FrameBody, HandoverSessionRequest, InputRequest, KeysRequest,
-    PtyWriteRequest, SetAgentDefaultRequest, SetSessionConfigRequest, StartSessionRequest,
-    StopSessionRequest, SubscribeRequest, UploadMediaRequest,
+    ErrorCode, Frame, FrameBody, GetMessagesRequest, GetMessagesRequestCursor, Hello, Message,
+    MessageAnchor, Part, ProtocolVersion, Role, TextPart,
 };
+use sidekick_core::history::AnchoredPage;
+use sidekick_core::local_rpc::{LocalBackend, LocalError};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
-fn wait_until(condition: impl Fn() -> bool, what: &str) -> TResult {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !condition() {
-        if Instant::now() > deadline {
-            return Err(format!("等待 {what} 超时").into());
+/// 可阻塞的历史后端，模拟磁盘解析或启动握手。
+struct BlockingBackend {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl BlockingBackend {
+    fn new() -> Self {
+        Self {
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
-    Ok(())
+
+    fn release(&self) {
+        let (lock, condvar) = &*self.gate;
+        if let Ok(mut open) = lock.lock() {
+            *open = true;
+            condvar.notify_all();
+        }
+    }
 }
 
-#[test]
-fn per_key_order_is_preserved() -> TResult {
-    const KEYS: usize = 4;
-    const PER_KEY: usize = 50;
-    let dispatcher = Arc::new(FrameDispatcher::new());
-    let executed: Arc<Mutex<BTreeMap<String, Vec<usize>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-
-    let mut handles = Vec::new();
-    for key_index in 0..KEYS {
-        let key = format!("key-{key_index}");
-        let dispatcher = Arc::clone(&dispatcher);
-        let executed = Arc::clone(&executed);
-        handles.push(std::thread::spawn(move || {
-            for index in 0..PER_KEY {
-                let job_key = key.clone();
-                let executed = Arc::clone(&executed);
-                dispatcher.dispatch(
-                    &key,
-                    Box::new(move || {
-                        let mut guard = match executed.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        guard.entry(job_key.clone()).or_default().push(index);
-                    }),
-                );
+impl LocalBackend for BlockingBackend {
+    fn get_messages_page_anchored(
+        &self,
+        _tool: &str,
+        _conv: &str,
+        _after: u64,
+        _before: u64,
+        _limit: u32,
+        _anchor: Option<&sidekick_core::history::MessageAnchor>,
+    ) -> Result<AnchoredPage, LocalError> {
+        let (lock, condvar) = &*self.gate;
+        let mut open = lock.lock().map_err(|_| LocalError::internal("gate"))?;
+        while !*open {
+            let (next, timed) = condvar
+                .wait_timeout(open, Duration::from_secs(5))
+                .map_err(|_| LocalError::internal("gate"))?;
+            open = next;
+            if timed.timed_out() {
+                return Err(LocalError::internal("blocking backend timed out"));
             }
-        }));
-    }
-    for handle in handles {
-        handle.join().map_err(|_| "生产线程应正常结束")?;
-    }
-
-    wait_until(
-        || {
-            let guard = match executed.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            (0..KEYS).all(|index| {
-                guard
-                    .get(&format!("key-{index}"))
-                    .map(Vec::len)
-                    .unwrap_or_default()
-                    == PER_KEY
-            })
-        },
-        "所有任务执行完成",
-    )?;
-
-    let guard = match executed.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    for (key, order) in guard.iter() {
-        let expected: Vec<usize> = (0..PER_KEY).collect();
-        assert_eq!(*order, expected, "{key} 执行顺序错乱");
-    }
-    Ok(())
-}
-
-#[test]
-fn slow_key_does_not_block_other_keys() -> TResult {
-    let dispatcher = Arc::new(FrameDispatcher::new());
-    let release = Arc::new(Mutex::new(false));
-    let completed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
-    // 第一个 slow-key 任务阻塞等待释放。
-    let release_for_slow = Arc::clone(&release);
-    dispatcher.dispatch(
-        "slow-key",
-        Box::new(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !*lock(&release_for_slow) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }),
-    );
-    wait_until(|| dispatcher.pending("slow-key") <= 1, "首任务开始")?;
-
-    let second = Arc::clone(&completed);
-    dispatcher.dispatch(
-        "slow-key",
-        Box::new(move || {
-            lock(&second).push("slow-second".to_owned());
-        }),
-    );
-    let other = Arc::clone(&completed);
-    dispatcher.dispatch(
-        "other-key",
-        Box::new(move || {
-            lock(&other).push("other-key".to_owned());
-        }),
-    );
-    let unkeyed = Arc::clone(&completed);
-    dispatcher.dispatch(
-        "",
-        Box::new(move || {
-            lock(&unkeyed).push("unkeyed".to_owned());
-        }),
-    );
-
-    wait_until(
-        || {
-            let guard = lock(&completed);
-            guard.iter().any(|value| value == "other-key")
-                && guard.iter().any(|value| value == "unkeyed")
-        },
-        "其它键完成",
-    )?;
-    // 第二个 slow-key 任务必须仍排在阻塞任务之后。
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        !lock(&completed).iter().any(|value| value == "slow-second"),
-        "slow-key 的第二个任务抢跑了"
-    );
-
-    *lock(&release) = true;
-    wait_until(
-        || lock(&completed).iter().any(|value| value == "slow-second"),
-        "slow-key 释放后完成",
-    )?;
-    Ok(())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+        }
+        Ok(AnchoredPage {
+            messages: vec![Message {
+                seq: 1,
+                id: "m1".to_owned(),
+                role: Role::User,
+                parts: vec![Part::Text(TextPart {
+                    text: "slow".to_owned(),
+                })],
+                ..Default::default()
+            }],
+            has_more: false,
+            latest_seq: 1,
+            rewritten: false,
+        })
     }
 }
 
-fn frame(body: FrameBody) -> Frame {
+fn frame(id: u64, body: FrameBody) -> Frame {
     Frame {
+        version: ProtocolVersion::V3,
+        id,
+        reply_to: 0,
         body: Some(body),
-        ..Default::default()
     }
 }
 
-#[test]
-fn order_keys_classify_session_scoped_frames() {
-    let session_frames = [
-        frame(FrameBody::Input(InputRequest {
-            session_id: "sid-1".to_owned(),
+fn hello() -> Frame {
+    frame(
+        1,
+        FrameBody::Hello(Hello {
+            agent: "sidekick-android/0.1.0".to_owned(),
+            capabilities: vec![CHAT_IDENTITY_CAP.to_owned()],
             ..Default::default()
-        })),
-        frame(FrameBody::Keys(KeysRequest {
-            session_id: "sid-1".to_owned(),
-            ..Default::default()
-        })),
-        frame(FrameBody::Subscribe(SubscribeRequest {
-            session_id: "sid-1".to_owned(),
-            ..Default::default()
-        })),
-        frame(FrameBody::SetSessionConfig(SetSessionConfigRequest {
-            session_id: "sid-1".to_owned(),
-            ..Default::default()
-        })),
-        frame(FrameBody::CompactSession(CompactSessionRequest {
-            session_id: "sid-1".to_owned(),
-            ..Default::default()
-        })),
-        frame(FrameBody::PtyWrite(PtyWriteRequest {
-            session_id: "sid-1".to_owned(),
-            ..Default::default()
-        })),
-        frame(FrameBody::HandoverSession(HandoverSessionRequest {
-            source_session_id: "sid-1".to_owned(),
-            ..Default::default()
-        })),
-    ];
-    for request in session_frames {
-        assert_eq!(frame_order_key(&request), "sess\u{0}sid-1");
-    }
-
-    // 紧急控制帧不排序。
-    assert_eq!(
-        frame_order_key(&frame(FrameBody::StopSession(StopSessionRequest {
-            session_id: "sid-1".to_owned(),
-        }))),
-        ""
-    );
+        }),
+    )
 }
 
-#[test]
-fn order_keys_for_agent_defaults_start_and_upload() {
-    assert_eq!(
-        frame_order_key(&frame(FrameBody::SetAgentDefault(SetAgentDefaultRequest {
-            tool: " pi ".to_owned(),
-            ..Default::default()
-        }))),
-        "agent-default\u{0}pi"
-    );
-    assert_eq!(
-        frame_order_key(&frame(FrameBody::StartSession(StartSessionRequest {
+fn slow_request(id: u64) -> Frame {
+    slow_request_conv(id, "conv-1")
+}
+
+fn slow_request_conv(id: u64, conversation: &str) -> Frame {
+    frame(
+        id,
+        FrameBody::GetMessages(GetMessagesRequest {
             tool: "codex".to_owned(),
-            cwd: "/repo".to_owned(),
-            resume_conversation_id: "conv-1".to_owned(),
-            ..Default::default()
-        }))),
-        "start\u{0}codex\u{0}/repo\u{0}conv-1"
+            conversation_id: conversation.to_owned(),
+            limit: 20,
+            cursor: Some(GetMessagesRequestCursor::AfterSeq(1)),
+            anchor: Some(Box::new(MessageAnchor {
+                seq: 1,
+                message_id: "m1".to_owned(),
+            })),
+        }),
+    )
+}
+
+fn wait_for_response(
+    conn: &mut RemoteConnection,
+    dispatcher: &Dispatcher,
+    timeout: Duration,
+) -> Option<Frame> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for frame in dispatcher.drain(conn.instance(), Instant::now()) {
+            conn.push_response(frame);
+        }
+        if let Ok(Some(frame)) = conn.next_event(Duration::from_millis(10)) {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+#[test]
+fn slow_request_does_not_block_other_peers() -> TResult {
+    let backend = Arc::new(BlockingBackend::new());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let dispatcher = handler.ensure_dispatcher();
+    let mut slow = RemoteConnection::new(Arc::clone(&handler), "peer-1");
+    assert!(slow.process_request(hello()).is_some());
+
+    let started = Instant::now();
+    assert!(
+        slow.process_request(slow_request(2)).is_none(),
+        "慢请求必须异步返回"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "提交慢请求不能等待后端"
+    );
+
+    // 阻塞期间另一对端仍能完成 Hello（读循环不被占住）。
+    let mut fast = RemoteConnection::new(handler, "peer-2");
+    let quick = Instant::now();
+    let reply = fast.process_request(hello()).ok_or("对端 Hello 被阻塞")?;
+    assert!(quick.elapsed() < Duration::from_millis(200));
+    assert!(matches!(reply.body, Some(FrameBody::Hello(_))));
+
+    backend.release();
+    let response = wait_for_response(&mut slow, &dispatcher, Duration::from_secs(3))
+        .ok_or("缺少慢请求响应")?;
+    assert_eq!(response.reply_to, 2);
+    match response.body {
+        Some(FrameBody::Messages(page)) => {
+            assert_eq!(page.messages.len(), 1);
+            assert_eq!(page.reset_reason, sidekick_core::frames::ResetReason::None);
+        }
+        other => return Err(format!("期望 Messages，得到 {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn queue_overflow_returns_unavailable() -> TResult {
+    let backend = Arc::new(BlockingBackend::new());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend));
+    handler.ensure_dispatcher();
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    // 队列上限 16 条（含执行中）：提交到第 17 条时立即得到 UNAVAILABLE。
+    let mut accepted = 0u64;
+    let mut overflow = None;
+    for id in 2..2 + 32 {
+        match conn.process_request(slow_request(id)) {
+            None => accepted += 1,
+            Some(frame) => {
+                overflow = Some(frame);
+                break;
+            }
+        }
+    }
+    assert_eq!(accepted, 16, "队列必须准确限制在 16 条");
+    let overflow = overflow.ok_or("队满必须同步返回错误帧")?;
+    match overflow.body {
+        Some(FrameBody::Error(error)) => {
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert!(error.message.contains("queue full"), "{}", error.message);
+        }
+        other => return Err(format!("期望 Error 帧，得到 {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn timed_out_request_yields_timed_out_frame() -> TResult {
+    let backend = Arc::new(BlockingBackend::new());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let dispatcher =
+        Dispatcher::start_with_timeout(Arc::clone(&handler), Some(Duration::from_millis(50)));
+    assert!(handler.install_dispatcher(Arc::clone(&dispatcher)));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    assert!(conn.process_request(slow_request(2)).is_none());
+    // 等过预算后 drain：返回 TIMED_OUT，且不等待后端完成。
+    std::thread::sleep(Duration::from_millis(80));
+    let frames = dispatcher.drain(conn.instance(), Instant::now());
+    assert_eq!(frames.len(), 1);
+    let expired = frames.into_iter().next().ok_or("缺少超时帧")?;
+    assert_eq!(expired.reply_to, 2);
+    match expired.body {
+        Some(FrameBody::Error(error)) => {
+            assert_eq!(error.code, ErrorCode::TimedOut);
+        }
+        other => return Err(format!("期望 Error(TimedOut)，得到 {other:?}").into()),
+    }
+    assert_eq!(dispatcher.in_flight(), 0, "超时后必须释放占位");
+    backend.release();
+    Ok(())
+}
+
+#[test]
+fn cancelled_instance_drops_results() -> TResult {
+    let backend = Arc::new(BlockingBackend::new());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let dispatcher = handler.ensure_dispatcher();
+    let mut conn = RemoteConnection::new(Arc::clone(&handler), "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    assert!(conn.process_request(slow_request(2)).is_none());
+    assert_eq!(dispatcher.in_flight(), 1);
+    dispatcher.cancel_instance(conn.instance());
+    assert_eq!(dispatcher.in_flight(), 0);
+    backend.release();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        dispatcher.drain(conn.instance(), Instant::now()).is_empty(),
+        "已取消实例的结果不能回送"
+    );
+    // 新连接（新实例键）不受旧结果影响。
+    let mut fresh = RemoteConnection::new(handler, "peer-1");
+    assert!(fresh.process_request(hello()).is_some());
+    Ok(())
+}
+
+/// 记录并发峰值的历史后端：用于验证同会话串行、跨会话并行。
+struct ConcurrencyBackend {
+    active: Mutex<usize>,
+    peak: Mutex<usize>,
+}
+
+impl ConcurrencyBackend {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            peak: Mutex::new(0),
+        }
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.lock().map(|peak| *peak).unwrap_or(0)
+    }
+}
+
+impl LocalBackend for ConcurrencyBackend {
+    fn get_messages_page_anchored(
+        &self,
+        _tool: &str,
+        _conv: &str,
+        _after: u64,
+        _before: u64,
+        _limit: u32,
+        _anchor: Option<&sidekick_core::history::MessageAnchor>,
+    ) -> Result<AnchoredPage, LocalError> {
+        let current = {
+            let mut active = self
+                .active
+                .lock()
+                .map_err(|_| LocalError::internal("active"))?;
+            *active += 1;
+            *active
+        };
+        if let Ok(mut peak) = self.peak.lock()
+            && current > *peak
+        {
+            *peak = current;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        if let Ok(mut active) = self.active.lock() {
+            *active = active.saturating_sub(1);
+        }
+        Ok(AnchoredPage {
+            messages: Vec::new(),
+            has_more: false,
+            latest_seq: 0,
+            rewritten: false,
+        })
+    }
+}
+
+fn drain_until(conn: &mut RemoteConnection, dispatcher: &Dispatcher, total: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got = 0usize;
+    while Instant::now() < deadline && got < total {
+        for _ in dispatcher.drain(conn.instance(), Instant::now()) {
+            got += 1;
+        }
+        let _ = conn.next_event(Duration::from_millis(5));
+    }
+    got
+}
+
+#[test]
+fn same_conversation_slow_requests_are_serialized() -> TResult {
+    let backend = Arc::new(ConcurrencyBackend::new());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let dispatcher = handler.ensure_dispatcher();
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    assert!(
+        conn.process_request(slow_request_conv(2, "conv-1"))
+            .is_none()
+    );
+    assert!(
+        conn.process_request(slow_request_conv(3, "conv-1"))
+            .is_none()
     );
     assert_eq!(
-        frame_order_key(&frame(FrameBody::UploadMedia(UploadMediaRequest {
-            upload_id: " up-1 ".to_owned(),
-            ..Default::default()
-        }))),
-        "upload\u{0}up-1"
+        drain_until(&mut conn, &dispatcher, 2),
+        2,
+        "两个响应都要回送"
     );
-    // 没有 body 的帧不需要排序。
-    assert_eq!(frame_order_key(&Frame::default()), "");
+    assert_eq!(backend.peak(), 1, "同会话慢操作必须串行");
+    Ok(())
+}
+
+#[test]
+fn different_conversations_run_in_parallel() -> TResult {
+    let backend = Arc::new(ConcurrencyBackend::new());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let dispatcher = handler.ensure_dispatcher();
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    assert!(
+        conn.process_request(slow_request_conv(2, "conv-a"))
+            .is_none()
+    );
+    assert!(
+        conn.process_request(slow_request_conv(3, "conv-b"))
+            .is_none()
+    );
+    assert_eq!(drain_until(&mut conn, &dispatcher, 2), 2);
+    assert!(
+        backend.peak() >= 2,
+        "不同会话应能并行，实际峰值 {}",
+        backend.peak()
+    );
+    Ok(())
 }

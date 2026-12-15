@@ -282,6 +282,8 @@ pub enum ErrorCode {
     Unsupported,
     /// ERROR_CODE_INTERNAL = 6。
     Internal,
+    /// ERROR_CODE_TIMED_OUT = 7。
+    TimedOut,
     /// proto 中未定义的枚举数值。
     Unknown(i32),
 }
@@ -297,6 +299,7 @@ impl ErrorCode {
             Self::Unavailable => 4,
             Self::Unsupported => 5,
             Self::Internal => 6,
+            Self::TimedOut => 7,
             Self::Unknown(value) => value,
         }
     }
@@ -311,6 +314,7 @@ impl ErrorCode {
             4 => Self::Unavailable,
             5 => Self::Unsupported,
             6 => Self::Internal,
+            7 => Self::TimedOut,
             _ => Self::Unknown(value),
         }
     }

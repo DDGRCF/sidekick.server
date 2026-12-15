@@ -31,6 +31,7 @@ ls docs/design-v3.md src/bridge/service.rs src/bridge/remote_handler/connection.
 | 顺序 | 任务 | 前置条件 | 主责范围 |
 |---|---|---|---|
 | 完成 | A1 历史重写和恢复 | 先做 | history、session、V3 契约（见 progress.md 2026-12-15） |
+| 完成 | A2 慢任务与心跳 | A1 后 | relayclient/dispatch、remote_handler/connection（见 progress.md 2026-12-15 A2） |
 | P0 | A2 慢任务与心跳 | 可与 A1 分开设计 | relayclient/router、remote_handler/connection |
 | P0 | A3 长会话内存 | A1 确定序号与补页规则 | session、history、订阅 |
 | P0 | B1 配对失败处理 | 可独立先做 | relayclient/client、noise/peers |

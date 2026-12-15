@@ -403,7 +403,7 @@ fn rpc_request_times_out_and_closed_session_rejects() -> TResult {
     let id = agent.next_request_id();
     let result = agent.rpc_request("{\"id\":1}", id, Duration::from_millis(50));
     match result {
-        Err(RuntimeError::Unsupported(message)) => assert!(message.contains("超时"), "{message}"),
+        Err(RuntimeError::TimedOut(message)) => assert!(message.contains("超时"), "{message}"),
         other => return Err(format!("期望超时错误，实际 {other:?}").into()),
     }
     agent.close("done");

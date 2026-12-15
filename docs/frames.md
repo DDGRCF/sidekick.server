@@ -5,7 +5,7 @@
 | 编号 | 字段 | 类型 | 证据 |
 |---|---|---|---|
 | 10 | `hello` | `Hello` | 待 V3 联调 |
-| 11 | `error` | `Error` | 待 V3 联调 |
+| 11 | `error` | `Error` | 新增 `ERROR_CODE_TIMED_OUT=7`（慢请求预算到期）；慢帧异步分发见 `tests/bridge_dispatch.rs` |
 | 12 | `ack` | `Ack` | 待 V3 联调 |
 | 20 | `list_sessions` | `ListSessionsRequest` | 待 V3 联调 |
 | 21 | `sessions` | `ListSessionsResponse` | 待 V3 联调 |

@@ -28,6 +28,7 @@ fn invalid() -> io::Error {
 
 impl Router {
     pub(super) fn new(key: [u8; 32], peers: PeerStore, handler: Arc<RemoteHandler>) -> Self {
+        handler.ensure_dispatcher();
         Self {
             manager: SessionManager::new(key),
             peers,
@@ -37,7 +38,11 @@ impl Router {
     }
 
     fn remove(&mut self, id: &str) {
-        self.active.remove(id);
+        if let Some(conn) = self.active.remove(id)
+            && let Some(dispatcher) = self.handler.dispatcher()
+        {
+            dispatcher.cancel_instance(conn.instance());
+        }
         self.manager.drop_peer(id);
     }
 
@@ -86,6 +91,14 @@ impl Router {
     }
 
     pub(super) fn flush_events(&mut self, ws: &mut WsStream) -> io::Result<bool> {
+        if let Some(dispatcher) = self.handler.dispatcher() {
+            let now = std::time::Instant::now();
+            for conn in self.active.values_mut() {
+                for frame in dispatcher.drain(conn.instance(), now) {
+                    conn.push_response(frame);
+                }
+            }
+        }
         let mut sent = false;
         for (id, conn) in &mut self.active {
             if let Some(frame) = conn.next_event(Duration::ZERO).map_err(|_| invalid())? {

@@ -329,3 +329,91 @@ fn acp_session_respond_requires_known_request() -> TResult {
     drop(responder);
     Ok(())
 }
+
+/// 握手会回复，但 `session/prompt` 永不回复：验证超时不等于「输入未送达」。
+fn boot_acp_quiet(timeout: std::time::Duration) -> Result<AcpBoot, Box<dyn std::error::Error>> {
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write;
+        while let Ok(line) = receiver.recv() {
+            let Some(value) = serde_json::from_str::<serde_json::Value>(&line).ok() else {
+                continue;
+            };
+            let method = value["method"].as_str().unwrap_or("").to_owned();
+            let id = value["id"].clone();
+            let reply = match method.as_str() {
+                "initialize" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1}}}}"
+                )),
+                "session/new" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-new\"}}}}"
+                )),
+                "session/load" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-resumed\"}}}}"
+                )),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .map_err(|err| err.to_string())?;
+            }
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    });
+    let session = sidekick_core::runtime::acp::AcpSession::start(
+        launch(""),
+        AcpSpec::OPENCODE,
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        timeout,
+    )?;
+    Ok((session, responder))
+}
+
+#[test]
+fn acp_prompt_without_completion_times_out_without_fake_delivery() -> TResult {
+    let (session, responder) = boot_acp_quiet(std::time::Duration::from_millis(200))?;
+    match session.send_prompt("do it") {
+        Err(sidekick_core::runtime::RuntimeError::TimedOut(message)) => {
+            assert!(message.contains("超时"), "{message}");
+        }
+        other => return Err(format!("期望 TimedOut，实际 {other:?}").into()),
+    }
+    // 超时只说明没有完成响应：不能伪造助手消息或断言输入未送达。
+    assert_eq!(
+        session.agent().session().latest_seq(),
+        0,
+        "超时轮次不能提交完成消息"
+    );
+    assert!(!session.agent().session().config().is_running);
+    // 迟到响应不影响已结束的轮次：再提交一轮仍然被拒绝写入（驱动没有在途轮次）。
+    session.close("done");
+    drop(responder);
+    Ok(())
+}
+
+#[test]
+fn acp_interrupt_after_submit_leaves_delivery_unknown() -> TResult {
+    let (session, responder) = boot_acp_quiet(std::time::Duration::from_millis(200))?;
+    session.submit_prompt("do it")?;
+    session.interrupt()?;
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert_eq!(
+        session.agent().session().latest_seq(),
+        0,
+        "中断后未完成轮次不得提交消息"
+    );
+    // 轮次保留到对应响应或进程关闭：中断后不能立刻提交新轮次。
+    match session.submit_prompt("again") {
+        Err(sidekick_core::runtime::RuntimeError::Unsupported(message)) => {
+            assert!(message.contains("in progress"), "{message}");
+        }
+        other => return Err(format!("期望 Unsupported(turn in progress)，实际 {other:?}").into()),
+    }
+    session.close("done");
+    drop(responder);
+    Ok(())
+}

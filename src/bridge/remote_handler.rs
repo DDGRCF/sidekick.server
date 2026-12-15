@@ -3,7 +3,7 @@
 //! 传输层通过 [`RemoteConnection`] 统一处理请求与出站事件。
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bridge::remote_frames::{ack_frame, error_frame, reply_frame};
 use crate::bridge::service_logic::ServiceError;
@@ -16,8 +16,10 @@ use crate::local_rpc::LocalBackend;
 const MAX_REMOTE_SUBSCRIPTIONS: usize = 32;
 
 mod connection;
+mod dispatch;
 mod subscription;
 pub use connection::RemoteConnection;
+pub use dispatch::Dispatcher;
 use subscription::SubscriptionPermit;
 use subscription::{RemoteReceive, RemoteSubscription};
 
@@ -28,6 +30,7 @@ pub struct RemoteHandler {
     next_event_id: AtomicU64,
     sequence_tracker: Arc<Mutex<crate::bridge::remote_logic::ChatSeqTracker>>,
     subscription_count: Arc<AtomicUsize>,
+    dispatcher: OnceLock<Arc<Dispatcher>>,
 }
 
 impl RemoteHandler {
@@ -39,11 +42,31 @@ impl RemoteHandler {
             next_event_id: AtomicU64::new(1),
             sequence_tracker: Arc::default(),
             subscription_count: Arc::new(AtomicUsize::new(0)),
+            dispatcher: OnceLock::new(),
         }
     }
 
+    /// 返回共享的慢请求分发器，首次调用时创建固定 worker 池。
+    ///
+    /// 分发器与 handler 同生命周期；Relay 重连会新建 handler 与分发器。
+    pub fn ensure_dispatcher(self: &Arc<Self>) -> Arc<Dispatcher> {
+        self.dispatcher
+            .get_or_init(|| Dispatcher::start(Arc::clone(self)))
+            .clone()
+    }
+
+    /// 安装自定义分发器（仅首次生效）；用于测试与受限环境。
+    pub fn install_dispatcher(&self, dispatcher: Arc<Dispatcher>) -> bool {
+        self.dispatcher.set(dispatcher).is_ok()
+    }
+
+    /// 已安装的分发器；未安装时调用方回退到同步处理。
+    pub fn dispatcher(&self) -> Option<Arc<Dispatcher>> {
+        self.dispatcher.get().cloned()
+    }
+
     /// 处理一帧请求。无应答的 Presence（`id == 0`）返回 `None`。
-    fn process(&self, peer_id: &str, request: Frame) -> Option<Frame> {
+    pub(super) fn process(&self, peer_id: &str, request: Frame) -> Option<Frame> {
         let reply_to = request.id;
         let body = request.body?;
         let result: Option<Result<Frame, crate::local_rpc::LocalError>> = match body {

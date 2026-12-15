@@ -836,3 +836,11 @@
 - 状态：已实现并验证（无真实 App 互验，C1 需同步 `anchor` 字段与 `RESET_REASON_HISTORY_REWRITE`）；断线恢复输入保持不自动重发（`begin_input`/`commit_input` 仅确认后提交）。
 - 接力：下一任务 A2 慢任务与心跳（`src/relayclient/transport.rs` → `router.rs` → `RemoteConnection::process_request` → `BridgeService`）；第一条断言：模拟 Agent 阻塞超过一个心跳周期时另一对端仍能收到 Ack/事件/心跳，队满返回明确错误且旧连接结果不能送入新连接。共享文件 `src/bridge/remote_handler.rs`、`src/bridge/service.rs`。
 - 备注：本轮开始时误将工作树未提交的 `src/frames.rs` 还原为 HEAD 版本，已用工作树中的新版生成器（`python3 tools/generate_frames.py`）与新版 proto 重新生成并通过编译、测试；未提交的其他 R3.7 文件未改动。
+
+## 2026-12-15 · A2 慢任务与心跳
+
+- 身份：任务 A2，起点提交 efd6dfc（A1 已提交）。修改文件：`proto/sidekick/v1/remote.proto`（`ERROR_CODE_TIMED_OUT=7`）、`src/frames.rs`（重生成）、`src/bridge/remote_handler.rs`、`src/bridge/remote_handler/{dispatch.rs,connection.rs}`、`src/relayclient/router.rs`、`src/runtime/{mod.rs,acp.rs}`、`src/bridge/service.rs`、`src/local_rpc.rs`、`tests/{bridge_dispatch,runtime_acp}.rs`、`docs/{frames,design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：慢帧离开 Relay 读循环，进入每连接有界队列（`MAX_QUEUED_REQUESTS=16`、`MAX_QUEUED_BYTES=1 MiB`，按 pending 计数），4 个 worker 执行；预算按 `frame_timeout`（120s/30s），到期由读循环回 `TIMED_OUT`；结果按 `peer_id#N` 实例键匹配，断开取消后丢弃；同会话按键串行、跨会话并行；单一写者仍是读循环。ACP `rpc_request` 超时改为 `RuntimeError::TimedOut`，映射到 `ERROR_CODE_TIMED_OUT`，`submit_prompt` 只确认写入。
+- 证据：`make verify` 退出 0；测试总数 584（+8：`tests/bridge_dispatch.rs` 6 项覆盖不阻塞其他对端/队满/超时/取消/同会话串行/跨会话并行；`tests/runtime_acp.rs` +2 项覆盖缺失完成响应的超时与中断语义）。
+- 未测/差异：worker 处理中的慢操作本身不可抢占（子进程/磁盘调用需自行超时）；读循环在无订阅且无事件时最多 500 ms 才 drain 一次结果（有订阅时 40 ms）；Relay 服务端（`src/relay/server.rs`）仍是同步处理，A2 只覆盖 bridge 的 relayclient 读循环。
+- 接力：下一任务 A3 长会话内存（`SingleSession.messages`、订阅快照、慢消费者队列、缓存副本与大工具输出），第一条断言：长历史 + 一个不读的客户端时，队列字节与条数都受预算限制且旧页可恢复。

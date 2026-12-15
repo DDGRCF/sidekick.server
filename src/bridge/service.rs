@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::BridgeConfig;
-use crate::frames::{Key, Message, Session};
+use crate::frames::{ErrorCode, Key, Message, Session};
 use crate::history::registry::Registry;
 use crate::history::{HistoryError, ToolCfg};
 use crate::local_rpc::{LocalBackend, LocalError};
@@ -274,6 +274,9 @@ impl BridgeService {
             RuntimeError::Unsupported(_) => LocalError::unsupported("Agent operation unsupported"),
             RuntimeError::Closed => LocalError::unavailable("Agent session is closed"),
             RuntimeError::Io(_) => LocalError::unavailable("Agent process could not be started"),
+            RuntimeError::TimedOut(_) => {
+                LocalError::new(ErrorCode::TimedOut, "Agent response timed out")
+            }
         }
     }
 

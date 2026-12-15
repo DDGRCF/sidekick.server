@@ -55,6 +55,8 @@ pub enum RuntimeError {
     Closed,
     /// 驱动无法编码该请求。
     Unsupported(String),
+    /// Agent 在预算内没有给出响应（不能据此推断输入未送达）。
+    TimedOut(String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -63,6 +65,7 @@ impl std::fmt::Display for RuntimeError {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Closed => write!(f, "session is closed"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::TimedOut(what) => write!(f, "timed out: {what}"),
         }
     }
 }
@@ -390,7 +393,7 @@ impl AgentSession {
             Ok(Err(message)) => Err(RuntimeError::Unsupported(message)),
             Err(_) => {
                 lock(&self.pending).remove(key);
-                Err(RuntimeError::Unsupported(format!("等待响应 {key} 超时")))
+                Err(RuntimeError::TimedOut(format!("等待响应 {key} 超时")))
             }
         }
     }
