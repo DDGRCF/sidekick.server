@@ -88,9 +88,17 @@ fn relay_info_and_request_id() -> TResult {
     // 需要鉴权的路由缺令牌 → 401。
     let response = server.handle(&get("/devices"), "127.0.0.1:1");
     assert_eq!(response.status, 401);
-    // 未迁移的处理函数（TOTP 注册）返回 501。
-    let mut request = get("/auth/totp/enroll");
-    request.method = "POST".to_owned();
+    // 未迁移的处理函数（管理员用户列表）带上有效令牌后返回 501。
+    let user = server
+        .store
+        .upsert_github_user("u1", 42, "octocat", "Octo", "")?;
+    let issued = server.issue_token_pair(&user.id, "");
+    let body: serde_json::Value = serde_json::from_slice(&issued.body)?;
+    let access = body["access_token"].as_str().ok_or("缺 access")?;
+    let mut request = get("/admin/users");
+    request
+        .headers
+        .insert("authorization".to_owned(), format!("Bearer {access}"));
     let response = server.handle(&request, "127.0.0.1:1");
     assert_eq!(response.status, 501);
     let body: serde_json::Value = serde_json::from_slice(&response.body)?;
