@@ -719,3 +719,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_devices.rs` 4 项：设备登记校验/成功/列举在线标记、bridge+phone 配对全链路（创建→轮询三态→批准→approved）、吊销幂等与推送配置/测试/清除（含 502 分支）、批准页 HTML、设备码批准与换取令牌。`tests/auth_handlers.rs` 同步改为 401/501 断言。测试总数 551。
 - 未测/差异：`handleSetDevicePush` 的测试推送用 `curl` 传输（真网络未跑）；仍返回 501 的路由：GitHub start/callback、TOTP enroll/confirm/verify、管理员四接口。
 - 下一项：P5.44 TOTP 三接口与 GitHub OAuth start/callback。
+
+## 2026-12-14 · P5.44 TOTP 注册/确认/验证
+
+- 任务与基线：起始 HEAD 为 a4ee815。对照 `auth/server.go` 的 `handleTOTPEnroll`/`handleTOTPConfirm`/`handleTOTPVerify`/`resolveUserFromAuthOrTicket`/`verifyTOTPCodeNoReplay`。
+- 实现：`src/auth/totp.rs`（密钥生成、otpauth URI、恢复码、Argon2id PHC 哈希与校验）、`src/auth/server.rs` 增加 `base32_encode`、`src/auth/handlers.rs` 增加三个处理与工单解析。差异：恢复码哈希用 Argon2id（PHC）替代基线 bcrypt，旧库已有 bcrypt 哈希无法通过校验，需重新生成恢复码（已记录）。
+- 验证：`make verify` 退出 0。新增 `tests/auth_totp_flow.rs` 4 项：Bearer 路径注册+确认（含 otpauth URI 断言）、未注册确认 400、强制 TOTP 全链路（工单注册→确认下发令牌→工单消费→下一轮 TOTP 验证→错码审计→恢复码一次性）、未知工单与禁用账号。测试总数 555。
+- 未测/差异：恢复码哈希格式变化；测试耗时约 2.7 秒（Argon2 10 次哈希）。
+- 下一项：P5.45 GitHub OAuth（start/callback 与 code 交换，HTTP 可注入）与管理员接口。

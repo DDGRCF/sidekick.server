@@ -381,6 +381,28 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 编码为不带填充的大写 base32（TOTP 密钥展示用）。
+pub fn base32_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in data {
+        buffer = (buffer << 8) | u32::from(*byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let index = ((buffer >> bits) & 0x1F) as usize;
+            out.push(ALPHABET[index] as char);
+        }
+    }
+    if bits > 0 {
+        let index = ((buffer << (5 - bits)) & 0x1F) as usize;
+        out.push(ALPHABET[index] as char);
+    }
+    out
+}
+
 /// HMAC-SHA1。
 fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     let mut block = [0u8; 64];
