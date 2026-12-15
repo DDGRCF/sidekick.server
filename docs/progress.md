@@ -727,3 +727,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_totp_flow.rs` 4 项：Bearer 路径注册+确认（含 otpauth URI 断言）、未注册确认 400、强制 TOTP 全链路（工单注册→确认下发令牌→工单消费→下一轮 TOTP 验证→错码审计→恢复码一次性）、未知工单与禁用账号。测试总数 555。
 - 未测/差异：恢复码哈希格式变化；测试耗时约 2.7 秒（Argon2 10 次哈希）。
 - 下一项：P5.45 GitHub OAuth（start/callback 与 code 交换，HTTP 可注入）与管理员接口。
+
+## 2026-12-14 · P5.45 GitHub OAuth
+
+- 任务与基线：起始 HEAD 为 49b177e。对照 `auth/server.go` 的 `handleGitHubStart`/`handleGitHubCallback`/`exchangeGitHubCode`/`doGitHubRequest`。
+- 实现：`src/auth/handlers.rs`（GitHub 字段与可注入 HTTP 传输、start/callback、`exchange_github_code`、`append_query_param`）、`src/auth/http.rs`（`query_unescape`）。
+- 验证：`make verify` 退出 0。新增 `tests/auth_github.rs` 5 项：start 白名单/state 落库/深链、callback 正常登录与两次请求断言及 state 一次性、深链与管理界面 302 回跳、允许名单与两种交换失败、查询参数排序替换。测试总数 560。
+- 未测/差异：`doGitHubRequest` 的 4 次 250ms 重试未实现（同步单次请求）；GitHub 真实接口未跑（由注入传输覆盖）。
+- 下一项：P5.46 管理员四接口（用户聚合、审计列表、14 天直方图、禁用用户）。
