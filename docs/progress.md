@@ -679,3 +679,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_qr.rs` 4 项：ASCII 形状/字符集/稳定性/空载荷拒绝、定位图形两条半块行、PNG 尺寸/纯黑白/10 像素块对齐、文件权限 0600 与 PNG magic。测试总数 529。
 - 未测/差异：`qrcode` crate 的掩码选择与 `boombuler/barcode` 未必逐模块一致（二维码矩阵可能不同但均可扫），ASCII 图案因此不保证与 Go 基线逐字符相同。
 - 下一项：`Service` 与 `RemoteHandler` 实体接线（剩余最大两块）。
+
+## 2026-12-14 · P5.39 Service 流程逻辑
+
+- 任务与基线：起始 HEAD 为 8f1c191。对照 `Service.HelloInfo`、`listSessionsRaw` 缓存、`ResolveStreamTarget`/`resolveInputTarget`、`RememberSessionConversation`。
+- 实现：`src/bridge/service_flow.rs`。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_service_flow.rs` 5 项：Hello 组装两态、缓存 TTL/失效/覆盖、绑定缓存、输入重路由六态、流目标七种来源。测试总数 534。
+- 未测/差异：会话扫描的并发单飞（`sessFlight`）与 runtime/mux/history 实体接线留给最终 `Service`。
+- 下一项：`Service` 实体（把已迁的纯逻辑与 store/runtime/mux/history 缝起来）与 `RemoteHandler` 实体。

@@ -23,6 +23,7 @@ pub mod qr;
 pub mod remote_logic;
 pub mod rpc_socket;
 pub mod runtime_bridge;
+pub mod service_flow;
 pub mod service_logic;
 pub mod session_scan;
 pub mod socket;
