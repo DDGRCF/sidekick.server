@@ -607,3 +607,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/net_http_ws.rs` 8 项：请求解析与查询串、响应渲染三态、回环读请求+写响应、accept key、7 种长度帧往返（含 7 万字节）、截断/掩码错位/续帧/保留操作码、回环回显+心跳+关闭（分片合并）、客户端主动关闭与断连错误。测试总数 469。
 - 未测/差异：帧写入不做分片（小帧单帧发送），没有 permessage-deflate 与 TLS（由反向代理终止）。WebSocket 服务端连接管理（读写双线程、背压队列）在 relay/bridge 服务层实现。
 - 下一项：`relayclient`（重连/刷新令牌与握手转发）或 `auth/server.go` 的纯路由逻辑。
+
+## 2026-12-14 · P5.30 Relay 客户端状态机
+
+- 任务与基线：起始 HEAD 为 8ffed05。对照 `internal/relayclient/client.go`（会话/退避/控制帧）与 `compress.go`（线缆 gzip）。
+- 实现：`src/relayclient/compress.rs`（`marshal_frame_wire`/`unmarshal_frame_wire`/`should_skip_wire_compression`）、`src/relayclient/client.rs`（`SessionManager`、`Backoff`、`ControlText`、`short_device_id`、`push_notify_payload`）。
+- 验证：`make verify` 退出 0。新增 `tests/relayclient.rs` 10 项：小帧直通与 V2 补全、大帧压缩往返、7 种已压缩 MIME 跳过、坏 gzip 拒绝、短 id 与推送载荷、退避倍增/夹抖动/封顶/重置、控制帧丢弃目标、XXpsk3 三步配对+传输+失步、KK 重连三态与双向传输、二进制分发。测试总数 479。
+- 未测/差异：WebSocket 建连/刷新令牌/主动续期/连接写锁由服务层接线（`auth` 刷新与 `WsStream` 已分别就绪）；`SendFrame` 的高低优先级交错未搬（写锁顺序在服务层实现）。
+- 下一项：`auth/server.go` 路由与 OAuth/TOTP 纯逻辑，或 `bridge/service.go` 主干。
