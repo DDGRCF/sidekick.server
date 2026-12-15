@@ -599,3 +599,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/relayhub_routing.rs` 10 项：UUID 互转、握手三态、对端列表、在线转发（含帧头改写）、非法路由三态、离线通知与吊销、慢消费者断开、状态广播范围、登记/替换/吊销幂等、控制帧。测试总数 461。
 - 未测/差异：WebSocket 接受/读写/心跳与 Gin 中间件接线未迁移（需要 WS 依赖与服务骨架）；离线推送的 `push.Sender` 未迁移。
 - 下一项：`auth/server.go`（HTTP 路由）或 `bridge/service.go`，两者都依赖尚未迁移的 HTTP/WS 骨架。
+
+## 2026-12-14 · P5.29 HTTP/WebSocket 基础层
+
+- 任务与基线：起始 HEAD 为 ee05993。为剩余三大块（`auth/server.go`、`bridge/service.go`、`relayclient`）准备共同前置：请求解析/响应渲染 + RFC 6455 握手与帧收发。不引入 Tokio，沿用阻塞 `TcpStream` + 线程。
+- 实现：`src/net/http.rs`（`HttpRequest`、`HttpResponse`、`read_request`、`write_response`）、`src/net/ws.rs`（`Opcode`、`WsFrame`、`accept_key`、`encode_frame`、`decode_frame`、`WsStream`）。
+- 验证：`make verify` 退出 0。新增 `tests/net_http_ws.rs` 8 项：请求解析与查询串、响应渲染三态、回环读请求+写响应、accept key、7 种长度帧往返（含 7 万字节）、截断/掩码错位/续帧/保留操作码、回环回显+心跳+关闭（分片合并）、客户端主动关闭与断连错误。测试总数 469。
+- 未测/差异：帧写入不做分片（小帧单帧发送），没有 permessage-deflate 与 TLS（由反向代理终止）。WebSocket 服务端连接管理（读写双线程、背压队列）在 relay/bridge 服务层实现。
+- 下一项：`relayclient`（重连/刷新令牌与握手转发）或 `auth/server.go` 的纯路由逻辑。

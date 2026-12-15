@@ -31,6 +31,8 @@ pub mod local_rpc;
 pub mod logging;
 /// 终端复用器抽象（tmux / zellij），对照基线 `internal/mux`。
 pub mod mux;
+/// 最小 HTTP/1.1 与 WebSocket 基础层。
+pub mod net;
 /// L2 Noise 传输（XXpsk3/KK、分块、对端固定），对照基线 `internal/noise`。
 pub mod noise;
 /// Relay 的 WSS 设备路由中心，对照基线 `internal/relayhub`。
