@@ -248,6 +248,11 @@ impl Store {
         Ok(())
     }
 
+    /// 当前时间（注入时钟，Unix 毫秒）。
+    pub fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+
     /// 当前时间（注入时钟）。
     fn now(&self) -> i64 {
         (self.clock)()

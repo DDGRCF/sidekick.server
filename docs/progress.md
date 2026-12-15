@@ -703,3 +703,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_http.rs` 5 项：错误体结构、请求 id 边界、静默路径五态、代理头四态与开发登录十种组合、会话信息与查询编码/GitHub 授权地址。测试总数 542。
 - 未测/差异：处理函数本体（GitHub code 交换、设备码/批准/令牌、TOTP 注册确认、设备管理、审计查询）需要 store 与 `Server` 实体接线。
 - 下一项：`Server` 实体与 HTTP 路由分发（把 `auth::server::routes`、`auth::http`、`store` 缝起来）。
+
+## 2026-12-14 · P5.42 认证 HTTP 处理实体（令牌流程）
+
+- 任务与基线：起始 HEAD 为 4336595。对照 `auth/server.go` 的 `handleRelayInfo`/`handleDeviceCode`/`handleTokenExchange`/`respondLoginResult`/`issueTokenPair`/`handleTokenRefresh`/`handleLogout` 与 `Router` 分发。
+- 实现：`src/auth/handlers.rs`；`Store::now_ms` 改为公开。测试注意：`default_relay_config()` 的 `require_totp` 默认为 `true`（与基线一致），非 MFA 流程需显式关掉。
+- 验证：`make verify` 退出 0。新增 `tests/auth_handlers.rs` 5 项：relay 信息 + 请求 id + 404/501、设备码落库两态、授权码交换→刷新→重放审计→登出吊销全链路、强制 TOTP 的 MFA 工单与禁用账号、Bearer 鉴权与设备吊销后的刷新拒绝。测试总数 547。
+- 未测/差异：以下路由处理仍返回 501：GitHub start/callback、设备批准页/批准/令牌、TOTP enroll/confirm/verify、设备创建/列举/配对/推送/吊销、管理员四接口。
+- 下一项：P5.43 设备与配对处理（`create/list/enroll/poll/approve/push/revoke`）。
