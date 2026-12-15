@@ -1,179 +1,128 @@
-//! 会话交接：截断、引用文件、上下文收集与去重键。
+//! 会话交接：参数校验、源会话解析与目标选择。
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use sidekick_core::bridge::handover::{
-    MAX_HANDOVER_CONTEXT_BYTES, MAX_HANDOVER_NOTE_BYTES, MAX_HANDOVER_TURN_BYTES,
-    agent_reference_markdown, collect_context_from_capture, collect_context_from_messages,
-    dedupe_key, note_within_limit, ref_id_safe, reference_id, tail_utf8, truncate_utf8,
-    write_agent_reference,
-};
-use sidekick_core::frames::{Message, Part, Role, TextPart};
+use sidekick_core::bridge::service::BridgeService;
+use sidekick_core::config::BridgeConfig;
+use sidekick_core::frames::{ErrorCode, HandoverSessionRequest};
+use sidekick_core::local_rpc::LocalBackend;
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+struct Fixture {
+    service: BridgeService,
+    sid: String,
+    base: std::path::PathBuf,
+}
+
+fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("sk-handover-{tag}-{unique}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let base =
+        std::env::temp_dir().join(format!("sidekick-handover-{}-{unique}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("ws");
+    let state_dir = base.join("state");
     std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-#[test]
-fn truncation_helpers() {
-    assert_eq!(truncate_utf8("short", 10), "short");
-    assert_eq!(truncate_utf8("中文测试", 4), "中…", "只切在字符边界");
-    assert_eq!(tail_utf8("short", 10), "short");
-    assert_eq!(tail_utf8("中文测试", 4), "…\n试");
-    assert!(note_within_limit("ok"));
-    assert!(!note_within_limit(&"x".repeat(MAX_HANDOVER_NOTE_BYTES + 1)));
-}
-
-#[test]
-fn reference_ids() -> TResult {
-    assert!(ref_id_safe("abc-123_X.Y"));
-    assert!(!ref_id_safe(""));
-    assert!(!ref_id_safe("a/b"));
-    // 合法 SID 用实例号。
-    let sid =
-        sidekick_core::sid::generate_sid("claude", "/tmp/repo", "/root", "/", Some("deadbeef"))?;
-    assert_eq!(reference_id(&sid, "claude"), "deadbeef");
-    // 两段式 SID 走 sha256 兜底（16 位十六进制前缀 8 字节）。
-    let plain = sidekick_core::sid::generate_sid("claude", "/tmp/repo", "/root", "/", None)?;
-    let id = reference_id(&plain, "claude");
-    assert_eq!(id.len(), 16);
-    assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
-    Ok(())
-}
-
-#[test]
-fn reference_markdown_has_no_conversation_content() -> TResult {
-    let sid =
-        sidekick_core::sid::generate_sid("claude", "/tmp/repo", "/root", "/", Some("12345678"))?;
-    let body = agent_reference_markdown(
-        &sid,
-        "claude",
-        "conv-1",
-        "/home/me/repo",
-        "12345678",
-        Some("/home/me/.claude/conv-1.jsonl"),
-    );
-    assert!(body.starts_with("# Sidekick Running Agent Reference\n"));
-    assert!(body.contains("- Agent: `claude`"));
-    assert!(body.contains("- Provider: `claude`"));
-    assert!(body.contains("- Session: `conv-1`"));
-    assert!(body.contains(&format!("- Sidekick session: `{sid}`")));
-    assert!(body.contains("- Instance: `12345678`"));
-    assert!(body.contains("- Working directory: `/home/me/repo`"));
-    assert!(body.contains("- Native conversation: `claude:conv-1`"));
-    assert!(body.contains(&format!("sidekick-bridge ctl capture {sid:?}")));
-    assert!(body.ends_with("```\n"));
-
-    // 没有原生会话时使用 sid 作为 session 标识，且不写 native/data 行。
-    let body = agent_reference_markdown("sid", "codex", "", "/w", "abcd", None);
-    assert!(body.contains("- Session: `sid`"));
-    assert!(!body.contains("Native conversation"));
-
-    // 落盘 0600。
-    let dir = temp_dir("ref")?;
-    let path = write_agent_reference(&dir.to_string_lossy(), &sid, "claude", "conv-1", "/w", None)
-        .ok_or("应写入引用文件")?;
-    assert!(path.exists());
-    assert!(
-        path.to_string_lossy()
-            .contains("agent-references/12345678.md")
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path)?.permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-    // 无状态目录时不写。
-    assert!(write_agent_reference("", "sid", "claude", "", "/w", None).is_none());
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(())
-}
-
-fn text(role: Role, body: &str) -> Message {
-    Message {
-        role,
-        parts: vec![Part::Text(TextPart {
-            text: body.to_owned(),
-        })],
-        ..Default::default()
-    }
-}
-
-#[test]
-fn collects_last_turns_with_caps() {
-    let mut messages: Vec<Message> = Vec::new();
-    for index in 0..10 {
-        let role = if index % 2 == 0 {
-            Role::User
-        } else {
-            Role::Assistant
-        };
-        messages.push(text(role, &format!("第 {index} 轮 {}", "x".repeat(100))));
-    }
-    // 空消息被跳过。
-    messages.push(text(Role::User, "   "));
-    let context = collect_context_from_messages(&messages);
-    assert!(!context.contains("第 0 轮"), "只保留最近 6 轮");
-    assert!(context.contains("第 9 轮"));
-    assert!(context.contains("[USER] 第 8 轮") || context.contains("[ASSISTANT] 第 9 轮"));
-    assert!(context.len() <= MAX_HANDOVER_CONTEXT_BYTES + 8);
-    // 单轮长度上限。
-    let single = collect_context_from_messages(&[text(Role::User, &"y".repeat(2000))]);
-    // 单轮先按 600 字节截断，再拼 `[USER] ` 前缀。
-    assert!(single.chars().count() <= MAX_HANDOVER_TURN_BYTES + 16);
-
-    assert_eq!(collect_context_from_messages(&[]), "");
-    assert_eq!(collect_context_from_messages(&[text(Role::User, "  ")]), "");
-}
-
-#[test]
-fn capture_context_strips_ansi_and_keeps_tail() {
-    let mut capture = String::new();
-    for index in 0..30 {
-        capture.push_str(&format!("\x1b[32mline {index}\x1b[0m\r\n"));
-    }
-    let context = collect_context_from_capture(&capture);
-    let lines: Vec<&str> = context.lines().collect();
-    assert_eq!(lines.len(), 20, "只保留最后 20 行");
-    assert_eq!(lines[19], "line 29");
-    assert!(!context.contains('\u{1b}'));
-
-    // 空捕获不构成上下文（规则线按基线原样保留）。
-    assert_eq!(collect_context_from_capture(""), "");
-
-    // 超长时取尾部。
-    let long = (0..400)
-        .map(|index| format!("line {index}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let context = collect_context_from_capture(&long);
-    assert!(context.len() <= MAX_HANDOVER_CONTEXT_BYTES + 8);
-    assert!(context.ends_with("line 399"));
-}
-
-#[test]
-fn dedupe_keys_are_semantic() {
-    let first = dedupe_key("s1", "codex", "", "note");
-    assert_eq!(first, dedupe_key("s1", "codex", "", "note"));
-    assert_ne!(first, dedupe_key("s1", "codex", "", "other"));
-    assert_ne!(first, dedupe_key("s1", "claude", "", "note"));
-    assert!(!write_or_none(""));
-}
-
-fn write_or_none(state_dir: &str) -> bool {
-    sidekick_core::bridge::handover::write_agent_reference(
-        state_dir, "sid", "claude", "", "/w", None,
+    std::fs::create_dir_all(&state_dir)?;
+    let cwd = dir.to_string_lossy().into_owned();
+    let sid = sidekick_core::sid::generate_sid(
+        "codex",
+        &cwd,
+        &std::env::var("HOME").unwrap_or_default(),
+        &cwd,
+        Some("12345678"),
     )
-    .is_some()
+    .map_err(|error| format!("sid: {error}"))?;
+    sidekick_core::state::save(
+        &state_dir,
+        &sidekick_core::state::Record {
+            key: sid.clone(),
+            tool: "codex".to_owned(),
+            cwd,
+            instance_id: "12345678".to_owned(),
+            ..Default::default()
+        },
+    )?;
+    let config = BridgeConfig {
+        workspaces: vec![dir.to_string_lossy().into_owned()],
+        tools: vec!["codex".to_owned(), "claude".to_owned()],
+        state_dir: state_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let service = BridgeService::new(config).map_err(|error| format!("config: {error}"))?;
+    Ok(Fixture { service, sid, base })
+}
+
+fn request(source: &str, target_tool: &str) -> HandoverSessionRequest {
+    HandoverSessionRequest {
+        source_session_id: source.to_owned(),
+        target_tool: target_tool.to_owned(),
+        target_session_id: String::new(),
+        cwd: String::new(),
+        handover_note: "继续这个任务".to_owned(),
+        include_context: true,
+    }
+}
+
+#[test]
+fn handover_validates_arguments_and_sources() -> TResult {
+    let fixture = fixture()?;
+    // 空源。
+    match fixture.service.handover_session(&request("", "claude")) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::InvalidArgument),
+        Ok(response) => return Err(format!("空源不应成功: {response:?}").into()),
+    }
+    // 缺目标。
+    match fixture.service.handover_session(&request(&fixture.sid, "")) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::InvalidArgument),
+        Ok(response) => return Err(format!("缺目标不应成功: {response:?}").into()),
+    }
+    // 未知源。
+    match fixture
+        .service
+        .handover_session(&request("ghost", "claude"))
+    {
+        Err(error) => assert_eq!(error.code(), ErrorCode::NotFound),
+        Ok(response) => return Err(format!("未知源不应成功: {response:?}").into()),
+    }
+    // 目标等于源。
+    let mut same = request(&fixture.sid, "");
+    same.target_session_id = fixture.sid.clone();
+    match fixture.service.handover_session(&same) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::InvalidArgument),
+        Ok(response) => return Err(format!("同源目标不应成功: {response:?}").into()),
+    }
+    // 目标会话不存在。
+    let mut missing = request(&fixture.sid, "");
+    missing.target_session_id = "missing-session".to_owned();
+    match fixture.service.handover_session(&missing) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::NotFound),
+        Ok(response) => return Err(format!("未知目标不应成功: {response:?}").into()),
+    }
+    // 备注超长。
+    let mut oversized = request(&fixture.sid, "claude");
+    oversized.handover_note = "x".repeat(32 * 1024 + 1);
+    match fixture.service.handover_session(&oversized) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::InvalidArgument),
+        Ok(response) => return Err(format!("超长备注不应成功: {response:?}").into()),
+    }
+    let _ = std::fs::remove_dir_all(&fixture.base);
+    Ok(())
+}
+
+#[test]
+fn handover_rejects_disabled_target_tool() -> TResult {
+    let fixture = fixture()?;
+    match fixture
+        .service
+        .handover_session(&request(&fixture.sid, "devin"))
+    {
+        Err(error) => assert_eq!(error.code(), ErrorCode::Forbidden),
+        Ok(response) => return Err(format!("未启用工具不应成功: {response:?}").into()),
+    }
+    let _ = std::fs::remove_dir_all(&fixture.base);
+    Ok(())
 }

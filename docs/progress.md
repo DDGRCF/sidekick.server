@@ -988,3 +988,11 @@
 - 证据：`make verify` 退出 0；`tests/bridge_pty_subscribe.rs` 真实 PTY 跑通（订阅 Ack、写入 `echo pty-hello` 读到输出、resize Ack、退订后无输出）。
 - 未测/差异：多观察者/写入所有者、`PtyAttachCounts` 与断线释放策略、终端模式未做。
 - 接力：C3 的 Handover/SwitchToTerminal；C2 的 Pi/OMP 驱动；D2 验收。
+
+## 2026-12-15 · C3 会话交接
+
+- 身份：任务 C3（第四部分），起点提交 692d38e。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/bridge_handover.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`HandoverSession` 校验源/目标/备注；源解析 live Agent 或状态记录并校验工作区；目标为现有会话或按工具启动；提示 = 备注 + 可选上下文（最近 200 条）后经 `input` 投递。
+- 证据：`make verify` 退出 0；新增 2 项测试（空源/缺目标/未知源/同源/未知目标/超长备注；未启用工具拒绝）。
+- 未测/差异：完整交接（真实 Agent 启动 + 投递）、单飞去重、参考文件与审计、`SwitchToTerminal`、所有者模型未做。
+- 接力：`SwitchToTerminal` 与所有者模型；C2 的 Pi/OMP 驱动；D2 验收。

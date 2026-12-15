@@ -578,6 +578,15 @@ pub trait LocalBackend: Send + Sync {
 
     /// 关闭 PTY 会话。
     fn close_pty(&self, _id: &str) {}
+    /// 会话交接（HandoverSession）：把源会话上下文交给目标会话。
+    fn handover_session(
+        &self,
+        _request: &crate::frames::HandoverSessionRequest,
+    ) -> Result<crate::frames::HandoverSessionResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "session handover is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C3：会话交接。`HandoverSession` 经 `LocalBackend` 到 `BridgeService`：校验源/目标/备注，解析源会话（live Agent 或状态记录）并校验工作区，目标可指向现有会话或按工具启动新会话，提示 = 备注 +（可选）最近 200 条消息上下文后投递；单飞、参考文件与 `SwitchToTerminal` 未做。判据见 [设计文档](docs/design-v3.md#c3-会话交接第四部分)。
+
 - C3：PTY 字节流。`STREAM_PTY` 可订阅：`LocalBackend::open_pty/read_pty/close_pty`（`BridgeService` 用 `PtyAttachment` 打开真实 PTY，cwd 校验工作区），20 ms 轮询发 `SessionEvent::PtyOutput`；`PtyWrite`/`PtyResize` 优先作用于 PTY、无 PTY 时回退复用器；退订与连接断开都会关闭 PTY。判据见 [设计文档](docs/design-v3.md#c3-pty-字节流第三部分)。
 
 - C4：`AddWorkspace`。可创建新目录（`parent_path` + `folder_name`，拒绝 `..`/含 `/` 名字）或登记现有目录；`register_workspace` 时追加到运行时工作区列表并写回配置文件（保留其他字段），写回失败回滚；`validate_workspace` 改为动态列表，新增目录立即对浏览/读取/索引/上下文生效。判据见 [设计文档](docs/design-v3.md#c4-添加工作区第五部分)。

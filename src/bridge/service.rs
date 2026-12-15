@@ -1344,6 +1344,85 @@ impl LocalBackend for BridgeService {
         }
     }
 
+    fn handover_session(
+        &self,
+        request: &crate::frames::HandoverSessionRequest,
+    ) -> Result<crate::frames::HandoverSessionResponse, LocalError> {
+        const MAX_NOTE_BYTES: usize = 32 * 1024;
+        let source_sid = request.source_session_id.trim();
+        if source_sid.is_empty() {
+            return Err(LocalError::invalid("source_session_id is required"));
+        }
+        if request.target_tool.trim().is_empty() && request.target_session_id.trim().is_empty() {
+            return Err(LocalError::invalid(
+                "target_tool or target_session_id is required",
+            ));
+        }
+        let note = request.handover_note.trim();
+        if note.len() > MAX_NOTE_BYTES {
+            return Err(LocalError::invalid("handover note too large"));
+        }
+        if !request.target_session_id.trim().is_empty()
+            && request.target_session_id.trim() == source_sid
+        {
+            return Err(LocalError::invalid(
+                "target session must differ from source",
+            ));
+        }
+
+        let (source_tool, source_conv, source_cwd) =
+            resolve_handover_source(&self.agents, &self.state_dir, source_sid)?;
+        let home = crate::home_from_env();
+        let workspace = self
+            .resolve_workspace(&source_cwd, &home)
+            .map_err(|_| LocalError::forbidden("source workspace is not allowlisted"))?;
+
+        // 目标：指向现有会话时必须存在；否则按 target_tool 启动新会话。
+        let target = if !request.target_session_id.trim().is_empty() {
+            let target_id = request.target_session_id.trim();
+            let agent = { lock(&self.agents).get(target_id).cloned() };
+            match agent {
+                Some(agent) => agent.agent().session().proto_session(),
+                None => return Err(LocalError::not_found("target session not found")),
+            }
+        } else {
+            self.start_session(
+                request.target_tool.trim(),
+                &workspace.to_string_lossy(),
+                "",
+                "",
+            )?
+        };
+
+        let mut prompt = note.to_owned();
+        if request.include_context {
+            let context = {
+                let agents = lock(&self.agents);
+                live_session(&agents, &source_tool, &source_conv)
+                    .map(|session| {
+                        crate::bridge::handover::collect_context_from_messages(
+                            &session.messages(0, 200),
+                        )
+                    })
+                    .unwrap_or_default()
+            };
+            if !context.trim().is_empty() {
+                if !prompt.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(&context);
+            }
+        }
+        if prompt.is_empty() {
+            return Err(LocalError::invalid("handover note or context is required"));
+        }
+        self.input(&target.id, &prompt, true)?;
+        Ok(crate::frames::HandoverSessionResponse {
+            target_session: Some(Box::new(target)),
+            handed_over_prompt: prompt,
+        })
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
@@ -1367,6 +1446,23 @@ fn run_git(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
         return None;
     }
     Some(output.stdout)
+}
+
+fn resolve_handover_source(
+    agents: &Mutex<HashMap<String, ManagedAgent>>,
+    state_dir: &std::path::Path,
+    source_sid: &str,
+) -> Result<(String, String, String), LocalError> {
+    let agent = { lock(agents).get(source_sid).cloned() };
+    if let Some(agent) = agent {
+        let session = agent.agent().session();
+        return Ok((session.tool(), session.conversation_id(), session.cwd()));
+    }
+    let record = crate::state::list(state_dir)
+        .ok()
+        .and_then(|records| records.into_iter().find(|record| record.key == source_sid))
+        .ok_or_else(|| LocalError::not_found("source session workspace not found"))?;
+    Ok((record.tool, String::new(), record.cwd))
 }
 
 fn resolve_session_cwd(

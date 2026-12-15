@@ -35,16 +35,12 @@ ls docs/design-v3.md src/bridge/service.rs src/bridge/remote_handler/connection.
 | 完成 | A3 长会话内存 | A1 后 | session、history/incremental（见 progress.md 2026-12-15 A3） |
 | 完成 | B1 配对公钥保存失败 | 可独立 | relayclient/client、noise/peers（见 progress.md 2026-12-15 B1） |
 | 完成 | B3 Relay 背压与退出 | 可独立 | relayhub、relay/server（见 progress.md 2026-12-15 B3） |
-| P0 | A2 慢任务与心跳 | 可与 A1 分开设计 | relayclient/router、remote_handler/connection |
-| P0 | A3 长会话内存 | A1 确定序号与补页规则 | session、history、订阅 |
-| P0 | B1 配对失败处理 | 可独立先做 | relayclient/client、noise/peers |
 | P1 | B2 WSS、认证与首次配对 | B1，依赖审查通过 | net、creds、relayclient/transport、CLI |
-| P1 | B3 Relay 背压与退出 | 可独立先做 | relayhub、relay/server、Relay 入口 |
 | P1 | C1 Android V3 | 可先搭建独立分支，A1 后定稿 | Android 仓库 |
-| 进行中 | C2 Agent 与会话功能 | A2 接口稳定 | runtime、Bridge 服务（远端 9 个帧与命令缓存已接线，Pi/OMP 驱动未做） |
-| 进行中 | C3 终端和交接 | A2，C1 配合 | mux、pty_stream、handover（PtyWrite/PtyResize、Screen 与 PTY 流已接线；交接与所有者模型未做） |
+| 进行中 | C2 Agent 与会话功能 | A2 接口稳定 | runtime、Bridge 服务（远端 9 个帧与命令缓存已接线；Pi/OMP 原生驱动未做） |
+| 进行中 | C3 终端和交接 | A2，C1 配合 | mux、pty_stream、handover（PtyWrite/PtyResize、Screen/PTY 流与交接校验已接线；SwitchToTerminal 与所有者模型未做） |
 | 进行中 | C4 文件、附件与工作区 | A2，C1 配合 | ListDir/ReadFile、UploadMedia/GetMedia、ListFiles、GetWorkspaceContext、BrowseHostDirs、OpenInNvim、AddWorkspace 已接线 |
-| P2 | D1 工具及运维缺口 | 与协议生成改动错开 | tools、CLI、管理端、文档 |
+| 进行中 | D1 工具及运维缺口 | 与协议生成改动错开 | 生成器已改 Rust、管理端挂载、信号退出已接；CLI/ctl 核对与真实执行路径未做 |
 | 收尾 | D2 联调与替换评估 | 各模块提交验收证据 | tests、fixtures、验证记录 |
 
 单人按表顺序推进。多人时先在进度页写任务号、负责人、可写文件和预计交付。协议变更由当轮协议负责人统一编辑 proto、生成器、frames 和样本。共用的 service.rs、local_rpc.rs、remote_handler.rs 同时只由一人接线，其余人先交模块接口和夹具。所有工作树共用一条构建队列。

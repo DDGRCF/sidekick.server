@@ -240,3 +240,14 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **读取**：20 ms 轮询 `read_pty`（每次最多 64 KiB），读到数据即发 `SessionEvent::PtyOutput{data, cols, rows}`（经 `ChatSeqTracker` 盖戳与 V3 校验）；读失败丢弃订阅。
 - **写入/尺寸**：`PtyWrite` 优先写 PTY（无 PTY 时回退到复用器字面粘贴）；`PtyResize` 优先 `PtyAttachment::resize`（`resolve_resize` 夹取），无 PTY 时回退 `resize-window`。
 - **未完成**：多观察者/写入所有者模型、本地 attach 计数（`PtyAttachCounts`）与断线释放策略、shell 注入与终端模式细节。
+
+## C3 会话交接（第四部分）
+
+复现：`HandoverSession` 之前落到 `_ => unsupported`，App 无法把当前工作交给另一个工具会话。
+
+- **契约**：`LocalBackend::handover_session`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `HandoverSessionResp`。
+- **校验**：`source_session_id` 必填；`target_tool` 与 `target_session_id` 至少一个；目标不得等于源；备注上限 32 KiB。
+- **源解析**：先查 live Agent（tool/conversation/cwd），否则查状态目录记录；cwd 必须通过工作区校验（越界 `FORBIDDEN`）。
+- **目标**：指定 `target_session_id` 时必须存在且可恢复；否则按 `target_tool` 启动新会话（工具必须启用，否则 `FORBIDDEN`）。
+- **提示**：备注 +（`include_context` 时）源会话最近 200 条消息的上下文；两者都空则 `INVALID_ARGUMENT`；提示通过 `input` 投递。
+- **未完成**：请求单飞去重（重试不重新启动）、`write_agent_reference` 参考文件与审计、`SwitchToTerminal`、所有者/观察者与断线释放；完整交接需要真实 Agent 进程，当前只覆盖校验与选择路径。
