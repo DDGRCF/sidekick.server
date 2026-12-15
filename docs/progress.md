@@ -639,3 +639,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_service_logic.rs` 11 项：工作区、Markdown 预览、截断边界、最终散文判定、活动推断矩阵（11 种输入）、转录细化六分支、打分排序、去重四场景、映射/盖章/按键摘要、复用器错误映射。测试总数 502。
 - 未测/差异：`Service` 实体（会话扫描、runtime/mux/history 编排、RPC 分发、审计）仍待与 `remote.go` 一起迁移。
 - 下一项：`bridge/remote.go` 的纯逻辑（帧分发与请求处理不依赖 Glue 的部分）。
+
+## 2026-12-14 · P5.34 remote.go 纯逻辑
+
+- 任务与基线：起始 HEAD 为 6bb4515。从 `internal/bridge/remote.go` 抽出超时表、摘要、订阅计划与事件/草稿盖章。
+- 实现：`src/bridge/remote_logic.rs`。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_remote_logic.rs` 7 项：超时表 21 种 body、FNV 向量、订阅计划 6 种、能力校验与盖章、事件/回合/重置/缺 conversation_id 状态机、草稿单调修订、对端隔离。测试总数 509。
+- 未测/差异：`RemoteHandler` 实体（processFrame 分发、订阅生命周期、屏幕/消息/RPC 流）待与 `Service` 一起迁移。
+- 下一项：`cmd/sidekick-bridge/main.go` 与 `cmd/sidekick-relay/main.go` 的启动编排（需要 Service/HTTP 骨架）；先做 `bridge/leases.go`、`workspace_context.rs` 余下或 `operations` 收尾等小文件。

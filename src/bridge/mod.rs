@@ -17,6 +17,7 @@ pub mod proc_conv;
 pub mod prose_tail;
 pub mod pty_stream;
 pub mod push_watcher;
+pub mod remote_logic;
 pub mod runtime_bridge;
 pub mod service_logic;
 pub mod socket;
