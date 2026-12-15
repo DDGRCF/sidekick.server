@@ -671,3 +671,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/cli_args.rs` 5 项：命令路由 12 种、通用标志解析 12 种（含布尔六写法与三种错误）、serve/socket 与配置路径、ctl 默认值与覆盖及数字校验、login/enroll/relay。测试总数 525。
 - 未测/差异：`main` 的进程编排（serve 的守护进程/signal、login 的设备码轮询与 QR、enroll 的 socket 交互）依赖尚未迁移的 `Service`/`RemoteHandler`/`SocketServer` 实体。
 - 下一项：`Service` 与 `RemoteHandler` 实体接线（剩余最大的两块），或 `qr.go` 的二维码编码。
+
+## 2026-12-14 · P5.38 二维码渲染
+
+- 任务与基线：起始 HEAD 为 ac953c7。对照 `internal/bridge/qr.go`（ASCII 半块渲染 + PNG 写出）。
+- 实现：`src/bridge/qr.rs`；新增依赖 `qrcode = "0.14.1"`（EC level M，自动选版本，此前因无 crate 记的阻塞已解除）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_qr.rs` 4 项：ASCII 形状/字符集/稳定性/空载荷拒绝、定位图形两条半块行、PNG 尺寸/纯黑白/10 像素块对齐、文件权限 0600 与 PNG magic。测试总数 529。
+- 未测/差异：`qrcode` crate 的掩码选择与 `boombuler/barcode` 未必逐模块一致（二维码矩阵可能不同但均可扫），ASCII 图案因此不保证与 Go 基线逐字符相同。
+- 下一项：`Service` 与 `RemoteHandler` 实体接线（剩余最大两块）。
