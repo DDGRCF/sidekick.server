@@ -195,6 +195,10 @@ impl AuthServer {
     }
 
     fn dispatch(&self, request: &HttpRequest, peer_addr: &str) -> HttpResponse {
+        // 管理界面是静态资源，不参与 bearer/admin 校验（与基线挂载方式一致）。
+        if crate::auth::admin_ui::is_admin_ui_path(&request.path) {
+            return crate::auth::admin_ui::serve(&request.path);
+        }
         let Some(matched) = match_route(&request.method, &request.path) else {
             return error_response(404, "not_found", "route not found");
         };

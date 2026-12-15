@@ -948,3 +948,11 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（真实目录浏览/隐藏开关/越界拒绝；帧路由）。
 - 未测/差异：`AddWorkspace`（可变配置与持久化）和 `OpenInNvim`（外部进程）未接。
 - 接力：C4 剩余（AddWorkspace/OpenInNvim），C3 剩余（PTY 流与交接），D1 剩余（CLI/静态资源）。
+
+## 2026-12-15 · D1 管理端静态界面
+
+- 身份：任务 D1（第二部分），起点提交 b16a1dd。修改文件：`src/auth/{mod,admin_ui,handlers}.rs`、`tests/auth_admin_ui.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`admin_ui` 模块提供前缀判断与未构建页；`dispatch` 在鉴权前识别 `/admin/ui`（边界按 `/`），静态资源不做 bearer 校验；返回 `200 text/html` 且不读文件系统，路径穿越无泄露。
+- 证据：`make verify` 退出 0；新增 2 项测试（任意子路径返回未构建页且回显请求号、前缀边界 `/admin/uix` 404、方法无关）。
+- 未测/差异：真正的 `dist` 静态资源未嵌入（需要前端导出与 build 脚本）；管理界面本身未联调。
+- 接力：D1 剩余（CLI 入口完善、ctl 能力核对），C3 剩余（PTY 流与交接），C2 的 Pi/OMP 驱动。

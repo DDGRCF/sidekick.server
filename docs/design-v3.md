@@ -195,3 +195,11 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **允许根**：`workspace_manage::allowed_host_browse_roots` 只给 home 与已登记工作区（解析软链接、去重、只留目录）；空路径回落到 home 或首个根，越界路径返回 `FORBIDDEN`。
 - **条目**：只列目录，默认跳过隐藏目录（`include_hidden` 可开），`is_workspace` 按允许根匹配，`is_git_repo` 看 `.git` 存在。
 - **未完成**：`AddWorkspace`（需要可变配置/持久化）与 `OpenInNvim`（外部 nvim 进程）；主机浏览的权限边界仍以 home/工作区为准。
+
+## D1 管理端静态界面
+
+复现：基线把 Next.js 静态导出嵌进 Go 二进制并挂在 `/admin/ui/*`；Rust 侧该前缀落到普通路由（404/501 或 bearer 校验），管理界面直接不可达。
+
+- **挂载**：`dispatch` 在任何鉴权/管理员校验之前识别 `/admin/ui` 及其子路径（前缀边界按 `/` 判断，`/admin/uix` 不算），静态资源不参与 bearer 校验（与基线 `r.Any` 挂载一致）。
+- **缺少资源**：Rust 二进制暂未打包前端，所有路径返回与基线一致的「admin UI 未构建」说明页（`200 text/html`），不读文件系统，因此路径穿越不会泄露主机文件。
+- **未完成**：真正的 `dist` 资源嵌入（需要 `make admin-ui` 的静态导出与 build 脚本接入）；当前只保证路由可见与安全行为。

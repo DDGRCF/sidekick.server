@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- D1：管理端静态界面。`/admin/ui` 及其子路径在鉴权之前挂载，静态资源不做 bearer 校验；二进制暂未打包前端时返回与基线一致的「admin UI 未构建」页（不读文件系统，路径穿越无泄露）。判据见 [设计文档](docs/design-v3.md#d1-管理端静态界面)。
+
 - C4：主机目录浏览。`BrowseHostDirs` 经 `LocalBackend` 到 `BridgeService`：允许根 = home + 已登记工作区（解析软链接/去重/仅目录），越界返回 `FORBIDDEN`；只列目录、默认隐藏 `.` 目录，标记工作区与 git 仓库。判据见 [设计文档](docs/design-v3.md#c4-主机目录浏览第三部分)。
 
 - C3：屏幕订阅。`Subscribe` 的 `STREAM_SCREEN` 改为可订阅：`LocalBackend::capture_screen`（`BridgeService` 走 `mux.capture`），每 120 ms 轮询、按 ANSI 哈希去重、内容变化才发 `SessionEvent::Screen` 并递增 `revision`；`Unsubscribe` 同时移除屏幕订阅，只有屏幕流时不占消息订阅配额。判据见 [设计文档](docs/design-v3.md#c3-屏幕订阅第二部分)。
