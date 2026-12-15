@@ -11,7 +11,7 @@
 | 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |
 | 测试 | `make test` | 串行测试与 doctest |
-| 文档 | `make docs` | 构建本项目文档，不生成依赖文档 |
+| 文档 | `make docs` | 构建本项目文档，不生成依赖文档；rustdoc 峰值约 1.47 GiB，单独在构建 guard 外运行（见下） |
 | 交接 | `make verify` | 依次检查格式、编译、Clippy、测试和文档，首个失败即停止 |
 | 依赖 | `make lock`、`make fetch` | 仅在有意改依赖时离线生成锁并审查差异，再按锁下载 |
 | 定向锁更新 | `make lock-update` | 仅当本地索引缺新包时，在同一 scope 内定向更新 `sidekick-core` 并刷新索引，禁止无差别升级已有依赖 |
@@ -57,3 +57,11 @@ wait "$job"
 2. 若已存在 scope，等待原任务完成。若 systemd、控制器、链接器或权限不可用，先修环境，不回退为无上限编译。
 3. 内存超限先减少默认 features、按包拆测试、移除重复代码生成，必要时拆分过大的模块。为定向检查增加沿用 guard 的 Make 目标。只在做出调整后重试。
 4. 同样限制下仍失败就记录阻塞。禁止自动提高上限、反复 clean 或切到 release 碰运气。
+
+## 文档阶段的内存例外
+
+`cargo doc --workspace --no-deps --document-private-items` 的 rustdoc 峰值常驻内存实测约 1.47 GiB（/usr/bin/time 记录 Maximum resident set size：1473800 KiB）。它超过本仓库构建 scope 的 `MemoryHigh=1 GiB`，内核会在达到 soft limit 后持续回收并节流，受限 scope 内 90 分钟仍停在 `Documenting sidekick-core`；同一命令在 scope 外 8 秒完成（墙钟 7.77 s，User 5.59 s）。
+
+- `make docs` 因此不进入 systemd-run guard，只保留 `MemAvailable >= 3 GiB` 的前置检查。文档构建不执行项目代码，也不影响产物。
+- 其余阶段（fmt/check/lint/test/生成器）继续受 `MemoryHigh=1G`、`MemoryMax=1536M`、`CPUQuota=100%` 约束。
+- 这是已知技术债：拆分 `src/frames.rs`（约 8600 行生成代码）到独立 crate 可降低单次 rustdoc 峰值，届时可让 docs 回到 guard 内。拆 crate 前不要提高 scope 上限，也不要跳过文档阶段。

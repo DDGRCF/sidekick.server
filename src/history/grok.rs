@@ -19,7 +19,7 @@ use crate::history::incremental::{IncrementalState, TranscriptCache};
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, env_or, expand_home,
-    json_string, last_preview, paginate, parse_timestamp, preview, truncate_output,
+    json_string, last_preview, parse_timestamp, preview, truncate_output,
 };
 
 /// Grok Build 解析器。
@@ -624,22 +624,18 @@ impl Parser for GrokParser {
         Err(HistoryError::NotFound)
     }
 
-    fn messages(
+    fn snapshot(
         &self,
         handle: &Handle,
-        after_seq: u64,
-        before_seq: u64,
-        limit: u32,
         cache: &TranscriptCache,
-    ) -> Result<(Vec<Message>, bool), HistoryError> {
+    ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
         let default_ts = grok_mtime_ms(&handle.path);
-        let messages = cache.messages("grok", &handle.path, move || {
+        cache.snapshot("grok", &handle.path, move || {
             Box::new(GrokState {
                 default_ts_ms: default_ts,
                 ..Default::default()
             })
-        })?;
-        Ok(paginate(&messages, after_seq, before_seq, limit))
+        })
     }
 
     fn watch(

@@ -38,6 +38,7 @@ pub mod quota_claude;
 pub mod quota_devin;
 pub mod quota_opencode;
 pub mod quota_providers;
+pub(crate) mod response;
 pub mod standard;
 pub mod timefmt;
 pub mod usage;
@@ -132,6 +133,8 @@ pub trait ChildProcess: Send {
 /// 一条会话事件（驱动事件落到状态机之前的形态）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum DriverEvent {
+    /// 仅更新运行状态，保留已有配置。
+    Running(bool),
     /// 已提交消息。
     Message(Box<Message>),
     /// 流式草稿。
@@ -156,6 +159,7 @@ pub struct AgentSession {
     writer: Mutex<Option<Box<dyn ChildProcess>>>,
     driver: Mutex<Box<dyn driver::Driver>>,
     closed: AtomicBool,
+    responding: Mutex<()>,
     /// 等待 JSON-RPC 响应的调用方（id → 结果通道）。
     pending: Mutex<
         std::collections::HashMap<
@@ -180,13 +184,14 @@ impl AgentSession {
         let now_ms = spec.now_ms;
         let session = Arc::new(SingleSession::new(spec.session_spec(), now_ms));
         if !spec.initial_messages.is_empty() {
-            session.seed_messages(spec.initial_messages.clone(), now_ms);
+            session.seed_messages(spec.initial_messages, now_ms);
         }
         let agent = Arc::new(Self {
             inner: Arc::clone(&session),
             writer: Mutex::new(Some(writer)),
             driver: Mutex::new(driver),
             closed: AtomicBool::new(false),
+            responding: Mutex::new(()),
             pending: Mutex::new(std::collections::HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
         });
@@ -202,6 +207,7 @@ impl AgentSession {
             agent.apply(vec![DriverEvent::Error(err.to_string())], now_ms);
         }
 
+        let started = std::time::Instant::now();
         let agent_thread = Arc::clone(&agent);
         std::thread::spawn(move || {
             let mut raw: Vec<u8> = Vec::new();
@@ -248,7 +254,9 @@ impl AgentSession {
                 let fatal = events
                     .iter()
                     .any(|event| matches!(event, DriverEvent::Error(_) | DriverEvent::Closed(_)));
-                agent_thread.apply(events, now_ms);
+                let event_ms = now_ms
+                    .saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+                agent_thread.apply(events, event_ms);
                 if fatal {
                     break;
                 }
@@ -286,15 +294,8 @@ impl AgentSession {
     pub fn apply(&self, events: Vec<DriverEvent>, now_ms: i64) {
         for event in events {
             match event {
-                DriverEvent::Message(message) => {
-                    self.inner.append_message(
-                        message.role,
-                        &message.id,
-                        &message.model,
-                        message.parts,
-                        now_ms,
-                    );
-                }
+                DriverEvent::Running(running) => self.inner.set_running(running, now_ms),
+                DriverEvent::Message(message) => self.inner.apply_runtime_message(*message, now_ms),
                 DriverEvent::Draft(draft) => {
                     self.inner.update_draft_coalesced(*draft, now_ms);
                 }

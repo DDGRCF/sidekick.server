@@ -96,30 +96,84 @@ pub struct PendingPermission {
 /// ACP 驱动的翻译状态。
 pub struct AcpDriver {
     spec: AcpSpec,
+    loading_history: bool,
+    active_prompt: Option<ActivePrompt>,
     session_id: String,
     model: String,
     thinking: String,
     text: String,
     status: String,
-    /// 工具调用 id → 已发出的调用消息 id。
-    tool_messages: std::collections::HashMap<String, String>,
+    /// 当前轮已发出的工具调用 ID。
+    tool_messages: std::collections::HashSet<String>,
     /// 运行时请求 id → 待回复权限。
     permissions: std::collections::HashMap<String, PendingPermission>,
     /// 上下文用量（used, size）。
     usage: Option<(u64, u64)>,
 }
 
+#[derive(Clone, Debug)]
+struct ActivePrompt {
+    id: String,
+    input: Option<String>,
+    segment: u64,
+}
+
 impl AcpDriver {
+    fn commit_segment(&mut self, events: &mut Vec<DriverEvent>) {
+        let Some(turn) = self.active_prompt.as_mut() else {
+            return;
+        };
+        if self.text.is_empty() && self.thinking.is_empty() {
+            return;
+        }
+        turn.segment += 1;
+        let mut parts = Vec::new();
+        if !self.thinking.is_empty() {
+            parts.push(Part::Thinking(crate::frames::ThinkingPart {
+                text: std::mem::take(&mut self.thinking),
+            }));
+        }
+        if !self.text.is_empty() {
+            parts.push(Part::Text(crate::frames::TextPart {
+                text: std::mem::take(&mut self.text),
+            }));
+        }
+        events.push(DriverEvent::Message(Box::new(Message {
+            id: format!("acp-{}-{}", turn.id, turn.segment),
+            role: Role::Assistant,
+            model: self.model.clone(),
+            parts,
+            ..Default::default()
+        })));
+    }
+
+    fn accept_input(&mut self, events: &mut Vec<DriverEvent>) {
+        if let Some(turn) = self.active_prompt.as_mut()
+            && let Some(text) = turn.input.take()
+        {
+            events.push(DriverEvent::Message(Box::new(super::text_message(
+                &format!("acp-user-{}", turn.id),
+                Role::User,
+                &text,
+                "",
+                0,
+            ))));
+            events.push(DriverEvent::Running(true));
+        }
+    }
+
     /// 按工具创建驱动。
     pub fn new(spec: AcpSpec) -> Self {
         Self {
             spec,
+            loading_history: false,
+            active_prompt: None,
             session_id: String::new(),
             model: String::new(),
             thinking: String::new(),
             text: String::new(),
             status: String::new(),
-            tool_messages: std::collections::HashMap::new(),
+            tool_messages: std::collections::HashSet::new(),
             permissions: std::collections::HashMap::new(),
             usage: None,
         }
@@ -262,19 +316,10 @@ impl AcpDriver {
     /// 组装权限回复：把决策 id 映射回对方的 optionId。
     pub fn permission_response_line(&self, request_id: &str, decision: &str) -> Option<String> {
         let pending = self.permissions.get(request_id)?;
-        let option_id = pending
-            .options
-            .iter()
-            .find(|(key, _)| key == decision)
-            .map(|(_, value)| value.clone())
-            .or_else(|| {
-                // 未知决策不能瞎猜：唯一选项时才回退。
-                if pending.options.len() == 1 {
-                    pending.options.first().map(|(_, value)| value.clone())
-                } else {
-                    None
-                }
-            })?;
+        if decision == "cancel" {
+            return Some(json!({"jsonrpc":"2.0","id":pending.rpc_id,"result":{"outcome":{"outcome":"cancelled"}}}).to_string());
+        }
+        let (_, option_id) = pending.options.iter().find(|(key, _)| key == decision)?;
         Some(
             json!({
                 "jsonrpc": "2.0",
@@ -312,6 +357,10 @@ impl AcpDriver {
             .get("sessionUpdate")
             .and_then(Value::as_str)
             .unwrap_or("");
+        // session/load 会回放已从 Provider 装入的正文与工具，不能再次提交。
+        if self.loading_history && kind != "usage_update" {
+            return;
+        }
         match kind {
             "agent_thought_chunk" => {
                 let text = extract_text(update.get("content")).unwrap_or_default();
@@ -337,6 +386,7 @@ impl AcpDriver {
                 if call_id.is_empty() {
                     return;
                 }
+                self.commit_segment(events);
                 let name = update
                     .get("title")
                     .and_then(Value::as_str)
@@ -347,8 +397,7 @@ impl AcpDriver {
                     .get("rawInput")
                     .map(|value| value.to_string())
                     .unwrap_or_default();
-                self.tool_messages
-                    .insert(call_id.to_owned(), format!("{call_id}-call"));
+                self.tool_messages.insert(call_id.to_owned());
                 events.push(DriverEvent::Message(Box::new(Message {
                     id: format!("{call_id}-call"),
                     role: Role::Assistant,
@@ -376,20 +425,26 @@ impl AcpDriver {
                 let status = match status_text {
                     "failed" => ToolCallStatus::Failed,
                     "completed" => ToolCallStatus::Completed,
-                    _ => ToolCallStatus::Running,
+                    "pending" | "in_progress" => ToolCallStatus::Running,
+                    _ => ToolCallStatus::Unspecified,
                 };
-                if let Some(name) = update
+                let name = update
                     .get("title")
                     .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                {
+                    .unwrap_or_default();
+                if self.tool_messages.contains(call_id) || !name.is_empty() {
+                    self.tool_messages.insert(call_id.to_owned());
                     events.push(DriverEvent::Message(Box::new(Message {
                         id: format!("{call_id}-call"),
                         role: Role::Assistant,
                         parts: vec![Part::ToolCall(ToolCallPart {
                             call_id: call_id.to_owned(),
                             name: name.to_owned(),
-                            input_json: String::new(),
+                            input_json: update
+                                .get("rawInput")
+                                .filter(|v| !v.is_null())
+                                .map(Value::to_string)
+                                .unwrap_or_default(),
                             status,
                         })],
                         model: self.model.clone(),
@@ -543,8 +598,10 @@ impl AcpSession {
     ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
         let resume = spec.resume_conversation.clone();
         let cwd = spec.cwd.clone();
-        let agent =
-            crate::runtime::AgentSession::start(spec, Box::new(AcpDriver::new(acp)), child, stdout);
+        let mut driver = AcpDriver::new(acp);
+        driver.loading_history = !resume.is_empty();
+        driver.set_session_id(&resume);
+        let agent = crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout);
         let initialize_id = agent.next_request_id();
         if let Err(err) = agent.rpc_request(
             &AcpDriver::initialize_line(&initialize_id.to_string()),
@@ -591,15 +648,33 @@ impl AcpSession {
             driver
                 .as_any_mut()
                 .and_then(|any| any.downcast_mut::<AcpDriver>())
-                .and_then(|driver| driver.apply_session_response(&response))
+                .and_then(|driver| {
+                    driver.loading_history = false;
+                    driver.apply_session_response(&response)
+                })
         });
-        if applied.is_none() {
+        let bound = applied.or_else(|| {
+            if resume.is_empty() || response.get("result").is_none() {
+                return None;
+            }
+            agent.with_driver(|driver| {
+                driver
+                    .as_any_mut()?
+                    .downcast_mut::<AcpDriver>()
+                    .map(|driver| driver.set_session_id(&resume))
+            })?;
+            Some(resume.clone())
+        });
+        let Some(bound) =
+            bound.filter(|id| !id.trim().is_empty() && (resume.is_empty() || *id == resume))
+        else {
             agent.close("acp session response missing id");
             return Err(crate::runtime::RuntimeError::Unsupported(format!(
                 "{} session response missing sessionId",
                 acp.tool
             )));
-        }
+        };
+        agent.session().set_conversation_id(&bound, 0);
         Ok(std::sync::Arc::new(Self { agent, timeout }))
     }
 
@@ -617,6 +692,32 @@ impl AcpSession {
                 .map(|driver| driver.session_id().to_owned())
                 .unwrap_or_default()
         })
+    }
+
+    /// Bridge 仅等待管道写入，完整轮次交给读取线程收尾，以便继续接收审批。
+    pub(crate) fn submit_prompt(&self, text: &str) -> Result<(), super::RuntimeError> {
+        let id = self.agent.next_request_id().to_string();
+        let line = self
+            .agent
+            .with_driver(|driver| {
+                let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
+                if driver.active_prompt.is_some() {
+                    return None;
+                }
+                driver.active_prompt = Some(ActivePrompt {
+                    id: id.clone(),
+                    input: Some(text.to_owned()),
+                    segment: 0,
+                });
+                driver.tool_messages.clear();
+                Some(driver.prompt_line(&id, text))
+            })
+            .ok_or_else(|| super::RuntimeError::Unsupported("ACP turn in progress".into()))?;
+        if let Err(err) = self.agent.write_raw(&line) {
+            self.agent.close("ACP prompt write failed");
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// 发送一轮输入（`session/prompt`，等待响应表示本轮结束）。
@@ -675,27 +776,7 @@ impl AcpSession {
         request_id: &str,
         decision: &str,
     ) -> Result<(), crate::runtime::RuntimeError> {
-        let line = self.agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<AcpDriver>())
-                .and_then(|driver| driver.permission_response_line(request_id, decision))
-        });
-        let Some(line) = line else {
-            return Err(crate::runtime::RuntimeError::Unsupported(format!(
-                "unknown permission request {request_id}"
-            )));
-        };
-        self.agent.write_raw(&line)?;
-        self.agent.with_driver(|driver| {
-            if let Some(driver) = driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<AcpDriver>())
-            {
-                driver.forget_permission(request_id);
-            }
-        });
-        Ok(())
+        self.agent.respond_decision(request_id, decision)
     }
 
     /// 关闭会话与子进程。
@@ -731,6 +812,24 @@ impl AcpSession {
 }
 
 impl Driver for AcpDriver {
+    fn encode_response(
+        &self,
+        pending: &RuntimeRequest,
+        reply: &crate::frames::RespondRuntimeRequestResponse,
+    ) -> Option<String> {
+        use crate::frames::RespondRuntimeRequestResponse as Reply;
+
+        match reply {
+            Reply::Approval(a) if a.feedback.is_empty() => {
+                self.permission_response_line(&pending.request_id, &a.decision)
+            }
+            Reply::Cancel(_) => self.permission_response_line(&pending.request_id, "cancel"),
+            _ => None,
+        }
+    }
+    fn finish_response(&mut self, id: &str) {
+        self.forget_permission(id);
+    }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
@@ -743,11 +842,12 @@ impl Driver for AcpDriver {
         if value.get("result").is_none() && value.get("error").is_none() {
             return None;
         }
-        value.get("id").and_then(|id| match id {
+        let key = value.get("id").and_then(|id| match id {
             Value::String(text) => Some(text.clone()),
             Value::Number(number) => Some(number.to_string()),
             _ => None,
-        })
+        })?;
+        (!self.active_prompt.as_ref().is_some_and(|p| p.id == key)).then_some(key)
     }
 
     fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
@@ -756,8 +856,42 @@ impl Driver for AcpDriver {
         };
         let mut events = Vec::new();
         let Some(method) = value.get("method").and_then(Value::as_str) else {
+            if self
+                .active_prompt
+                .as_ref()
+                .is_some_and(|turn| value["id"] == turn.id)
+                && (value.get("result").is_some() || value.get("error").is_some())
+            {
+                self.accept_input(&mut events);
+                self.commit_segment(&mut events);
+                if value.get("error").is_some() {
+                    events.push(DriverEvent::Message(Box::new(super::text_message(
+                        "",
+                        Role::System,
+                        "Agent 未能完成本轮请求",
+                        "",
+                        0,
+                    ))));
+                }
+                self.active_prompt = None;
+                self.status.clear();
+                events.push(DriverEvent::Draft(Box::new(StreamingDraft {
+                    active: false,
+                    ..Default::default()
+                })));
+                events.push(DriverEvent::Running(false));
+            }
             return events;
         };
+        if matches!(method, "session/update" | "session/request_permission") {
+            if let Some(sid) = value["params"]["sessionId"].as_str()
+                && !self.session_id.is_empty()
+                && sid != self.session_id
+            {
+                return events;
+            }
+            self.accept_input(&mut events);
+        }
         if value.get("id").is_some() {
             if method == "session/request_permission" {
                 self.handle_permission_request(&value, &mut events);

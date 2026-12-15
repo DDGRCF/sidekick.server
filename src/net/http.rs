@@ -142,6 +142,10 @@ impl HttpResponse {
         if !has_type && !self.body.is_empty() {
             out.push_str("Content-Type: application/octet-stream\r\n");
         }
+        if self.status == 101 {
+            out.push_str("\r\n");
+            return out.into_bytes();
+        }
         out.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
         out.push_str("Connection: close\r\n\r\n");
         let mut bytes = out.into_bytes();
@@ -189,10 +193,16 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
             }
         })
         .unwrap_or(0);
+    if content_length > 8 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP body too large",
+        ));
+    }
     while buffer.len() < head_end + content_length {
         let read = stream.read(&mut chunk)?;
         if read == 0 {
-            break;
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         buffer.extend_from_slice(&chunk[..read]);
     }

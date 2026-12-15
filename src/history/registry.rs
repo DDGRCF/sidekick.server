@@ -23,6 +23,21 @@ use crate::history::opencode::OpenCodeParser;
 use crate::history::tree::TreeJsonlParser;
 use crate::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg, normalize_tool};
 
+/// 历史分页的带锚点结果（比元组多 cwd 与改写标记）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnchoredHistoryPage {
+    /// 本页消息（改写时是当前尾窗）。
+    pub messages: Vec<Message>,
+    /// 是否还有更多消息。
+    pub has_more: bool,
+    /// 当前快照的最新序号。
+    pub latest_seq: u64,
+    /// 会话工作目录。
+    pub cwd: String,
+    /// 是否因锚点不匹配判定为历史改写。
+    pub rewritten: bool,
+}
+
 /// 聚合列表缓存有效期（毫秒），与基线 `historyListCacheTTL` 一致。
 const LIST_CACHE_TTL_MS: i64 = 2_000;
 /// 列表默认条目数。
@@ -193,6 +208,16 @@ impl Registry {
         Err(HistoryError::NotFound)
     }
 
+    pub(crate) fn snapshot(
+        &self,
+        handle: &Handle,
+    ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
+        let parser = self
+            .parser(&handle.provider)
+            .ok_or_else(|| HistoryError::UnsupportedTool(handle.provider.clone()))?;
+        parser.snapshot(handle, &self.transcripts)
+    }
+
     /// 读取消息窗口并返回会话最新序号与 cwd（用于 reset 检测与媒体补全）。
     ///
     /// # Errors
@@ -205,20 +230,50 @@ impl Registry {
         before_seq: u64,
         limit: u32,
     ) -> Result<(Vec<Message>, bool, u64, String), HistoryError> {
+        let page =
+            self.get_messages_page_anchored(tool, conv_id, after_seq, before_seq, limit, None)?;
+        Ok((page.messages, page.has_more, page.latest_seq, page.cwd))
+    }
+
+    /// 带历史锚点的分页：同一快照上校验锚点并取窗口。
+    ///
+    /// 锚点不匹配时判定改写，返回当前尾窗与 `rewritten = true`，
+    /// 分页游标（after/before）不再用于旧链。
+    ///
+    /// # Errors
+    /// 会话定位或解析失败时返回错误。
+    pub fn get_messages_page_anchored(
+        &self,
+        tool: &str,
+        conv_id: &str,
+        after_seq: u64,
+        before_seq: u64,
+        limit: u32,
+        anchor: Option<&super::MessageAnchor>,
+    ) -> Result<AnchoredHistoryPage, HistoryError> {
         let (handle, parser) = self.find(tool, conv_id)?;
-        let (messages, more) =
-            parser.messages(&handle, after_seq, before_seq, limit, &self.transcripts)?;
-        let latest_seq = if !messages.is_empty() && before_seq == 0 {
-            messages.last().map(|message| message.seq).unwrap_or(0)
-        } else if after_seq > 0 && messages.is_empty() {
-            match parser.messages(&handle, 0, 0, 1, &self.transcripts) {
-                Ok((tail, _)) => tail.last().map(|message| message.seq).unwrap_or(0),
-                Err(_) => 0,
-            }
-        } else {
-            0
-        };
-        Ok((messages, more, latest_seq, handle.cwd.clone()))
+        let snapshot = parser.snapshot(&handle, &self.transcripts)?;
+        let latest_seq = snapshot.last().map_or(0, |message| message.seq);
+        if let Some(anchor) = anchor
+            && !super::anchor_matches(&snapshot, anchor)
+        {
+            let (messages, has_more) = super::tail_window(&snapshot, limit);
+            return Ok(AnchoredHistoryPage {
+                messages,
+                has_more,
+                latest_seq,
+                cwd: handle.cwd,
+                rewritten: true,
+            });
+        }
+        let (messages, more) = super::paginate(&snapshot, after_seq, before_seq, limit);
+        Ok(AnchoredHistoryPage {
+            messages,
+            has_more: more,
+            latest_seq,
+            cwd: handle.cwd,
+            rewritten: false,
+        })
     }
 
     /// 参与聚合的 Provider 名（注册顺序）。

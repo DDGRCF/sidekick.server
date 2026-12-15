@@ -9,21 +9,19 @@ option go_package = "github.com/DDGRCF/sidekick.server/gen/go/sidekick/v1;sideki
 option java_multiple_files = true;
 option java_package = "dev.ddgrcf.sidekick.proto.v1";
 
-// Current protocol version carried in every Frame.
+// Protocol generation carried in every Frame. Rust experiment and the next App
+// branch speak V3 only; V1/V2 are intentionally not negotiated here.
 enum ProtocolVersion {
   PROTOCOL_VERSION_UNSPECIFIED = 0;
   PROTOCOL_VERSION_1 = 1;
-  // Chat identity is mandatory: every Message carries conversation_id, every
-  // StreamingDraft carries turn_id + revision, every SessionEvent carries
-  // event_seq. Both ends must speak V2; there is no unsequenced fallback, so a
-  // peer that cannot stamp these fields is rejected during hello/subscribe
-  // instead of silently producing a transcript that mixes conversations.
   PROTOCOL_VERSION_2 = 2;
+  // Strict typed request/response contract. No fallback to V1/V2 semantics.
+  PROTOCOL_VERSION_3 = 3;
 }
 
 message Frame {
   ProtocolVersion version = 1;
-  // Request id, unique per sender and monotonically increasing. 0 for events.
+  // Positive sender sequence for requests and replies. Zero for events and one-way Presence.
   uint64 id = 2;
   // Id of the request this frame answers. 0 for requests and events.
   uint64 reply_to = 3;
@@ -373,32 +371,47 @@ message Message {
   // Conversation this message belongs to. SessionEvent carries only a session
   // id, and one session can be rebound to a new conversation (resume, /clear),
   // so without this a client cannot tell whether a pushed message belongs to
-  // the transcript it is currently showing. Empty from older bridges.
+  // the transcript it is currently showing. Required for V3.
   string conversation_id = 7;
+}
+
+// MessageAnchor pins the identity the client last observed at a sequence.
+// The bridge recomputes it from the same snapshot; a missing sequence or a
+// different message id means the transcript was rewritten (cross-process).
+message MessageAnchor {
+  uint64 seq = 1;
+  string message_id = 2;
 }
 
 message GetMessagesRequest {
   string tool = 1;
   string conversation_id = 2;
-  // Return messages with seq > after_seq.
-  // Ignored when before_seq > 0; the two cursors are mutually exclusive so a
-  // client either walks forward (live tail) or backward (history backfill).
-  uint64 after_seq = 3;
-  // Defaults to 100, capped at 500 by the bridge.
   uint32 limit = 4;
-  // Return the newest messages with seq < before_seq, oldest-first in the
-  // response. 0 means "unset". First page: before_seq = 0 returns the newest
-  // `limit` messages, so a phone can render the tail without downloading the
-  // whole transcript.
-  uint64 before_seq = 5;
+  oneof cursor {
+    // Positive committed sequence. Use before_seq = 0 for the initial tail.
+    uint64 after_seq = 3;
+    uint64 before_seq = 5;
+  }
+  // Required client-confirmed anchor (V3 has no legacy clients). Missing or
+  // empty anchor is rejected with INVALID_ARGUMENT; a mismatching anchor is
+  // answered with RESET_REASON_HISTORY_REWRITE and the current tail window.
+  MessageAnchor anchor = 6;
+}
+
+enum ResetReason {
+  RESET_REASON_NONE = 0;
+  RESET_REASON_CURSOR_AHEAD = 1;
+  // The message at the client's anchor changed identity or disappeared:
+  // the response carries the current tail window instead of old-chain rows.
+  RESET_REASON_HISTORY_REWRITE = 2;
 }
 
 message GetMessagesResponse {
   repeated Message messages = 1;
   bool has_more = 2;
-  // Set when the provider rewrote history (e.g. compaction): the client must
-  // drop its cache for this conversation and refetch from after_seq = 0.
-  bool reset = 3;
+  reserved 3;
+  uint64 latest_seq = 4;
+  ResetReason reset_reason = 5;
 }
 
 enum Stream {
@@ -420,9 +433,9 @@ enum Stream {
 message SubscribeRequest {
   string session_id = 1;
   repeated Stream streams = 2;
-  // For STREAM_MESSAGES: resume after this seq.
+  // For STREAM_MESSAGES: resume after this seq. Cursor ahead or gap > 500 triggers reset.
   uint64 after_seq = 3;
-  // Optional RPC cold replay window. Ignored for nonzero cursors. Zero keeps full replay.
+  // Tail after initial subscribe or reset. Default 100, maximum 500.
   uint32 initial_tail_limit = 4;
 }
 
@@ -552,16 +565,21 @@ message StartSessionRequest {
   string cwd = 2;
   // Optional provider conversation to resume.
   string resume_conversation_id = 3;
-  // When resuming: if the conversation already has a live owner on any backend
-  // (mux window or native RPC runtime), attach that session instead of starting
-  // a duplicate runtime. Takeover flows deliberately leave this false so they
-  // can force a fresh native runtime alongside the mux owner.
-  bool attach_existing = 4;
-  // When true (or when tool == "shell"), bypass native RPC and start a tmux PTY session.
-  bool prefer_mux = 5;
-  // Optional initial terminal dimensions when launching a mux/PTY session.
-  uint32 cols = 6;
-  uint32 rows = 7;
+  reserved 4 to 7;
+  oneof target {
+    NativeStart native = 8;
+    AttachExisting attach_existing = 9;
+    PtyStart pty = 10;
+  }
+}
+
+message NativeStart {
+}
+message AttachExisting {
+}
+message PtyStart {
+  uint32 cols = 1;
+  uint32 rows = 2;
 }
 
 message StartSessionResponse {
@@ -789,10 +807,24 @@ message RuntimeAnswer {
 message RespondRuntimeRequest {
   string session_id = 1;
   string request_id = 2;
-  string decision = 3;
-  string feedback = 4;
-  repeated RuntimeAnswer answers = 5;
-  bool cancelled = 6;
+  reserved 3 to 6;
+  oneof response {
+    RuntimeApproval approval = 7;
+    RuntimeAnswers answers = 8;
+    RuntimeCancel cancel = 9;
+  }
+}
+
+message RuntimeApproval {
+  string decision = 1;
+  string feedback = 2;
+}
+
+message RuntimeAnswers {
+  repeated RuntimeAnswer items = 1;
+}
+
+message RuntimeCancel {
 }
 
 message InterruptTurnRequest {

@@ -2,7 +2,36 @@
 
 ## [Unreleased]
 
+### V3 实验分支
+
+- 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
+
+- A1：历史锚点与改写恢复。`GetMessagesRequest.anchor`（`MessageAnchor{seq, message_id}`）在同一快照上校验消息身份；等长替换、截断、重启后旧请求晚到都返回 `RESET_REASON_HISTORY_REWRITE` 与当前尾窗，普通追加与同轮工具状态推进不误报；锚点必填，缺失或为空返回 `INVALID_ARGUMENT`（全新协议，不兼容旧客户端）。同 SID 换对话清空轮次并保持 `event_seq` 连续。判据见 [设计文档](docs/design-v3.md#a1-历史改写与断线恢复)。
+
+- 原生会话恢复沿用历史序号，活动会话分页和实时订阅共用消息链。修正最新序号、ACP 重复回放和草稿轮次。限制恢复与订阅窗口，历史缓存共享快照，增量文件按行读取。暂时撤下 terminal 能力声明。
+
+- 显式启用本机回环 Relay，接入 WebSocket、Noise KK、V3 订阅推送、心跳与断线退避。修正升级头冲突、流写错误与分片超时。
+- 接通本地 ctl 命令。Bridge 的 ACP 输入提交与轮次结束分离，工具状态更新复用原消息，Codex 与 ACP 绑定实际会话身份。
+
+- 应用协议仅接受 V3。新增互斥分页、启动和运行时回复分支，握手前拒绝业务操作。升级要求 App 同步适配。
+- 分离连接、订阅、手写校验与生成类型。修复未知 ACP 决策误选唯一选项，接通 Codex 和 Claude 的结构化问答。
+- 新增按工作区与对话挂接活跃实例、指定行列新建 tmux 终端。范围与限制见 [架构审查](docs/architecture-review.md)。
+
+
 ### Features
+- R1.1：Relay TCP 服务将活跃连接限制为 64 个，超限以 HTTP 503 关闭；accept 中断错误重试，其他监听错误返回；线程结束后通过 RAII 归还连接配额。
+- R1.2：新增 `sidekick-relay` 二进制，接入已有参数解析、配置、SQLite 迁移、Ed25519 私钥创建与 TCP Relay 服务。支持版本输出与前台运行。
+- R1.3：本地 Bridge Unix socket 将并发控制连接限制为 32 个；超限返回明确的 `UNAVAILABLE`，工作线程退出后自动归还配额。
+- R1.4：新增 `sidekick-bridge` 前台进程入口，接通配置、0600 本地 socket、status/stop/version 与 `ctl status`。会话相关 ctl 暂时明确报错，等待 Service 实体接入。
+- R2.1：新增 `BridgeService` 并接通 mux/state 会话列表、终端 capture/input/keys/stop，以及历史列表与消息分页本地 RPC；按配置拒绝未启用工具，历史存储错误映射为不泄露路径的本地错误。
+- R2.2：Bridge Service 增加 Codex、Claude 与 ACP Agent 的受限工作区启动/恢复、会话列表、RPC watch/send 句柄、提示发送和关闭管理。
+- 性能：Agent stderr 改为 128 行有界非阻塞队列，每行最多保留 64 KiB；满队列丢弃后续诊断行，避免子进程 stderr 积压耗尽内存。
+- R2.3：native Agent 总会话数限制为 16，接入 interrupt 与审批回复接口；会话表锁在停止子进程和等待 Agent 回复前释放。
+- R3.1：新增同步 `RemoteHandler`，接入 Hello、会话/历史/消息分页、终端输入按键、native start/stop/interruption/request-response 与 Presence ack。未接线的路由返回明确错误。
+- R3.2：新增最多 32 个并发的 `RemoteSubscription`，把消息、草稿、配置、运行时请求、会话更新/关闭/重置映射为原有 V2 事件帧，并维持 peer/session 的事件序号和草稿身份。网络发送循环尚未消费该适配器。
+- R3.3：收敛远端能力状态、接通订阅取消/替换/peer 清理入口、明确超时与关闭结果、校验 V2 事件身份、恢复 `after_seq` 的 turn 身份；分页和 quota 能力未实现时返回明确 unsupported，避免伪造游标或空成功。`RespondRuntimeRequest.cancelled` 不再中断整轮。
+- R3.4：新增连接级 `RemoteConnection` actor，集中管理请求和订阅，负责 Subscribe Ack、Unsubscribe、重复订阅替换与公平事件轮询；每连接独立 peer scope，断连清理不会误伤同设备的新连接。实际 WebSocket 客户端尚未接线。
+- R1.5：Relay 增加只读 `GET /healthz` 探活路由，不改变既有 HTTP/API 路由；Bridge Hello 工具安装状态按 PATH 与可执行权限判断。
 - 建立独立 Rust 后端实验骨架，限制编译资源，强制安全 Rust、公开文档与代码质量检查。
 - P1.1：新增 SID 路径规整与解析模块（`src/sid.rs`），显式注入虚拟 home 与当前目录，按词法规则处理相对路径、`~`、根目录、空格、Unicode 与尾斜线，不解析符号链接。
 - P1.2：新增 SID 生成（`generate_sid`），复用标准 `sha2` 计算 SHA-256 后按工具名 UTF-8 字节长度截取并复现 Lua 下标，带/不带实例号均与 Go 基线逐项核对（生成时实例号原样透传、解析时校验）；固定向量改由仅测试依赖 `serde_json` 读取样本，未知 kind 失败。Makefile 增加同 guard 的定向 `lock-update` 目标用于索引缺失时更新 `sidekick-core`。

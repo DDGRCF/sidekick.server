@@ -9,9 +9,10 @@
 //! 缓存是实例状态，不读进程全局。
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::frames::Message;
 use crate::history::HistoryError;
@@ -39,7 +40,7 @@ pub trait IncrementalState: Send {
 }
 
 struct CacheEntry {
-    messages: Vec<Message>,
+    messages: Arc<Vec<Message>>,
     state: Box<dyn IncrementalState>,
     size: i64,
     mod_nano: i64,
@@ -113,6 +114,19 @@ impl TranscriptCache {
     where
         F: FnOnce() -> Box<dyn IncrementalState>,
     {
+        self.snapshot(provider, path, new_state)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    pub(super) fn snapshot<F>(
+        &self,
+        provider: &str,
+        path: &Path,
+        new_state: F,
+    ) -> Result<Arc<Vec<Message>>, HistoryError>
+    where
+        F: FnOnce() -> Box<dyn IncrementalState>,
+    {
         let key = format!("{provider}\u{0}{}", path.display());
         let meta = std::fs::metadata(path)?;
         let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
@@ -120,7 +134,7 @@ impl TranscriptCache {
         let inode = inode_of(&meta);
 
         // 1) 完全命中：文件没有变化。
-        if let Some(messages) = self.hit(&key, size, mod_nano) {
+        if let Some(messages) = self.hit(&key, size, mod_nano, inode) {
             return Ok(messages);
         }
 
@@ -131,7 +145,7 @@ impl TranscriptCache {
                 entry.state.prepare_append();
                 let offset =
                     read_incremental_lines(path, entry.offset, |line| entry.state.consume(line))?;
-                let messages = entry.state.snapshot();
+                let messages = Arc::new(entry.state.snapshot());
                 let anchor = read_anchor(path, offset);
                 let cost = estimate_cost(&key, &anchor, &messages);
                 self.put(
@@ -154,7 +168,7 @@ impl TranscriptCache {
         // 3) 冷启动、截断或同长度改写：整份解析。
         let mut state = new_state();
         let offset = read_incremental_lines(path, 0, |line| state.consume(line))?;
-        let messages = state.snapshot();
+        let messages = Arc::new(state.snapshot());
         let anchor = read_anchor(path, offset);
         let cost = estimate_cost(&key, &anchor, &messages);
         self.put(
@@ -173,10 +187,10 @@ impl TranscriptCache {
         Ok(messages)
     }
 
-    fn hit(&self, key: &str, size: i64, mod_nano: i64) -> Option<Vec<Message>> {
+    fn hit(&self, key: &str, size: i64, mod_nano: i64, inode: u64) -> Option<Arc<Vec<Message>>> {
         let mut inner = lock(&self.inner);
         let entry = inner.entries.get(key)?;
-        if entry.size != size || entry.mod_nano != mod_nano {
+        if entry.inode != inode || entry.size != size || entry.mod_nano != mod_nano {
             return None;
         }
         let messages = entry.messages.clone();
@@ -205,6 +219,14 @@ impl TranscriptCache {
 
     fn put(&self, key: String, entry: CacheEntry) {
         let cost = entry.cost;
+        if cost > TRANSCRIPT_CACHE_BUDGET {
+            let mut inner = lock(&self.inner);
+            if let Some(previous) = inner.entries.remove(&key) {
+                inner.used -= previous.cost;
+                inner.order.retain(|item| item != &key);
+            }
+            return;
+        }
         let mut inner = lock(&self.inner);
         inner.order.retain(|item| item != &key);
         inner.order.insert(0, key.clone());
@@ -263,7 +285,7 @@ fn read_anchor(path: &Path, offset: u64) -> Vec<u8> {
     }
 }
 
-fn estimate_cost(key: &str, anchor: &[u8], messages: &[Message]) -> i64 {
+pub(crate) fn estimate_cost(key: &str, anchor: &[u8], messages: &[Message]) -> i64 {
     let mut cost = i64::try_from(key.len() + anchor.len()).unwrap_or(0);
     for message in messages {
         cost += i64::try_from(message.encode().len()).unwrap_or(0)
@@ -287,24 +309,29 @@ pub fn read_incremental_lines(
     let mut file = std::fs::File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
+    let mut reader = std::io::BufReader::new(file);
     let mut consumed = offset;
-    let mut start = 0usize;
-    while let Some(position) = raw[start..].iter().position(|byte| *byte == b'\n') {
-        let end = start + position;
-        let line = &raw[start..end];
-        if line.len() > MAX_LINE_BYTES {
+    loop {
+        raw.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 2)
+            .read_until(b'\n', &mut raw)?;
+        let complete = raw.last() == Some(&b'\n');
+        if n > MAX_LINE_BYTES + usize::from(complete) {
             return Err(HistoryError::Parse(format!(
                 "jsonl line exceeds {MAX_LINE_BYTES} bytes"
             )));
         }
-        let text = String::from_utf8_lossy(line);
+        if !complete {
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw);
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             consume(trimmed)?;
         }
-        consumed += (end + 1 - start) as u64;
-        start = end + 1;
+        consumed += n as u64;
     }
     Ok(consumed)
 }

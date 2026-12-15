@@ -322,7 +322,11 @@ impl ClaudeDriver {
             title: title.to_owned(),
             detail: request.to_string(),
             resolved: false,
-            ..Default::default()
+            ..super::response::describe(
+                &request["input"],
+                request["tool_name"] == "AskUserQuestion",
+                true,
+            )
         })));
         self.status = title.to_owned();
         self.push_draft(events);
@@ -483,27 +487,7 @@ impl ClaudeSession {
         request_id: &str,
         decision: &str,
     ) -> Result<(), crate::runtime::RuntimeError> {
-        let line = self.agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
-                .and_then(|driver| driver.control_response_line(request_id, decision))
-        });
-        let Some(line) = line else {
-            return Err(crate::runtime::RuntimeError::Unsupported(format!(
-                "unknown control request {request_id}"
-            )));
-        };
-        self.agent.write_raw(&line)?;
-        self.agent.with_driver(|driver| {
-            if let Some(driver) = driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
-            {
-                driver.forget_control(request_id);
-            }
-        });
-        Ok(())
+        self.agent.respond_decision(request_id, decision)
     }
 
     /// 关闭会话与子进程。
@@ -520,6 +504,47 @@ impl ClaudeSession {
 }
 
 impl Driver for ClaudeDriver {
+    fn encode_response(
+        &self,
+        pending: &RuntimeRequest,
+        reply: &crate::frames::RespondRuntimeRequestResponse,
+    ) -> Option<String> {
+        use crate::frames::RespondRuntimeRequestResponse as Reply;
+
+        let req = self.pending.get(&pending.request_id)?;
+        if req.subtype != "can_use_tool" {
+            return None;
+        }
+        let params: Value = serde_json::from_str(&pending.detail).ok()?;
+        let mut input = params.get("input").cloned().unwrap_or_else(|| json!({}));
+        let payload = match reply {
+            Reply::Answers(a) => {
+                let mut answers = serde_json::Map::new();
+                for item in &a.items {
+                    answers.insert(
+                        item.question_id.clone(),
+                        Value::String(super::response::values(item).join(", ")),
+                    );
+                }
+                input
+                    .as_object_mut()?
+                    .insert("answers".into(), Value::Object(answers));
+                json!({"behavior":"allow","updatedInput":input})
+            }
+            Reply::Approval(a) if a.decision == "accept" && a.feedback.is_empty() => {
+                json!({"behavior":"allow","updatedInput":input})
+            }
+            Reply::Approval(a) if a.decision == "decline" => {
+                json!({"behavior":"deny","message":if a.feedback.is_empty(){"Denied by user"}else{&a.feedback}})
+            }
+            Reply::Cancel(_) => json!({"behavior":"deny","message":"Cancelled by user"}),
+            _ => return None,
+        };
+        Some(json!({"type":"control_response","response":{"subtype":"success","request_id":req.request_id,"response":payload}}).to_string())
+    }
+    fn finish_response(&mut self, id: &str) {
+        self.forget_control(id);
+    }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }

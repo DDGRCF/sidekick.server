@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,10 +31,21 @@ use crate::session::{SingleSession, Subscription, SubscriptionRecv};
 const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// 单行响应最大字节数（客户端读取上限，与基线 CallSocket 一致）。
 const MAX_RESPONSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// 本地控制 socket 的并发连接上限。
+const MAX_ACTIVE_CONTROL_CONNECTIONS: usize = 32;
 /// rpc_watch 单帧写超时。
 const WATCH_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 基线默认最大输入字节数。
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 65536;
+
+/// 已接纳本地连接持有的配额。
+struct ControlConnectionPermit(Arc<AtomicUsize>);
+
+impl Drop for ControlConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 本地 RPC 错误类别（边界处再映射到响应 code/error 字段）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +195,11 @@ pub struct ControlResponse {
 }
 
 impl ControlResponse {
+    /// 按本地控制协议序列化，CLI 与 socket 使用相同字段。
+    pub fn to_json(&self) -> serde_json::Value {
+        response_to_value(self)
+    }
+
     fn ok_empty() -> Self {
         Self {
             ok: true,
@@ -255,6 +271,14 @@ impl RpcSessionHandle for SessionRpcHandle {
 
 /// 本地后端能力接口：默认实现一律返回 unsupported，显性失败。
 pub trait LocalBackend: Send + Sync {
+    /// 按协议字段组装 Hello 能力；默认只暴露身份协商。
+    fn hello_info(&self, agent: &str) -> crate::frames::Hello {
+        crate::frames::Hello {
+            agent: agent.to_owned(),
+            capabilities: vec![crate::session::CHAT_IDENTITY_CAPABILITY.to_owned()],
+            ..Default::default()
+        }
+    }
     /// status 响应里除 pid/socket 外的字段（workspaces/tools 等由部署方提供）。
     fn status_fields(&self) -> Vec<(String, serde_json::Value)> {
         Vec::new()
@@ -283,6 +307,19 @@ pub trait LocalBackend: Send + Sync {
             "history is not available in this backend",
         ))
     }
+    /// 历史分页；未实现游标语义的后端必须显式返回 unsupported。
+    fn list_history_page(
+        &self,
+        tool: &str,
+        cwd: &str,
+        limit: u32,
+        _page_token: &str,
+    ) -> Result<(Vec<HistoryEntry>, String), LocalError> {
+        let _ = (tool, cwd, limit);
+        Err(LocalError::unsupported(
+            "history pagination is not available in this backend",
+        ))
+    }
     /// 消息增量/分页（messages 命令）。
     fn get_messages(
         &self,
@@ -295,6 +332,41 @@ pub trait LocalBackend: Send + Sync {
             "messages are not available in this backend",
         ))
     }
+    /// 消息分页并返回当前最新序号，用于判断客户端是否需要 Reset。
+    fn get_messages_page(
+        &self,
+        tool: &str,
+        conv: &str,
+        after: u64,
+        _before: u64,
+        limit: u32,
+    ) -> Result<(Vec<Message>, bool, u64), LocalError> {
+        let _ = (tool, conv, after, limit);
+        Err(LocalError::unsupported(
+            "message pagination is not available in this backend",
+        ))
+    }
+    /// 带历史锚点的消息分页；默认忽略锚点并委托 [`LocalBackend::get_messages_page`]。
+    ///
+    /// 锚点不匹配时应返回当前尾窗并把 `rewritten` 置真（见 `A1`）。
+    fn get_messages_page_anchored(
+        &self,
+        tool: &str,
+        conv: &str,
+        after: u64,
+        before: u64,
+        limit: u32,
+        _anchor: Option<&crate::history::MessageAnchor>,
+    ) -> Result<crate::history::AnchoredPage, LocalError> {
+        let (messages, has_more, latest_seq) =
+            self.get_messages_page(tool, conv, after, before, limit)?;
+        Ok(crate::history::AnchoredPage {
+            messages,
+            has_more,
+            latest_seq,
+            rewritten: false,
+        })
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None
@@ -304,6 +376,23 @@ pub trait LocalBackend: Send + Sync {
         Err(LocalError::unsupported(
             "rpc send is not available in this backend",
         ))
+    }
+    /// 按远端指定的启动策略执行。缺少目标时禁止隐式新建。
+    fn start_remote(
+        &self,
+        request: &crate::frames::StartSessionRequest,
+    ) -> Result<Session, LocalError> {
+        use crate::frames::StartSessionRequestTarget as Target;
+        match request.target {
+            Some(Target::Native(_)) => self.start_session(
+                &request.tool,
+                &request.cwd,
+                &request.resume_conversation_id,
+                "",
+            ),
+            None => Err(LocalError::invalid("target required")),
+            _ => Err(LocalError::unsupported("session target unavailable")),
+        }
     }
     /// 启动会话（start 命令）。
     fn start_session(
@@ -321,6 +410,21 @@ pub trait LocalBackend: Send + Sync {
     fn stop_session(&self, _id: &str) -> Result<(), LocalError> {
         Err(LocalError::unsupported(
             "stop is not available in this backend",
+        ))
+    }
+    /// 中断 native Agent 当前轮次。
+    fn interrupt_session(&self, _id: &str) -> Result<(), LocalError> {
+        Err(LocalError::unsupported(
+            "interrupt is not available in this backend",
+        ))
+    }
+    /// 回复 native Agent 发出的审批请求。
+    fn respond_runtime_request(
+        &self,
+        _request: &crate::frames::RespondRuntimeRequest,
+    ) -> Result<(), LocalError> {
+        Err(LocalError::unsupported(
+            "runtime request response is not available in this backend",
         ))
     }
     /// 向 mux/任意会话递交输入（input 命令）。
@@ -459,6 +563,14 @@ impl SocketServer {
     /// # Errors
     /// 目录创建/绑定/权限设置失败，或路径已被活跃监听占用时返回错误。
     pub fn listen_and_serve(self: &Arc<Self>) -> Result<(), LocalError> {
+        self.serve_when_ready(|| {})
+    }
+
+    /// 在 socket 已绑定、权限已设置后执行一次就绪回调。
+    ///
+    /// # Errors
+    /// 绑定或监听失败时返回本地错误。
+    pub fn serve_when_ready(self: &Arc<Self>, ready: impl FnOnce()) -> Result<(), LocalError> {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -497,7 +609,9 @@ impl SocketServer {
             let mut slot = lock(&self.listener);
             *slot = Some(Arc::clone(&listener));
         }
+        ready();
         let mut result: Result<(), LocalError> = Ok(());
+        let active = Arc::new(AtomicUsize::new(0));
         loop {
             if self.closed.load(Ordering::SeqCst) {
                 break;
@@ -507,8 +621,35 @@ impl SocketServer {
                     if self.closed.load(Ordering::SeqCst) {
                         break;
                     }
+                    let permit = active
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                            (count < MAX_ACTIVE_CONTROL_CONNECTIONS).then_some(count + 1)
+                        })
+                        .ok()
+                        .map(|_| ControlConnectionPermit(Arc::clone(&active)));
+                    let Some(permit) = permit else {
+                        let mut stream = stream;
+                        let busy = ControlResponse {
+                            code: "UNAVAILABLE".to_owned(),
+                            error: "bridge is busy".to_owned(),
+                            ..Default::default()
+                        };
+                        let _ = write_response(&mut stream, &busy);
+                        continue;
+                    };
                     let server = Arc::clone(self);
-                    std::thread::spawn(move || server.handle_conn(stream));
+                    let spawn = std::thread::Builder::new()
+                        .name("sidekick-bridge-control".to_owned())
+                        .spawn(move || {
+                            let _permit = permit;
+                            server.handle_conn(stream);
+                        });
+                    if let Err(error) = spawn {
+                        result = Err(LocalError::internal(format!(
+                            "spawn bridge control worker: {error}"
+                        )));
+                        break;
+                    }
                 }
                 Err(e) => {
                     if self.closed.load(Ordering::SeqCst) {
@@ -1079,7 +1220,7 @@ pub fn call_socket(
     conn.write_all(encoded.as_bytes())
         .and_then(|()| conn.write_all(b"\n"))
         .map_err(|e| LocalError::internal(format!("write request: {e}")))?;
-    let mut reader = BufReader::new(conn);
+    let mut reader = BufReader::new(conn).take(MAX_RESPONSE_LINE_BYTES as u64 + 1);
     let mut line = String::new();
     let read = reader
         .read_line(&mut line)

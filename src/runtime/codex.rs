@@ -371,7 +371,7 @@ impl CodexDriver {
             title: title.to_owned(),
             detail: params.to_string(),
             resolved: false,
-            ..Default::default()
+            ..super::response::describe(params, method == "item/tool/requestUserInput", false)
         })));
         self.status = title.to_owned();
         self.push_draft(events);
@@ -445,12 +445,15 @@ impl CodexSession {
                 None => None,
             }
         });
-        if applied.is_none() {
+        let Some(bound) =
+            applied.filter(|id| !id.trim().is_empty() && (resume.is_empty() || *id == resume))
+        else {
             agent.close("codex thread response missing id");
             return Err(crate::runtime::RuntimeError::Unsupported(
                 "codex thread response missing thread id".to_owned(),
             ));
-        }
+        };
+        agent.session().set_conversation_id(&bound, 0);
         Ok(std::sync::Arc::new(Self { agent, timeout }))
     }
 
@@ -525,27 +528,7 @@ impl CodexSession {
         request_id: &str,
         decision: &str,
     ) -> Result<(), crate::runtime::RuntimeError> {
-        let line = self.agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<CodexDriver>())
-                .and_then(|driver| driver.respond_line(request_id, decision))
-        });
-        let Some(line) = line else {
-            return Err(crate::runtime::RuntimeError::Unsupported(format!(
-                "unknown runtime request {request_id}"
-            )));
-        };
-        self.agent.write_raw(&line)?;
-        self.agent.with_driver(|driver| {
-            if let Some(driver) = driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<CodexDriver>())
-            {
-                driver.forget_request(request_id);
-            }
-        });
-        Ok(())
+        self.agent.respond_decision(request_id, decision)
     }
 
     /// 关闭会话与子进程。
@@ -593,6 +576,52 @@ fn normalize_started_tool(item: &Value) -> (String, String) {
 }
 
 impl Driver for CodexDriver {
+    fn encode_response(
+        &self,
+        pending: &RuntimeRequest,
+        reply: &crate::frames::RespondRuntimeRequestResponse,
+    ) -> Option<String> {
+        use crate::frames::RespondRuntimeRequestResponse as Reply;
+
+        let req = self.server_requests.get(&pending.request_id)?;
+        let decision = match reply {
+            Reply::Approval(a) if a.feedback.is_empty() => a.decision.as_str(),
+            Reply::Cancel(_) => "cancel",
+            Reply::Answers(_) => "",
+            _ => return None,
+        };
+        let result = match req.method.as_str() {
+            "item/tool/requestUserInput" => {
+                let mut answers = serde_json::Map::new();
+                if let Reply::Answers(a) = reply {
+                    for item in &a.items {
+                        answers.insert(
+                            item.question_id.clone(),
+                            json!({"answers":super::response::values(item)}),
+                        );
+                    }
+                }
+                json!({"answers":answers})
+            }
+            "item/permissions/requestApproval" => {
+                let params: Value = serde_json::from_str(&pending.detail).ok()?;
+                let permissions = if decision == "accept" {
+                    params.get("permissions")?.clone()
+                } else {
+                    json!({})
+                };
+                json!({"permissions":permissions,"scope":"turn"})
+            }
+            "item/fileChange/requestApproval" | "item/commandExecution/requestApproval" => {
+                json!({"decision":decision})
+            }
+            _ => return None,
+        };
+        Some(json!({"jsonrpc":"2.0","id":req.rpc_id,"result":result}).to_string())
+    }
+    fn finish_response(&mut self, id: &str) {
+        self.forget_request(id);
+    }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }

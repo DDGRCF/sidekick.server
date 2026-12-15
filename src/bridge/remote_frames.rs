@@ -4,19 +4,14 @@ use crate::bridge::remote_logic::CHAT_IDENTITY_CAP;
 use crate::bridge::service_logic::ServiceError;
 use crate::frames::{Ack, Error, Frame, FrameBody, ProtocolVersion, SessionEvent};
 
-/// 按 `RemoteHandler.reply` 规则盖章：版本 V2；`id == 0 && reply_to == 0` 时分配
-/// 一个异步帧 id。
+/// 为响应分配单独的发送序号，reply_to 关联原请求。
 pub fn reply_frame(reply_to: u64, next_event_id: u64, body: FrameBody) -> Frame {
-    let mut frame = Frame {
-        version: ProtocolVersion::V2,
-        id: 0,
+    Frame {
+        version: ProtocolVersion::V3,
+        id: next_event_id,
         reply_to,
         body: Some(body),
-    };
-    if reply_to == 0 {
-        frame.id = next_event_id;
     }
-    frame
 }
 
 /// 成功应答（空 `Ack`）。
@@ -39,7 +34,7 @@ pub fn error_frame(reply_to: u64, next_event_id: u64, error: &ServiceError) -> F
 /// 服务端主动事件帧（`id == 0`）。
 pub fn event_frame(event: SessionEvent) -> Frame {
     Frame {
-        version: ProtocolVersion::V2,
+        version: ProtocolVersion::V3,
         id: 0,
         reply_to: 0,
         body: Some(FrameBody::Event(event)),

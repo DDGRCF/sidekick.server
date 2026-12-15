@@ -20,7 +20,7 @@ use crate::frames::{
 use crate::history::incremental::{IncrementalState, TranscriptCache};
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, env_or, expand_home,
-    json_string, last_preview, paginate, parse_timestamp, preview, truncate_output,
+    json_string, last_preview, parse_timestamp, preview, truncate_output,
 };
 
 /// 只读打开时的 busy timeout（与基线一致）。
@@ -701,18 +701,14 @@ impl Parser for AntigravityParser {
         })
     }
 
-    fn messages(
+    fn snapshot(
         &self,
         handle: &Handle,
-        after_seq: u64,
-        before_seq: u64,
-        limit: u32,
         cache: &TranscriptCache,
-    ) -> Result<(Vec<Message>, bool), HistoryError> {
-        let messages = cache.messages("antigravity", &handle.path, || {
+    ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
+        cache.snapshot("antigravity", &handle.path, || {
             Box::new(AntigravityState::default())
-        })?;
-        Ok(paginate(&messages, after_seq, before_seq, limit))
+        })
     }
 
     fn watch(

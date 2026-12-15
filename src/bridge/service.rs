@@ -1,0 +1,811 @@
+//! Bridge Service 的共享状态与历史能力接线。
+//!
+//! 这里先将既有历史注册表接到本地控制面。协议字段、socket 路径与现有命令名保持不变。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::config::BridgeConfig;
+use crate::frames::{Key, Message, Session};
+use crate::history::registry::Registry;
+use crate::history::{HistoryError, ToolCfg};
+use crate::local_rpc::{LocalBackend, LocalError};
+use crate::mux::tmux::Tmux;
+use crate::mux::{Backend, MuxError, ProcessRunner};
+use crate::runtime::acp::{AcpSession, AcpSpec};
+use crate::runtime::claude::ClaudeSession;
+use crate::runtime::codex::CodexSession;
+use crate::runtime::standard::StdChild;
+use crate::runtime::{AgentSession, LaunchSpec, RuntimeError};
+use crate::state;
+
+/// 单个 Bridge 进程可同时监督的 native Agent 会话数。
+const MAX_MANAGED_AGENT_SESSIONS: usize = 16;
+
+#[derive(Clone)]
+enum ManagedAgent {
+    Codex(Arc<CodexSession>),
+    Claude(Arc<ClaudeSession>),
+    Acp(Arc<AcpSession>),
+}
+
+#[derive(PartialEq, Eq)]
+struct ResumeKey {
+    tool: String,
+    conversation: String,
+}
+
+type Starting = Mutex<HashMap<String, Option<ResumeKey>>>;
+
+struct StartGuard<'a> {
+    starting: &'a Starting,
+    sid: String,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.starting).remove(&self.sid);
+    }
+}
+
+impl ManagedAgent {
+    fn agent(&self) -> Arc<AgentSession> {
+        match self {
+            Self::Codex(session) => session.agent(),
+            Self::Claude(session) => session.agent(),
+            Self::Acp(session) => session.agent(),
+        }
+    }
+
+    fn send_prompt(&self, text: &str) -> Result<(), RuntimeError> {
+        match self {
+            Self::Codex(session) => session.send_prompt(text),
+            Self::Claude(session) => session.send_prompt(text),
+            Self::Acp(session) => session.submit_prompt(text),
+        }
+    }
+
+    fn close(&self, reason: &str) {
+        match self {
+            Self::Codex(session) => session.close(reason),
+            Self::Claude(session) => session.close(reason),
+            Self::Acp(session) => session.close(reason),
+        }
+    }
+
+    fn interrupt(&self) -> Result<(), RuntimeError> {
+        match self {
+            Self::Codex(session) => session.interrupt(),
+            Self::Claude(session) => session.interrupt(),
+            Self::Acp(session) => session.interrupt(),
+        }
+    }
+}
+
+/// 本地 Bridge Service 的首个可运行切片。
+pub struct BridgeService {
+    config: BridgeConfig,
+    history: Registry,
+    mux: Tmux,
+    state_dir: PathBuf,
+    agents: Mutex<HashMap<String, ManagedAgent>>,
+    starting: Starting,
+}
+
+impl BridgeService {
+    /// 用 Bridge 配置创建历史注册表。
+    pub fn new(config: BridgeConfig) -> Result<Self, crate::config::ConfigError> {
+        let home = crate::home_from_env();
+        let tool_configs = config
+            .tools
+            .iter()
+            .map(|tool| {
+                let mut tool_config = ToolCfg::default();
+                tool_config.home.clone_from(&home);
+                (tool.clone(), tool_config)
+            })
+            .collect::<HashMap<_, _>>();
+        let state_dir = if config.state_dir.is_empty() {
+            crate::config::default_bridge_data_dir()?
+        } else {
+            PathBuf::from(&config.state_dir)
+        };
+        Ok(Self {
+            state_dir,
+            mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
+            config,
+            history: Registry::new(tool_configs),
+            agents: Mutex::new(HashMap::new()),
+            starting: Mutex::new(HashMap::new()),
+        })
+    }
+
+    // 固定按 agents → starting 加锁。仅保留占位跨磁盘读取与握手。
+    fn reserve_start(
+        &self,
+        sid: &str,
+        tool: &str,
+        resume: &str,
+        native: bool,
+    ) -> Result<StartGuard<'_>, LocalError> {
+        let mut agents = lock(&self.agents);
+        agents.retain(|_, a| !a.agent().is_closed());
+        let mut starting = lock(&self.starting);
+        if agents.contains_key(sid) || starting.contains_key(sid) {
+            return Err(LocalError::unavailable(
+                "session already active or starting",
+            ));
+        }
+        let key = (!resume.is_empty()).then(|| ResumeKey {
+            tool: tool.to_owned(),
+            conversation: resume.to_owned(),
+        });
+        if let Some(ref target) = key
+            && (starting.values().flatten().any(|k| k == target)
+                || live_session(&agents, tool, resume).is_some())
+        {
+            return Err(LocalError::unavailable(
+                "conversation already active or starting",
+            ));
+        }
+        if native && agents.len() + starting.len() >= MAX_MANAGED_AGENT_SESSIONS {
+            return Err(LocalError::unavailable("native Agent capacity reached"));
+        }
+        starting.insert(sid.to_owned(), key);
+        Ok(StartGuard {
+            starting: &self.starting,
+            sid: sid.to_owned(),
+        })
+    }
+
+    fn resume_messages(
+        &self,
+        tool: &str,
+        conv: &str,
+        workspace: &std::path::Path,
+        home: &str,
+    ) -> Result<Vec<Message>, LocalError> {
+        if conv.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (handle, _) = self
+            .history
+            .find(tool, conv)
+            .map_err(Self::map_history_error)?;
+        if !handle.resumable
+            || handle.conversation_id != conv
+            || handle.provider != tool
+            || self
+                .config
+                .validate_workspace(&handle.cwd, home)
+                .ok()
+                .as_deref()
+                != Some(workspace)
+        {
+            return Err(LocalError::forbidden(
+                "conversation does not belong to this workspace",
+            ));
+        }
+        let snapshot = self
+            .history
+            .snapshot(&handle)
+            .map_err(Self::map_history_error)?;
+        if snapshot.len() > 16_384
+            || crate::history::incremental::estimate_cost("", &[], &snapshot) > 8 << 20
+        {
+            return Err(LocalError::unavailable(
+                "conversation exceeds resume budget",
+            ));
+        }
+        if snapshot.iter().enumerate().any(|(i, m)| {
+            m.seq != i as u64 + 1 || (!m.conversation_id.is_empty() && m.conversation_id != conv)
+        }) {
+            return Err(LocalError::invalid(
+                "inconsistent history identity or sequence",
+            ));
+        }
+        Ok(Arc::unwrap_or_clone(snapshot))
+    }
+
+    fn raw_sessions(&self) -> Result<Vec<Session>, LocalError> {
+        let mux_sessions = self.mux.list().map_err(Self::map_mux_error)?;
+        let state_records = state::list(&self.state_dir)
+            .map_err(|_| LocalError::internal("session state could not be read"))?;
+        let empty_attach_count = |_id: &str| 0;
+        let no_conversation = |_tool: &str, _pid: i64| String::new();
+        let no_remembered_conversation = |_id: &str| String::new();
+        let now_ms = Self::now_ms();
+        let native_activity = |tool: &str, conv: &str, extra: &[String]| {
+            state::events::read_native_activity_with_extra(
+                &self.state_dir,
+                tool,
+                conv,
+                &extra.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                now_ms,
+            )
+        };
+        let context = crate::bridge::session_scan::ScanContext {
+            state_records: &state_records,
+            remote_pty_attach_count: &empty_attach_count,
+            resolve_conv_from_pid: &no_conversation,
+            remembered_conversation: &no_remembered_conversation,
+            native_activity: &native_activity,
+        };
+        let runtime_sessions = lock(&self.agents)
+            .values()
+            .map(Self::runtime_session)
+            .collect::<Vec<_>>();
+        let scan = crate::bridge::session_scan::scan_sessions_raw(
+            &runtime_sessions,
+            &mux_sessions,
+            &context,
+        );
+        Ok(scan.sessions)
+    }
+    fn now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or_default()
+    }
+
+    fn map_history_error(error: HistoryError) -> LocalError {
+        match error {
+            HistoryError::NotFound => LocalError::not_found("conversation not found"),
+            HistoryError::UnsupportedTool(_) => {
+                LocalError::unsupported("structured history is not available for this tool")
+            }
+            HistoryError::Io(_) | HistoryError::Storage(_) => {
+                LocalError::internal("history storage could not be read")
+            }
+            HistoryError::Parse(_) => LocalError::invalid("history record could not be parsed"),
+        }
+    }
+
+    fn map_mux_error(error: MuxError) -> LocalError {
+        let mapped = crate::bridge::service_logic::map_mux_error(&error);
+        LocalError::new(mapped.code, mapped.message)
+    }
+
+    fn map_runtime_error(error: RuntimeError) -> LocalError {
+        match error {
+            RuntimeError::Unsupported(_) => LocalError::unsupported("Agent operation unsupported"),
+            RuntimeError::Closed => LocalError::unavailable("Agent session is closed"),
+            RuntimeError::Io(_) => LocalError::unavailable("Agent process could not be started"),
+        }
+    }
+
+    fn runtime_session(runtime: &ManagedAgent) -> Session {
+        runtime.agent().session().proto_session()
+    }
+}
+
+impl LocalBackend for BridgeService {
+    fn hello_info(&self, agent: &str) -> crate::frames::Hello {
+        let workspaces = crate::bridge::service_logic::proto_workspaces(&self.config.workspaces);
+        let tools = self
+            .config
+            .tools
+            .iter()
+            .map(|tool| crate::frames::ToolInfo {
+                name: tool.clone(),
+                installed: executable_available(&binary_for_tool(tool)),
+                structured_history: self.history.supports_structured(tool),
+                ..Default::default()
+            })
+            .collect();
+        crate::frames::Hello {
+            agent: agent.to_owned(),
+            capabilities: vec![
+                "history".to_owned(),
+                "rpc_runtime".to_owned(),
+                crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
+            ],
+            tools,
+            workspaces,
+        }
+    }
+
+    fn status_fields(&self) -> Vec<(String, serde_json::Value)> {
+        vec![
+            (
+                "tools".to_owned(),
+                serde_json::Value::Array(
+                    self.config
+                        .tools
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            ),
+            (
+                "workspaces".to_owned(),
+                serde_json::Value::Array(
+                    self.config
+                        .workspaces
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            ),
+        ]
+    }
+
+    fn list_history(
+        &self,
+        tool: &str,
+        cwd: &str,
+        limit: u32,
+    ) -> Result<Vec<crate::frames::HistoryEntry>, LocalError> {
+        if !tool.is_empty() && !self.config.validate_tool(tool) {
+            return Err(LocalError::forbidden("tool is not enabled"));
+        }
+        let (entries, _) = self
+            .history
+            .list_history(tool, cwd, limit, "", Self::now_ms());
+        Ok(entries)
+    }
+
+    fn list_history_page(
+        &self,
+        tool: &str,
+        cwd: &str,
+        limit: u32,
+        page_token: &str,
+    ) -> Result<(Vec<crate::frames::HistoryEntry>, String), LocalError> {
+        if !tool.is_empty() && !self.config.validate_tool(tool) {
+            return Err(LocalError::forbidden("tool is not enabled"));
+        }
+        Ok(self
+            .history
+            .list_history(tool, cwd, limit, page_token, Self::now_ms()))
+    }
+
+    fn list_sessions(&self) -> Result<Vec<Session>, LocalError> {
+        Ok(crate::bridge::session_scan::list_sessions_sorted(
+            self.raw_sessions()?,
+        ))
+    }
+    fn capture(&self, id: &str, lines: i64) -> Result<(String, u32, u32), LocalError> {
+        let capture = self.mux.capture(id, lines).map_err(Self::map_mux_error)?;
+        Ok((
+            String::from_utf8_lossy(&capture.ansi).into_owned(),
+            capture.cols,
+            capture.rows,
+        ))
+    }
+
+    fn input(&self, id: &str, text: &str, submit: bool) -> Result<(), LocalError> {
+        if text.len() > self.max_input_bytes() {
+            return Err(LocalError::invalid("input exceeds configured byte limit"));
+        }
+        let runtime = { lock(&self.agents).get(id).cloned() };
+        if let Some(agent) = runtime {
+            if !submit {
+                return Err(LocalError::invalid("native input requires submit"));
+            }
+            return agent.send_prompt(text).map_err(Self::map_runtime_error);
+        }
+        self.mux
+            .input(id, text, submit, false)
+            .map_err(Self::map_mux_error)
+    }
+
+    fn keys(&self, id: &str, keys: &[Key]) -> Result<(), LocalError> {
+        self.mux.keys(id, keys).map_err(Self::map_mux_error)
+    }
+
+    fn stop_session(&self, id: &str) -> Result<(), LocalError> {
+        let agent = { lock(&self.agents).get(id).cloned() };
+        if let Some(agent) = agent {
+            agent.close("stopped by client");
+            let mut agents = lock(&self.agents);
+            if agents
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(&current.agent(), &agent.agent()))
+            {
+                agents.remove(id);
+            }
+            return Ok(());
+        }
+        self.mux.stop(id).map_err(Self::map_mux_error)
+    }
+
+    fn interrupt_session(&self, id: &str) -> Result<(), LocalError> {
+        let agent = lock(&self.agents)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
+        agent.interrupt().map_err(Self::map_runtime_error)
+    }
+
+    fn respond_runtime_request(
+        &self,
+        request: &crate::frames::RespondRuntimeRequest,
+    ) -> Result<(), LocalError> {
+        crate::bridge::runtime_bridge::validate_respond_request(
+            &request.session_id,
+            &request.request_id,
+        )
+        .map_err(|(code, msg)| LocalError::new(code, msg))?;
+        let reply = request
+            .response
+            .as_ref()
+            .ok_or_else(|| LocalError::invalid("response required"))?;
+        let agent = lock(&self.agents)
+            .get(&request.session_id)
+            .cloned()
+            .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
+        use crate::runtime::response::ResponseError;
+        agent
+            .agent()
+            .respond_once(&request.request_id, reply, Self::now_ms())
+            .map_err(|err| match err {
+                ResponseError::Missing => LocalError::not_found("request not pending"),
+                ResponseError::Invalid => LocalError::invalid("invalid response"),
+                ResponseError::Unsupported => {
+                    LocalError::unsupported("response unsupported by driver")
+                }
+                ResponseError::Write(other) => Self::map_runtime_error(other),
+            })
+    }
+
+    fn start_remote(
+        &self,
+        request: &crate::frames::StartSessionRequest,
+    ) -> Result<Session, LocalError> {
+        use crate::frames::StartSessionRequestTarget as Target;
+        let target = request
+            .target
+            .as_ref()
+            .ok_or_else(|| LocalError::invalid("target required"))?;
+        let tool = &request.tool;
+        let resume = &request.resume_conversation_id;
+        if !self.config.validate_tool(tool) {
+            return Err(LocalError::forbidden("tool is not enabled"));
+        }
+        let home = crate::home_from_env();
+        let cwd = self
+            .config
+            .validate_workspace(&request.cwd, &home)
+            .map_err(|_| LocalError::forbidden("workspace unavailable"))?
+            .to_string_lossy()
+            .into_owned();
+        match target {
+            Target::Native(_) => self.start_session(tool, &cwd, resume, ""),
+            Target::AttachExisting(_) => {
+                if resume.trim().is_empty() {
+                    return Err(LocalError::invalid("conversation required"));
+                }
+                let mut matches = self.raw_sessions()?.into_iter().filter(|session| {
+                    session.live
+                        && session.tool == *tool
+                        && session.cwd == cwd
+                        && session
+                            .conversation
+                            .as_ref()
+                            .is_some_and(|c| c.id == *resume)
+                });
+                let owner = matches
+                    .next()
+                    .ok_or_else(|| LocalError::not_found("no live owner"))?;
+                if matches.next().is_some() {
+                    return Err(LocalError::unavailable("multiple live owners"));
+                }
+                Ok(owner)
+            }
+            Target::Pty(size) => {
+                if !(1..=1000).contains(&size.cols) || !(1..=1000).contains(&size.rows) {
+                    return Err(LocalError::invalid("terminal dimensions must be 1..1000"));
+                }
+                if !resume.is_empty() {
+                    return Err(LocalError::unsupported("PTY resume unavailable"));
+                }
+                let program = match tool.as_str() {
+                    "shell" => "/bin/sh".into(),
+                    "codex" | "claude" | "opencode" | "pi" | "omp" | "grok" | "devin"
+                    | "antigravity" => binary_for_tool(tool),
+                    _ => return Err(LocalError::unsupported("unsupported terminal tool")),
+                };
+                let sid = crate::sid::generate_sid(tool, &cwd, &home, &cwd, None)
+                    .map_err(|_| LocalError::invalid("invalid session identity"))?;
+                let _guard = self.reserve_start(&sid, tool, "", false)?;
+                let mux = self
+                    .mux
+                    .start(&crate::mux::StartSpec {
+                        sid,
+                        cwd,
+                        cmd: vec![program],
+                        cols: size.cols,
+                        rows: size.rows,
+                        ..Default::default()
+                    })
+                    .map_err(Self::map_mux_error)?;
+                Ok(Session {
+                    id: mux.id,
+                    tool: mux.tool,
+                    cwd: mux.cwd,
+                    backend: mux.backend,
+                    live: !mux.dead,
+                    instance_id: mux.instance_id,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+    fn rpc_session(&self, id: &str) -> Option<Arc<dyn crate::local_rpc::RpcSessionHandle>> {
+        lock(&self.agents).get(id).map(|agent| {
+            Arc::new(crate::local_rpc::SessionRpcHandle::new(
+                agent.agent().session(),
+            )) as Arc<dyn crate::local_rpc::RpcSessionHandle>
+        })
+    }
+
+    fn send_prompt_to(&self, id: &str, text: &str) -> Result<(), LocalError> {
+        if text.len() > self.max_input_bytes() {
+            return Err(LocalError::invalid("input exceeds configured byte limit"));
+        }
+        let agent = lock(&self.agents)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
+        agent.send_prompt(text).map_err(Self::map_runtime_error)
+    }
+
+    fn start_session(
+        &self,
+        tool: &str,
+        cwd: &str,
+        resume: &str,
+        instance: &str,
+    ) -> Result<Session, LocalError> {
+        if !self.validate_tool(tool) {
+            return Err(LocalError::forbidden("tool is not enabled"));
+        }
+        let home = crate::home_from_env();
+        let workspace = self
+            .config
+            .validate_workspace(cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        let cwd = workspace.to_string_lossy().into_owned();
+        let tool = crate::runtime::local_thinking::canonical_tool(tool);
+        let sid = crate::sid::generate_sid(
+            &tool,
+            &cwd,
+            &home,
+            &cwd,
+            (!instance.is_empty()).then_some(instance),
+        )
+        .map_err(|_| LocalError::invalid("could not create session id"))?;
+        let _start_guard = self.reserve_start(&sid, &tool, resume, true)?;
+        let (program, args) = launch_command(&tool, resume)?;
+        let initial_messages = self.resume_messages(&tool, resume, &workspace, &home)?;
+        let mode = crate::runtime::local_mode::resolve_local_default_runtime_mode(
+            &tool,
+            &workspace,
+            &self.config.default_runtime_mode,
+            &self.config.tool_runtime_modes,
+            &home,
+        );
+        let launch = LaunchSpec {
+            sid: sid.clone(),
+            tool: tool.clone(),
+            cwd: cwd.clone(),
+            instance_id: instance.to_owned(),
+            resume_conversation: resume.to_owned(),
+            initial_messages,
+            now_ms: Self::now_ms(),
+        };
+        let mut child =
+            StdChild::spawn(&program, &args, &cwd, &[]).map_err(Self::map_runtime_error)?;
+        let stdout = child
+            .take_stdout()
+            .ok_or_else(|| LocalError::internal("Agent stdout is unavailable"))?;
+        let managed = match tool.as_str() {
+            "codex" => ManagedAgent::Codex(
+                CodexSession::start(
+                    launch,
+                    Box::new(child),
+                    stdout,
+                    mode,
+                    Duration::from_secs(30),
+                )
+                .map_err(Self::map_runtime_error)?,
+            ),
+            "claude" => ManagedAgent::Claude(
+                ClaudeSession::start(
+                    launch,
+                    Box::new(child),
+                    stdout,
+                    mode,
+                    Duration::from_secs(30),
+                )
+                .map_err(Self::map_runtime_error)?,
+            ),
+            _ => {
+                let acp = AcpSpec::for_tool(&tool)
+                    .ok_or_else(|| LocalError::unsupported("native Agent driver is unavailable"))?;
+                ManagedAgent::Acp(
+                    AcpSession::start(
+                        launch,
+                        acp,
+                        Box::new(child),
+                        stdout,
+                        Duration::from_secs(30),
+                    )
+                    .map_err(Self::map_runtime_error)?,
+                )
+            }
+        };
+        if managed.agent().is_closed() {
+            return Err(LocalError::unavailable("Agent exited during startup"));
+        }
+        let session = Self::runtime_session(&managed);
+        lock(&self.agents).insert(sid, managed);
+        Ok(session)
+    }
+
+    fn get_messages(
+        &self,
+        tool: &str,
+        conv: &str,
+        after: u64,
+        limit: u32,
+    ) -> Result<(Vec<crate::frames::Message>, bool), LocalError> {
+        let (messages, has_more, _) = self.get_messages_page(tool, conv, after, 0, limit)?;
+        Ok((messages, has_more))
+    }
+
+    fn get_messages_page(
+        &self,
+        tool: &str,
+        conv: &str,
+        after: u64,
+        before: u64,
+        limit: u32,
+    ) -> Result<(Vec<crate::frames::Message>, bool, u64), LocalError> {
+        let page = self.get_messages_page_anchored(tool, conv, after, before, limit, None)?;
+        Ok((page.messages, page.has_more, page.latest_seq))
+    }
+
+    fn get_messages_page_anchored(
+        &self,
+        tool: &str,
+        conv: &str,
+        after: u64,
+        before: u64,
+        limit: u32,
+        anchor: Option<&crate::history::MessageAnchor>,
+    ) -> Result<crate::history::AnchoredPage, LocalError> {
+        if !self.config.validate_tool(tool) {
+            return Err(LocalError::forbidden("tool is not enabled"));
+        }
+        if conv.trim().is_empty() {
+            return Err(LocalError::invalid("missing conversation id"));
+        }
+        let tool = crate::runtime::local_thinking::canonical_tool(tool);
+        let session = live_session(&lock(&self.agents), &tool, conv);
+        if let Some(session) = session {
+            let (messages, has_more, latest_seq, rewritten) =
+                session.messages_page_anchored(after, before, limit, anchor);
+            return Ok(crate::history::AnchoredPage {
+                messages,
+                has_more,
+                latest_seq,
+                rewritten,
+            });
+        }
+        let page = self
+            .history
+            .get_messages_page_anchored(&tool, conv, after, before, limit, anchor)
+            .map_err(Self::map_history_error)?;
+        Ok(crate::history::AnchoredPage {
+            messages: page.messages,
+            has_more: page.has_more,
+            latest_seq: page.latest_seq,
+            rewritten: page.rewritten,
+        })
+    }
+
+    fn validate_tool(&self, tool: &str) -> bool {
+        self.config.validate_tool(tool)
+    }
+
+    fn max_input_bytes(&self) -> usize {
+        usize::try_from(self.config.max_input_bytes)
+            .ok()
+            .filter(|limit| *limit > 0)
+            .unwrap_or(crate::local_rpc::DEFAULT_MAX_INPUT_BYTES)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn live_session(
+    agents: &HashMap<String, ManagedAgent>,
+    tool: &str,
+    conv: &str,
+) -> Option<Arc<crate::session::SingleSession>> {
+    agents
+        .values()
+        .map(ManagedAgent::agent)
+        .filter(|a| !a.is_closed())
+        .map(|a| a.session())
+        .find(|s| s.tool() == tool && s.conversation_id() == conv)
+}
+
+fn launch_command(tool: &str, resume: &str) -> Result<(String, Vec<String>), LocalError> {
+    match tool {
+        "codex" => Ok(("codex".to_owned(), vec!["app-server".to_owned()])),
+        "claude" => {
+            let mut args = vec![
+                "--print".to_owned(),
+                "--verbose".to_owned(),
+                "--input-format".to_owned(),
+                "stream-json".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+                "--include-partial-messages".to_owned(),
+                "--permission-prompts".to_owned(),
+                "host".to_owned(),
+            ];
+            if !resume.is_empty() {
+                args.push("--resume".to_owned());
+                args.push(resume.to_owned());
+            }
+            Ok(("claude".to_owned(), args))
+        }
+        _ => {
+            let acp = AcpSpec::for_tool(tool)
+                .ok_or_else(|| LocalError::unsupported("native Agent driver is unavailable"))?;
+            Ok((
+                acp.binary.to_owned(),
+                acp.args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ))
+        }
+    }
+}
+
+fn binary_for_tool(tool: &str) -> String {
+    let canonical = crate::runtime::local_thinking::canonical_tool(tool);
+    match canonical.as_str() {
+        "antigravity" => "agy".to_owned(),
+        _ => canonical,
+    }
+}
+
+fn executable_available(program: &str) -> bool {
+    let candidate = if program.contains('/') {
+        std::path::PathBuf::from(program)
+    } else {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths)
+            .map(|directory| directory.join(program))
+            .find(|path| path.is_file())
+            .unwrap_or_default()
+    };
+    if !candidate.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(candidate)
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}

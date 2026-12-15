@@ -19,8 +19,8 @@ use crate::frames::{
 };
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
-    Handle, HistoryError, Parser, SummaryCache, ToolCfg, env_or, expand_home, json_string,
-    paginate, preview, truncate_output,
+    Handle, HistoryError, Parser, SummaryCache, ToolCfg, env_or, expand_home, json_string, preview,
+    truncate_output,
 };
 
 /// 一次性 `/btw` 会话的标题，列表与定位都要隐藏。
@@ -504,16 +504,13 @@ impl Parser for OpenCodeParser {
         })
     }
 
-    fn messages(
+    fn snapshot(
         &self,
         handle: &Handle,
-        after_seq: u64,
-        before_seq: u64,
-        limit: u32,
         _cache: &crate::history::incremental::TranscriptCache,
-    ) -> Result<(Vec<Message>, bool), HistoryError> {
+    ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
         let messages = load_messages(&handle.path, &handle.conversation_id)?;
-        Ok(paginate(&messages, after_seq, before_seq, limit))
+        Ok(std::sync::Arc::new(messages))
     }
 
     fn watch(

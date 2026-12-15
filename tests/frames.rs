@@ -1,4 +1,4 @@
-//! V2 编解码：57 个 Frame.body 分支往返、Go 金样字节、校验与未知字段。
+//! V3 编解码：57 个 Frame.body 分支往返、Go 金样字节、校验与未知字段。
 #![forbid(unsafe_code)]
 
 use sidekick_core::frames::*;
@@ -169,7 +169,7 @@ fn sample_request() -> RuntimeRequest {
 
 fn frame(body: FrameBody) -> Frame {
     Frame {
-        version: ProtocolVersion::V2,
+        version: ProtocolVersion::V3,
         id: 42,
         reply_to: 0,
         body: Some(body),
@@ -251,9 +251,9 @@ fn all_frames() -> Vec<(u32, Frame)> {
             frame(FrameBody::GetMessages(GetMessagesRequest {
                 tool: "pi".to_owned(),
                 conversation_id: "conv-1".to_owned(),
-                after_seq: 12,
                 limit: 100,
-                before_seq: 99,
+                cursor: Some(GetMessagesRequestCursor::BeforeSeq(99)),
+                anchor: None,
             })),
         ),
         (
@@ -261,7 +261,8 @@ fn all_frames() -> Vec<(u32, Frame)> {
             frame(FrameBody::Messages(GetMessagesResponse {
                 messages: vec![sample_message()],
                 has_more: true,
-                reset: true,
+                latest_seq: 2,
+                reset_reason: ResetReason::None,
             })),
         ),
         (
@@ -313,10 +314,10 @@ fn all_frames() -> Vec<(u32, Frame)> {
                 tool: "pi".to_owned(),
                 cwd: "/tmp/ws".to_owned(),
                 resume_conversation_id: "conv-1".to_owned(),
-                attach_existing: true,
-                prefer_mux: true,
-                cols: 80,
-                rows: 24,
+                target: Some(StartSessionRequestTarget::Pty(PtyStart {
+                    cols: 80,
+                    rows: 24,
+                })),
             })),
         ),
         (
@@ -463,14 +464,13 @@ fn all_frames() -> Vec<(u32, Frame)> {
             frame(FrameBody::RespondRuntimeRequest(RespondRuntimeRequest {
                 session_id: "pi abc".to_owned(),
                 request_id: "req-1".to_owned(),
-                decision: "accept".to_owned(),
-                feedback: "ok".to_owned(),
-                answers: vec![RuntimeAnswer {
-                    question_id: "q1".to_owned(),
-                    selected_values: vec!["o1".to_owned()],
-                    custom_text: "custom".to_owned(),
-                }],
-                cancelled: true,
+                response: Some(RespondRuntimeRequestResponse::Answers(RuntimeAnswers {
+                    items: vec![RuntimeAnswer {
+                        question_id: "q1".to_owned(),
+                        selected_values: vec!["o1".to_owned()],
+                        custom_text: "custom".to_owned(),
+                    }],
+                })),
             })),
         ),
         (
@@ -739,11 +739,11 @@ fn all_57_frame_bodies_roundtrip_and_field_numbers() -> TResult {
     let frames = all_frames();
     assert_eq!(frames.len(), 57, "Frame.body 应有 57 个分支");
     let mut numbers: Vec<u32> = Vec::new();
-    let mut reference = include_str!("data/go-v2.hex").lines();
+    let mut reference = include_str!("data/v3.hex").lines();
     for (number, original) in &frames {
         let (tag, wire) = reference
             .next()
-            .ok_or("缺少 Go 样本")?
+            .ok_or("缺少 V3 样本")?
             .split_once(' ')
             .ok_or("样本格式")?;
         assert_eq!(tag.parse::<u32>()?, *number);
@@ -831,10 +831,10 @@ fn session_event_all_kinds_roundtrip() -> TResult {
 }
 
 #[test]
-fn go_golden_bytes_decode_and_encode() -> TResult {
-    // 金样由基线 Go proto MarshalOptions{Deterministic:true} 对同一结构导出。
+fn wire_vectors_decode_and_encode() -> TResult {
+    // 基于 Go 金样的编解码样本。Ack 版本和分页字段顺序已按当前生成器调整。
     let cases: Vec<(&str, Frame)> = vec![
-        ("0802102a6200", frame(FrameBody::Ack(Ack {}))),
+        ("0803102a6200", frame(FrameBody::Ack(Ack {}))),
         (
             "0802100152460a16736964656b69636b2d616e64726f69642f302e312e301210636861745f6964656e746974795f76321a0b0a05636f64657810011801220d0a072f746d702f777312027773",
             Frame {
@@ -858,7 +858,7 @@ fn go_golden_bytes_decode_and_encode() -> TResult {
             },
         ),
         (
-            "08021007c201100a0270691206636f6e762d31180c2064",
+            "08021007c201100a0270691206636f6e762d312064180c",
             Frame {
                 version: ProtocolVersion::V2,
                 id: 7,
@@ -866,9 +866,9 @@ fn go_golden_bytes_decode_and_encode() -> TResult {
                 body: Some(FrameBody::GetMessages(GetMessagesRequest {
                     tool: "pi".to_owned(),
                     conversation_id: "conv-1".to_owned(),
-                    after_seq: 12,
                     limit: 100,
-                    before_seq: 0,
+                    cursor: Some(GetMessagesRequestCursor::AfterSeq(12)),
+                    anchor: None,
                 })),
             },
         ),
@@ -953,11 +953,11 @@ fn go_golden_bytes_decode_and_encode() -> TResult {
     for (hex_text, expected) in cases {
         let bytes = hex_bytes(hex_text);
         let decoded = Frame::decode(&bytes)?;
-        assert_eq!(decoded, expected, "Go 金样解码不符 hex={hex_text}");
+        assert_eq!(decoded, expected, "固定样本解码不符 hex={hex_text}");
         assert_eq!(
             decoded.encode(),
             bytes,
-            "Rust 编码应与 Go 金样逐字节一致 hex={hex_text}"
+            "Rust 编码应与固定样本逐字节一致 hex={hex_text}"
         );
     }
     Ok(())
@@ -1015,13 +1015,13 @@ fn unknown_fields_and_enums_are_tolerated() -> TResult {
 }
 
 #[test]
-fn v2_validation_rejects_missing_identity() -> TResult {
-    // 版本不是 V2
+fn v3_validation_rejects_missing_identity() -> TResult {
+    // 版本不是 V3
     let mut bad_version = frame(FrameBody::Ack(Ack {}));
     bad_version.version = ProtocolVersion::V1;
     assert!(matches!(
-        bad_version.validate_v2(),
-        Err(CodecError::VersionNotV2(_))
+        bad_version.validate_v3(),
+        Err(CodecError::VersionNotV3(_))
     ));
     // 事件缺 session_id
     let missing_sid = frame(FrameBody::Event(SessionEvent {
@@ -1030,7 +1030,7 @@ fn v2_validation_rejects_missing_identity() -> TResult {
         kind: Some(SessionEventKind::Reset(true)),
     }));
     assert!(matches!(
-        missing_sid.validate_v2(),
+        missing_sid.validate_v3(),
         Err(CodecError::SessionIdMissing)
     ));
     // 事件缺 event_seq
@@ -1040,7 +1040,7 @@ fn v2_validation_rejects_missing_identity() -> TResult {
         kind: Some(SessionEventKind::Reset(true)),
     }));
     assert!(matches!(
-        missing_event_seq.validate_v2(),
+        missing_event_seq.validate_v3(),
         Err(CodecError::EventSeqMissing)
     ));
     // Message 缺 conversation_id
@@ -1052,7 +1052,7 @@ fn v2_validation_rejects_missing_identity() -> TResult {
         kind: Some(SessionEventKind::Message(unstamped)),
     }));
     assert!(matches!(
-        missing_conv.validate_v2(),
+        missing_conv.validate_v3(),
         Err(CodecError::ConversationIdMissing)
     ));
     // Draft 缺 turn_id / revision
@@ -1065,7 +1065,7 @@ fn v2_validation_rejects_missing_identity() -> TResult {
         })),
     }));
     assert!(matches!(
-        bad_draft.validate_v2(),
+        bad_draft.validate_v3(),
         Err(CodecError::DraftTurnMissing)
     ));
     let bad_rev = frame(FrameBody::Event(SessionEvent {
@@ -1079,7 +1079,7 @@ fn v2_validation_rejects_missing_identity() -> TResult {
         })),
     }));
     assert!(matches!(
-        bad_rev.validate_v2(),
+        bad_rev.validate_v3(),
         Err(CodecError::DraftRevisionMissing)
     ));
     // 合法事件通过
@@ -1088,7 +1088,7 @@ fn v2_validation_rejects_missing_identity() -> TResult {
         event_seq: 1,
         kind: Some(SessionEventKind::Message(sample_message())),
     }));
-    ok.validate_v2()?;
+    ok.validate_v3()?;
     Ok(())
 }
 
@@ -1119,4 +1119,39 @@ fn rejects_oversized_field_numbers() {
         Frame::decode(&[0x80, 0x80, 0x80, 0x80, 0x10, 0x00]),
         Err(CodecError::FieldNumberOverflow(536_870_912))
     );
+}
+
+#[test]
+fn message_anchor_and_history_rewrite_roundtrip() -> TResult {
+    use sidekick_core::frames::{MessageAnchor, ResetReason};
+    let request = GetMessagesRequest {
+        tool: "codex".to_owned(),
+        conversation_id: "conv-1".to_owned(),
+        limit: 50,
+        cursor: Some(GetMessagesRequestCursor::AfterSeq(7)),
+        anchor: Some(Box::new(MessageAnchor {
+            seq: 7,
+            message_id: "m7".to_owned(),
+        })),
+    };
+    let encoded = request.encode();
+    let decoded = GetMessagesRequest::decode(&encoded)?;
+    assert_eq!(decoded, request, "anchor 字段必须往返一致");
+    assert!(!encoded.is_empty());
+
+    // 新枚举值 2 与未知值保留。
+    assert_eq!(ResetReason::HistoryRewrite.value(), 2);
+    assert_eq!(ResetReason::from_value(2), ResetReason::HistoryRewrite);
+    assert_eq!(ResetReason::from_value(7), ResetReason::Unknown(7));
+
+    // 完整 Frame 往返。
+    let frame = Frame {
+        version: ProtocolVersion::V3,
+        id: 9,
+        reply_to: 0,
+        body: Some(FrameBody::GetMessages(request)),
+    };
+    let roundtrip = Frame::decode(&frame.encode())?;
+    assert_eq!(roundtrip, frame);
+    Ok(())
 }

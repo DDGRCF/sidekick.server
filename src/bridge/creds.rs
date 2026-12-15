@@ -136,17 +136,7 @@ pub fn fingerprint_from_base64(public_base64: &str) -> String {
 /// 已有文件格式非法或读写失败时返回错误。
 pub fn load_or_create_identity(path: &Path) -> Result<IdentityKey, AuthError> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => {
-            let decoded = BASE64
-                .decode(raw.trim())
-                .map_err(|_| AuthError::Other("invalid identity.key".to_owned()))?;
-            if decoded.len() != 32 {
-                return Err(AuthError::Other("invalid identity.key".to_owned()));
-            }
-            let mut private = [0u8; 32];
-            private.copy_from_slice(&decoded);
-            Ok(identity_from_private(private))
-        }
+        Ok(raw) => decode_identity(&raw),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut private = [0u8; 32];
             getrandom::fill(&mut private)
@@ -172,6 +162,23 @@ pub fn load_or_create_identity(path: &Path) -> Result<IdentityKey, AuthError> {
         }
         Err(error) => Err(AuthError::Other(error.to_string())),
     }
+}
+
+/// 仅加载已有身份。缺少密钥时禁止生成新身份。
+///
+/// # Errors
+/// 文件不可读或密钥格式非法时返回错误。
+pub fn load_identity(path: &Path) -> Result<IdentityKey, AuthError> {
+    decode_identity(&std::fs::read_to_string(path)?)
+}
+
+fn decode_identity(raw: &str) -> Result<IdentityKey, AuthError> {
+    let private = BASE64
+        .decode(raw.trim())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| AuthError::Other("invalid identity.key".into()))?;
+    Ok(identity_from_private(private))
 }
 
 fn identity_from_private(private: [u8; 32]) -> IdentityKey {

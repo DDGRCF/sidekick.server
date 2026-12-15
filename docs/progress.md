@@ -2,16 +2,46 @@
 
 基线为 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3。分支为 experiment/rust。
 
+## 当前交接（2026-12-15）
+
+接手先看[剩余任务与接手顺序](agent-handoff.md)。交接时 HEAD 为 c784050，R3.7 仍含未跟踪源码。首项 A1 处理等长重写与重连，A2、B1、B3 可分工。尚未派发。本次仅整理文档并纠正 V3 验证口径，未运行构建与测试。
+
+已完成范围：P0–P2 环境、身份/状态/配置、协议帧与本地 RPC；P3 全部 8 个历史 Provider 与增量缓存；P4 Agent 生命周期、Codex/Claude/ACP、命令/额度/上下文等；P5 已迁移 Bridge 纯逻辑、Relay 存储/认证/HTTP/WS 骨架与 CLI 参数解析。README 中登记 570 项历史验证通过，但该数字不代表当前工作树在本轮重新验证。
+
+## R3.7 会话恢复与分页（2026-12-15）
+
+- 起点 c784050 加 R3.6 工作树。先更新 [V3 设计](design-v3.md#r37-恢复与分页一致性)，再改 Provider 快照、缓存、Bridge 原生启动与订阅。修正部分页 latest_seq、恢复空链、加载重复回放、工具序号误作轮次和重订阅修订号回退。停止后按实例移除。撤下未实现的 terminal 能力声明。
+- 恢复要求历史可定位且工作目录匹配。最多 16384 条和估算 8 MiB，超限仍可分页。订阅默认 100 条，超前或落后超过 500 条触发 Reset。App 需按 before_seq 补页。LRU 超额单项不缓存，JSONL 逐行读取。
+- 已补合成回归用例。受限 make gen-frames check lint 退出 0，最后一次峰值 382087168 字节。依赖未变。按实现优先安排，未运行测试、实际 Agent、App 或生产连接。回退需一起恢复 Provider 接口和 Bridge 调用点，无持久格式变更。
+- 下一步处理跨进程历史重写识别、同步启动阻塞心跳、运行中消息内存增长，随后接入 App 并用模拟工具验证恢复与长会话。WSS、首次配对、刷新和 PTY 仍待实现。
+
+## R3.6 回环传输与 ACP 轮次
+
+- 入口为 serve --relay-dir，配置与隔离目录见[连接设计](design-v3.md#r36-出站连接)。服务绑定成功后启动客户端。已接 L1、已固定设备的 Noise KK、V3 请求和订阅、心跳、离线释放及退避。修正 101 重复 Connection 头、写失败误报成功、读取超时丢失分片和重组预算。停止时通知并等待网络线程退出。
+- 接通 ctl 会话、历史、消息、启动、停止、按键、输入、抓屏与状态。ctl stop 需要 id。收紧客户端响应读取上限。凭据读取不生成新身份。
+- ACP 原 session/prompt 在连接线程等待整轮结束，可能阻塞事件与审批。改为写入后返回，原 stdout 线程处理完成。工具前和结束时提交文本，同轮工具更新合并，Codex 和 ACP 绑定握手身份。现有恢复样本的请求 ID 调整为匹配模拟响应。
+- make fmt-fix、make check、make lint 均退出 0。最后一轮峰值 381001728 字节。未运行测试、真实连接、Agent 或设备联调。无依赖变更。去掉 --relay-dir 即关闭实验连接。
+- 后续仍需 WSS、首次配对、令牌刷新、App 分支适配、端到端验证。同步启动和历史读取仍可能延迟心跳。ACP 缺少完成响应时仍需中断或停止。其他工作包括 PTY、media、workspace、zellij、Relay 优雅退出及 P7 评估。
+
+## R3.5 应用协议与模块整理
+
+先读[协议与模块设计](design-v3.md)和[复审结果](architecture-review.md)。本节替代下方 R3.1–R3.4 的 V2 设计。应用帧升级为 V3，外部路径不变。App 未切换，不能与旧版混用。
+
+- 原问题包括接收端拒绝自己生成的版本、启动枚举命名冲突和多个互斥字段同时生效。修复生成器并独立维护身份校验。原 Go 样本留作基线，V3 向量按新布局另存，未通过独立客户端互验。
+- 请求须先 Hello，连接独占订阅队列。重复请求号在执行前拒绝。新增分页重置原因、唯一活跃实例挂接、按尺寸新建 tmux，以及 Codex、Claude、ACP 的类型化答复。驱动写入失败保留待处理请求。
+- 首次静态检查发现迁移样本时误删 Subscribe.after_seq，已恢复。最终 make gen-frames、make check、make lint 均退出 0，峰值分别为 43651072、360378368、374292480 字节。git diff --check 通过。未运行测试、真实进程或设备联调。
+- 现有资源限制为 Relay 64 条连接、本地控制面 32 条连接、远端 32 条订阅、16 个受管 Agent。下一阶段接入出站连接、完善终端流与独立 App 适配。回退使用原 Go 与 App 组合。
+
 | 阶段 | 状态 | 证据或下一步 |
 |---|---|---|
-| P0 环境与清单 | 已完成 | make verify 通过。tests/contract.rs 检查 57 项帧清单。临时副本已验证 unsafe 和缺少公开文档均导致编译失败 |
-| P1 身份与状态 | 已完成 | P1.1 路径规整与 SID 解析、P1.2 SID 生成与 17 个向量、P1.3 状态/配置/日志/写锁均完成（make verify 通过）；下一步 P2 协议与订阅 |
-| P2 协议与订阅 | 已完成（未接真实 Agent） | 57 帧编解码与 Go 金样互验、单会话事件状态机、本地 socket 控制面（`make verify` 通过，90 项）；V3 端到端模拟 Agent 场景待 P4 接入 |
-| P3 历史 | 未开始 | 先实现分页和固定样本 |
-| P4 Agent | 未开始 | 假进程优先 |
-| P5 Bridge | 未开始 | 仅在隔离环境验证 |
-| P6 传输与 Relay | 未开始 | 首先对齐加密向量 |
-| P7 对比与回退 | 未开始 | 当前没有 Rust 运行时性能数据 |
+| P0 环境与清单 | 已完成 | 低内存构建入口、协议清单与 unsafe/文档负向编译检查已留记录 |
+| P1 身份与状态 | 已完成 | SID、状态、配置、日志、写锁均有实现与历史验证记录 |
+| P2 协议与订阅 | 已完成（未接真实 Agent） | 57 帧编解码、事件状态机、本地 socket 控制面已实现；本轮新加并发限制，尚未专项测满载行为 |
+| P3 历史 | 已完成 | 8 个 Provider 与增量缓存已实现；README 记录 570 项历史验证通过，本轮未重跑 |
+| P4 Agent | 已接入首批（未覆盖全部 Provider） | Bridge Service 已接 Codex/Claude/ACP；Pi/OMP 等仍缺 |
+| P5 Bridge 与 Relay 模块 | 部分完成 | Bridge Service 与同步远端 handler 已覆盖基础请求，订阅事件适配已完成；已接回环发送和接收，zellij、PTY/media/workspace 未完成 |
+| P6 传输与 Relay 集成 | 部分完成 | 回环 WebSocket 与 Noise KK 已接线，外部 TLS 和端到端未验 |
+| P7 对比与回退 | 未开始 | 尚无当前 Rust 运行时的性能数据 |
 
 ## AI 每轮追加记录
 
@@ -21,6 +51,37 @@
 - 验证命令、退出码、通过数、忽略数、内存峰值
 - 未测项、异常、阻塞原因、回退办法
 - 下一项任务、输入、预期结果
+
+## 2026-12-15 · R1.1 Relay 连接资源上限
+
+- 任务：核对实验分支已提交实现，明确 R1–R5 实施路径，并开始 R1。
+- 发现：Relay 的 `serve` 对每条接入连接无上限创建线程，遇到非中断 accept 错误则持续重试；现有 CLI 只有参数解析，没有二进制入口。迁移路径已写入 `docs/migration.md`。
+- 实现：`src/relay/server.rs` 限制最多 64 条并发连接，超额返回 HTTP 503；非中断 accept 错误向上传递；连接配额由 RAII 在线程结束或 panic 后释放。
+- 验证：受限 `make fmt-fix` 完成；首次 `make check` 遇到 Rust 1.100 的 `AtomicUsize::fetch_update` 弃用错误，改用 `try_update` 后再次 `make check` 退出 0，构建 cgroup 峰值 348872704 字节。未运行测试套件，按用户要求延后。
+- 下一步：继续 R1 的 Relay 启动入口与本地 Bridge 控制入口。
+- 风险/限制：拒绝超额连接时写 503 仍是同步短写；现有连接处理尚无独立读写截止时间，入口补齐时需一并处理。
+- R1.2 实现：新增 `src/bin/sidekick-relay.rs`，顺序执行参数解析、配置加载、数据库父目录创建、SQLite 打开与迁移、Ed25519 密钥加载/创建、监听绑定和服务循环。仅支持前台运行及 `--version`，尚无信号优雅退出和启动日志。
+- R1.2 验证：Relay 启动入口已通过 `make check`；随后 Bridge socket 并发限制又有改动，需在本轮末尾一起复核编译。
+- R1.3 实现：`src/local_rpc.rs` 的 Unix socket 控制连接最多 32 个，超限立即返回 `UNAVAILABLE`；线程启动失败会中止 accept 循环并报告错误。
+- R1.2/R1.3/R1.4 验证：这部分初次 `make check` 通过，后来增加 BridgeService 后由 R2.1 整批复核。未运行测试套件。
+- R1.4 实现：新增 `src/bin/sidekick-bridge.rs`，在前台启动本地 Unix socket，状态字段返回 pid/socket/tools/workspaces；`stop` 通过 socket 回调唤醒 accept 并清理 socket；`status` 与 `ctl status` 输出 JSON；会话类 ctl 显式报错。
+- R1.4 验证：最终 `make fmt-fix` 与 `make check` 退出码 0。未做真实 socket 往返或测试套件。
+- 下一项：先推进 R2.2 接入 native Agent 生命周期，再做 R3 的 RemoteHandler/relayclient 主循环；R1 尚缺的健康/就绪与优雅关闭在二进制联调前补上。
+- R2.1 实现：新增 `src/bridge/service.rs`，将八个 Provider 的 `Registry` 接到 history/messages；用 state 记录和 tmux 清单合并会话，接入 capture/input/keys/stop；按工具 allowlist 校验，历史与状态错误不暴露本地路径。Bridge 二进制改用此 Service。`MuxRunner` 增加 `Send + Sync` 约束，以便 Service 安全共享给 socket 工作线程。
+- R2.1 验证：受限 `make fmt-fix` 与 `make check` 退出 0，构建峰值 351178752 字节；未运行测试或真实本地历史读取、tmux 命令。
+- R2.2 实现：Service 管理 Codex、Claude 与 ACP 会话，启动前校验工作区及工具 allowlist，使用 sid 生成器，配置历史会话恢复参数；接入状态列表、rpc watch/send、stop 与本地 prompt。Pi/OMP 未伪装成已支持。并发启动用 reservation 防重复；发送 prompt 不持有会话表锁等待 Agent。stderr 使用 128 行 × 64 KiB 上限，满载丢弃诊断行。
+- R2.2/R2.3 实现：管理中的 native Agent 上限为 16 个；Service 提供 interrupt 与审批回复入口。停止、发送、中断与审批操作在持有 Arc 后释放会话表锁再调用 Agent。
+- R2.2/R2.3 验证：后续 R3.1 的最终 `make check` 一并覆盖编译；未运行测试、Agent 子进程或真实会话。
+- R3.1 实现：新增 `src/bridge/remote_handler.rs`，将 Hello、session/history/messages 页、input/keys/start/stop/interrupt/respond、Presence、unsubscribe 接到 Service。端点、字段、帧号均未修改。
+- R1.5 实现：Relay 增加 `GET /healthz` 200 liveness 路由。它是 additive path，未重命名或改写任何已有 HTTP 路由。Hello 工具探测要求文件存在且有执行权限。
+- R3.1/R1.5 验证：受限 `make fmt-fix` 与 `make check` 退出码 0，峰值 354684928 字节。未运行测试或网络/设备验证。
+- R3.2 实现：RemoteHandler 提供最多 32 个活动订阅的 `subscribe`/`RemoteSubscription::recv_timeout`，从 `RpcSessionHandle` 原子订阅窗口并把内部事件转换为现有 `SessionEvent` oneof；共享 tracker 按 peer/session 保持 event_seq、turn_id 与草稿 revision。丢弃订阅对象释放订阅和并发配额。此接口尚未由网络连接循环调用，屏幕/PTY 流明确返回 unsupported，不改变现有传输路径。
+- R3.2 验证：受限 `make fmt-fix` 和 `make check` 退出码 0，峰值 354684928 字节。未运行测试、帧互操作或端到端设备验证。
+- R3.3 实现：能力状态合并到 ChatSeqTracker；RemoteHandler 的 unsubscribe 会取消同 peer/session reader，重订阅替换旧 reader，disconnect_peer 清理 peer 所有状态；事件读取区分超时/关闭/非法帧，补齐 after_seq turn 恢复与 notify-only Draft 过滤。分页、quota 未实现时显式 unsupported；取消 RuntimeRequest 不再误当整轮 interrupt；请求帧形状检查 id/reply_to。
+- R3.3 验证：受限 `make fmt-fix`、`make check`、`make lint` 均退出码 0；`make check` 峰值 356241408 字节，lint 峰值 371908608 字节。未运行测试或端到端验证。
+- R3.4 实现：新增 `RemoteConnection` 连接级 actor，统一接收请求、安装/替换/移除订阅并公平轮询事件，网络层可以使用单一 WebSocket 写循环；每个连接分配 peer scope，旧连接退出不会清理新连接状态。原始 `RemoteHandler::process` 对 Subscribe 明确返回接线错误，避免误以为已启动事件流。
+- R3.4 验证：受限 `make fmt-fix`、`make check`、`make lint` 均退出码 0；编译峰值 356098048 字节，lint 峰值 372461568 字节。未运行测试或网络连接。
+- 下一项：把连接级 actor 接入实际出站 WebSocket 客户端和 Relay 连接生命周期，再实现结构化 RuntimeResponse；随后按 App 新分支适配计划升级协议主版本。现有 URL 路径不变。
 
 ## 2026-12-14 · P0 验证记录
 
@@ -766,3 +827,12 @@
 - 交付：agentstream 适配器、snow/relayhub 路由、HTTP/WS 基础层、relayclient、push、auth（路由/TOTP/GitHub/管理员/设备/开发登录）、bridge 纯逻辑 8 个模块、二维码、CLI 参数、relay 服务骨架。
 - 验证：`make verify` 退出 0（fmt → check → clippy -D warnings → test 570 → docs）。
 - 明确未完成（需要下一阶段）：`bridge/service.rs` 与 `remote.rs` 实体（会话编排/订阅流/RPC 分发）、bridge 主循环（relayclient ↔ Service ↔ socket）、`cmd/*` 启动编排、服务端主动 WS 心跳、`tools/generate_frames.py` 改 Rust、`_admin` 静态资源嵌入、`runtime` 的 pi RPC 驱动。
+
+## 2026-12-15 · A1 历史改写与断线恢复
+
+- 身份：任务 A1，起点提交 c784050 加继承的 R3.7 未提交改动（工作树含 `docs/agent-handoff.md`、`src/bridge/service.rs`、`src/bridge/remote_handler/`、`src/relayclient/{router,transport}.rs`、`src/bin/`、`src/frames/validation.rs`、`tests/data/v3.hex`）。修改文件：`proto/sidekick/v1/remote.proto`、`src/frames.rs`（重新生成）、`src/history/{mod,registry}.rs`、`src/session.rs`、`src/local_rpc.rs`、`src/bridge/{service,remote_handler,remote_logic}.rs`、`tests/{history_registry,session,bridge_remote_logic,bridge_remote_anchor,frames}.rs`、`docs/{design-v3,frames,progress}.md`、`CHANGELOG.md`。
+- 设计：`MessageAnchor{seq,message_id}` 由客户端携带且必填（全新协议，缺省/空锚点返回 `INVALID_ARGUMENT`，不兼容旧客户端）；服务端用同一快照校验（seq 存在且 id 相同才算链延续）；不匹配返回 `RESET_REASON_HISTORY_REWRITE` 与当前尾窗（limit 0→100、上限 500）。普通追加不失效；同轮工具状态推进保留消息 id 不误报；截断使锚点 seq 缺失也归改写。判据与失败场景见 `docs/design-v3.md` A1 节。`Registry::get_messages_page`（无锚点）仅保留给本地 ctl 的 JSON 契约。
+- 证据：`make verify` 退出 0（当前工作树含继承的 R3.7 改动，测试总数 580；A1 新增 7 项：history_registry 1、session 2、bridge_remote_logic 1、bridge_remote_anchor 2、frames 1）。覆盖 550 条合成消息 after=10/before=31/limit=20 → 11–30、latest=550；550→550 等长替换、550→120 截断、550→551 追加、重启后旧请求晚到、缺锚点/空锚点拒绝、同 SID 换对话、`CURSOR_AHEAD`。
+- 状态：已实现并验证（无真实 App 互验，C1 需同步 `anchor` 字段与 `RESET_REASON_HISTORY_REWRITE`）；断线恢复输入保持不自动重发（`begin_input`/`commit_input` 仅确认后提交）。
+- 接力：下一任务 A2 慢任务与心跳（`src/relayclient/transport.rs` → `router.rs` → `RemoteConnection::process_request` → `BridgeService`）；第一条断言：模拟 Agent 阻塞超过一个心跳周期时另一对端仍能收到 Ack/事件/心跳，队满返回明确错误且旧连接结果不能送入新连接。共享文件 `src/bridge/remote_handler.rs`、`src/bridge/service.rs`。
+- 备注：本轮开始时误将工作树未提交的 `src/frames.rs` 还原为 HEAD 版本，已用工作树中的新版生成器（`python3 tools/generate_frames.py`）与新版 proto 重新生成并通过编译、测试；未提交的其他 R3.7 文件未改动。

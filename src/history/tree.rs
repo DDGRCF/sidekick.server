@@ -23,8 +23,7 @@ use crate::history::jsonl::{
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, env_or, expand_home,
-    flatten_tool_result, json_string, last_preview, paginate, parse_timestamp, preview,
-    truncate_output,
+    flatten_tool_result, json_string, last_preview, parse_timestamp, preview, truncate_output,
 };
 
 const FULL_PARSE_LIMIT: i64 = 256 * 1024;
@@ -675,17 +674,14 @@ impl Parser for TreeJsonlParser {
         Err(HistoryError::NotFound)
     }
 
-    fn messages(
+    fn snapshot(
         &self,
         handle: &Handle,
-        after_seq: u64,
-        before_seq: u64,
-        limit: u32,
         _cache: &crate::history::incremental::TranscriptCache,
-    ) -> Result<(Vec<Message>, bool), HistoryError> {
+    ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
         // 树状记录需要先收集全部节点才能确定主链，暂不支持增量缓存。
         let parsed = parse_tree_file(&handle.path)?;
-        Ok(paginate(&parsed.msgs, after_seq, before_seq, limit))
+        Ok(std::sync::Arc::new(parsed.msgs))
     }
 
     fn watch(

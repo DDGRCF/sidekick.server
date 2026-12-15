@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从 proto/sidekick/v1/remote.proto 生成 src/frames.rs（V2 编解码）。
+"""从 proto/sidekick/v1/remote.proto 生成 src/frames.rs（V3 编解码）。
 
 只使用 Python 标准库。生成结果提交进仓库，`make verify` 不重跑本脚本；
 需要重新生成时用受限的 `make gen-frames`。字段号、类型与枚举值全部来自
@@ -46,6 +46,7 @@ def parse_proto(text: str):
         line = raw.split("//", 1)[0].strip()
         if not line:
             continue
+        line = re.sub(r"\s*\[.*\]\s*;", ";", line)
         m = re.match(r"enum\s+(\w+)\s*\{", line)
         if m:
             obj = {"name": m.group(1), "values": []}
@@ -438,7 +439,7 @@ class Gen:
             elif oo["name"] == "kind":
                 enum_name = f"{name}Kind"
             else:
-                enum_name = camel(oo["name"])
+                enum_name = name + camel(oo["name"])
             oneof_enums[oo["name"]] = (enum_name, oo)
         self.w(f"/// Proto 消息 `{name}`（字段号与 remote.proto 一致）。")
         self.w("#[derive(Clone, Debug, Default, PartialEq)]")
@@ -527,6 +528,17 @@ class Gen:
             return
         self.w("        let mut out = Self::default();")
         self.w("        decode_fields(bytes, |field_number, value| {")
+        for oo_name, (_, oo) in oneof_enums.items():
+            if name in ("Frame", "StartSessionRequest", "GetMessagesRequest", "RespondRuntimeRequest"):
+                nums = sorted(f["num"] for f in oo["fields"])
+                groups = []
+                for num in nums:
+                    if groups and groups[-1][-1] + 1 == num:
+                        groups[-1].append(num)
+                    else:
+                        groups.append([num])
+                tags = " | ".join(str(g[0]) if len(g) == 1 else f"{g[0]}..={g[-1]}" for g in groups)
+                self.w(f"            if out.{oo_name}.is_some() && matches!(field_number, {tags}) {{ return Err(CodecError::DuplicateChoice); }}")
         total_fields = len(m["fields"]) + sum(len(oo["fields"]) for _, oo in oneof_enums.values())
         if total_fields == 1:
             if m["fields"]:
@@ -576,14 +588,14 @@ class Gen:
             self.w("")
 
 
-HEADER = r'''//! V2 帧类型与 protobuf wire 编解码（生成文件，勿手工编辑生成区）。
+HEADER = r'''//! V3 帧类型与 protobuf wire 编解码（生成文件，勿手工编辑生成区）。
 //!
 //! 由 `tools/generate_frames.py` 从 `proto/sidekick/v1/remote.proto` 生成：
 //! 运行受限的 `make gen-frames` 重新生成。标准库实现 proto3 线格式，
 //! 与 Go 基线 `proto.Marshal` 的字段号、packed 重复、oneof 存在性一致；
 //! 未知字段跳过、未知枚举保留数值。生成区代码不使用任何 lint 豁免。
 //!
-//! 校验入口见 [`Frame::validate_v2`](crate::frames::Frame::validate_v2)：V2 身份字段缺失时显式拒绝。
+//! 校验入口见 [`Frame::validate_v3`](crate::frames::Frame::validate_v3)：V3 身份字段缺失时显式拒绝。
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -614,8 +626,10 @@ pub enum CodecError {
     InvalidFieldNumber(u32),
     /// tag 的字段号超过 protobuf 上限 2^29-1（携带未截断的原始值）。
     FieldNumberOverflow(u64),
-    /// Frame.version 不是 PROTOCOL_VERSION_2（携带实际数值）。
-    VersionNotV2(i32),
+    /// 同一互斥字段出现多次。
+    DuplicateChoice,
+    /// Frame.version 不是 PROTOCOL_VERSION_3（携带实际数值）。
+    VersionNotV3(i32),
     /// SessionEvent / Subscribe 缺 session_id。
     SessionIdMissing,
     /// SessionEvent 缺 event_seq。
@@ -650,7 +664,8 @@ impl fmt::Display for CodecError {
             Self::FieldNumberOverflow(field) => {
                 write!(f, "field number {field} exceeds protobuf maximum")
             }
-            Self::VersionNotV2(value) => write!(f, "protocol version {value} is not V2"),
+            Self::DuplicateChoice => write!(f, "multiple values for oneof"),
+            Self::VersionNotV3(value) => write!(f, "protocol version {value} is not V3"),
             Self::SessionIdMissing => write!(f, "session_id is required"),
             Self::EventSeqMissing => write!(f, "event_seq is required"),
             Self::ConversationIdMissing => write!(f, "message conversation_id is required"),
@@ -799,63 +814,6 @@ fn decode_string(bytes: &[u8]) -> Result<String, CodecError> {
 
 '''
 
-VALIDATE = r'''
-impl Frame {
-    /// 校验 V2 必填身份：版本为 2；事件带 session_id/event_seq；
-    /// Message 带 conversation_id 与 seq；StreamingDraft 带 turn_id 与 revision；
-    /// Subscribe 带 session_id。缺失时显式拒绝，不做无序号回退。
-    ///
-    /// # Errors
-    /// 任一必填字段缺失或版本不是 V2 时返回对应 [`CodecError`]。
-    pub fn validate_v2(&self) -> Result<(), CodecError> {
-        if self.version.value() != 2 {
-            return Err(CodecError::VersionNotV2(self.version.value()));
-        }
-        if let Some(body) = &self.body {
-            match body {
-                FrameBody::Subscribe(request) => {
-                    if request.session_id.is_empty() {
-                        return Err(CodecError::SessionIdMissing);
-                    }
-                }
-                FrameBody::Event(event) => {
-                    if event.session_id.is_empty() {
-                        return Err(CodecError::SessionIdMissing);
-                    }
-                    if event.event_seq == 0 {
-                        return Err(CodecError::EventSeqMissing);
-                    }
-                    if let Some(kind) = &event.kind {
-                        match kind {
-                            SessionEventKind::Message(message) => {
-                                if message.conversation_id.is_empty() {
-                                    return Err(CodecError::ConversationIdMissing);
-                                }
-                                if message.seq == 0 {
-                                    return Err(CodecError::MessageSeqMissing);
-                                }
-                            }
-                            SessionEventKind::Draft(draft) => {
-                                if draft.turn_id.is_empty() {
-                                    return Err(CodecError::DraftTurnMissing);
-                                }
-                                if draft.revision == 0 {
-                                    return Err(CodecError::DraftRevisionMissing);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-}
-'''
-
-
 def main() -> int:
     text = PROTO.read_text(encoding="utf-8")
     enums, messages = parse_proto(text)
@@ -875,7 +833,7 @@ def main() -> int:
         gen.emit_message(m, {e["name"]: e for e in enums})
     gen.emit_map_helper(messages)
     gen.w("// ===================== 生成区结束 =====================")
-    gen.w(VALIDATE)
+    gen.w("mod validation;")
     content = "\n".join(gen.out) + "\n"
     # map 解码调用统一为按类型 helper
     for m in messages:

@@ -1,5 +1,7 @@
 # 迁移任务单
 
+当前执行顺序见[Agent 接手任务单](agent-handoff.md)。下文保留阶段范围与基线映射。
+
 引入新依赖前核对[技术栈与依赖准入](tech-stack.md)。
 
 每轮选一个小项。先用 README 中的固定 BASE 查看对应源文件、测试和调用方，再写 Rust 测试。每个阶段都要执行验证手册的 V0。行为差异先记录，不得通过修改样本、协议或客户端掩盖。路径若以 internal、cmd 或 _admin 开头均指 Go 基线。
@@ -17,7 +19,7 @@
 
 ## P2　协议、事件和本地通信（依赖 P1）
 
-1. 对照 proto 和 gen 中字段号。建立纯 Rust 的 V2 编解码边界，先做 Hello、Ack、Error、GetMessages 与 SessionEvent。生成代码需通过相同 lint。禁止手改生成结果，记录生成器、版本及复现方式。逐步补齐 frames.md。
+1. 对照 proto 和 gen 中字段号。建立纯 Rust 的 V3 编解码边界，先做 Hello、Ack、Error、GetMessages 与 SessionEvent。生成代码需通过相同 lint。禁止手改生成结果，记录生成器、版本及复现方式。逐步补齐 frames.md。
 2. 对照 internal/runtime/proc.go、runtime.go 与 internal/bridge/streaming_draft.go。建单会话事件状态机，区分请求号、持久消息序号、每个对端与会话的事件号、轮次与草稿版本。订阅快照与后续事件必须在同一顺序边界交接。以有界队列支持慢消费者，定义满队列恢复路径。
 3. 对照 internal/bridge/socket.go、rpc_socket.go。临时目录创建权限 0600 的 Unix socket。先完成 status、list、history、messages，再实现 rpc_list、rpc_watch、rpc_send、rpc_result、rpc_takeover 和终端控制。逐项核对 JSON 名、换行分帧、超时、错误响应与取消订阅。未实现的命令返回明确错误。
 4. **出口** V2、V3 通过。使用模拟 Agent 即可验证首屏、补发、关闭、慢客户端及序号回退。
@@ -63,3 +65,44 @@
 ## P7　替换决策（依赖全部阶段）
 
 运行 V0 至 V7，复核覆盖表、未测项与成本。先在隔离环境演练恢复 Go。整理独立安装、配置迁移、回退和监控说明。只交付结论和复现步骤，生产切换须另行授权。
+
+## 当前实现顺序（2026-12-15）
+
+`sidekick-bridge` 与 `sidekick-relay` 前台入口已经加入。BridgeService 已把历史分页、会话列表、基础 tmux 操作和 Codex/Claude/ACP 会话接入本地 socket；RemoteConnection 已接通基本 V3 请求。Relay 已完成配置、存储、密钥和监听初始化。当前按以下顺序继续，应用帧按[新设计](design-v3.md)切换至 V3。HTTP 现有路由、Unix socket 路径和 JSON 命令名保持兼容。
+
+### R1　进程入口与资源边界
+
+1. Relay 已新增 `GET /healthz` liveness 路由。接下来实现可取消的服务循环与优雅退出，Bridge/Relay 均接入结构化启动错误和可控退出。
+2. Bridge 的 status/stop 和现有 ctl 命令已接通，待隔离验证退出码和输出。
+3. Relay 同时处理最多 64 条连接，Bridge 本地控制 socket 最多 32 条连接。后续增加的线程、队列、帧和输入都需有上限。
+4. **出口** 两个二进制在隔离配置下启动，Bridge 控制面可往返；无未回收线程或监听器。禁止连接正式 Relay 或读取真实会话。
+
+### R2　Bridge Service 实体（进行中）
+
+1. `history::Registry`、state 记录、tmux 列表、capture/input/keys/stop、Codex/Claude/ACP Agent runtime 已接入 `local_rpc::LocalBackend`。继续完成 request response 与 Pi/OMP 缺失的运行时能力，并维持现有本地 RPC 命令。
+2. 实现 session list/start/stop/status/capture/input/keys/messages/history。每个请求校验工作区、工具名单和上限，错误统一转换为协议错误帧。
+3. 为会话扫描和启动增加单飞与并发配额。停止、超时和客户端断开均取消对应操作；消息与审批请求不得被草稿合并。
+4. **出口** V3/V4 核心用例全部由本地 socket 驱动；假 Agent 可启动、输出、审批、失败和重启，不接真实 Agent。
+
+### R3　RemoteHandler 与 Bridge 主循环
+
+1. 按 `bridge::remote_frames::frame_route_name` 覆盖所有请求帧，接到 Service API，所有分支均返回正确的 reply/ack/error。
+2. 回环客户端已接入 WebSocket 发送循环，需联调 Hello、Subscribe Ack、会话订阅、历史快照、增量事件、断线退避和重连恢复。每个 peer/session 只保留一个远端订阅，保留现有 WebSocket 路径。
+3. 在同一状态锁下交接快照和实时事件。断线期间队列达到上限时发送 Reset 并重新拉取快照。
+4. **出口** 假 Relay + 假 Agent 的端到端流程覆盖登录后连接、发消息、工具调用、断线重连、历史补齐和 stop。
+
+### R4　功能补齐与守护流程
+
+1. 补齐 PTY/tmux、媒体分块、工作区操作、交接、额度刷新和所有 ctl 子命令的真实接线。任何文件或进程操作都限制在显式配置目录。
+2. 增加前台 serve、优雅信号退出、stop/status 与 Linux service 示例。守护模式放在基础流程稳定后实现。
+3. Bridge 和 App 在 Relay 转发的密文通道中接入 Noise，逐条对照现有加密向量；验证帧大小、慢消费者和设备撤销。
+4. **出口** 所有基线帧与命令有端到端结果，退出后无 socket、锁、临时文件或子进程残留。
+
+### R5　专项验证与替换评估
+
+1. 集中运行 `make verify`，补全 `docs/go-tests.md` 对应关系和未覆盖行为。
+2. 在完全隔离的目录与端口执行 V0–V7，记录内存、CPU、首屏/首消息延迟、断线恢复、构建峰值和包体积。
+3. 对照基线修复偏差并复测。形成安装、配置迁移和 Go 回退操作手册。
+4. **出口** 只给出实验结论，不自动部署或替换现有服务。
+
+执行规则：先完成 R1，再按顺序进入 R2–R5。当前按用户要求先推进实现，专项测试和性能对比集中放到 R5；代码仍须保持可编译，未运行的验证要明确标记。

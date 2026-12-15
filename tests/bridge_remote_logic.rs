@@ -227,6 +227,10 @@ fn drafts_are_stamped_monotonically() -> TResult {
     assert_eq!(draft.turn_id, "4");
     assert_eq!(draft.revision, 1);
 
+    for seq in [2, 4] {
+        let mut replay = user_message_event("s1", seq, "c1");
+        assert_eq!(tracker.stamp_event("p1", &mut replay), EventStamp::Emitted);
+    }
     // advance_turn_seq 只在更大时生效，seq=0 忽略。
     tracker.advance_turn_seq("p1", "s1", 4);
     tracker.advance_turn_seq("p1", "s1", 0);
@@ -259,5 +263,69 @@ fn peers_are_isolated() -> TResult {
         tracker.stamp_event("p3", &mut event),
         EventStamp::RefusedNoCapability
     );
+    Ok(())
+}
+
+#[test]
+fn real_user_replaces_larger_provisional_turn() -> TResult {
+    let mut tracker = ChatSeqTracker::new();
+    tracker.record_hello("p1", caps_with_identity());
+    for _ in 0..3 {
+        let mut event = SessionEvent {
+            session_id: "s1".into(),
+            kind: Some(SessionEventKind::Reset(true)),
+            ..Default::default()
+        };
+        assert_eq!(tracker.stamp_event("p1", &mut event), EventStamp::Emitted);
+    }
+    let mut draft = StreamingDraft::default();
+    tracker.stamp_draft("p1", "s1", &mut draft);
+    assert_eq!(draft.turn_id, "4");
+    let mut user = user_message_event("s1", 1, "c1");
+    assert_eq!(tracker.stamp_event("p1", &mut user), EventStamp::Emitted);
+    tracker.stamp_draft("p1", "s1", &mut draft);
+    assert_eq!(draft.turn_id, "1");
+    assert_eq!(draft.revision, 1);
+    Ok(())
+}
+
+#[test]
+fn bind_conversation_clears_turn_but_keeps_event_seq() -> TResult {
+    let mut tracker = ChatSeqTracker::new();
+    tracker.record_hello("p1", caps_with_identity());
+    tracker.bind_conversation("p1", "s1", "conv-a".to_owned());
+    let mut event = user_message_event("s1", 7, "conv-a");
+    assert_eq!(tracker.stamp_event("p1", &mut event), EventStamp::Emitted);
+    assert_eq!(event.event_seq, 1);
+    let mut draft = StreamingDraft {
+        active: true,
+        ..Default::default()
+    };
+    tracker.stamp_draft("p1", "s1", &mut draft);
+    assert_eq!(draft.turn_id, "7");
+    let revision = draft.revision;
+
+    // 同一对话重复绑定不清空轮次。
+    tracker.bind_conversation("p1", "s1", "conv-a".to_owned());
+    let state = tracker.state("p1", "s1").ok_or("应有状态")?;
+    assert_eq!(state.turn_id, "7");
+    assert_eq!(state.draft_rev, revision);
+
+    // 换对话：轮次清空（下一个草稿用新临时轮次，修订从 1 开始），event_seq 继续。
+    tracker.bind_conversation("p1", "s1", "conv-b".to_owned());
+    let mut draft_b = StreamingDraft {
+        active: true,
+        ..Default::default()
+    };
+    tracker.stamp_draft("p1", "s1", &mut draft_b);
+    assert_eq!(draft_b.revision, 1);
+    assert_eq!(draft_b.turn_id, "2", "临时轮次取 event_seq + 1");
+    let mut event_b = SessionEvent {
+        session_id: "s1".to_owned(),
+        kind: Some(SessionEventKind::Reset(true)),
+        ..Default::default()
+    };
+    assert_eq!(tracker.stamp_event("p1", &mut event_b), EventStamp::Emitted);
+    assert_eq!(event_b.event_seq, 2, "换对话不重置连接事件号");
     Ok(())
 }

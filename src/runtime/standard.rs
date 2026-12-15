@@ -11,6 +11,11 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+/// stderr 行的有界队列容量。
+const STDERR_QUEUE_CAPACITY: usize = 128;
+/// 单条 stderr 日志的最大保留字节数。
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+
 use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::runtime::{ChildProcess, RuntimeError};
@@ -49,18 +54,22 @@ impl StdChild {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stderr_rx = stderr.map(|stderr| {
-            let (sender, receiver) = std::sync::mpsc::channel::<String>();
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(STDERR_QUEUE_CAPACITY);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
+                let mut line = Vec::with_capacity(1024);
                 loop {
                     line.clear();
-                    match reader.read_line(&mut line) {
+                    match read_bounded_stderr_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let trimmed = line.trim_end();
-                            if !trimmed.is_empty() && sender.send(trimmed.to_owned()).is_err() {
-                                break;
+                            let trimmed = String::from_utf8_lossy(&line);
+                            let trimmed = trimmed.trim_end();
+                            if !trimmed.is_empty() {
+                                match sender.try_send(trimmed.to_owned()) {
+                                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                                }
                             }
                         }
                     }
@@ -99,6 +108,38 @@ impl StdChild {
     /// 子进程 pid。
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+}
+
+/// 保留 stderr 单行前缀并持续消费剩余字节，避免异常长行占满内存。
+fn read_bounded_stderr_line<R: std::io::BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let consume = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(available.len());
+        let retain = consume.min(limit.saturating_sub(out.len()));
+        out.extend_from_slice(&available[..retain]);
+        let has_newline = available.get(consume.saturating_sub(1)) == Some(&b'\n');
+        reader.consume(consume);
+        total = total.saturating_add(consume);
+        if has_newline {
+            return Ok(total);
+        }
     }
 }
 

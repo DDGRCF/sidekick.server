@@ -23,18 +23,18 @@ type TResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
 fn reply_stamping_rules() -> TResult {
-    // 有 reply_to：版本 V2，id 保持 0。
+    // 有 reply_to：版本 V3，id 为响应序号。
     let frame = ack_frame(42, 7);
-    assert_eq!(frame.version, ProtocolVersion::V2);
+    assert_eq!(frame.version, ProtocolVersion::V3);
     assert_eq!(frame.reply_to, 42);
-    assert_eq!(frame.id, 0);
+    assert_eq!(frame.id, 7);
     assert!(matches!(frame.body, Some(FrameBody::Ack(Ack {}))));
 
     // 无 reply_to（异步）：分配 next_event_id。
     let frame = reply_frame(0, 9, FrameBody::Hello(Hello::default()));
     assert_eq!(frame.reply_to, 0);
     assert_eq!(frame.id, 9);
-    assert_eq!(frame.version, ProtocolVersion::V2);
+    assert_eq!(frame.version, ProtocolVersion::V3);
 
     // 错误帧保留错误码与文案。
     let error = ServiceError::new(ErrorCode::NotFound, "没找到");
@@ -49,14 +49,14 @@ fn reply_stamping_rules() -> TResult {
         other => return Err(format!("应为 Error: {other:?}").into()),
     }
 
-    // 事件帧固定 id/reply_to 为 0 且版本 V2。
+    // 事件帧固定 id/reply_to 为 0 且版本 V3。
     let event = SessionEvent {
         session_id: "s1".to_owned(),
         event_seq: 3,
         kind: None,
     };
     let frame = event_frame(event.clone());
-    assert_eq!(frame.version, ProtocolVersion::V2);
+    assert_eq!(frame.version, ProtocolVersion::V3);
     assert_eq!(frame.id, 0);
     assert_eq!(frame.reply_to, 0);
     match frame.body {

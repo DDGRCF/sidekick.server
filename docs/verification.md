@@ -11,9 +11,11 @@
 
 ### 基线与隔离
 
+V3 已有意修改协议。以下 proto 差异用于逐项审查。对照 [V3 设计](design-v3.md) 检查字段号、保留字段、生成结果及 Android 实验分支的协议摘要。
+
 ```sh
 BASE=a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3
-git diff --exit-code "$BASE" -- proto/sidekick/v1/remote.proto
+git diff "$BASE" -- proto/sidekick/v1/remote.proto
 git show "$BASE:internal/sid/testdata/vectors.json" | cmp - fixtures/sid/vectors.json
 git show "$BASE:internal/noise/testdata/interop_vectors.json" | cmp - fixtures/noise/interop_vectors.json
 git grep -n '^func Test' "$BASE" -- 'internal/sid/*_test.go'
@@ -31,8 +33,8 @@ git grep -n '^func Test' "$BASE" -- 'internal/sid/*_test.go'
 
 ## V2　协议与历史差分
 
-- 57 个 Frame.body 分支逐项填写 frames.md。两个方向分别验证 Go 编码与 Rust 解码、Rust 编码与基线解码。一般比较字段语义、oneof、枚举、空值、错误码。确定性锚点、分片头和固定密码学向量逐字节比较。V2 必填身份缺失时显式拒绝。
-- 用 0、1、99、100、500、501、1201、10000 条消息测试。默认取尾部 100 条，上限 500。序列 1 到 1201 首次取 500 条应得 702 到 1201，before_seq=702 取 202 到 701，after_seq=1200 仅得 1201。两个游标同时给出时 before_seq 优先。核对 has_more 和严格升序。
+- 57 个 Frame.body 分支逐项填写 frames.md。V3 使用独立 Android 实验客户端与 Rust 双向编解码。Go 旧帧用于确认版本拒绝，未变的业务语义可单独差分。一般比较字段语义、oneof、枚举、空值、错误码。确定性锚点、分片头和固定密码学向量逐字节比较。V3 必填身份缺失时显式拒绝。
+- 用 0、1、99、100、500、501、1201、10000 条消息测试。默认取尾部 100 条，上限 500。序列 1 到 1201 首次取 500 条应得 702 到 1201，before_seq=702 取 202 到 701，after_seq=1200 仅得 1201。V3 请求缺少游标、after_seq 为 0 或线缆重复给出互斥游标时必须拒绝。before_seq 为 0 表示首屏。核对 has_more 和严格升序。
 - 逐页重组与完整解析逐项比较。覆盖缺号、同 seq 工具更新、历史重写、同长度替换、压缩、文件轮换和丢失锚点。reset 后客户端只替换目标会话。恢复后第一条新增消息不能复用已有序号。
 
 ## V3　消息不丢不重
@@ -66,7 +68,7 @@ git grep -n '^func Test' "$BASE" -- 'internal/sid/*_test.go'
 
 ## V6　跨端集成
 
-按 Go Bridge + Go Relay、Rust Bridge + Go Relay、Go Bridge + Rust Relay、全 Rust 的顺序串行运行。共用相同模拟输入，每轮全新测试身份。检查配对、冷启动、后台再进入、断网恢复、发送、审批、附件、终端、通知和退出。补 Android 与 Neovim 实测，记录客户端版本。无设备时标未测，模拟结果不能代替真机。管理端对照基线页面逐条验证授权、操作和审计。
+主验收使用 V3 App、Rust Bridge 与 Rust Relay。Go Bridge 配原客户端只作隔离对照。混合 Relay 仅验证 L1 和密文转发，不要求 Bridge 兼容旧应用协议。共用相同模拟输入，每轮全新测试身份。检查配对、冷启动、后台再进入、断网恢复、发送、审批、附件、终端、通知和退出。补 Android 与 Neovim 实测，记录客户端版本。无设备时标未测，模拟结果不能代替真机。管理端对照基线页面逐条验证授权、操作和审计。
 
 ## V7　性能与回退
 

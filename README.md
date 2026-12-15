@@ -1,8 +1,16 @@
 # Sidekick Server · Rust 实验分支
 
-目标是用 Rust 实现 Bridge、Relay 和开发工具，保持当前 Android 与 Neovim 的协议和用户行为。通过同一负载下的正确性、内存、延迟和构建成本对比，再决定是否替换 Go。
+Rust 实验分支与新 App 使用 V3。开发前先读[协议与模块设计](docs/design-v3.md)。Go 主线和生产连接独立运行。历史 570 项验证属于升级前的基线。Bridge 与 Relay 已有入口，真实设备联调尚未完成。
 
-**P0–P4 已完成（环境、会话/状态/配置、帧编解码与单会话事件、8 个 Provider 历史、原生 Agent 生命周期与 codex/claude/ACP 驱动、额度/思考级别/压缩/旁路查询）。P5 把 bridge 的纯逻辑、relay 的存储/路由/客户端、认证与入口参数全部落地，共 570 项测试通过 `make verify`。** 剩余缺口是实体编排层：`bridge/service.rs` 与 `remote.rs` 的会话流、bridge 主循环（relayclient ↔ Service）、以及 `cmd/*` 的进程启动；尚无可用二进制，不能部署。
+下一位 Agent 请从[剩余任务与接手顺序](docs/agent-handoff.md)开始，先核对工作树。
+
+## 实验连接
+
+默认 serve 仅监听本地 socket。使用 `serve --config /tmp/sk-lab/config.toml --socket /tmp/sk-lab/bridge.sock --relay-dir /tmp/sk-lab/identity` 显式启用回环 Relay。要求配置中的 relay_url 和已登记设备一致，例如 `ws://127.0.0.1:8080`。仅使用隔离环境已配对设备，目录格式见[出站连接设计](docs/design-v3.md#r36-出站连接)。当前没有 WSS 或自动令牌刷新。
+
+ctl 支持 sessions、start、capture、input、keys、stop、status、messages、history。停止单个会话使用 `ctl stop --id <sid>`，顶层 stop 退出本地进程。
+
+原生恢复要求工具、对话和工作目录匹配。历史超过 16384 条或估算 8 MiB 时仅支持分页浏览。订阅首屏默认 100 条，游标超前或缺口超过 500 条时按 [R3.7 恢复规则](docs/design-v3.md#r37-恢复与分页一致性) 重取尾窗。
 
 ## 技术栈
 
@@ -22,7 +30,11 @@
 | `src/config.rs` | Bridge/Relay TOML 配置、`RELAY_*` 覆盖、工作区校验 |
 | `src/logging.rs` | 结构化日志（级别过滤、文本/JSON）与凭据路径脱敏 |
 | `src/writerlock.rs` | 跨进程单写者锁（flock） |
-| `src/frames.rs` | V2 帧类型与 protobuf wire 编解码（**生成文件**，生成区禁止手改） |
+| `src/frames.rs` | V3 帧类型与 protobuf wire 编解码（**生成文件**，生成区禁止手改） |
+| `src/frames/validation.rs` | 手写版本与消息身份校验 |
+| `src/bridge/remote_handler/` | 每条连接的状态、订阅、取消及轮询 |
+| `src/runtime/response.rs` | 运行时问题、选项和答复校验 |
+| `src/relayclient/transport.rs`、`router.rs` | 出站连接、心跳和设备密文分流 |
 | `src/session.rs` | 单会话事件状态机：序号分工、草稿合并、待决请求、订阅队列 |
 | `src/local_rpc.rs` | 本地 Unix socket 控制面（status/list/history/messages/rpc_*） |
 | `src/history/mod.rs` | 历史层契约：`Parser`、`SummaryCache`、`Registry` 之外的纯函数（预览、时间戳、分页、注入信封清洗） |
@@ -50,7 +62,7 @@
 | `src/cli/` | 两个二进制的参数解析 |
 | `tests/` | 与 `src` 一一对应的集成测试；`tests/common/` 放共享夹具 |
 | `fixtures/` | 与 Go 基线逐字节一致的样本（`history/`、`sid/`、`state/`、`noise/`、`bridge/`） |
-| `docs/` | `migration.md` 阶段、`progress.md` 交接、`verification.md` 验收手册、`frames.md` 帧覆盖、`go-tests.md` 用例映射、`tech-stack.md` 依赖审查、`build.md` 构建与工具链 |
+| `docs/` | [agent-handoff.md](docs/agent-handoff.md) 剩余任务与分工、`design-v3.md` 协议决策、`migration.md` 阶段、`progress.md` 交接、`verification.md` 验收手册、`frames.md` 帧覆盖、`go-tests.md` 用例映射、`tech-stack.md` 依赖审查、`build.md` 构建与工具链 |
 | `tools/` | 代码生成器（当前 `generate_frames.py`；改为 Rust 的待办记录在 `docs/progress.md`） |
 
 约定：
@@ -75,12 +87,12 @@ make check
 make verify
 ```
 
-4. 按 [验证手册](docs/verification.md) 先写失败用例，再实现最小改动。更新 [Go 用例映射](docs/go-tests.md)、[V2 帧覆盖](docs/frames.md) 和进度。无关的表无需改动。
+4. 按 [验证手册](docs/verification.md) 先写失败用例，再实现最小改动。更新 [Go 用例映射](docs/go-tests.md)、[V3 帧覆盖](docs/frames.md) 和进度。无关的表无需改动。
 
 ## 分支边界
 
 - 后端仓库为 `sidekick.server`，实验分支为 `experiment/rust`。Go 对照提交固定为 `a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3`。使用完整 Git 历史，避免在实验目录切回 master。
-- 当前树只使用 Rust 编写程序。保留 [原始协议](proto/sidekick/v1/remote.proto)、[SQL](migrations/)、[固定样本](fixtures/) 和构建配置。协议里的 go_package 是生成器元数据。Go、旧管理端和部署脚本仅在基线历史里。
+- 当前树只使用 Rust 编写程序。保留 [应用协议](proto/sidekick/v1/remote.proto)、[SQL](migrations/)、[固定样本](fixtures/) 和构建配置。协议里的 go_package 是生成器元数据。Go、旧管理端和部署脚本仅在基线历史里。
 - Android、Neovim 及外部 Agent 不迁移。管理端的功能和 Pi 扩展的行为仍须验收。无法纯 Rust 实现时记录阻塞，不能隐式调用旧服务。
 - 本分支通过独立工作树开发。不要改父项目的子模块指针、生产服务、密钥或真实用户数据。
 

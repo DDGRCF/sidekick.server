@@ -1,0 +1,348 @@
+//! 同步远端帧分发、有界会话订阅适配与连接级协议 actor。
+//!
+//! 传输层通过 [`RemoteConnection`] 统一处理请求与出站事件。
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::bridge::remote_frames::{ack_frame, error_frame, reply_frame};
+use crate::bridge::service_logic::ServiceError;
+use crate::frames::{
+    ErrorCode, Frame, FrameBody, GetMessagesResponse, ListHistoryResponse, ListSessionsResponse,
+    StartSessionResponse, SubscribeRequest,
+};
+use crate::local_rpc::LocalBackend;
+
+const MAX_REMOTE_SUBSCRIPTIONS: usize = 32;
+
+mod connection;
+mod subscription;
+pub use connection::RemoteConnection;
+use subscription::SubscriptionPermit;
+use subscription::{RemoteReceive, RemoteSubscription};
+
+/// 同步处理请求帧的分发器。
+pub struct RemoteHandler {
+    backend: Arc<dyn LocalBackend>,
+    agent_name: String,
+    next_event_id: AtomicU64,
+    sequence_tracker: Arc<Mutex<crate::bridge::remote_logic::ChatSeqTracker>>,
+    subscription_count: Arc<AtomicUsize>,
+}
+
+impl RemoteHandler {
+    /// 创建远端帧分发器。
+    pub fn new(agent_name: impl Into<String>, backend: Arc<dyn LocalBackend>) -> Self {
+        Self {
+            backend,
+            agent_name: agent_name.into(),
+            next_event_id: AtomicU64::new(1),
+            sequence_tracker: Arc::default(),
+            subscription_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// 处理一帧请求。无应答的 Presence（`id == 0`）返回 `None`。
+    fn process(&self, peer_id: &str, request: Frame) -> Option<Frame> {
+        let reply_to = request.id;
+        let body = request.body?;
+        let result: Option<Result<Frame, crate::local_rpc::LocalError>> = match body {
+            FrameBody::Hello(hello) => {
+                if !hello
+                    .capabilities
+                    .iter()
+                    .any(|c| c == crate::session::CHAT_IDENTITY_CAPABILITY)
+                {
+                    return Some(self.error(
+                        reply_to,
+                        ErrorCode::InvalidArgument,
+                        "chat_identity_v2 is required",
+                    ));
+                }
+                self.remember_capabilities(peer_id, &hello.capabilities);
+                Some(Ok(reply_frame(
+                    reply_to,
+                    self.next_event_id(),
+                    FrameBody::Hello(self.backend.hello_info(&self.agent_name)),
+                )))
+            }
+            FrameBody::ListSessions(request) => {
+                let sessions = if request.quotas_only {
+                    Err(crate::local_rpc::LocalError::unsupported(
+                        "tool quota snapshots are not available in this backend",
+                    ))
+                } else {
+                    self.backend.list_sessions()
+                };
+                Some(sessions.map(|sessions| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::Sessions(ListSessionsResponse {
+                            sessions,
+                            tool_quotas: Vec::new(),
+                        }),
+                    )
+                }))
+            }
+            FrameBody::ListHistory(request) => Some(
+                self.backend
+                    .list_history_page(
+                        &request.tool,
+                        &request.cwd,
+                        request.limit,
+                        &request.page_token,
+                    )
+                    .map(|(entries, next_page_token)| {
+                        reply_frame(
+                            reply_to,
+                            self.next_event_id(),
+                            FrameBody::History(ListHistoryResponse {
+                                entries,
+                                next_page_token,
+                            }),
+                        )
+                    }),
+            ),
+            FrameBody::GetMessages(request) => {
+                use crate::frames::{GetMessagesRequestCursor as Cursor, ResetReason};
+                let (after, before) = match request.cursor {
+                    Some(Cursor::AfterSeq(n)) if n > 0 => (n, 0),
+                    Some(Cursor::BeforeSeq(n)) => (0, n),
+                    _ => {
+                        return Some(self.error(
+                            reply_to,
+                            ErrorCode::InvalidArgument,
+                            "positive after_seq or before_seq required",
+                        ));
+                    }
+                };
+                let Some(anchor) = request.anchor.as_deref() else {
+                    return Some(self.error(
+                        reply_to,
+                        ErrorCode::InvalidArgument,
+                        "anchor with seq and message_id is required",
+                    ));
+                };
+                let anchor = crate::history::MessageAnchor {
+                    seq: anchor.seq,
+                    message_id: anchor.message_id.clone(),
+                };
+                if anchor.is_empty() {
+                    return Some(self.error(
+                        reply_to,
+                        ErrorCode::InvalidArgument,
+                        "anchor with seq and message_id is required",
+                    ));
+                }
+                Some(
+                    self.backend
+                        .get_messages_page_anchored(
+                            &request.tool,
+                            &request.conversation_id,
+                            after,
+                            before,
+                            request.limit,
+                            Some(&anchor),
+                        )
+                        .map(|page| {
+                            let mut messages = page.messages;
+                            crate::bridge::service_logic::stamp_conversation(
+                                &mut messages,
+                                &request.conversation_id,
+                            );
+                            let reset_reason = if page.rewritten {
+                                ResetReason::HistoryRewrite
+                            } else if after > page.latest_seq {
+                                ResetReason::CursorAhead
+                            } else {
+                                ResetReason::None
+                            };
+                            reply_frame(
+                                reply_to,
+                                self.next_event_id(),
+                                FrameBody::Messages(GetMessagesResponse {
+                                    messages,
+                                    has_more: page.has_more,
+                                    latest_seq: page.latest_seq,
+                                    reset_reason,
+                                }),
+                            )
+                        }),
+                )
+            }
+            FrameBody::Input(request) => Some(
+                self.backend
+                    .input(&request.session_id, &request.text, request.submit)
+                    .map(|()| ack_frame(reply_to, self.next_event_id())),
+            ),
+            FrameBody::Keys(request) => Some(
+                self.backend
+                    .keys(&request.session_id, &request.keys)
+                    .map(|()| ack_frame(reply_to, self.next_event_id())),
+            ),
+            FrameBody::StartSession(request) => {
+                Some(self.backend.start_remote(&request).map(|session| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::SessionStarted(StartSessionResponse {
+                            session: Some(Box::new(session)),
+                        }),
+                    )
+                }))
+            }
+            FrameBody::StopSession(request) => Some(
+                self.backend
+                    .stop_session(&request.session_id)
+                    .map(|()| ack_frame(reply_to, self.next_event_id())),
+            ),
+            FrameBody::InterruptTurn(request) => Some(
+                self.backend
+                    .interrupt_session(&request.session_id)
+                    .map(|()| ack_frame(reply_to, self.next_event_id())),
+            ),
+            FrameBody::RespondRuntimeRequest(request) => {
+                let response = self.backend.respond_runtime_request(&request);
+                Some(response.map(|()| ack_frame(reply_to, self.next_event_id())))
+            }
+            FrameBody::Presence(_) if reply_to == 0 => None,
+            FrameBody::Presence(_) => Some(Ok(ack_frame(reply_to, self.next_event_id()))),
+            _ => Some(Err(crate::local_rpc::LocalError::unsupported(
+                "remote route is not connected to Bridge Service yet",
+            ))),
+        };
+        result.map(|result| match result {
+            Ok(response) => response,
+            Err(error) => self.error(reply_to, error.code(), error.message()),
+        })
+    }
+
+    /// 建立有界的会话事件订阅。传输层可循环调用 `recv_timeout` 并发送返回帧。
+    /// 屏幕和原始 PTY 流目前由独立传输模块承载，因此此适配器仅接受消息/通知流。
+    fn subscribe(
+        &self,
+        peer_id: &str,
+        request: &SubscribeRequest,
+        existing: Option<&RemoteSubscription>,
+    ) -> Result<RemoteSubscription, crate::local_rpc::LocalError> {
+        if request.streams.is_empty()
+            || request.streams.iter().any(|s| {
+                matches!(
+                    s,
+                    crate::frames::Stream::Unknown(_) | crate::frames::Stream::Unspecified
+                )
+            })
+        {
+            return Err(crate::local_rpc::LocalError::invalid(
+                "explicit streams required",
+            ));
+        }
+        let plan = crate::bridge::remote_logic::plan_subscribe(&request.streams);
+        if plan.want_screen || plan.want_pty {
+            return Err(crate::local_rpc::LocalError::unsupported(
+                "screen and pty subscriptions are not available in this adapter",
+            ));
+        }
+        let handle = self
+            .backend
+            .rpc_session(&request.session_id)
+            .ok_or_else(|| crate::local_rpc::LocalError::not_found("session not found"))?;
+        let conversation = handle.conversation_id();
+        if conversation.is_empty() {
+            return Err(crate::local_rpc::LocalError::invalid(
+                "session has no conversation identity",
+            ));
+        }
+        let permit = if let Some(old) = existing {
+            Arc::clone(&old.permit)
+        } else {
+            self.subscription_count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count < MAX_REMOTE_SUBSCRIPTIONS).then_some(count + 1)
+                })
+                .map_err(|_| {
+                    crate::local_rpc::LocalError::unavailable(
+                        "remote subscription capacity reached",
+                    )
+                })?;
+            Arc::new(SubscriptionPermit(Arc::clone(&self.subscription_count)))
+        };
+        lock(&self.sequence_tracker).bind_conversation(peer_id, &request.session_id, conversation);
+        let notify_only = plan.notify_only;
+        let subscription =
+            handle.subscribe_window(request.after_seq, request.initial_tail_limit, notify_only);
+        Ok(RemoteSubscription {
+            session_id: request.session_id.clone(),
+            handle,
+            subscription,
+            tracker: Arc::clone(&self.sequence_tracker),
+            peer_id: peer_id.to_owned(),
+            notify_only,
+            permit,
+        })
+    }
+
+    fn disconnect_peer(&self, peer_id: &str) {
+        lock(&self.sequence_tracker).forget_peer(peer_id);
+    }
+
+    /// 当前对端是否声明了聊天身份能力。
+    fn supports_chat_identity(&self, peer_id: &str) -> bool {
+        lock(&self.sequence_tracker).has_chat_identity(peer_id)
+    }
+
+    fn remember_capabilities(&self, peer_id: &str, capabilities: &[String]) {
+        lock(&self.sequence_tracker).record_hello(
+            peer_id,
+            crate::bridge::remote_frames::capabilities_from_list(capabilities),
+        );
+    }
+
+    fn validate_request_frame(&self, request: &Frame) -> Result<(), Box<Frame>> {
+        let reply_to = request.id;
+        if request.validate_v3().is_err() {
+            return Err(Box::new(self.error(
+                reply_to,
+                ErrorCode::InvalidArgument,
+                "invalid protocol frame",
+            )));
+        }
+        let Some(body) = request.body.as_ref() else {
+            return Err(Box::new(self.error(
+                reply_to,
+                ErrorCode::InvalidArgument,
+                "frame body is required",
+            )));
+        };
+        if crate::bridge::remote_frames::frame_route_name(body) == "unsupported"
+            || request.reply_to != 0
+            || (request.id == 0 && !matches!(body, FrameBody::Presence(_)))
+        {
+            return Err(Box::new(self.error(
+                reply_to,
+                ErrorCode::InvalidArgument,
+                "invalid request body, id or reply_to",
+            )));
+        }
+        Ok(())
+    }
+
+    fn next_event_id(&self) -> u64 {
+        self.next_event_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn error(&self, reply_to: u64, code: ErrorCode, message: &str) -> Frame {
+        error_frame(
+            reply_to,
+            self.next_event_id(),
+            &ServiceError::new(code, message),
+        )
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

@@ -181,6 +181,16 @@ pub trait Parser: Send + Sync {
         conv_id: &str,
         cache: &SummaryCache,
     ) -> Result<Handle, HistoryError>;
+    /// 获取一次解析生成的有序快照。分页与最新序号必须来自同一快照。
+    ///
+    /// # Errors
+    /// 读取或解析失败时返回历史错误。
+    fn snapshot(
+        &self,
+        handle: &Handle,
+        cache: &incremental::TranscriptCache,
+    ) -> Result<std::sync::Arc<Vec<crate::frames::Message>>, HistoryError>;
+
     /// 读取会话消息窗口。
     ///
     /// `cache` 用于复用已解析结果（Provider 可以忽略它，但那样每次翻页都会
@@ -195,7 +205,10 @@ pub trait Parser: Send + Sync {
         before_seq: u64,
         limit: u32,
         cache: &crate::history::incremental::TranscriptCache,
-    ) -> Result<(Vec<crate::frames::Message>, bool), HistoryError>;
+    ) -> Result<(Vec<crate::frames::Message>, bool), HistoryError> {
+        let snapshot = self.snapshot(handle, cache)?;
+        Ok(paginate(&snapshot, after_seq, before_seq, limit))
+    }
 
     /// 订阅该会话的消息变化（新增、内容改写、历史重写）。
     ///
@@ -535,6 +548,71 @@ pub fn paginate(
     let start = messages.partition_point(|message| message.seq <= after_seq);
     let end = messages.len().min(start + limit);
     (messages[start..end].to_vec(), end < messages.len())
+}
+
+/// 客户端已确认的历史锚点：它在某个 seq 上看到的消息身份（id 为空视为未携带）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageAnchor {
+    /// 已确认的序号。
+    pub seq: u64,
+    /// 该序号上的消息 id。
+    pub message_id: String,
+}
+
+impl MessageAnchor {
+    /// 是否未携带锚点（seq 为 0 或 id 为空）。
+    pub fn is_empty(&self) -> bool {
+        self.seq == 0 || self.message_id.is_empty()
+    }
+}
+
+/// 从有序消息里取 `seq` 处的锚点（不存在返回 None）。
+pub fn anchor_at(messages: &[crate::frames::Message], seq: u64) -> Option<MessageAnchor> {
+    messages
+        .iter()
+        .find(|message| message.seq == seq)
+        .map(|message| MessageAnchor {
+            seq: message.seq,
+            message_id: message.id.clone(),
+        })
+}
+
+/// 锚点校验：seq 处消息必须存在且 id 相同（未携带锚点视为匹配，仅供内部
+/// 无锚点调用；远端 V3 入口在 `RemoteHandler` 强制锚点必填）。
+///
+/// 同轮工具状态推进保留消息 id，因此不会误报改写；等长替换、截断或换对话
+/// 会改变 id 或使 seq 缺失，判定为改写。
+pub fn anchor_matches(messages: &[crate::frames::Message], anchor: &MessageAnchor) -> bool {
+    if anchor.is_empty() {
+        return true;
+    }
+    messages
+        .iter()
+        .find(|message| message.seq == anchor.seq)
+        .is_some_and(|message| message.id == anchor.message_id)
+}
+
+/// 尾窗：limit 为 0 取 100、上限 500。返回（尾窗消息, 是否还有更早消息）。
+pub fn tail_window(
+    messages: &[crate::frames::Message],
+    limit: u32,
+) -> (Vec<crate::frames::Message>, bool) {
+    let limit = if limit == 0 { 100 } else { limit.min(500) } as usize;
+    let start = messages.len().saturating_sub(limit);
+    (messages[start..].to_vec(), start > 0)
+}
+
+/// 带锚点校验的分页结果。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnchoredPage {
+    /// 本页消息（改写时是当前尾窗）。
+    pub messages: Vec<crate::frames::Message>,
+    /// 更早或更新方向是否还有消息。
+    pub has_more: bool,
+    /// 当前快照的最新序号。
+    pub latest_seq: u64,
+    /// 是否因锚点不匹配判定为历史改写。
+    pub rewritten: bool,
 }
 
 /// 最后一条用户/助手文本的单行预览（无文本时为空串）。

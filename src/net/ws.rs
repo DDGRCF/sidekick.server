@@ -153,7 +153,7 @@ pub fn decode_frame(buffer: &[u8], expect_mask: bool) -> Option<(WsFrame, usize)
     } else {
         None
     };
-    if buffer.len() < offset + length {
+    if buffer.len() < offset.checked_add(length)? {
         return None;
     }
     let mut payload = buffer[offset..offset + length].to_vec();
@@ -172,10 +172,18 @@ pub fn decode_frame(buffer: &[u8], expect_mask: bool) -> Option<(WsFrame, usize)
     ))
 }
 
-/// 阻塞式 WebSocket 连接（服务端视角：发送不掩码，接收要求掩码）。
+const MESSAGE_LIMIT: usize = 128 * 1024;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid websocket frame")
+}
+
+/// 阻塞式 WebSocket。分片状态归连接所有，读取超时后继续原消息。
 pub struct WsStream {
     stream: TcpStream,
     pending: Vec<u8>,
+    client: bool,
+    partial: Option<(Opcode, Vec<u8>)>,
 }
 
 impl WsStream {
@@ -184,45 +192,61 @@ impl WsStream {
         Self {
             stream,
             pending: Vec::new(),
+            client: false,
+            partial: None,
         }
     }
 
-    /// 读取一条完整逻辑消息（自动合并分片）。
+    pub(crate) fn client(stream: TcpStream, pending: Vec<u8>) -> Self {
+        Self {
+            stream,
+            pending,
+            client: true,
+            partial: None,
+        }
+    }
+
+    /// 读取完整消息。客户端使用随机掩码回复心跳。
     ///
     /// # Errors
-    /// 连接关闭或协议错误时返回 `io::Error`。
+    /// 帧顺序、大小、UTF-8 非法或连接中断时返回错误。
     pub fn read_message(&mut self) -> io::Result<(Opcode, Vec<u8>)> {
-        let mut buffer = Vec::new();
-        let mut message_opcode: Option<Opcode> = None;
+        self.read_with_pong(|ws, bytes| ws.write_message(Opcode::Pong, bytes))
+    }
+
+    pub(crate) fn read_with_pong(
+        &mut self,
+        mut pong: impl FnMut(&mut Self, &[u8]) -> io::Result<()>,
+    ) -> io::Result<(Opcode, Vec<u8>)> {
         loop {
             let frame = self.read_frame()?;
             match frame.opcode {
                 Opcode::Ping => {
-                    let pong = encode_frame(
-                        &WsFrame {
-                            fin: true,
-                            opcode: Opcode::Pong,
-                            payload: frame.payload,
-                        },
-                        None,
-                    );
-                    self.stream.write_all(&pong)?;
-                    self.stream.flush()?;
+                    pong(self, &frame.payload)?;
+                    continue;
                 }
-                Opcode::Pong => {}
-                Opcode::Close => {
-                    buffer.extend_from_slice(&frame.payload);
-                    return Ok((Opcode::Close, buffer));
-                }
-                Opcode::Continuation | Opcode::Text | Opcode::Binary => {
-                    if frame.opcode != Opcode::Continuation {
-                        message_opcode = Some(frame.opcode);
+                Opcode::Pong => continue,
+                Opcode::Close => return Ok((Opcode::Close, frame.payload)),
+                Opcode::Continuation => {
+                    let (_, data) = self.partial.as_mut().ok_or_else(invalid)?;
+                    if data.len() + frame.payload.len() > MESSAGE_LIMIT {
+                        return Err(invalid());
                     }
-                    buffer.extend_from_slice(&frame.payload);
-                    if frame.fin {
-                        return Ok((message_opcode.unwrap_or(Opcode::Binary), buffer));
-                    }
+                    data.extend(frame.payload);
                 }
+                opcode => {
+                    if self.partial.is_some() {
+                        return Err(invalid());
+                    }
+                    self.partial = Some((opcode, frame.payload));
+                }
+            }
+            if frame.fin {
+                let (opcode, data) = self.partial.take().ok_or_else(invalid)?;
+                if opcode == Opcode::Text && std::str::from_utf8(&data).is_err() {
+                    return Err(invalid());
+                }
+                return Ok((opcode, data));
             }
         }
     }
@@ -233,7 +257,30 @@ impl WsStream {
     /// 连接关闭或帧不合法时返回 `io::Error`。
     pub fn read_frame(&mut self) -> io::Result<WsFrame> {
         loop {
-            if let Some((frame, consumed)) = decode_frame(&self.pending, true) {
+            if let [first, second, ..] = self.pending.as_slice() {
+                let control = first & 8 != 0;
+                if first & 0x70 != 0
+                    || Opcode::from_u8(first & 15).is_none()
+                    || (second & 128 != 0) == self.client
+                    || control && (first & 128 == 0 || second & 127 > 125)
+                {
+                    return Err(invalid());
+                }
+                if second & 127 == 127 && self.pending.len() >= 10 {
+                    let size =
+                        u64::from_be_bytes(self.pending[2..10].try_into().map_err(|_| invalid())?);
+                    if !(65536..=MESSAGE_LIMIT as u64).contains(&size) {
+                        return Err(invalid());
+                    }
+                }
+                if second & 127 == 126
+                    && self.pending.len() >= 4
+                    && u16::from_be_bytes([self.pending[2], self.pending[3]]) < 126
+                {
+                    return Err(invalid());
+                }
+            }
+            if let Some((frame, consumed)) = decode_frame(&self.pending, !self.client) {
                 self.pending.drain(..consumed);
                 return Ok(frame);
             }
@@ -254,13 +301,20 @@ impl WsStream {
     /// # Errors
     /// 写入失败时返回 `io::Error`。
     pub fn write_message(&mut self, opcode: Opcode, payload: &[u8]) -> io::Result<()> {
+        let mask = if self.client {
+            let mut key = [0; 4];
+            getrandom::fill(&mut key).map_err(|_| io::Error::other("mask generation failed"))?;
+            Some(key)
+        } else {
+            None
+        };
         let encoded = encode_frame(
             &WsFrame {
                 fin: true,
                 opcode,
                 payload: payload.to_vec(),
             },
-            None,
+            mask,
         );
         self.stream.write_all(&encoded)?;
         self.stream.flush()

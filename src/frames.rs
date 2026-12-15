@@ -1,11 +1,11 @@
-//! V2 帧类型与 protobuf wire 编解码（生成文件，勿手工编辑生成区）。
+//! V3 帧类型与 protobuf wire 编解码（生成文件，勿手工编辑生成区）。
 //!
 //! 由 `tools/generate_frames.py` 从 `proto/sidekick/v1/remote.proto` 生成：
 //! 运行受限的 `make gen-frames` 重新生成。标准库实现 proto3 线格式，
 //! 与 Go 基线 `proto.Marshal` 的字段号、packed 重复、oneof 存在性一致；
 //! 未知字段跳过、未知枚举保留数值。生成区代码不使用任何 lint 豁免。
 //!
-//! 校验入口见 [`Frame::validate_v2`](crate::frames::Frame::validate_v2)：V2 身份字段缺失时显式拒绝。
+//! 校验入口见 [`Frame::validate_v3`](crate::frames::Frame::validate_v3)：V3 身份字段缺失时显式拒绝。
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -36,8 +36,10 @@ pub enum CodecError {
     InvalidFieldNumber(u32),
     /// tag 的字段号超过 protobuf 上限 2^29-1（携带未截断的原始值）。
     FieldNumberOverflow(u64),
-    /// Frame.version 不是 PROTOCOL_VERSION_2（携带实际数值）。
-    VersionNotV2(i32),
+    /// 同一互斥字段出现多次。
+    DuplicateChoice,
+    /// Frame.version 不是 PROTOCOL_VERSION_3（携带实际数值）。
+    VersionNotV3(i32),
     /// SessionEvent / Subscribe 缺 session_id。
     SessionIdMissing,
     /// SessionEvent 缺 event_seq。
@@ -72,7 +74,8 @@ impl fmt::Display for CodecError {
             Self::FieldNumberOverflow(field) => {
                 write!(f, "field number {field} exceeds protobuf maximum")
             }
-            Self::VersionNotV2(value) => write!(f, "protocol version {value} is not V2"),
+            Self::DuplicateChoice => write!(f, "multiple values for oneof"),
+            Self::VersionNotV3(value) => write!(f, "protocol version {value} is not V3"),
             Self::SessionIdMissing => write!(f, "session_id is required"),
             Self::EventSeqMissing => write!(f, "event_seq is required"),
             Self::ConversationIdMissing => write!(f, "message conversation_id is required"),
@@ -231,6 +234,8 @@ pub enum ProtocolVersion {
     V1,
     /// PROTOCOL_VERSION_2 = 2。
     V2,
+    /// PROTOCOL_VERSION_3 = 3。
+    V3,
     /// proto 中未定义的枚举数值。
     Unknown(i32),
 }
@@ -242,6 +247,7 @@ impl ProtocolVersion {
             Self::Unspecified => 0,
             Self::V1 => 1,
             Self::V2 => 2,
+            Self::V3 => 3,
             Self::Unknown(value) => value,
         }
     }
@@ -252,6 +258,7 @@ impl ProtocolVersion {
             0 => Self::Unspecified,
             1 => Self::V1,
             2 => Self::V2,
+            3 => Self::V3,
             _ => Self::Unknown(value),
         }
     }
@@ -520,6 +527,42 @@ impl MediaKind {
             1 => Self::Image,
             2 => Self::Video,
             3 => Self::Audio,
+            _ => Self::Unknown(value),
+        }
+    }
+}
+
+/// Proto 枚举 `ResetReason`。未知数值保留为 `Unknown`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ResetReason {
+    /// RESET_REASON_NONE = 0。
+    #[default]
+    None,
+    /// RESET_REASON_CURSOR_AHEAD = 1。
+    CursorAhead,
+    /// RESET_REASON_HISTORY_REWRITE = 2。
+    HistoryRewrite,
+    /// proto 中未定义的枚举数值。
+    Unknown(i32),
+}
+
+impl ResetReason {
+    /// 返回 proto 数值。
+    pub fn value(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::CursorAhead => 1,
+            Self::HistoryRewrite => 2,
+            Self::Unknown(value) => value,
+        }
+    }
+
+    /// 从 proto 数值构造；未定义值保留为 `Unknown`。
+    pub fn from_value(value: i32) -> Self {
+        match value {
+            0 => Self::None,
+            1 => Self::CursorAhead,
+            2 => Self::HistoryRewrite,
             _ => Self::Unknown(value),
         }
     }
@@ -1094,6 +1137,11 @@ impl Frame {
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut out = Self::default();
         decode_fields(bytes, |field_number, value| {
+            if out.body.is_some()
+                && matches!(field_number, 10..=12 | 20..=25 | 30..=32 | 40..=44 | 50..=89)
+            {
+                return Err(CodecError::DuplicateChoice);
+            }
             match field_number {
                 1 => match value {
                     FieldValue::Varint(raw) => {
@@ -3473,6 +3521,58 @@ impl Message {
     }
 }
 
+/// Proto 消息 `MessageAnchor`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MessageAnchor {
+    /// 字段 `seq`（1）。
+    pub seq: u64,
+    /// 字段 `message_id`（2）。
+    pub message_id: String,
+}
+
+impl MessageAnchor {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        if self.seq != 0 {
+            encode_tag(out, 1, 0);
+            encode_varint(out, self.seq);
+        }
+        if !self.message_id.is_empty() {
+            put_len_field(out, 2, self.message_id.as_bytes());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Varint(raw) => out.seq = raw,
+                    _ => return Err(wrong_wire_type(1, 0, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.message_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
 /// Proto 消息 `GetMessagesRequest`（字段号与 remote.proto 一致）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GetMessagesRequest {
@@ -3480,12 +3580,21 @@ pub struct GetMessagesRequest {
     pub tool: String,
     /// 字段 `conversation_id`（2）。
     pub conversation_id: String,
-    /// 字段 `after_seq`（3）。
-    pub after_seq: u64,
     /// 字段 `limit`（4）。
     pub limit: u32,
+    /// 字段 `anchor`（6）。
+    pub anchor: Option<Box<MessageAnchor>>,
+    /// oneof `cursor`。
+    pub cursor: Option<GetMessagesRequestCursor>,
+}
+
+/// `GetMessagesRequest` 的 oneof `cursor`。
+#[derive(Clone, Debug, PartialEq)]
+pub enum GetMessagesRequestCursor {
+    /// 字段 `after_seq`（3）。
+    AfterSeq(u64),
     /// 字段 `before_seq`（5）。
-    pub before_seq: u64,
+    BeforeSeq(u64),
 }
 
 impl GetMessagesRequest {
@@ -3504,17 +3613,24 @@ impl GetMessagesRequest {
         if !self.conversation_id.is_empty() {
             put_len_field(out, 2, self.conversation_id.as_bytes());
         }
-        if self.after_seq != 0 {
-            encode_tag(out, 3, 0);
-            encode_varint(out, self.after_seq);
-        }
         if self.limit != 0 {
             encode_tag(out, 4, 0);
             encode_varint(out, u64::from(self.limit));
         }
-        if self.before_seq != 0 {
-            encode_tag(out, 5, 0);
-            encode_varint(out, self.before_seq);
+        if let Some(item) = &self.anchor {
+            put_len_field(out, 6, &item.encode());
+        }
+        if let Some(kind) = &self.cursor {
+            match kind {
+                GetMessagesRequestCursor::AfterSeq(value) => {
+                    encode_tag(out, 3, 0);
+                    encode_varint(out, (*value as i64) as u64);
+                }
+                GetMessagesRequestCursor::BeforeSeq(value) => {
+                    encode_tag(out, 5, 0);
+                    encode_varint(out, (*value as i64) as u64);
+                }
+            }
         }
     }
 
@@ -3525,6 +3641,9 @@ impl GetMessagesRequest {
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut out = Self::default();
         decode_fields(bytes, |field_number, value| {
+            if out.cursor.is_some() && matches!(field_number, 3 | 5) {
+                return Err(CodecError::DuplicateChoice);
+            }
             match field_number {
                 1 => match value {
                     FieldValue::Len(bytes) => out.tool = decode_string(bytes)?,
@@ -3534,16 +3653,26 @@ impl GetMessagesRequest {
                     FieldValue::Len(bytes) => out.conversation_id = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(2, 2, value)),
                 },
-                3 => match value {
-                    FieldValue::Varint(raw) => out.after_seq = raw,
-                    _ => return Err(wrong_wire_type(3, 0, value)),
-                },
                 4 => match value {
                     FieldValue::Varint(raw) => out.limit = raw as u32,
                     _ => return Err(wrong_wire_type(4, 0, value)),
                 },
+                6 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.anchor = Some(Box::new(MessageAnchor::decode(bytes)?))
+                    }
+                    _ => return Err(wrong_wire_type(6, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Varint(raw) => {
+                        out.cursor = Some(GetMessagesRequestCursor::AfterSeq(raw))
+                    }
+                    _ => return Err(wrong_wire_type(3, 0, value)),
+                },
                 5 => match value {
-                    FieldValue::Varint(raw) => out.before_seq = raw,
+                    FieldValue::Varint(raw) => {
+                        out.cursor = Some(GetMessagesRequestCursor::BeforeSeq(raw))
+                    }
                     _ => return Err(wrong_wire_type(5, 0, value)),
                 },
                 _ => {}
@@ -3561,8 +3690,10 @@ pub struct GetMessagesResponse {
     pub messages: Vec<Message>,
     /// 字段 `has_more`（2）。
     pub has_more: bool,
-    /// 字段 `reset`（3）。
-    pub reset: bool,
+    /// 字段 `latest_seq`（4）。
+    pub latest_seq: u64,
+    /// 字段 `reset_reason`（5）。
+    pub reset_reason: ResetReason,
 }
 
 impl GetMessagesResponse {
@@ -3582,9 +3713,13 @@ impl GetMessagesResponse {
             encode_tag(out, 2, 0);
             encode_varint(out, u64::from(self.has_more));
         }
-        if self.reset {
-            encode_tag(out, 3, 0);
-            encode_varint(out, u64::from(self.reset));
+        if self.latest_seq != 0 {
+            encode_tag(out, 4, 0);
+            encode_varint(out, self.latest_seq);
+        }
+        if self.reset_reason.value() != 0 {
+            encode_tag(out, 5, 0);
+            encode_varint(out, (self.reset_reason.value() as i64) as u64);
         }
     }
 
@@ -3604,9 +3739,15 @@ impl GetMessagesResponse {
                     FieldValue::Varint(raw) => out.has_more = raw != 0,
                     _ => return Err(wrong_wire_type(2, 0, value)),
                 },
-                3 => match value {
-                    FieldValue::Varint(raw) => out.reset = raw != 0,
-                    _ => return Err(wrong_wire_type(3, 0, value)),
+                4 => match value {
+                    FieldValue::Varint(raw) => out.latest_seq = raw,
+                    _ => return Err(wrong_wire_type(4, 0, value)),
+                },
+                5 => match value {
+                    FieldValue::Varint(raw) => {
+                        out.reset_reason = ResetReason::from_value(raw as i32)
+                    }
+                    _ => return Err(wrong_wire_type(5, 0, value)),
                 },
                 _ => {}
             }
@@ -4452,14 +4593,19 @@ pub struct StartSessionRequest {
     pub cwd: String,
     /// 字段 `resume_conversation_id`（3）。
     pub resume_conversation_id: String,
-    /// 字段 `attach_existing`（4）。
-    pub attach_existing: bool,
-    /// 字段 `prefer_mux`（5）。
-    pub prefer_mux: bool,
-    /// 字段 `cols`（6）。
-    pub cols: u32,
-    /// 字段 `rows`（7）。
-    pub rows: u32,
+    /// oneof `target`。
+    pub target: Option<StartSessionRequestTarget>,
+}
+
+/// `StartSessionRequest` 的 oneof `target`。
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartSessionRequestTarget {
+    /// 字段 `native`（8）。
+    Native(NativeStart),
+    /// 字段 `attach_existing`（9）。
+    AttachExisting(AttachExisting),
+    /// 字段 `pty`（10）。
+    Pty(PtyStart),
 }
 
 impl StartSessionRequest {
@@ -4481,21 +4627,14 @@ impl StartSessionRequest {
         if !self.resume_conversation_id.is_empty() {
             put_len_field(out, 3, self.resume_conversation_id.as_bytes());
         }
-        if self.attach_existing {
-            encode_tag(out, 4, 0);
-            encode_varint(out, u64::from(self.attach_existing));
-        }
-        if self.prefer_mux {
-            encode_tag(out, 5, 0);
-            encode_varint(out, u64::from(self.prefer_mux));
-        }
-        if self.cols != 0 {
-            encode_tag(out, 6, 0);
-            encode_varint(out, u64::from(self.cols));
-        }
-        if self.rows != 0 {
-            encode_tag(out, 7, 0);
-            encode_varint(out, u64::from(self.rows));
+        if let Some(kind) = &self.target {
+            match kind {
+                StartSessionRequestTarget::Native(value) => put_len_field(out, 8, &value.encode()),
+                StartSessionRequestTarget::AttachExisting(value) => {
+                    put_len_field(out, 9, &value.encode())
+                }
+                StartSessionRequestTarget::Pty(value) => put_len_field(out, 10, &value.encode()),
+            }
         }
     }
 
@@ -4506,6 +4645,9 @@ impl StartSessionRequest {
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut out = Self::default();
         decode_fields(bytes, |field_number, value| {
+            if out.target.is_some() && matches!(field_number, 8..=10) {
+                return Err(CodecError::DuplicateChoice);
+            }
             match field_number {
                 1 => match value {
                     FieldValue::Len(bytes) => out.tool = decode_string(bytes)?,
@@ -4519,21 +4661,134 @@ impl StartSessionRequest {
                     FieldValue::Len(bytes) => out.resume_conversation_id = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(3, 2, value)),
                 },
-                4 => match value {
-                    FieldValue::Varint(raw) => out.attach_existing = raw != 0,
-                    _ => return Err(wrong_wire_type(4, 0, value)),
+                8 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.target = Some(StartSessionRequestTarget::Native(NativeStart::decode(
+                            bytes,
+                        )?))
+                    }
+                    _ => return Err(wrong_wire_type(8, 2, value)),
                 },
-                5 => match value {
-                    FieldValue::Varint(raw) => out.prefer_mux = raw != 0,
-                    _ => return Err(wrong_wire_type(5, 0, value)),
+                9 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.target = Some(StartSessionRequestTarget::AttachExisting(
+                            AttachExisting::decode(bytes)?,
+                        ))
+                    }
+                    _ => return Err(wrong_wire_type(9, 2, value)),
                 },
-                6 => match value {
+                10 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.target = Some(StartSessionRequestTarget::Pty(PtyStart::decode(bytes)?))
+                    }
+                    _ => return Err(wrong_wire_type(10, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `NativeStart`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeStart {}
+
+impl NativeStart {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        let _ = out;
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        decode_fields(bytes, |_field_number, _value| Ok(()))?;
+        Ok(Self::default())
+    }
+}
+
+/// Proto 消息 `AttachExisting`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttachExisting {}
+
+impl AttachExisting {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        let _ = out;
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        decode_fields(bytes, |_field_number, _value| Ok(()))?;
+        Ok(Self::default())
+    }
+}
+
+/// Proto 消息 `PtyStart`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PtyStart {
+    /// 字段 `cols`（1）。
+    pub cols: u32,
+    /// 字段 `rows`（2）。
+    pub rows: u32,
+}
+
+impl PtyStart {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        if self.cols != 0 {
+            encode_tag(out, 1, 0);
+            encode_varint(out, u64::from(self.cols));
+        }
+        if self.rows != 0 {
+            encode_tag(out, 2, 0);
+            encode_varint(out, u64::from(self.rows));
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
                     FieldValue::Varint(raw) => out.cols = raw as u32,
-                    _ => return Err(wrong_wire_type(6, 0, value)),
+                    _ => return Err(wrong_wire_type(1, 0, value)),
                 },
-                7 => match value {
+                2 => match value {
                     FieldValue::Varint(raw) => out.rows = raw as u32,
-                    _ => return Err(wrong_wire_type(7, 0, value)),
+                    _ => return Err(wrong_wire_type(2, 0, value)),
                 },
                 _ => {}
             }
@@ -6301,14 +6556,19 @@ pub struct RespondRuntimeRequest {
     pub session_id: String,
     /// 字段 `request_id`（2）。
     pub request_id: String,
-    /// 字段 `decision`（3）。
-    pub decision: String,
-    /// 字段 `feedback`（4）。
-    pub feedback: String,
-    /// 字段 `answers`（5）。
-    pub answers: Vec<RuntimeAnswer>,
-    /// 字段 `cancelled`（6）。
-    pub cancelled: bool,
+    /// oneof `response`。
+    pub response: Option<RespondRuntimeRequestResponse>,
+}
+
+/// `RespondRuntimeRequest` 的 oneof `response`。
+#[derive(Clone, Debug, PartialEq)]
+pub enum RespondRuntimeRequestResponse {
+    /// 字段 `approval`（7）。
+    Approval(RuntimeApproval),
+    /// 字段 `answers`（8）。
+    Answers(RuntimeAnswers),
+    /// 字段 `cancel`（9）。
+    Cancel(RuntimeCancel),
 }
 
 impl RespondRuntimeRequest {
@@ -6327,18 +6587,96 @@ impl RespondRuntimeRequest {
         if !self.request_id.is_empty() {
             put_len_field(out, 2, self.request_id.as_bytes());
         }
+        if let Some(kind) = &self.response {
+            match kind {
+                RespondRuntimeRequestResponse::Approval(value) => {
+                    put_len_field(out, 7, &value.encode())
+                }
+                RespondRuntimeRequestResponse::Answers(value) => {
+                    put_len_field(out, 8, &value.encode())
+                }
+                RespondRuntimeRequestResponse::Cancel(value) => {
+                    put_len_field(out, 9, &value.encode())
+                }
+            }
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            if out.response.is_some() && matches!(field_number, 7..=9) {
+                return Err(CodecError::DuplicateChoice);
+            }
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.session_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.request_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                7 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.response = Some(RespondRuntimeRequestResponse::Approval(
+                            RuntimeApproval::decode(bytes)?,
+                        ))
+                    }
+                    _ => return Err(wrong_wire_type(7, 2, value)),
+                },
+                8 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.response = Some(RespondRuntimeRequestResponse::Answers(
+                            RuntimeAnswers::decode(bytes)?,
+                        ))
+                    }
+                    _ => return Err(wrong_wire_type(8, 2, value)),
+                },
+                9 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.response = Some(RespondRuntimeRequestResponse::Cancel(
+                            RuntimeCancel::decode(bytes)?,
+                        ))
+                    }
+                    _ => return Err(wrong_wire_type(9, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `RuntimeApproval`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuntimeApproval {
+    /// 字段 `decision`（1）。
+    pub decision: String,
+    /// 字段 `feedback`（2）。
+    pub feedback: String,
+}
+
+impl RuntimeApproval {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
         if !self.decision.is_empty() {
-            put_len_field(out, 3, self.decision.as_bytes());
+            put_len_field(out, 1, self.decision.as_bytes());
         }
         if !self.feedback.is_empty() {
-            put_len_field(out, 4, self.feedback.as_bytes());
-        }
-        for item in &self.answers {
-            put_len_field(out, 5, &item.encode());
-        }
-        if self.cancelled {
-            encode_tag(out, 6, 0);
-            encode_varint(out, u64::from(self.cancelled));
+            put_len_field(out, 2, self.feedback.as_bytes());
         }
     }
 
@@ -6351,34 +6689,86 @@ impl RespondRuntimeRequest {
         decode_fields(bytes, |field_number, value| {
             match field_number {
                 1 => match value {
-                    FieldValue::Len(bytes) => out.session_id = decode_string(bytes)?,
+                    FieldValue::Len(bytes) => out.decision = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(1, 2, value)),
                 },
                 2 => match value {
-                    FieldValue::Len(bytes) => out.request_id = decode_string(bytes)?,
-                    _ => return Err(wrong_wire_type(2, 2, value)),
-                },
-                3 => match value {
-                    FieldValue::Len(bytes) => out.decision = decode_string(bytes)?,
-                    _ => return Err(wrong_wire_type(3, 2, value)),
-                },
-                4 => match value {
                     FieldValue::Len(bytes) => out.feedback = decode_string(bytes)?,
-                    _ => return Err(wrong_wire_type(4, 2, value)),
-                },
-                5 => match value {
-                    FieldValue::Len(bytes) => out.answers.push(RuntimeAnswer::decode(bytes)?),
-                    _ => return Err(wrong_wire_type(5, 2, value)),
-                },
-                6 => match value {
-                    FieldValue::Varint(raw) => out.cancelled = raw != 0,
-                    _ => return Err(wrong_wire_type(6, 0, value)),
+                    _ => return Err(wrong_wire_type(2, 2, value)),
                 },
                 _ => {}
             }
             Ok(())
         })?;
         Ok(out)
+    }
+}
+
+/// Proto 消息 `RuntimeAnswers`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuntimeAnswers {
+    /// 字段 `items`（1）。
+    pub items: Vec<RuntimeAnswer>,
+}
+
+impl RuntimeAnswers {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        for item in &self.items {
+            put_len_field(out, 1, &item.encode());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            if field_number == 1 {
+                match value {
+                    FieldValue::Len(bytes) => out.items.push(RuntimeAnswer::decode(bytes)?),
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `RuntimeCancel`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuntimeCancel {}
+
+impl RuntimeCancel {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        let _ = out;
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        decode_fields(bytes, |_field_number, _value| Ok(()))?;
+        Ok(Self::default())
     }
 }
 
@@ -8291,57 +8681,4 @@ fn decode_map_entry_quotainfo(bytes: &[u8]) -> Result<(String, QuotaInfo), Codec
 }
 
 // ===================== 生成区结束 =====================
-
-impl Frame {
-    /// 校验 V2 必填身份：版本为 2；事件带 session_id/event_seq；
-    /// Message 带 conversation_id 与 seq；StreamingDraft 带 turn_id 与 revision；
-    /// Subscribe 带 session_id。缺失时显式拒绝，不做无序号回退。
-    ///
-    /// # Errors
-    /// 任一必填字段缺失或版本不是 V2 时返回对应 [`CodecError`]。
-    pub fn validate_v2(&self) -> Result<(), CodecError> {
-        if self.version.value() != 2 {
-            return Err(CodecError::VersionNotV2(self.version.value()));
-        }
-        if let Some(body) = &self.body {
-            match body {
-                FrameBody::Subscribe(request) => {
-                    if request.session_id.is_empty() {
-                        return Err(CodecError::SessionIdMissing);
-                    }
-                }
-                FrameBody::Event(event) => {
-                    if event.session_id.is_empty() {
-                        return Err(CodecError::SessionIdMissing);
-                    }
-                    if event.event_seq == 0 {
-                        return Err(CodecError::EventSeqMissing);
-                    }
-                    if let Some(kind) = &event.kind {
-                        match kind {
-                            SessionEventKind::Message(message) => {
-                                if message.conversation_id.is_empty() {
-                                    return Err(CodecError::ConversationIdMissing);
-                                }
-                                if message.seq == 0 {
-                                    return Err(CodecError::MessageSeqMissing);
-                                }
-                            }
-                            SessionEventKind::Draft(draft) => {
-                                if draft.turn_id.is_empty() {
-                                    return Err(CodecError::DraftTurnMissing);
-                                }
-                                if draft.revision == 0 {
-                                    return Err(CodecError::DraftRevisionMissing);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-}
+mod validation;

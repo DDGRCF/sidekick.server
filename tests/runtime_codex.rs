@@ -391,7 +391,7 @@ fn session_orchestrates_handshake_and_turns() -> TResult {
 
 #[test]
 fn session_resume_uses_thread_resume() -> TResult {
-    let (session, responder) = boot("thr-old")?;
+    let (session, responder) = boot("thr-resume")?;
     assert_eq!(session.thread_id(), "thr-resume");
     session.close("done");
     drop(responder);

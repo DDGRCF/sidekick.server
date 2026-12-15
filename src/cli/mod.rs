@@ -131,6 +131,8 @@ fn get_bool(flags: &BTreeMap<String, String>, name: &str) -> bool {
 /// `serve` 子命令标志。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServeFlags {
+    /// 可选的隔离 Relay 身份目录。空值时只监听本地控制面。
+    pub relay_dir: String,
     /// 配置文件路径（空则用默认）。
     pub config: String,
     /// Unix socket 路径（空则用默认）。
@@ -142,8 +144,9 @@ pub struct ServeFlags {
 /// # Errors
 /// 标志非法时返回错误。
 pub fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, String> {
-    let flags = parse_flags(args, &[], &["config", "socket"])?;
+    let flags = parse_flags(args, &[], &["config", "socket", "relay-dir"])?;
     Ok(ServeFlags {
+        relay_dir: get_flag(&flags, "relay-dir", ""),
         config: get_flag(&flags, "config", ""),
         socket: get_flag(&flags, "socket", ""),
     })

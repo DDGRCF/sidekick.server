@@ -141,7 +141,7 @@ pub trait Backend {
 }
 
 /// 执行复用器 CLI 的抽象（测试注入假实现，生产走 std::process）。
-pub trait MuxRunner {
+pub trait MuxRunner: Send + Sync {
     /// 运行一条命令；返回 (stdout, stderr, 退出码是否 0)。
     ///
     /// # Errors

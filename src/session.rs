@@ -301,6 +301,7 @@ impl SubscriberInner {
 /// 订阅句柄：唯一所有者一方为消费者通道，丢弃即取消订阅。
 pub struct Subscription {
     receiver: Receiver<Event>,
+    pub(crate) snapshot_user_seq: u64,
     inner: Arc<SubscriberInner>,
 }
 
@@ -805,6 +806,7 @@ impl SingleSession {
         if !inner.messages.is_empty() {
             return;
         }
+        inner.messages.reserve(seed.len());
         for mut message in seed {
             message.seq = inner.messages.len() as u64 + 1;
             if message.conversation_id.is_empty() {
@@ -817,8 +819,10 @@ impl SingleSession {
             if !preview.is_empty() {
                 inner.last_reply_preview = preview;
             }
-            inner.messages.push(message.clone());
-            emit_locked(&mut inner, Event::Message(message));
+            if !inner.subscribers.is_empty() {
+                emit_locked(&mut inner, Event::Message(message.clone()));
+            }
+            inner.messages.push(message);
         }
     }
 
@@ -837,6 +841,72 @@ impl SingleSession {
             return None;
         }
         append_locked(&mut inner, role, id, model, parts, now_ms)
+    }
+
+    /// Agent 单工具快照按当前轮次合并。只在同一会话锁下查找和更新。
+    pub(crate) fn apply_runtime_message(&self, message: Message, now_ms: i64) {
+        let mut inner = lock(&self.inner);
+        if inner.closed {
+            return;
+        }
+        if !message.id.is_empty()
+            && matches!(
+                message.parts.as_slice(),
+                [Part::ToolCall(_) | Part::ToolResult(_)]
+            )
+        {
+            let current = inner
+                .messages
+                .iter()
+                .enumerate()
+                .rev()
+                .take_while(|(_, old)| {
+                    old.role != Role::User && old.conversation_id == inner.conversation_id
+                })
+                .find(|(_, old)| old.id == message.id && old.role == message.role);
+            if let Some((index, old)) = current {
+                let part = match (old.parts.as_slice(), message.parts.as_slice()) {
+                    ([Part::ToolCall(existing)], [Part::ToolCall(update)])
+                        if existing.call_id == update.call_id =>
+                    {
+                        let mut merged = merge_tool_call(existing, update);
+                        use crate::frames::ToolCallStatus::{Completed, Failed, Pending, Running};
+                        if matches!(existing.status, Completed | Failed)
+                            && matches!(merged.status, Pending | Running)
+                        {
+                            merged.status = existing.status;
+                        }
+                        Some(Part::ToolCall(merged))
+                    }
+                    ([Part::ToolResult(existing)], [Part::ToolResult(update)])
+                        if existing.call_id == update.call_id =>
+                    {
+                        Some(Part::ToolResult(update.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some(part) = part {
+                    if old.parts.first() == Some(&part) {
+                        return;
+                    }
+
+                    inner.messages[index].parts = vec![part];
+                    let updated = inner.messages[index].clone();
+                    inner.last_activity_ms = now_ms;
+                    flush_pending_draft_locked(&mut inner);
+                    emit_locked(&mut inner, Event::Message(updated));
+                    return;
+                }
+            }
+        }
+        append_locked(
+            &mut inner,
+            message.role,
+            &message.id,
+            &message.model,
+            message.parts,
+            now_ms,
+        );
     }
 
     /// 就地改写 seq 指向的消息并广播。目标 id 与更新 id 都非空且不一致时
@@ -950,6 +1020,28 @@ impl SingleSession {
         session_page(&inner.messages, after_seq, before_seq, limit)
     }
 
+    /// 分页读（带历史锚点校验）：锚点不匹配时判定历史改写，返回当前尾窗
+    /// 与 `rewritten = true`，分页游标不再用于旧链。
+    pub fn messages_page_anchored(
+        &self,
+        after_seq: u64,
+        before_seq: u64,
+        limit: u32,
+        anchor: Option<&crate::history::MessageAnchor>,
+    ) -> (Vec<Message>, bool, u64, bool) {
+        let inner = lock(&self.inner);
+        let latest_seq = inner.messages.last().map_or(0, |message| message.seq);
+        if let Some(anchor) = anchor
+            && !crate::history::anchor_matches(&inner.messages, anchor)
+        {
+            let (messages, has_more) = crate::history::tail_window(&inner.messages, limit);
+            return (messages, has_more, latest_seq, true);
+        }
+        let (messages, has_more, latest) =
+            session_page(&inner.messages, after_seq, before_seq, limit);
+        (messages, has_more, latest, false)
+    }
+
     /// 按 seq 取单条消息（锚点校验用）。
     pub fn message_by_seq(&self, seq: u64) -> Option<Message> {
         let inner = lock(&self.inner);
@@ -967,6 +1059,14 @@ impl SingleSession {
     /// 待决运行时请求（插入顺序快照）。
     pub fn pending_requests(&self) -> Vec<RuntimeRequest> {
         lock(&self.inner).pending.clone()
+    }
+
+    pub(crate) fn pending_request(&self, id: &str) -> Option<RuntimeRequest> {
+        lock(&self.inner)
+            .pending
+            .iter()
+            .find(|r| r.request_id == id)
+            .cloned()
     }
 
     /// 打开一个待决请求并广播；同 id 复开时替换内容但保留插入顺序。
@@ -1252,7 +1352,7 @@ impl SingleSession {
 
     /// 原子订阅：锁内登记订阅者后按窗口快照入队（Config→尾窗/增量消息→
     /// 活跃草稿→待决请求），此后实时事件排在快照之后，`initial_tail_limit`
-    /// 仅在 after_seq=0 时生效。`notify_only` 时不回放消息且草稿剥离正文。
+    /// 在首屏或重置时生效，默认 100 条，最多 500 条。游标超前或缺口超过 500 条会重置。`notify_only` 时不回放消息且草稿剥离正文。
     /// 会话已关闭时返回立即关闭的订阅。
     pub fn subscribe_window(
         &self,
@@ -1262,6 +1362,7 @@ impl SingleSession {
     ) -> Subscription {
         let sub_inner = Arc::new(SubscriberInner::new(notify_only));
         let (sender, receiver) = sync_channel::<Event>(SUBSCRIBER_CHANNEL_CAPACITY);
+        let mut snapshot_user_seq = 0;
         {
             let mut inner = lock(&self.inner);
             if inner.closed {
@@ -1271,12 +1372,26 @@ impl SingleSession {
                 inner.subscribers.push(Arc::clone(&sub_inner));
                 sub_inner.push_snapshot(Event::Config(Box::new(inner.config.clone())));
                 if !notify_only {
-                    let mut start = after_index(&inner.messages, after_seq);
-                    if after_seq == 0
-                        && initial_tail_limit > 0
-                        && (initial_tail_limit as usize) < inner.messages.len()
-                    {
-                        start = inner.messages.len() - initial_tail_limit as usize;
+                    let messages = &inner.messages;
+                    snapshot_user_seq = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == Role::User)
+                        .map_or(0, |m| m.seq);
+                    let mut start = after_index(messages, after_seq);
+                    let reset = after_seq > 0
+                        && (after_seq > messages.last().map_or(0, |m| m.seq)
+                            || messages.len() - start > 500);
+                    if reset {
+                        sub_inner.push_snapshot(Event::Reset);
+                    }
+                    if after_seq == 0 || reset {
+                        let tail = if initial_tail_limit == 0 {
+                            100
+                        } else {
+                            initial_tail_limit.min(500)
+                        };
+                        start = messages.len().saturating_sub(tail as usize);
                     }
                     for message in inner.messages[start..].iter() {
                         sub_inner.push_snapshot(Event::Message(message.clone()));
@@ -1311,6 +1426,7 @@ impl SingleSession {
             drain_inner.finished.store(true, Ordering::SeqCst);
         });
         Subscription {
+            snapshot_user_seq,
             receiver,
             inner: sub_inner,
         }
@@ -1715,7 +1831,7 @@ impl PeerSessionSequencer {
             return Err(CodecError::ConversationIdMissing);
         }
         Ok(Frame {
-            version: crate::frames::ProtocolVersion::V2,
+            version: crate::frames::ProtocolVersion::V3,
             id: 0,
             reply_to: 0,
             body: Some(FrameBody::Event(event)),

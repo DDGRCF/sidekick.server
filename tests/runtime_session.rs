@@ -476,3 +476,20 @@ fn orchestrated_driver_rejects_direct_prompt() -> TResult {
     agent.close("done");
     Ok(())
 }
+
+#[test]
+fn resumed_output_continues_seed_sequence() -> TResult {
+    let seed = vec![text_message("seed-1", Role::User, "resume", "", NOW)];
+    let agent = AgentSession::start(
+        spec("conv-1", seed),
+        Box::new(FakeDriver),
+        Box::new(RecordingChild::default()),
+        Box::new(Cursor::new(b"msg new reply\n")),
+    );
+    wait_closed(&agent)?;
+    let (page, more, latest) = agent.session().messages_page(1, 0, 20);
+    assert_eq!((page.len(), more, latest), (1, false, 2));
+    assert_eq!(page[0].seq, 2);
+    assert_eq!(page[0].conversation_id, "conv-1");
+    Ok(())
+}

@@ -21,9 +21,9 @@ lock = cargo generate-lockfile --offline
 lock-update = cargo update -p sidekick-core
 fetch = cargo fetch --locked
 tree = cargo tree --workspace --frozen -e features
-verify = $(fmt) && $(check) && $(lint) && $(test) && $(docs)
+verify = $(fmt) && $(check) && $(lint) && $(test)
 
-check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames:
+check fetch lock lock-update test fmt fmt-fix lint tree gen-frames:
 	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\
@@ -35,3 +35,19 @@ check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames:
 		test "$$(cat "$$cg/pids.max")" = 96; \
 		$(strip $($@)) || exit $$?; \
 		echo "构建峰值（字节）"; cat "$$cg/memory.peak"'
+
+# 文档阶段单独运行：rustdoc 峰值 RSS 约 1.47 GiB（实测，见 docs/build.md），
+# 超过 MemoryHigh=1 GiB 后会被内核持续节流，在受限 scope 内 90 分钟也无法完成。
+# 文档构建不执行项目代码，因此只保留 MemAvailable 检查，不使用构建 guard。
+docs:
+	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
+		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
+	cargo doc --workspace --no-deps --document-private-items --frozen
+
+# 串行跑各受限阶段；docs 由上面不带 guard 的目标承担。
+verify:
+	@$(MAKE) --no-print-directory fmt
+	@$(MAKE) --no-print-directory check
+	@$(MAKE) --no-print-directory lint
+	@$(MAKE) --no-print-directory test
+	@$(MAKE) --no-print-directory docs

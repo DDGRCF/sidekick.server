@@ -4,6 +4,7 @@
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,17 @@ use crate::store::Device;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
 const CLOSE_INTERNAL_ERROR: u16 = 1011;
 const CLOSE_NORMAL: u16 = 1000;
+/// 同时处理的 TCP 连接上限，避免对端连接耗尽线程与栈内存。
+const MAX_ACTIVE_CONNECTIONS: usize = 64;
+
+/// 已接纳连接持有的配额，线程退出或 panic 时自动归还。
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 在线连接的可写半部（WS 写帧，服务端不掩码）。
 struct WsPeerTransport {
@@ -28,7 +40,7 @@ struct WsPeerTransport {
 }
 
 impl WsPeerTransport {
-    fn write_frame(&self, opcode: Opcode, payload: &[u8]) {
+    fn write_frame(&self, opcode: Opcode, payload: &[u8]) -> bool {
         let bytes = encode_frame(
             &WsFrame {
                 fin: true,
@@ -37,10 +49,14 @@ impl WsPeerTransport {
             },
             None,
         );
-        if let Ok(mut writer) = self.writer.lock() {
-            let _ = writer.write_all(&bytes);
-            let _ = writer.flush();
+        let Ok(mut writer) = self.writer.lock() else {
+            return false;
+        };
+        let sent = writer.write_all(&bytes).is_ok();
+        if !sent || opcode == Opcode::Close {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
         }
+        sent
     }
 }
 
@@ -50,8 +66,7 @@ impl PeerTransport for WsPeerTransport {
             MessageKind::Text => Opcode::Text,
             MessageKind::Binary => Opcode::Binary,
         };
-        self.write_frame(opcode, data);
-        true
+        self.write_frame(opcode, data)
     }
 
     fn close(&self, code: u16, reason: &str) {
@@ -119,6 +134,12 @@ fn upgrade_response() -> HttpResponse {
 
 /// 处理一个已接受的 TCP 连接（阻塞直到连接结束）。
 pub fn handle_connection(state: Arc<RelayState>, mut stream: TcpStream, peer_addr: &str) {
+    if stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .is_err()
+    {
+        return;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let request = match read_request(&mut stream) {
         Ok(request) => request,
@@ -130,6 +151,10 @@ pub fn handle_connection(state: Arc<RelayState>, mut stream: TcpStream, peer_add
     };
     if request.path == "/ws/device" {
         handle_websocket(state, stream, request, peer_addr);
+        return;
+    }
+    if request.method.eq_ignore_ascii_case("GET") && request.path == "/healthz" {
+        let _ = write_response(&mut stream, &HttpResponse::text(200, "ok"));
         return;
     }
     let response = state.auth.handle(&request, peer_addr);
@@ -199,8 +224,16 @@ fn handle_websocket(
         .stream_mut()
         .set_read_timeout(Some(Duration::from_secs(60)));
 
+    // 心跳和中继数据共享同一写锁，避免并行写半帧。
+    let pong = |_: &mut WsStream, data: &[u8]| {
+        if transport.write_frame(Opcode::Pong, data) {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    };
     // 3) L1 JSON 握手。
-    let (opcode, first) = match ws.read_message() {
+    let (opcode, first) = match ws.read_with_pong(pong) {
         Ok(message) => message,
         Err(_) => return,
     };
@@ -235,8 +268,11 @@ fn handle_websocket(
         ok: true,
         paired_devices: paired,
     };
-    if let Ok(bytes) = serde_json::to_vec(&ack) {
-        transport.send(MessageKind::Text, &bytes);
+    let Ok(bytes) = serde_json::to_vec(&ack) else {
+        return;
+    };
+    if !transport.send(MessageKind::Text, &bytes) {
+        return;
     }
 
     let entry = Arc::new(PeerEntry {
@@ -256,7 +292,7 @@ fn handle_websocket(
     let _ = state.auth.store.touch_device(&device.id);
 
     // 5) 读循环。
-    while let Ok((opcode, data)) = ws.read_message() {
+    while let Ok((opcode, data)) = ws.read_with_pong(pong) {
         match opcode {
             Opcode::Text => match state.lock_hub().handle_control(&entry, &data) {
                 Some(crate::relayhub::ControlAction::Pong) => {
@@ -299,8 +335,21 @@ fn handle_websocket(
 /// # Errors
 /// 绑定失败时返回 `std::io::Error`。
 pub fn serve(listener: TcpListener, state: Arc<RelayState>) -> std::io::Result<()> {
+    let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
-        let Ok(stream) = incoming else {
+        let stream = match incoming {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let permit = active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_ACTIVE_CONNECTIONS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| ConnectionPermit(Arc::clone(&active)));
+        let Some(permit) = permit else {
+            reject_over_capacity(stream);
             continue;
         };
         let peer_addr = stream
@@ -308,16 +357,29 @@ pub fn serve(listener: TcpListener, state: Arc<RelayState>) -> std::io::Result<(
             .map(|addr| addr.to_string())
             .unwrap_or_default();
         let state = Arc::clone(&state);
-        std::thread::spawn(move || {
-            handle_connection(state, stream, &peer_addr);
-        });
+        let result = std::thread::Builder::new()
+            .name("sidekick-relay-connection".to_owned())
+            .spawn(move || {
+                let _permit = permit;
+                handle_connection(state, stream, &peer_addr);
+            });
+        // `spawn` 失败时闭包被丢弃，捕获的配额由 RAII 自动归还。
+        result?;
     }
     Ok(())
 }
 
+/// 以空 503 响应拒绝超额连接，避免保留其 socket 或创建线程。
+fn reject_over_capacity(mut stream: TcpStream) {
+    let _ = stream.write_all(
+        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    );
+    let _ = stream.flush();
+}
+
 /// 便于测试与诊断：一个未使用的帧版本引用。
 pub fn protocol_version() -> ProtocolVersion {
-    ProtocolVersion::V2
+    ProtocolVersion::V3
 }
 
 /// 设备列为在线/离线的便捷封装（测试用）。

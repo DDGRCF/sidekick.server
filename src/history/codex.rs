@@ -21,7 +21,7 @@ use crate::history::media::build_data_media_part;
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, env_or, expand_home,
-    json_string, last_preview, paginate, parse_timestamp, preview, truncate_output,
+    json_string, last_preview, parse_timestamp, preview, truncate_output,
 };
 
 /// 超过该大小改用头/尾摘要而不是整份解析。
@@ -585,16 +585,12 @@ impl Parser for CodexParser {
         Err(HistoryError::NotFound)
     }
 
-    fn messages(
+    fn snapshot(
         &self,
         handle: &Handle,
-        after_seq: u64,
-        before_seq: u64,
-        limit: u32,
         cache: &TranscriptCache,
-    ) -> Result<(Vec<Message>, bool), HistoryError> {
-        let messages = cache.messages("codex", &handle.path, || Box::new(CodexState::default()))?;
-        Ok(paginate(&messages, after_seq, before_seq, limit))
+    ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
+        cache.snapshot("codex", &handle.path, || Box::new(CodexState::default()))
     }
 
     fn watch(

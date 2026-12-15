@@ -710,7 +710,7 @@ fn event_seq_gap_is_detectable_distinct_from_message_seq() -> TResult {
     }
     // 模拟跳号: 手工构造 event_seq=10 的帧, 校验函数应能指出缺口起点
     let gap_frame = Frame {
-        version: ProtocolVersion::V2,
+        version: ProtocolVersion::V3,
         id: 0,
         reply_to: 0,
         body: Some(FrameBody::Event(SessionEvent {
@@ -778,5 +778,142 @@ fn set_quota_keeps_newest_observation_and_broadcasts() -> TResult {
     // 关闭后不再接受写入。
     session.close("done", NOW);
     assert!(!session.set_quota(newer));
+    Ok(())
+}
+
+#[test]
+fn replay_resets_out_of_range_cursors_and_caps_tail() -> TResult {
+    use sidekick_core::session::Event;
+    let session = new_session();
+    for _ in 0..502 {
+        append_text(&session, Role::User, "", "history");
+    }
+    for (after, tail, reset, first) in [
+        (503, 2, true, 501),
+        (1, 2, true, 501),
+        (2, 1, false, 3),
+        (0, 999, false, 3),
+        (0, 0, false, 403),
+    ] {
+        let sub = session.subscribe_window(after, tail, false);
+        let next = || sub.recv_timeout(Duration::from_secs(2));
+        assert!(matches!(next(), SubscriptionRecv::Event(Event::Config(_))));
+        if reset {
+            assert!(matches!(next(), SubscriptionRecv::Event(Event::Reset)));
+        }
+        assert!(matches!(next(),SubscriptionRecv::Event(Event::Message(m)) if m.seq==first));
+    }
+    Ok(())
+}
+
+#[test]
+fn messages_page_anchor_detects_rewrite_without_false_positives() -> TResult {
+    use sidekick_core::history::MessageAnchor;
+
+    let s = new_session();
+    let user = append_text(&s, Role::User, "u1", "hi");
+    let tool = s
+        .append_message(
+            Role::Assistant,
+            "a2",
+            "",
+            vec![Part::ToolCall(ToolCallPart {
+                call_id: "call-1".to_owned(),
+                name: "edit".to_owned(),
+                input_json: "{}".to_owned(),
+                status: ToolCallStatus::Running,
+            })],
+            NOW,
+        )
+        .ok_or("append tool call failed")?;
+    let anchor = MessageAnchor {
+        seq: user.seq,
+        message_id: user.id.clone(),
+    };
+    // 锚点匹配：正常增量。
+    let (page, more, latest, rewritten) = s.messages_page_anchored(0, 0, 100, Some(&anchor));
+    assert!(!rewritten);
+    assert!(!more);
+    assert_eq!(latest, tool.seq);
+    assert_eq!(page.len(), 2);
+
+    // 同轮工具状态推进（同 seq 同 id，只改 parts）不能当成改写。
+    let updated = s
+        .apply_tool_call_update(
+            tool.seq,
+            "call-1",
+            ToolCallPart {
+                call_id: "call-1".to_owned(),
+                name: String::new(),
+                input_json: String::new(),
+                status: ToolCallStatus::Completed,
+            },
+            NOW,
+        )
+        .ok_or("tool update failed")?;
+    assert_eq!(updated.id, tool.id, "同轮更新保留 id");
+    let (_, _, _, rewritten) = s.messages_page_anchored(1, 0, 100, Some(&anchor));
+    assert!(!rewritten, "工具状态推进不使锚点失效");
+
+    // 旧链锚点（id 不同）→ 改写：返回尾窗而不是旧游标窗口。
+    let stale = MessageAnchor {
+        seq: 1,
+        message_id: "old-u1".to_owned(),
+    };
+    let (tail, more, latest, rewritten) = s.messages_page_anchored(0, 0, 1, Some(&stale));
+    assert!(rewritten);
+    assert!(more, "尾窗之前还有消息");
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].seq, 2, "尾窗永远取当前链末尾");
+    assert_eq!(tail[0].id, "a2");
+    assert_eq!(latest, 2);
+
+    // 锚点 seq 不存在 → 改写；未携带锚点（seq 0）→ 兼容旧行为。
+    let missing = MessageAnchor {
+        seq: 9,
+        message_id: "x".to_owned(),
+    };
+    let (_, _, _, rewritten) = s.messages_page_anchored(0, 0, 10, Some(&missing));
+    assert!(rewritten);
+    let empty = MessageAnchor::default();
+    let (_, _, _, rewritten) = s.messages_page_anchored(0, 0, 10, Some(&empty));
+    assert!(!rewritten);
+    Ok(())
+}
+
+#[test]
+fn seeded_history_anchor_survives_tail_pagination() -> TResult {
+    use sidekick_core::history::MessageAnchor;
+
+    let s = new_session();
+    let seed: Vec<Message> = (1..=550)
+        .map(|index| Message {
+            seq: 0,
+            id: format!("m{index}"),
+            role: Role::User,
+            parts: vec![text_part(&format!("msg {index}"))],
+            ..Default::default()
+        })
+        .collect();
+    s.seed_messages(seed, NOW);
+    let anchor = MessageAnchor {
+        seq: 550,
+        message_id: "m550".to_owned(),
+    };
+    // 恢复后 after=10 / before=31 / limit=20 都返回 11..30, latest=550。
+    for (after, before) in [(10, 0), (0, 31)] {
+        let (page, _, latest, rewritten) =
+            s.messages_page_anchored(after, before, 20, Some(&anchor));
+        assert!(!rewritten);
+        assert_eq!(latest, 550);
+        assert_eq!(
+            (page.first().map(|m| m.seq), page.last().map(|m| m.seq)),
+            (Some(11), Some(30))
+        );
+    }
+    // 追平：after=550 空页且 latest=550，不误报 500 缺口重置。
+    let (page, more, latest, rewritten) = s.messages_page_anchored(550, 0, 20, Some(&anchor));
+    assert!(page.is_empty() && !more && !rewritten);
+    assert_eq!(latest, 550);
     Ok(())
 }

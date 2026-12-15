@@ -38,6 +38,18 @@ pub trait Driver: Send {
     /// 响应）发送提示，直接写一行会产生缺 id 的非法请求。
     fn encode_prompt(&mut self, text: &str) -> Option<String>;
 
+    /// 编码已校验的单次答复，成功写入后由调用方清理关联。
+    fn encode_response(
+        &self,
+        _pending: &crate::frames::RuntimeRequest,
+        _reply: &crate::frames::RespondRuntimeRequestResponse,
+    ) -> Option<String> {
+        None
+    }
+
+    /// 清除成功写入的请求。
+    fn finish_response(&mut self, _id: &str) {}
+
     /// 取消当前轮次；不支持时返回 `None`。
     fn encode_interrupt(&mut self) -> Option<String> {
         None

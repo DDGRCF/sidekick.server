@@ -50,15 +50,19 @@ pub fn should_skip_wire_compression(frame: &Frame) -> bool {
         || mime.starts_with("audio/")
 }
 
-/// 序列化帧：版本缺省补 V2，≥1 KiB 且压缩后更小时用 gzip。
+/// 序列化帧：本地构造缺省版本补 V3，≥1 KiB 且压缩后更小时用 gzip。
 ///
 /// # Errors
 /// protobuf 编码或 gzip 失败时返回错误。
 pub fn marshal_frame_wire(frame: &mut Frame) -> Result<Vec<u8>, WireError> {
     if frame.version == ProtocolVersion::Unspecified {
-        frame.version = ProtocolVersion::V2;
+        frame.version = ProtocolVersion::V3;
     }
+    frame.validate_v3().map_err(WireError::Codec)?;
     let raw = frame.encode();
+    if raw.len() > MAX_FRAME_SIZE {
+        return Err(WireError::DecompressedTooLarge);
+    }
     if raw.len() < WIRE_COMPRESS_THRESHOLD || should_skip_wire_compression(frame) {
         return Ok(raw);
     }
@@ -81,6 +85,9 @@ pub fn marshal_frame_wire(frame: &mut Frame) -> Result<Vec<u8>, WireError> {
 /// # Errors
 /// gzip 损坏、解压后超限或 protobuf 解码失败时返回错误。
 pub fn unmarshal_frame_wire(raw: &[u8]) -> Result<Frame, WireError> {
+    if raw.len() > MAX_FRAME_SIZE {
+        return Err(WireError::DecompressedTooLarge);
+    }
     let payload: Vec<u8>;
     let bytes: &[u8] = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         let mut decoder = GzDecoder::new(raw);
@@ -97,5 +104,7 @@ pub fn unmarshal_frame_wire(raw: &[u8]) -> Result<Frame, WireError> {
     } else {
         raw
     };
-    Frame::decode(bytes).map_err(WireError::Codec)
+    let frame = Frame::decode(bytes).map_err(WireError::Codec)?;
+    frame.validate_v3().map_err(WireError::Codec)?;
+    Ok(frame)
 }

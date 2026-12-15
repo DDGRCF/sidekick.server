@@ -101,7 +101,10 @@ pub fn decode_header(src: &[u8]) -> Result<(u64, u8, usize), ChunkError> {
         | u64::from(src[5]);
     let flags = src[6];
     let chunk_len = usize::from(u16::from_be_bytes([src[7], src[8]]));
-    if chunk_len > MAX_CHUNK_PAYLOAD || CHUNK_HEADER_LEN + chunk_len != src.len() {
+    if flags & !FLAG_LAST != 0
+        || chunk_len > MAX_CHUNK_PAYLOAD
+        || CHUNK_HEADER_LEN + chunk_len != src.len()
+    {
         return Err(ChunkError::Malformed);
     }
     Ok((msg_id, flags, chunk_len))
@@ -127,19 +130,13 @@ impl Reassembler {
         let (msg_id, flags, _) = decode_header(chunk)?;
         let payload = &chunk[CHUNK_HEADER_LEN..];
         let mut pending = lock(&self.pending);
-        if !pending.contains_key(&msg_id) {
-            if pending.len() >= MAX_PENDING_MESSAGES
-                && let Some(oldest) = pending.keys().next().copied()
-            {
-                pending.remove(&oldest);
-            }
-            pending.insert(msg_id, Vec::new());
-        }
-        let buffer = pending.get_mut(&msg_id).ok_or(ChunkError::Malformed)?;
-        if buffer.len() + payload.len() > MAX_FRAME_SIZE {
+        if (!pending.contains_key(&msg_id) && pending.len() >= MAX_PENDING_MESSAGES)
+            || pending.values().map(Vec::len).sum::<usize>() + payload.len() > MAX_FRAME_SIZE
+        {
             pending.remove(&msg_id);
             return Err(ChunkError::FrameTooLarge);
         }
+        let buffer = pending.entry(msg_id).or_default();
         buffer.extend_from_slice(payload);
         if flags & FLAG_LAST != 0 {
             let full = pending.remove(&msg_id).unwrap_or_default();

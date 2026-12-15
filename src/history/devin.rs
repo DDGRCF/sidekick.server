@@ -21,7 +21,7 @@ use crate::frames::{
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, expand_home,
-    json_string, last_preview, paginate, parse_timestamp, truncate_output,
+    json_string, last_preview, parse_timestamp, truncate_output,
 };
 
 /// 只读打开时的 busy timeout（与基线一致）。
@@ -374,16 +374,13 @@ impl Parser for DevinParser {
         })
     }
 
-    fn messages(
+    fn snapshot(
         &self,
         handle: &Handle,
-        after_seq: u64,
-        before_seq: u64,
-        limit: u32,
         _cache: &crate::history::incremental::TranscriptCache,
-    ) -> Result<(Vec<Message>, bool), HistoryError> {
+    ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
         let messages = load_handle_messages(handle)?;
-        Ok(paginate(&messages, after_seq, before_seq, limit))
+        Ok(std::sync::Arc::new(messages))
     }
 
     fn watch(

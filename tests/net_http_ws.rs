@@ -60,7 +60,7 @@ fn renders_responses() -> TResult {
     assert!(rendered.contains("text/plain; charset=utf-8"));
     assert!(rendered.ends_with("nope"));
 
-    // 无正文时不补 Content-Type，但仍带 Content-Length。
+    // 101 升级响应只发 Upgrade 头：不补 Content-Type/Content-Length（RFC 6455）。
     let empty = HttpResponse {
         status: 101,
         headers: vec![("Upgrade".to_owned(), "websocket".to_owned())],
@@ -70,7 +70,8 @@ fn renders_responses() -> TResult {
     assert!(rendered.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
     assert!(rendered.contains("Upgrade: websocket\r\n"));
     assert!(!rendered.contains("application/octet-stream"));
-    assert!(rendered.contains("Content-Length: 0\r\n"));
+    assert!(!rendered.contains("Content-Length"));
+    assert!(rendered.ends_with("\r\n\r\n"));
     Ok(())
 }
 

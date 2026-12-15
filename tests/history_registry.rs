@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::history::registry::Registry;
-use sidekick_core::history::{HistoryError, ToolCfg};
+use sidekick_core::history::{HistoryError, MessageAnchor, ToolCfg};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -183,6 +183,20 @@ fn get_messages_page_reports_latest_seq_beyond_page_cap() -> TResult {
     assert_eq!(latest, 550, "尾页最新序号");
     assert_eq!(cwd, "/tmp/proj");
 
+    for (after, before, first, last) in [(10, 0, 11, 30), (0, 31, 11, 30)] {
+        let (page, more, latest, _) =
+            registry.get_messages_page("codex", "pi-big-1", after, before, 20)?;
+        assert_eq!(
+            (page.first().map(|m| m.seq), page.last().map(|m| m.seq)),
+            (Some(first), Some(last))
+        );
+        assert!(more);
+        assert_eq!(latest, 550, "翻页时返回整条链的水位");
+    }
+    let (ahead, more, latest, _) = registry.get_messages_page("codex", "pi-big-1", 551, 0, 20)?;
+    assert!(ahead.is_empty() && !more);
+    assert_eq!(latest, 550);
+
     // 增量同步在 latest=550 时不能把 latest 报小（否则客户端会误判 reset）。
     let (idle, idle_more, idle_latest, _) =
         registry.get_messages_page("codex", "pi-big-1", 550, 0, 500)?;
@@ -233,6 +247,111 @@ fn find_and_unsupported_tool_errors() -> TResult {
             "opencode"
         ]
     );
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// 写入 `count` 条 codex user 消息，id 为 `{prefix}{index}`（用于改写测试）。
+fn write_codex_many(path: &Path, conv: &str, count: usize, prefix: &str) -> TResult {
+    let mut body = format!(
+        r#"{{"timestamp":"2026-12-01T00:00:00Z","type":"session_meta","payload":{{"id":"{conv}","cwd":"/tmp/proj"}}}}"#
+    );
+    body.push('\n');
+    for index in 1..=count {
+        body.push_str(&format!(
+            r#"{{"timestamp":"2026-12-01T00:00:01Z","type":"response_item","payload":{{"type":"message","id":"{prefix}{index}","role":"user","content":[{{"type":"input_text","text":"msg {index}"}}]}}}}"#
+        ));
+        body.push('\n');
+    }
+    fs::write(path, body)?;
+    Ok(())
+}
+
+#[test]
+fn history_rewrite_anchor_tail_and_restart() -> TResult {
+    let root = temp_dir("rewrite")?;
+    let path = root.join("rollout-rewrite.jsonl");
+    write_codex_many(&path, "conv-r", 550, "m")?;
+
+    let first = registry(&root);
+    let anchor = MessageAnchor {
+        seq: 550,
+        message_id: "m550".to_owned(),
+    };
+    // 锚点匹配：正常按游标分页，不误报改写。
+    let page = first.get_messages_page_anchored("codex", "conv-r", 10, 0, 20, Some(&anchor))?;
+    assert!(!page.rewritten);
+    assert_eq!(
+        (
+            page.messages.first().map(|m| m.seq),
+            page.messages.last().map(|m| m.seq)
+        ),
+        (Some(11), Some(30))
+    );
+    assert_eq!(page.latest_seq, 550);
+
+    // 普通追加 550→551：锚点仍在，after=550 只返回新增一条。
+    write_codex_many(&path, "conv-r", 551, "m")?;
+    let restarted = registry(&root);
+    let page =
+        restarted.get_messages_page_anchored("codex", "conv-r", 550, 0, 20, Some(&anchor))?;
+    assert!(!page.rewritten);
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].seq, 551);
+    assert_eq!(page.latest_seq, 551);
+
+    // 550→550 等长替换：水位不变但 id 变了 → 改写，返回当前尾窗。
+    write_codex_many(&path, "conv-r", 550, "r")?;
+    let replaced = registry(&root);
+    let page = replaced.get_messages_page_anchored("codex", "conv-r", 10, 0, 20, Some(&anchor))?;
+    assert!(page.rewritten, "等长替换必须判定为改写");
+    assert_eq!(page.latest_seq, 550);
+    // 尾窗 limit=20 → 531..550；旧链的 11..30 不能返回。
+    assert_eq!(page.messages.len(), 20);
+    assert_eq!(
+        (
+            page.messages.first().map(|m| m.seq),
+            page.messages.last().map(|m| m.seq)
+        ),
+        (Some(531), Some(550))
+    );
+    assert!(page.has_more);
+    // 用户消息在尾窗中只出现一次。
+    let mut seqs: Vec<u64> = page.messages.iter().map(|m| m.seq).collect();
+    seqs.dedup();
+    assert_eq!(seqs.len(), 20);
+    // 重启后旧请求晚到：新实例 + 旧锚点仍判定改写。
+    let late = registry(&root);
+    let page = late.get_messages_page_anchored("codex", "conv-r", 0, 31, 20, Some(&anchor))?;
+    assert!(page.rewritten, "重启后旧分页请求不能返回新链旧段");
+    assert_eq!(page.messages.last().map(|m| m.seq), Some(550));
+
+    // 未携带锚点（旧客户端）：行为不变，按游标返回当前快照。
+    let compat = replaced.get_messages_page_anchored("codex", "conv-r", 10, 0, 20, None)?;
+    assert!(!compat.rewritten);
+    assert_eq!(
+        (
+            compat.messages.first().map(|m| m.seq),
+            compat.messages.last().map(|m| m.seq)
+        ),
+        (Some(11), Some(30))
+    );
+
+    // 550→120 截断：锚点 seq 已不存在 → 改写 + 当前尾窗。
+    write_codex_many(&path, "conv-r", 120, "r")?;
+    let truncated = registry(&root);
+    let page = truncated.get_messages_page_anchored("codex", "conv-r", 0, 0, 40, Some(&anchor))?;
+    assert!(page.rewritten, "截断后旧锚点必须判定改写");
+    assert_eq!(page.latest_seq, 120);
+    assert_eq!(
+        (
+            page.messages.first().map(|m| m.seq),
+            page.messages.last().map(|m| m.seq)
+        ),
+        (Some(81), Some(120))
+    );
+    assert!(page.has_more);
+
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }

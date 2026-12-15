@@ -27,7 +27,7 @@ fn keypair(seed: u8) -> ([u8; 32], [u8; 32]) {
 }
 
 #[test]
-fn small_frame_stays_raw_and_defaults_to_v2() -> TResult {
+fn small_frame_stays_raw_and_defaults_to_v3() -> TResult {
     let mut frame = Frame {
         version: ProtocolVersion::Unspecified,
         id: 7,
@@ -35,11 +35,11 @@ fn small_frame_stays_raw_and_defaults_to_v2() -> TResult {
         body: None,
     };
     let wire = marshal_frame_wire(&mut frame).map_err(|e| e.to_string())?;
-    assert_eq!(frame.version, ProtocolVersion::V2);
+    assert_eq!(frame.version, ProtocolVersion::V3);
     assert!(wire.len() < WIRE_COMPRESS_THRESHOLD);
     assert_ne!(&wire[..2], b"\x1f\x8b");
     let decoded = unmarshal_frame_wire(&wire).map_err(|e| e.to_string())?;
-    assert_eq!(decoded.version, ProtocolVersion::V2);
+    assert_eq!(decoded.version, ProtocolVersion::V3);
     assert_eq!(decoded.id, 7);
     Ok(())
 }
@@ -47,7 +47,7 @@ fn small_frame_stays_raw_and_defaults_to_v2() -> TResult {
 #[test]
 fn large_frame_compresses_and_roundtrips() -> TResult {
     let mut frame = Frame {
-        version: ProtocolVersion::V2,
+        version: ProtocolVersion::V3,
         id: 9,
         reply_to: 3,
         body: Some(FrameBody::Media(GetMediaResponse {
@@ -86,7 +86,7 @@ fn media_mime_types_skip_compression() -> TResult {
         "application/vnd.android.package-archive",
     ] {
         let frame = Frame {
-            version: ProtocolVersion::V2,
+            version: ProtocolVersion::V3,
             id: 1,
             reply_to: 0,
             body: Some(FrameBody::Media(GetMediaResponse {
@@ -103,13 +103,13 @@ fn media_mime_types_skip_compression() -> TResult {
     }
     // 非媒体 body 与普通 mime 不跳过。
     assert!(!should_skip_wire_compression(&Frame {
-        version: ProtocolVersion::V2,
+        version: ProtocolVersion::V3,
         id: 1,
         reply_to: 0,
         body: None,
     }));
     let plain = Frame {
-        version: ProtocolVersion::V2,
+        version: ProtocolVersion::V3,
         id: 1,
         reply_to: 0,
         body: Some(FrameBody::Media(GetMediaResponse {

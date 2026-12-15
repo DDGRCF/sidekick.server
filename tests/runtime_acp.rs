@@ -252,6 +252,10 @@ fn boot_acp(resume: &str) -> Result<AcpBoot, Box<dyn std::error::Error>> {
             };
             let method = value["method"].as_str().unwrap_or("").to_owned();
             let id = value["id"].clone();
+            if method == "session/load" {
+                let replay = r#"{"method":"session/update","params":{"sessionId":"ses-resumed","update":{"sessionUpdate":"tool_call","toolCallId":"replayed","title":"edit"}}}"#;
+                writeln!(writer, "{replay}").map_err(|err| err.to_string())?;
+            }
             let reply = match method.as_str() {
                 "initialize" => Some(format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1}}}}"
@@ -300,8 +304,13 @@ fn acp_session_orchestrates_session_new_and_prompt() -> TResult {
 
 #[test]
 fn acp_session_resume_uses_session_load() -> TResult {
-    let (session, responder) = boot_acp("ses-old")?;
+    let (session, responder) = boot_acp("ses-resumed")?;
     assert_eq!(session.session_id(), "ses-resumed");
+    assert_eq!(
+        session.agent().session().latest_seq(),
+        0,
+        "加载回放不能产生新的工具消息"
+    );
     session.close("done");
     drop(responder);
     Ok(())
