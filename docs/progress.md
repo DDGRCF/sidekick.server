@@ -623,3 +623,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/push_offline.rs` 6 项：类型归一化、端点 SSRF 九种拒绝/两种放行、被禁与放行 IP、冷却（同键/跨类型/跨设备/3 秒/自定义/`test`）、两种投递请求组装与冷却返回 None、ntfy 五态文案。测试总数 485。
 - 未测/差异：DNS 解析阶段的私网拦截由传输层负责；Go 的 `http.Client` 重定向禁用与超时配置留给 curl 传输实现。
 - 下一项：`internal/auth/server.go`（61 KB）——先搬纯逻辑（TOTP、OAuth 状态/回跳校验、JWT 中间件、路由表），再按需接 HTTP 骨架。
+
+## 2026-12-14 · P5.32 认证服务纯逻辑
+
+- 任务与基线：起始 HEAD 为 6c2cfc3。对照 `internal/auth/server.go` 的 `Router`、`allowedRedirectURI`、`isBrowserRedirect`、`verifyTOTPCodeNoReplay`。
+- 实现：`src/auth/server.rs`（`Route`/`routes`/`match_route`、`allowed_redirect_uri`、`is_browser_redirect`、`bearer_token`、`base32_decode`、`totp_code`、`validate_totp`、`TotpReplayGuard`）。
+- 验证：`make verify` 退出 0。新增 `tests/auth_server.rs` 6 项：路由表 29 条与参数匹配、重定向白名单（与基线一致，不做路径归一化）、Bearer 提取、base32 四种输入、RFC 6238 五向量与窗口边界、防重放六态。测试总数 491。
+- 未测/差异：HTTP 处理函数（GitHub OAuth 交换、设备码流程、TOTP 注册/确认、管理接口、审计统计）需存储与 HTTP 服务层接线；`/admin/ui/../x` 与基线一样按前缀放行，未额外归一化。
+- 下一项：`internal/bridge/service.go` 主干（50 KB，会话编排与 RPC 分发）。
