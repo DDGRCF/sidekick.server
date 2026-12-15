@@ -663,3 +663,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_session_scan.rs` 6 项：合并去重与默认值、状态记录覆盖与 control 事件路径及死 pane、shell 标题两态、绑定回退链与新绑定列表、远程 PTY 计入本地附着、排序与去重及后端名。测试总数 520。
 - 未测/差异：500ms 会话缓存与并发单飞（`sessFlight`）留给 `Service` 实体；`enrichActivityFromTranscript` 的存储读取部分需 `History` 注入。
 - 下一项：`bridge/service.rs` 实体的剩余可测部分（HelloInfo、会话缓存、resolve_stream_target）或 `cmd/*` 启动参数解析。
+
+## 2026-12-14 · P5.37 入口参数解析
+
+- 任务与基线：起始 HEAD 为 6c895ed。对照 `cmd/sidekick-bridge/main.go`（子命令与各 FlagSet）与 `cmd/sidekick-relay/main.go`（`-version`/`-config`）。
+- 实现：`src/cli/mod.rs`。
+- 验证：`make verify` 退出 0。新增 `tests/cli_args.rs` 5 项：命令路由 12 种、通用标志解析 12 种（含布尔六写法与三种错误）、serve/socket 与配置路径、ctl 默认值与覆盖及数字校验、login/enroll/relay。测试总数 525。
+- 未测/差异：`main` 的进程编排（serve 的守护进程/signal、login 的设备码轮询与 QR、enroll 的 socket 交互）依赖尚未迁移的 `Service`/`RemoteHandler`/`SocketServer` 实体。
+- 下一项：`Service` 与 `RemoteHandler` 实体接线（剩余最大的两块），或 `qr.go` 的二维码编码。
