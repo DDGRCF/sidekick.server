@@ -631,3 +631,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_server.rs` 6 项：路由表 29 条与参数匹配、重定向白名单（与基线一致，不做路径归一化）、Bearer 提取、base32 四种输入、RFC 6238 五向量与窗口边界、防重放六态。测试总数 491。
 - 未测/差异：HTTP 处理函数（GitHub OAuth 交换、设备码流程、TOTP 注册/确认、管理接口、审计统计）需存储与 HTTP 服务层接线；`/admin/ui/../x` 与基线一样按前缀放行，未额外归一化。
 - 下一项：`internal/bridge/service.go` 主干（50 KB，会话编排与 RPC 分发）。
+
+## 2026-12-14 · P5.33 service.go 纯逻辑
+
+- 任务与基线：起始 HEAD 为 3257629。从 `internal/bridge/service.go` 抽出不依赖存储/网络的函数（预览、活动推断、归属打分与去重、辅助）。
+- 实现：`src/bridge/service_logic.rs`。踩坑：`state::events::SessionActivity` 与 `frames::SessionActivity` 是两个枚举，新增 `state_to_session_activity` 桥接；`Backend` 只有 Unspecified/Tmux/Zellij/Rpc。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_service_logic.rs` 11 项：工作区、Markdown 预览、截断边界、最终散文判定、活动推断矩阵（11 种输入）、转录细化六分支、打分排序、去重四场景、映射/盖章/按键摘要、复用器错误映射。测试总数 502。
+- 未测/差异：`Service` 实体（会话扫描、runtime/mux/history 编排、RPC 分发、审计）仍待与 `remote.go` 一起迁移。
+- 下一项：`bridge/remote.go` 的纯逻辑（帧分发与请求处理不依赖 Glue 的部分）。

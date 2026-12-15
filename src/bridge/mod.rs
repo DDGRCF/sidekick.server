@@ -18,6 +18,7 @@ pub mod prose_tail;
 pub mod pty_stream;
 pub mod push_watcher;
 pub mod runtime_bridge;
+pub mod service_logic;
 pub mod socket;
 pub mod streaming_draft;
 pub mod workspace_browse;
