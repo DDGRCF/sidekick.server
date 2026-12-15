@@ -43,6 +43,35 @@ pub struct Notification {
     pub timestamp: i64,
 }
 
+impl PushRequest {
+    /// 转为通用 HTTP 传输请求（8 秒超时、响应体上限 4 KiB）。
+    pub fn to_http_request(&self) -> crate::runtime::http::HttpRequest {
+        crate::runtime::http::HttpRequest {
+            method: self.method.clone(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+            body: Some(self.body.clone()),
+            timeout_secs: 8,
+            max_body_bytes: 4096,
+        }
+    }
+}
+
+/// 用注入的传输投递一条已组装好的推送请求：仅 2xx 视为成功。
+///
+/// # Errors
+/// 传输失败或响应状态码非 2xx 时返回错误描述。
+pub fn deliver<F>(transport: &F, request: &PushRequest) -> Result<(), String>
+where
+    F: Fn(&crate::runtime::http::HttpRequest) -> Result<crate::runtime::http::HttpResponse, String>,
+{
+    let response = transport(&request.to_http_request())?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("push endpoint returned HTTP {}", response.status));
+    }
+    Ok(())
+}
+
 /// 归一化投递方式；空值视为 `unifiedpush`。
 ///
 /// # Errors

@@ -85,8 +85,13 @@ fn relay_info_and_request_id() -> TResult {
     assert_eq!(response.status, 404);
     let body: serde_json::Value = serde_json::from_slice(&response.body)?;
     assert_eq!(body["error"]["code"], "not_found");
-    // 未迁移的处理函数返回 501。
+    // 需要鉴权的路由缺令牌 → 401。
     let response = server.handle(&get("/devices"), "127.0.0.1:1");
+    assert_eq!(response.status, 401);
+    // 未迁移的处理函数（TOTP 注册）返回 501。
+    let mut request = get("/auth/totp/enroll");
+    request.method = "POST".to_owned();
+    let response = server.handle(&request, "127.0.0.1:1");
     assert_eq!(response.status, 501);
     let body: serde_json::Value = serde_json::from_slice(&response.body)?;
     assert_eq!(body["error"]["code"], "not_implemented");

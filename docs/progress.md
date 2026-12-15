@@ -711,3 +711,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_handlers.rs` 5 项：relay 信息 + 请求 id + 404/501、设备码落库两态、授权码交换→刷新→重放审计→登出吊销全链路、强制 TOTP 的 MFA 工单与禁用账号、Bearer 鉴权与设备吊销后的刷新拒绝。测试总数 547。
 - 未测/差异：以下路由处理仍返回 501：GitHub start/callback、设备批准页/批准/令牌、TOTP enroll/confirm/verify、设备创建/列举/配对/推送/吊销、管理员四接口。
 - 下一项：P5.43 设备与配对处理（`create/list/enroll/poll/approve/push/revoke`）。
+
+## 2026-12-14 · P5.43 认证设备与配对处理
+
+- 任务与基线：起始 HEAD 为 38571d6。对照 `auth/server.go` 的 `handleCreateDevice`/`handleListDevices`/`handleEnrollCreate`/`handleEnrollPoll`/`handleEnrollApprove`/`handleRevokeDevice`/`handleSetDevicePush`/`handleClearDevicePush`/`handleTestDevicePush`/`handleDeviceApprovePage`/`handleDeviceApprove`/`handleDeviceToken`。
+- 实现：`src/auth/handlers.rs` 扩展（`AuthContext`、`limiter`、`is_device_online`/`on_device_revoked`/`push_transport` 注入点、`device_json`）；`src/auth/device_approve.html`（从基线常量原样提取 10.8 KB）；`src/push/mod.rs` 增加 `to_http_request`/`deliver`。
+- 验证：`make verify` 退出 0。新增 `tests/auth_devices.rs` 4 项：设备登记校验/成功/列举在线标记、bridge+phone 配对全链路（创建→轮询三态→批准→approved）、吊销幂等与推送配置/测试/清除（含 502 分支）、批准页 HTML、设备码批准与换取令牌。`tests/auth_handlers.rs` 同步改为 401/501 断言。测试总数 551。
+- 未测/差异：`handleSetDevicePush` 的测试推送用 `curl` 传输（真网络未跑）；仍返回 501 的路由：GitHub start/callback、TOTP enroll/confirm/verify、管理员四接口。
+- 下一项：P5.44 TOTP 三接口与 GitHub OAuth start/callback。
