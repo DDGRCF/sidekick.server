@@ -78,12 +78,20 @@ impl PeerStore {
         if pubkey.len() != 32 {
             return Err("pubkey must be 32 bytes".to_owned());
         }
-        let encoded = BASE64.encode(pubkey);
-        {
-            let mut peers = lock(&self.peers);
-            peers.insert(device_id.to_owned(), encoded);
+        if self.path.is_none() {
+            return Err("peer store has no path to persist pins".to_owned());
         }
-        self.persist()
+        let encoded = BASE64.encode(pubkey);
+        let next = {
+            let peers = lock(&self.peers);
+            let mut next = peers.clone();
+            next.insert(device_id.to_owned(), encoded);
+            next
+        };
+        // 只有落盘成功才更新内存：否则会报告已配对，重启后却丢失固定公钥。
+        self.persist_map(&next)?;
+        *lock(&self.peers) = next;
+        Ok(())
     }
 
     /// 校验对端静态公钥与固定值一致。
@@ -110,11 +118,11 @@ impl PeerStore {
         self.path.as_deref()
     }
 
-    fn persist(&self) -> Result<(), String> {
+    fn persist_map(&self, entries: &BTreeMap<String, String>) -> Result<(), String> {
         let Some(path) = &self.path else {
-            return Ok(());
+            return Err("peer store has no path to persist pins".to_owned());
         };
-        let entries = lock(&self.peers)
+        let entries = entries
             .iter()
             .map(|(device_id, encoded)| (device_id.clone(), Value::String(encoded.clone())))
             .collect::<serde_json::Map<String, Value>>();

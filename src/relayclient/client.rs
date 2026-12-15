@@ -119,6 +119,8 @@ impl SessionManager {
             Some(session) => session,
             None => {
                 if !self.has_active_psk() {
+                    // 过期的一次性凭据立即擦除，避免后续被复用。
+                    self.clear_enroll_psk();
                     return HandshakeOutcome {
                         reply: None,
                         event: SessionEvent::Rejected("no active enroll psk".to_owned()),
@@ -162,10 +164,13 @@ impl SessionManager {
                     } else {
                         SessionEvent::None
                     };
-                    HandshakeOutcome {
-                        reply: Some(reply),
-                        event,
-                    }
+                    // 固定公钥失败时不得把完成包发给对端，否则对端会误以为配对成功。
+                    let reply = if matches!(event, SessionEvent::Rejected(_)) {
+                        None
+                    } else {
+                        Some(reply)
+                    };
+                    HandshakeOutcome { reply, event }
                 }
                 Err(error) => {
                     self.sessions.remove(peer_id);
@@ -189,10 +194,23 @@ impl SessionManager {
         peers: Option<&PeerStore>,
     ) -> SessionEvent {
         let remote = session.remote_static();
-        if remote.len() == 32
-            && let Some(peers) = peers
-        {
-            let _ = peers.pin(peer_id, &remote);
+        if remote.len() != 32 {
+            self.sessions.remove(peer_id);
+            self.clear_enroll_psk();
+            return SessionEvent::Rejected("peer static key must be 32 bytes".to_owned());
+        }
+        let Some(peers) = peers else {
+            self.sessions.remove(peer_id);
+            self.clear_enroll_psk();
+            return SessionEvent::Rejected(
+                "peer store is unavailable; pairing cannot be persisted".to_owned(),
+            );
+        };
+        if let Err(error) = peers.pin(peer_id, &remote) {
+            // 半建立的会话必须清理，业务帧不能再转发。
+            self.sessions.remove(peer_id);
+            self.clear_enroll_psk();
+            return SessionEvent::Rejected(format!("could not persist peer pin: {error}"));
         }
         self.clear_enroll_psk();
         SessionEvent::Paired(session.remote_static_base64())

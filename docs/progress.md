@@ -852,3 +852,11 @@
 - 证据：`make verify` 退出 0；测试总数 591（+7：`tests/session_memory.rs` 5 项覆盖条数上限、单条超字节预算、更新后字节重算、慢消费者丢弃+Reset、慢订阅者不阻塞他人且丢弃后回收；`tests/history_concurrency.rs` 2 项覆盖同文件并发只解析一次与不同文件并行）。
 - 未测/差异：真实设备 RSS、线程数、首屏耗时未测；阈值未做压力验证（`docs/design-v3.md` A3 已标注）；live 会话内存消息不淘汰，超限后客户端需要按 `before_seq` 从 Provider 补页。
 - 接力：下一任务 B1 配对公钥保存失败（`src/relayclient/client.rs` 的 `finalize_xx` 与 `noise/peers.rs`）；第一条断言：`peers.pin` 失败时不报告 Paired、清理半建立会话，重启后只有正确固定的设备能通过 KK。
+
+## 2026-12-15 · B1 配对公钥保存失败
+
+- 身份：任务 B1，起点提交 462ab83（A3 已提交）。修改文件：`src/noise/peers.rs`、`src/relayclient/client.rs`、`tests/{relayclient,relayclient_pin,noise_transport}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`PeerStore::pin` 先写盘再换内存（无路径/写盘失败返回错误且内存不变）；`finalize_xx` 在静态公钥非 32 字节、无存储、写盘失败时移除半建立会话、消费 PSK、返回 `Rejected` 并丢弃完成包；过期 PSK 拒绝时擦除；成功路径保持 `Paired` + PSK 清零。
+- 证据：`make verify` 退出 0；测试总数 596（+5：`tests/relayclient_pin.rs` 覆盖缺存储拒绝、写盘失败拒绝并清理、长度校验、重启后固定与 KK/身份不符、过期凭据拒绝与擦除）。`tests/noise_transport.rs` 无路径 pin 断言改为失败；`tests/relayclient.rs` 配对/重连改用临时落盘存储。
+- 未测/差异：磁盘满与只读挂载只用 `/proc` 不可写路径模拟；多设备并发写同一 `peers.json` 未做压力验证（当前每次 pin 重写整表）。
+- 接力：下一任务 B3 Relay 背压与退出（`src/relayhub/mod.rs`、`src/relay/server.rs`）；第一条断言：慢设备有界队列达到上限时按明确原因关闭，正常设备路由不断流，旧连接退出不会误删新连接。

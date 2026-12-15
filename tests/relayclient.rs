@@ -18,6 +18,13 @@ use sidekick_core::relayclient::compress::{
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
+fn temp_store(tag: &str) -> Result<PeerStore, Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("sk-relaycl-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    Ok(PeerStore::load(Some(&dir.join("peers.json")))?)
+}
+
 fn keypair(seed: u8) -> ([u8; 32], [u8; 32]) {
     // 用固定种子生成 x25519 密钥对（与 noise 包相同的曲线）。
     use x25519_dalek::{PublicKey, StaticSecret};
@@ -211,7 +218,7 @@ fn xxpsk3_pairing_establishes_session() -> TResult {
     let (phone_priv, phone_pub) = keypair(11);
     let (bridge_priv, bridge_pub) = keypair(22);
     let mut manager = SessionManager::new(bridge_priv);
-    let peers = PeerStore::load(None).map_err(|e| e.to_string())?;
+    let peers = temp_store("xx")?;
 
     // 没有 PSK 时拒绝。
     let initiator = Session::new_xxpsk3(true, &phone_priv, &psk).map_err(|e| e.to_string())?;
@@ -275,7 +282,7 @@ fn xxpsk3_pairing_establishes_session() -> TResult {
 fn kk_reconnect_requires_pinned_peer() -> TResult {
     let (phone_priv, phone_pub) = keypair(33);
     let (bridge_priv, bridge_pub) = keypair(44);
-    let peers = PeerStore::load(None).map_err(|e| e.to_string())?;
+    let peers = temp_store("kk")?;
     let mut manager = SessionManager::new(bridge_priv);
 
     let initiator = Session::new_kk(true, &phone_priv, &bridge_pub).map_err(|e| e.to_string())?;
@@ -327,7 +334,7 @@ fn dispatch_binary_routes_by_packet_type() -> TResult {
     let (bridge_priv, _) = keypair(66);
     let mut manager = SessionManager::new(bridge_priv);
     manager.set_enroll_psk(&psk, Duration::from_secs(60));
-    let peers = PeerStore::load(None).map_err(|e| e.to_string())?;
+    let peers = temp_store("dispatch")?;
 
     let initiator = Session::new_xxpsk3(true, &phone_priv, &psk).map_err(|e| e.to_string())?;
     let (msg1, _) = initiator.write_handshake(&[]).map_err(|e| e.to_string())?;

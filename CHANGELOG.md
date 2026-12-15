@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- B1：配对公钥持久化。`PeerStore::pin` 改为先落盘、成功后才更新内存（无路径/写盘失败返回错误）；`finalize_xx` 在缺少存储、公钥长度错误或写盘失败时清理半建立会话、消费一次性 PSK、返回 `Rejected` 并丢弃完成包，不再误报 `Paired`；过期 PSK 拒绝时立即擦除。判据见 [设计文档](docs/design-v3.md#b1-配对公钥保存失败)。
+
 - A3：长会话内存预算。消息保留上限 1 万条 / 32 MiB，超限拒绝追加或种子历史（不截断不重编号）；订阅队列 4 MiB 字节预算，超限丢弃非终态事件并补 `Reset`；订阅改为直达会话队列（删除每订阅 1 个 drain 线程与 128 条中转通道），`memory_usage()` 暴露消息/订阅/队列字节与丢弃计数；`TranscriptCache` 合并同一文件的并发解析（只解析一次）且不持全局锁读盘。判据见 [设计文档](docs/design-v3.md#a3-长会话内存)。
 
 - A2：慢请求异步分发与心跳。Relay 读循环只处理校验与快帧，`ListSessions/ListHistory/GetMessages/GetMedia/文件与工作区读取/Start/Handover/Compact/Btw/ListCommands/UploadMedia` 进入每连接有界队列（16 条 / 1 MiB，满时回 `UNAVAILABLE`），由 4 个 worker 执行；按 `frame_timeout` 到点回新增的 `ERROR_CODE_TIMED_OUT=7`；结果按 `peer_id#N` 实例键回送，旧连接结果丢弃；同会话慢操作串行、跨会话并行；断开只取消未完成请求。ACP 请求超时改为 `RuntimeError::TimedOut`，缺失完成响应时不再混同为「不支持」，且不推断输入未送达。判据见 [设计文档](docs/design-v3.md#a2-慢任务与心跳)。

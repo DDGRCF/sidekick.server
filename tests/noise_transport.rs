@@ -105,10 +105,10 @@ fn peers_pin_verify_and_persist() -> TResult {
     // 坏 JSON 报错。
     std::fs::write(&path, "not json")?;
     assert!(PeerStore::load(Some(&path)).is_err());
-    // 无路径：纯内存。
+    // 无路径：拒绝固定（配对必须持久化，不能只写内存）。
     let memory = PeerStore::load(None)?;
-    memory.pin("dev-3", &[3u8; 32])?;
-    assert!(memory.get("dev-3").is_some());
+    assert!(memory.pin("dev-3", &[3u8; 32]).is_err());
+    assert!(memory.get("dev-3").is_none());
     Ok(())
 }
 
