@@ -864,6 +864,63 @@ impl Store {
             ],
         ))
     }
+    /// 按用户聚合审计事件（最近时间与总数）。
+    ///
+    /// # Errors
+    /// 查询失败时返回错误。
+    pub fn user_activity_by_user(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, crate::store::UserActivity>, StoreError> {
+        let conn = lock(&self.conn);
+        let mut statement = sql(conn.prepare(
+            "SELECT user_id, MAX(ts) AS last_seen, COUNT(*) AS events
+             FROM audit_events WHERE user_id IS NOT NULL GROUP BY user_id",
+        ))?;
+        let rows = sql(statement.query_map([], |row| {
+            Ok(crate::store::UserActivity {
+                user_id: row.get(0)?,
+                last_seen: row.get(1)?,
+                events: row.get(2)?,
+            })
+        }))?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let activity = sql(row)?;
+            out.insert(activity.user_id.clone(), activity);
+        }
+        Ok(out)
+    }
+
+    /// 自 `from_ms` 起的 `(ts, event)` 对（按时间升序、最多 `limit` 行）。
+    ///
+    /// # Errors
+    /// 查询失败时返回错误。
+    pub fn audit_event_counts_since(
+        &self,
+        from_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<crate::store::AuditEventCount>, StoreError> {
+        let limit = if limit <= 0 || limit > 20_000 {
+            20_000
+        } else {
+            limit
+        };
+        let conn = lock(&self.conn);
+        let mut statement = sql(conn.prepare(
+            "SELECT ts, event FROM audit_events WHERE ts >= ?1 ORDER BY ts ASC LIMIT ?2",
+        ))?;
+        let rows = sql(statement.query_map(params![from_ms, limit], |row| {
+            Ok(crate::store::AuditEventCount {
+                ts: row.get(0)?,
+                event: row.get(1)?,
+            })
+        }))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(sql(row)?);
+        }
+        Ok(out)
+    }
 
     /// 分页读取审计事件（新到旧）。
     ///

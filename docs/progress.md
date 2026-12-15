@@ -735,3 +735,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_github.rs` 5 项：start 白名单/state 落库/深链、callback 正常登录与两次请求断言及 state 一次性、深链与管理界面 302 回跳、允许名单与两种交换失败、查询参数排序替换。测试总数 560。
 - 未测/差异：`doGitHubRequest` 的 4 次 250ms 重试未实现（同步单次请求）；GitHub 真实接口未跑（由注入传输覆盖）。
 - 下一项：P5.46 管理员四接口（用户聚合、审计列表、14 天直方图、禁用用户）。
+
+## 2026-12-14 · P5.46 管理员接口
+
+- 任务与基线：起始 HEAD 为 f2f59ea。对照 `auth/server.go` 的 `adminOnly`/`handleAdminUsers`/`handleAdminAudit`/`handleAdminAuditStats`/`handleAdminPatchUser` 与 `store.go` 的 `UserActivityByUser`/`AuditEventCountsSince`。
+- 实现：`src/store/mod.rs`（`UserActivity`、`AuditEventCount`）、`src/store/queries.rs`（两条聚合查询）、`src/auth/handlers.rs`（路由级 admin 校验与四个处理、`audit_event_json`、`bucket_audit_days`、`NEGATIVE_EVENTS`）。
+- 验证：`make verify` 退出 0。新增 `tests/auth_admin.rs` 4 项：非管理员 403 + 用户聚合字段省略、审计分页与 7 天直方图及非法 days 回落、分桶辅助函数边界、禁用回调计数与启用不触发、审计详情。测试总数 564。
+- 未测/差异：审计直方图按 UTC 分桶（基线用服务器本地时区）；`queries.rs` 新方法插在 `add_audit_event` 之后（文件末尾的 `scan_enrollment` 曾因编辑少了一个 `}`，已修复）。
+- 下一项：`bridge/service.rs` 实体（会话编排、mux/runtime/history 接线）。

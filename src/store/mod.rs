@@ -143,6 +143,26 @@ pub struct Enrollment {
     pub approved_at: Option<i64>,
 }
 
+/// 每用户的审计足迹（聚合查询结果）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserActivity {
+    /// 用户 id。
+    pub user_id: String,
+    /// 最近一次审计时间（Unix 毫秒）。
+    pub last_seen: i64,
+    /// 事件总数。
+    pub events: i64,
+}
+
+/// 审计活动直方图的一行。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditEventCount {
+    /// 事件时间（Unix 毫秒）。
+    pub ts: i64,
+    /// 事件名。
+    pub event: String,
+}
+
 /// 审计事件。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuditEvent {
