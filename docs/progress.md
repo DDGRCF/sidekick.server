@@ -884,3 +884,11 @@
 - 证据：`make verify` 退出 0；测试总数 607（+3：`runtime_session` 整体替换/清空、`runtime_acp` 命令通知过滤、`runtime_claude` initialize 响应命令过滤）。
 - 未测/差异：Pi/OMP 原生驱动未迁；Codex 无命令声明协议；命令目录不跨进程持久化。
 - 接力：Pi/OMP 驱动拆分（`internal/runtime/pi_rpc.go` 1885 行）或 C3 终端与交接（`src/mux/`、`pty_stream`、`handover`）。
+
+## 2026-12-15 · C3 终端输入与尺寸（第一部分）
+
+- 身份：任务 C3（第一部分），起点提交 9330b13。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/bridge_remote_runtime.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend` 默认 `pty_write`/`pty_resize` 为 `UNSUPPORTED`；`BridgeService` 文本写入走 `mux.input`，含控制字节时明确拒绝；尺寸经 `clamp_pty_dimensions` 后 `resize_window`；`RemoteHandler` 回 Ack 或类型化错误。
+- 证据：`make verify` 退出 0；测试总数 608（+1：`tests/bridge_remote_runtime.rs` 覆盖文本写入 Ack、控制字节 Unsupported、尺寸参数透传）。
+- 未测/差异：Screen/PTY 订阅、HandoverSession/SwitchToTerminal、写入所有者/只读观察者、断线释放与 zellij 尺寸未做；原生 PTY 写入未接入。
+- 接力：C3 剩余（Screen/PTY 订阅 + 交接互斥），或 C4 工作区/文件（`workspace_browse/workspace_context/workspace_index/workspace_manage/media/media_upload`）。

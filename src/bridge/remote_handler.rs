@@ -311,6 +311,21 @@ impl RemoteHandler {
                     .clear_agent_default(&request.tool)
                     .map(|()| ack_frame(reply_to, self.next_event_id())),
             ),
+            FrameBody::PtyWrite(request) => Some(
+                self.backend
+                    .pty_write(&request.session_id, &request.data)
+                    .map(|()| ack_frame(reply_to, self.next_event_id())),
+            ),
+            FrameBody::PtyResize(request) => Some(
+                self.backend
+                    .pty_resize(
+                        &request.session_id,
+                        request.cols,
+                        request.rows,
+                        request.force,
+                    )
+                    .map(|()| ack_frame(reply_to, self.next_event_id())),
+            ),
             FrameBody::Presence(_) if reply_to == 0 => None,
             FrameBody::Presence(_) => Some(Ok(ack_frame(reply_to, self.next_event_id()))),
             _ => Some(Err(crate::local_rpc::LocalError::unsupported(

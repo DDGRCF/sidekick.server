@@ -867,6 +867,32 @@ impl LocalBackend for BridgeService {
         .map_err(map_service_error)
     }
 
+    fn pty_write(&self, id: &str, data: &[u8]) -> Result<(), LocalError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        // 复用器会话只能粘贴文本；控制字节需要真实 PTY（尚未接入）。
+        if data
+            .iter()
+            .any(|byte| *byte < 0x20 && *byte != b'\t' && *byte != b'\n')
+        {
+            return Err(LocalError::unsupported(
+                "raw pty control bytes require a native pty session",
+            ));
+        }
+        let text = String::from_utf8_lossy(data);
+        self.mux
+            .input(id, &text, false, false)
+            .map_err(Self::map_mux_error)
+    }
+
+    fn pty_resize(&self, id: &str, cols: u32, rows: u32, _force: bool) -> Result<(), LocalError> {
+        let (cols, rows) = crate::bridge::pty_stream::clamp_pty_dimensions(cols, rows);
+        self.mux
+            .resize_window(id, cols, rows)
+            .map_err(Self::map_mux_error)
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }

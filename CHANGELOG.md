@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C3：终端输入与尺寸接线。`PtyWrite`/`PtyResize` 经 `LocalBackend` 到达 `BridgeService`：文本写入走复用器字面粘贴，控制字节明确返回 `UNSUPPORTED`（不静默错写），尺寸按 `clamp_pty_dimensions` 夹取后 `resize-window`。Screen/PTY 订阅与交接仍未完成。判据见 [设计文档](docs/design-v3.md#c3-终端输入与尺寸第一部分)。
+
 - C2：Agent 斜杠命令目录。`AgentSession` 缓存驱动声明（整体替换、含清空），ACP 解析 `available_commands_update.availableCommands`、Claude 解析 `initialize` 的 `response.commands`，非法名称过滤；`ListCommands` 返回该快照。
 
 - C2：远端运行时接线。`Get/SetSessionConfig`、`ListCommands`、`BtwQuery`、`CompactSession`、`Get/Set/ClearAgentDefault` 与 `ListSessions.quotas_only` 从「不支持」改为经 `LocalBackend` 路由到 `BridgeService`；配置只更新非空字段、压缩返回忙/开始状态、Agent 默认读写 `agent-defaults.json`、额度无 Provider 时返回空数组。判据见 [设计文档](docs/design-v3.md#c2-远端运行时接线)。

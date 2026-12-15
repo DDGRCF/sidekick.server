@@ -148,3 +148,12 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **额度**：`quotas_only` 返回 `tool_quotas()`（无 Provider 时为空数组），不从模型或用量推断套餐。
 - **命令目录**：`AgentSession` 缓存 Agent 声明的斜杠命令（`DriverEvent::Commands`，整体替换含清空）；ACP 解析 `available_commands_update.availableCommands`，Claude 解析 `initialize` 响应的 `response.commands`，非法名称（空/含空白）被过滤；`ListCommands` 返回该快照。
 - **未完成**：Pi/OMP 原生驱动仍未迁移；旁白真实 CLI 与额度 Provider 实例未做端到端验证；Codex 没有命令声明协议。
+
+## C3 终端输入与尺寸（第一部分）
+
+复现：`PtyWrite`/`PtyResize` 帧此前落到 `_ => unsupported`，终端面板的键入与尺寸变化无法到达会话。
+
+- **契约**：`LocalBackend` 增加 `pty_write` / `pty_resize`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 转成 `Ack` 或类型化错误帧。
+- **写入**：复用器会话只接受文本（走 `mux.input` 字面粘贴）；含控制字节（除 `\t`/`\n`）时明确返回 `UNSUPPORTED`，不把控制序列当文本写入。原生 PTY 写入尚未接入。
+- **尺寸**：`pty_resize` 按 `clamp_pty_dimensions` 夹取后调用 `Tmux::resize_window`；`force` 目前只参与协议，不改变行为。
+- **未完成**：Screen/PTY 订阅、HandoverSession/SwitchToTerminal、写入所有者与只读观察者、断线释放、zellij 尺寸；在完成这些与端到端验证前不声明 terminal 能力。

@@ -124,6 +124,24 @@ impl LocalBackend for RuntimeBackend {
         Ok(())
     }
 
+    fn pty_write(&self, id: &str, data: &[u8]) -> Result<(), LocalError> {
+        self.record(&format!("pty_write:{id}:{}", data.len()));
+        if data
+            .iter()
+            .any(|byte| *byte < 0x20 && *byte != b'\t' && *byte != b'\n')
+        {
+            return Err(LocalError::unsupported(
+                "raw pty control bytes require a native pty session",
+            ));
+        }
+        Ok(())
+    }
+
+    fn pty_resize(&self, id: &str, cols: u32, rows: u32, force: bool) -> Result<(), LocalError> {
+        self.record(&format!("pty_resize:{id}:{cols}:{rows}:{force}"));
+        Ok(())
+    }
+
     fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
         self.record("tool_quotas");
         vec![("codex".to_owned(), QuotaInfo::default())]
@@ -326,5 +344,53 @@ fn backend_errors_become_error_frames() -> TResult {
         FrameBody::Error(error) => assert_eq!(error.code, ErrorCode::NotFound),
         other => return Err(format!("期望 Error，得到 {other:?}").into()),
     }
+    Ok(())
+}
+
+#[test]
+fn pty_frames_write_and_resize() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+
+    // 文本写入 → Ack。
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::PtyWrite(sidekick_core::frames::PtyWriteRequest {
+            session_id: "s1".to_owned(),
+            data: b"ls -la".to_vec(),
+        }),
+    )))? {
+        FrameBody::Ack(_) => {}
+        other => return Err(format!("期望 Ack，得到 {other:?}").into()),
+    }
+    // 控制字节 → 明确拒绝，不静默错写。
+    match body_of(conn.process_request(frame(
+        3,
+        FrameBody::PtyWrite(sidekick_core::frames::PtyWriteRequest {
+            session_id: "s1".to_owned(),
+            data: vec![0x03],
+        }),
+    )))? {
+        FrameBody::Error(error) => assert_eq!(error.code, ErrorCode::Unsupported),
+        other => return Err(format!("期望 Error(Unsupported)，得到 {other:?}").into()),
+    }
+    // 尺寸调整 → Ack。
+    match body_of(conn.process_request(frame(
+        4,
+        FrameBody::PtyResize(sidekick_core::frames::PtyResizeRequest {
+            session_id: "s1".to_owned(),
+            cols: 120,
+            rows: 40,
+            force: true,
+        }),
+    )))? {
+        FrameBody::Ack(_) => {}
+        other => return Err(format!("期望 Ack，得到 {other:?}").into()),
+    }
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(calls.iter().any(|call| call == "pty_write:s1:6"));
+    assert!(calls.iter().any(|call| call == "pty_resize:s1:120:40:true"));
     Ok(())
 }

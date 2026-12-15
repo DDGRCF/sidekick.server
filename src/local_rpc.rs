@@ -452,6 +452,26 @@ pub trait LocalBackend: Send + Sync {
     fn tool_quotas(&self) -> Vec<(String, crate::frames::QuotaInfo)> {
         Vec::new()
     }
+    /// 写入终端原始输入（PtyWrite）。含控制字节时明确拒绝，避免把控制序列
+    /// 当作文本粘贴进复用器会话。
+    fn pty_write(&self, _id: &str, _data: &[u8]) -> Result<(), LocalError> {
+        Err(LocalError::unsupported(
+            "pty write is not available in this backend",
+        ))
+    }
+
+    /// 调整终端尺寸（PtyResize）。
+    fn pty_resize(
+        &self,
+        _id: &str,
+        _cols: u32,
+        _rows: u32,
+        _force: bool,
+    ) -> Result<(), LocalError> {
+        Err(LocalError::unsupported(
+            "pty resize is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None
