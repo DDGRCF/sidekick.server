@@ -535,6 +535,15 @@ pub trait LocalBackend: Send + Sync {
             "screen capture is not available in this backend",
         ))
     }
+    /// 浏览主机目录（BrowseHostDirs），仅限 home 与已登记工作区。
+    fn browse_host_dirs(
+        &self,
+        _request: &crate::frames::BrowseHostDirsRequest,
+    ) -> Result<crate::frames::BrowseHostDirsResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "host directory browsing is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

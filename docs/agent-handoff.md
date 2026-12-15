@@ -43,7 +43,7 @@ ls docs/design-v3.md src/bridge/service.rs src/bridge/remote_handler/connection.
 | P1 | C1 Android V3 | 可先搭建独立分支，A1 后定稿 | Android 仓库 |
 | 进行中 | C2 Agent 与会话功能 | A2 接口稳定 | runtime、Bridge 服务（远端 9 个帧与命令缓存已接线，Pi/OMP 驱动未做） |
 | 进行中 | C3 终端和交接 | A2，C1 配合 | mux、pty_stream、handover（PtyWrite/PtyResize 与 Screen 订阅已接线；PTY 流与交接未做） |
-| 进行中 | C4 文件、附件与工作区 | A2，C1 配合 | ListDir/ReadFile、UploadMedia/GetMedia 已接线；索引、上下文与 Host 浏览未做 |
+| 进行中 | C4 文件、附件与工作区 | A2，C1 配合 | ListDir/ReadFile、UploadMedia/GetMedia、ListFiles、GetWorkspaceContext、BrowseHostDirs 已接线；AddWorkspace/OpenInNvim 未做 |
 | P2 | D1 工具及运维缺口 | 与协议生成改动错开 | tools、CLI、管理端、文档 |
 | 收尾 | D2 联调与替换评估 | 各模块提交验收证据 | tests、fixtures、验证记录 |
 

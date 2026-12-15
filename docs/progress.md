@@ -940,3 +940,11 @@
 - 证据：`make verify` 退出 0；新增 1 项测试覆盖首帧 revision=1、轮询间隔内不重复、内容未变不重复、内容变化 revision=2、退订后停止。
 - 未测/差异：`STREAM_PTY` 真字节流、Handover/SwitchToTerminal、只读观察者/写入所有者与断线释放未做；`BridgeService::capture_screen` 的 tmux 端到端未测（需真实 tmux）。
 - 接力：C3 剩余（PTY 流与交接互斥），D1 剩余（CLI/静态资源/ctl），或 C2 的 Pi/OMP 驱动。
+
+## 2026-12-15 · C4 主机目录浏览（第三部分）
+
+- 身份：任务 C4（第五部分），起点提交 b9f2c3c。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/{bridge_service_browse,bridge_remote_runtime}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend::browse_host_dirs` 默认 `UNSUPPORTED`；`BridgeService` 用 `allowed_host_browse_roots`（home + 工作区，解析软链接/去重/仅目录）与 `resolve_allowed_host_dir`（空路径回落、越界 `FORBIDDEN`），只列目录、默认隐藏 `.` 目录，标记工作区与 git 仓库。
+- 证据：`make verify` 退出 0；新增 2 项测试（真实目录浏览/隐藏开关/越界拒绝；帧路由）。
+- 未测/差异：`AddWorkspace`（可变配置与持久化）和 `OpenInNvim`（外部进程）未接。
+- 接力：C4 剩余（AddWorkspace/OpenInNvim），C3 剩余（PTY 流与交接），D1 剩余（CLI/静态资源）。

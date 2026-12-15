@@ -186,3 +186,12 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **订阅**：`RemoteConnection` 为每个 `session_id` 维护一条屏幕订阅；`Subscribe` 里只要 `plan.want_screen` 就登记，若同时没有 messages/notify 流则只回 Ack（不占消息订阅配额）。`Unsubscribe` 同时移除屏幕订阅。
 - **轮询与去重**：每 120 ms 抓一次屏幕，按 ANSI 内容 FNV-1a 哈希去重；内容变化才发 `SessionEvent::Screen` 并递增 `revision`（从 1 起单调递增）。事件仍走 `ChatSeqTracker` 盖 `event_seq`，并做 V3 身份校验。
 - **未完成**：`STREAM_PTY` 真字节流（需要原生 PTY 会话与所有者模型）、HandoverSession/SwitchToTerminal、只读观察者/写入所有者与断线释放；`BridgeService::capture_screen` 的 tmux 端到端未测。
+
+## C4 主机目录浏览（第三部分）
+
+复现：`BrowseHostDirs` 之前落到 `_ => unsupported`，App 的「添加工作区」流程无法浏览主机目录。
+
+- **契约**：`LocalBackend::browse_host_dirs`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `BrowseHostDirsResp`。
+- **允许根**：`workspace_manage::allowed_host_browse_roots` 只给 home 与已登记工作区（解析软链接、去重、只留目录）；空路径回落到 home 或首个根，越界路径返回 `FORBIDDEN`。
+- **条目**：只列目录，默认跳过隐藏目录（`include_hidden` 可开），`is_workspace` 按允许根匹配，`is_git_repo` 看 `.git` 存在。
+- **未完成**：`AddWorkspace`（需要可变配置/持久化）与 `OpenInNvim`（外部 nvim 进程）；主机浏览的权限边界仍以 home/工作区为准。

@@ -372,6 +372,15 @@ impl RemoteHandler {
                     )
                 }))
             }
+            FrameBody::BrowseHostDirs(request) => {
+                Some(self.backend.browse_host_dirs(&request).map(|response| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::BrowseHostDirsResp(response),
+                    )
+                }))
+            }
             FrameBody::Presence(_) if reply_to == 0 => None,
             FrameBody::Presence(_) => Some(Ok(ack_frame(reply_to, self.next_event_id()))),
             _ => Some(Err(crate::local_rpc::LocalError::unsupported(

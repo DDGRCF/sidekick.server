@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C4：主机目录浏览。`BrowseHostDirs` 经 `LocalBackend` 到 `BridgeService`：允许根 = home + 已登记工作区（解析软链接/去重/仅目录），越界返回 `FORBIDDEN`；只列目录、默认隐藏 `.` 目录，标记工作区与 git 仓库。判据见 [设计文档](docs/design-v3.md#c4-主机目录浏览第三部分)。
+
 - C3：屏幕订阅。`Subscribe` 的 `STREAM_SCREEN` 改为可订阅：`LocalBackend::capture_screen`（`BridgeService` 走 `mux.capture`），每 120 ms 轮询、按 ANSI 哈希去重、内容变化才发 `SessionEvent::Screen` 并递增 `revision`；`Unsubscribe` 同时移除屏幕订阅，只有屏幕流时不占消息订阅配额。判据见 [设计文档](docs/design-v3.md#c3-屏幕订阅第二部分)。
 
 - D1：帧生成器改为纯 Rust。新增 `examples/gen_frames.rs`（零第三方依赖），逐字节复现原 Python 生成结果（14 枚举 / 100 消息），`make gen-frames` 改为 `cargo run --frozen --example gen_frames && cargo fmt --all`；删除 `tools/generate_frames.py`，README 目录表同步。

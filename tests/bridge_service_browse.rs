@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use sidekick_core::bridge::service::BridgeService;
 use sidekick_core::config::BridgeConfig;
 use sidekick_core::frames::{
-    ErrorCode, GetWorkspaceContextRequest, ListDirRequest, ListFilesRequest, ReadFileRequest,
+    BrowseHostDirsRequest, ErrorCode, GetWorkspaceContextRequest, ListDirRequest, ListFilesRequest,
+    ReadFileRequest,
 };
 use sidekick_core::local_rpc::LocalBackend;
 
@@ -250,6 +251,55 @@ fn workspace_context_reports_git_state() -> TResult {
             include_diff: false,
         })?;
     assert!(light.git_diff.is_empty(), "未请求 diff 时不返回正文");
+    let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
+    Ok(())
+}
+
+#[test]
+fn browse_host_dirs_lists_children_and_rejects_outside() -> TResult {
+    let workspace = workspace()?;
+    std::fs::create_dir_all(workspace.dir.join(".hidden"))?;
+    let cwd = workspace.dir.to_string_lossy().into_owned();
+    let browse = workspace.service.browse_host_dirs(&BrowseHostDirsRequest {
+        path: cwd.clone(),
+        include_hidden: false,
+    })?;
+    assert_eq!(
+        browse.current_path,
+        std::fs::canonicalize(&workspace.dir)?.to_string_lossy()
+    );
+    assert!(browse.dirs.iter().any(|dir| dir.name == "sub"));
+    assert!(
+        !browse.dirs.iter().any(|dir| dir.name == ".hidden"),
+        "默认不列隐藏目录"
+    );
+    assert!(
+        !browse.dirs.iter().any(|dir| dir.name == "hello.txt"),
+        "只列目录"
+    );
+    assert!(!browse.workspace_paths.is_empty());
+
+    let with_hidden = workspace.service.browse_host_dirs(&BrowseHostDirsRequest {
+        path: cwd,
+        include_hidden: true,
+    })?;
+    assert!(with_hidden.dirs.iter().any(|dir| dir.name == ".hidden"));
+
+    // 允许根之外的目录被拒绝。
+    match workspace.service.browse_host_dirs(&BrowseHostDirsRequest {
+        path: "/etc".to_owned(),
+        include_hidden: false,
+    }) {
+        Err(error) => assert!(
+            matches!(
+                error.code(),
+                ErrorCode::Forbidden | ErrorCode::InvalidArgument
+            ),
+            "越界应拒绝，实际 {:?}",
+            error.code()
+        ),
+        Ok(response) => return Err(format!("越界目录不应成功: {response:?}").into()),
+    }
     let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
     Ok(())
 }

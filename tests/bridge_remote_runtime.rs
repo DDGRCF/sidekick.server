@@ -203,6 +203,28 @@ impl LocalBackend for RuntimeBackend {
         })
     }
 
+    fn browse_host_dirs(
+        &self,
+        request: &sidekick_core::frames::BrowseHostDirsRequest,
+    ) -> Result<sidekick_core::frames::BrowseHostDirsResponse, LocalError> {
+        self.record(&format!(
+            "browse:{}:{}",
+            request.path, request.include_hidden
+        ));
+        Ok(sidekick_core::frames::BrowseHostDirsResponse {
+            current_path: "/home".to_owned(),
+            home_path: "/home".to_owned(),
+            workspace_paths: vec!["/home".to_owned()],
+            dirs: vec![sidekick_core::frames::HostDirEntry {
+                name: "ws".to_owned(),
+                path: "/home/ws".to_owned(),
+                is_workspace: true,
+                is_git_repo: false,
+            }],
+            ..Default::default()
+        })
+    }
+
     fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
         self.record("tool_quotas");
         vec![("codex".to_owned(), QuotaInfo::default())]
@@ -547,5 +569,30 @@ fn workspace_context_frame_reaches_backend() -> TResult {
     }
     let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
     assert!(calls.iter().any(|call| call == "context:/tmp/ws:true"));
+    Ok(())
+}
+
+#[test]
+fn browse_host_dirs_frame_reaches_backend() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::BrowseHostDirs(sidekick_core::frames::BrowseHostDirsRequest {
+            path: "/home".to_owned(),
+            include_hidden: true,
+        }),
+    )))? {
+        FrameBody::BrowseHostDirsResp(response) => {
+            assert_eq!(response.current_path, "/home");
+            assert_eq!(response.dirs.len(), 1);
+            assert!(response.dirs[0].is_workspace);
+        }
+        other => return Err(format!("期望 BrowseHostDirsResp，得到 {other:?}").into()),
+    }
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(calls.iter().any(|call| call == "browse:/home:true"));
     Ok(())
 }

@@ -1064,6 +1064,60 @@ impl LocalBackend for BridgeService {
         })
     }
 
+    fn browse_host_dirs(
+        &self,
+        request: &crate::frames::BrowseHostDirsRequest,
+    ) -> Result<crate::frames::BrowseHostDirsResponse, LocalError> {
+        let home = crate::home_from_env();
+        let (roots, home_resolved) = crate::bridge::workspace_manage::allowed_host_browse_roots(
+            &self.config.workspaces,
+            &home,
+        )
+        .map_err(map_manage_error)?;
+        let current = crate::bridge::workspace_manage::resolve_allowed_host_dir(
+            &roots,
+            &home_resolved,
+            &request.path,
+        )
+        .map_err(map_manage_error)?;
+        let parent = std::path::Path::new(&current)
+            .parent()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut dirs = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&current) {
+            for entry in entries.flatten() {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if !metadata.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !request.include_hidden && name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path().to_string_lossy().into_owned();
+                let is_workspace = roots.iter().any(|root| root == &path);
+                let is_git_repo = entry.path().join(".git").exists();
+                dirs.push(crate::frames::HostDirEntry {
+                    name,
+                    path,
+                    is_workspace,
+                    is_git_repo,
+                });
+            }
+        }
+        dirs.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(crate::frames::BrowseHostDirsResponse {
+            current_path: current,
+            parent_path: parent,
+            home_path: home_resolved,
+            dirs,
+            workspace_paths: roots,
+        })
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
@@ -1102,6 +1156,10 @@ fn resolve_session_cwd(
         .into_iter()
         .find(|record| record.key == sid)
         .map(|record| record.cwd)
+}
+
+fn map_manage_error(error: crate::bridge::workspace_manage::ManageError) -> LocalError {
+    LocalError::new(error.code, error.message)
 }
 
 fn map_browse_error(error: crate::bridge::workspace_browse::BrowseError) -> LocalError {
