@@ -695,3 +695,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_remote_frames.rs` 3 项：帧头盖章四态、34 分支路由全覆盖 + 3 种非请求归 unsupported、能力位图。测试总数 537。
 - 未测/差异：`processFrame` 每个分支对 Service 的调用与错误回复仍留在实体层。
 - 下一项：收束集成层——`Service`/`RemoteHandler` 实体与 HTTP/WS 接线。
+
+## 2026-12-14 · P5.41 认证 HTTP 纯逻辑
+
+- 任务与基线：起始 HEAD 为 e5b97db。对照 `auth/server.go` 中不依赖数据库的 HTTP 处理与辅助。
+- 实现：`src/auth/http.rs`。
+- 验证：`make verify` 退出 0。新增 `tests/auth_http.rs` 5 项：错误体结构、请求 id 边界、静默路径五态、代理头四态与开发登录十种组合、会话信息与查询编码/GitHub 授权地址。测试总数 542。
+- 未测/差异：处理函数本体（GitHub code 交换、设备码/批准/令牌、TOTP 注册确认、设备管理、审计查询）需要 store 与 `Server` 实体接线。
+- 下一项：`Server` 实体与 HTTP 路由分发（把 `auth::server::routes`、`auth::http`、`store` 缝起来）。
