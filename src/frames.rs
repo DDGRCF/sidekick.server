@@ -1,6 +1,6 @@
 //! V3 帧类型与 protobuf wire 编解码（生成文件，勿手工编辑生成区）。
 //!
-//! 由 `tools/generate_frames.py` 从 `proto/sidekick/v1/remote.proto` 生成：
+//! 由 `examples/gen_frames.rs` 从 `proto/sidekick/v1/remote.proto` 生成：
 //! 运行受限的 `make gen-frames` 重新生成。标准库实现 proto3 线格式，
 //! 与 Go 基线 `proto.Marshal` 的字段号、packed 重复、oneof 存在性一致；
 //! 未知字段跳过、未知枚举保留数值。生成区代码不使用任何 lint 豁免。

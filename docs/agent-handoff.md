@@ -108,7 +108,7 @@ Android 是独立 Git 仓库 `../sidekick.nvim/app/android`。先核对分支、
 
 ### D1 工具与运维
 
-逐项对照 CLI 参数、二进制入口和真实执行路径。确认 Bridge 与 Relay 的优雅退出、服务示例、开发令牌、管理端静态资源、推送和剩余 ctl 能力。按仓库纯 Rust 目标替换现有 tools/generate_frames.py，保持 make gen-frames 入口。两次生成必须稳定，检查重复 oneof 和保留字段号。登记依赖审查和未覆盖项。不得安装或启动生产服务。
+逐项对照 CLI 参数、二进制入口和真实执行路径。确认 Bridge 与 Relay 的优雅退出、服务示例、开发令牌、管理端静态资源、推送和剩余 ctl 能力。生成器已改为纯 Rust（`examples/gen_frames.rs`，`make gen-frames`），保持两次生成稳定、重复 oneof 与保留字段号检查。登记依赖审查和未覆盖项。不得安装或启动生产服务。
 
 ### D2 集成、性能和回退
 

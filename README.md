@@ -63,7 +63,7 @@ ctl 支持 sessions、start、capture、input、keys、stop、status、messages�
 | `tests/` | 与 `src` 一一对应的集成测试；`tests/common/` 放共享夹具 |
 | `fixtures/` | 与 Go 基线逐字节一致的样本（`history/`、`sid/`、`state/`、`noise/`、`bridge/`） |
 | `docs/` | [agent-handoff.md](docs/agent-handoff.md) 剩余任务与分工、`design-v3.md` 协议决策、`migration.md` 阶段、`progress.md` 交接、`verification.md` 验收手册、`frames.md` 帧覆盖、`go-tests.md` 用例映射、`tech-stack.md` 依赖审查、`build.md` 构建与工具链 |
-| `tools/` | 代码生成器（当前 `generate_frames.py`；改为 Rust 的待办记录在 `docs/progress.md`） |
+| `examples/gen_frames.rs` | 帧编解码生成器（纯 Rust，`make gen-frames`；生成 `src/frames.rs`，两次生成必须稳定） |
 
 约定：
 

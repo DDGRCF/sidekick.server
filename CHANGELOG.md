@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- D1：帧生成器改为纯 Rust。新增 `examples/gen_frames.rs`（零第三方依赖），逐字节复现原 Python 生成结果（14 枚举 / 100 消息），`make gen-frames` 改为 `cargo run --frozen --example gen_frames && cargo fmt --all`；删除 `tools/generate_frames.py`，README 目录表同步。
+
 - C4：工作区上下文。`GetWorkspaceContext` 经 `LocalBackend` 到 `BridgeService`：校验 cwd 后采集 `git status --porcelain -z --branch`、numstat 与按需 diff，合并未跟踪文件预览；按 `state_dir` 匹配 nvim 服务器（未连接时 `nvim_connected=false`）。判据见 [设计文档](docs/design-v3.md#c4-媒体上传与读取第二部分)。
 
 - C4：工作区文件索引。`ListFiles` 经 `LocalBackend` 到 `BridgeService`：校验 cwd 后由 `workspace_index` 扫描（git 优先、否则遍历，上限 4000）并按查询过滤排序（`limit` 默认 200、上限 1000）。判据见 [设计文档](docs/design-v3.md#c4-媒体上传与读取第二部分)。

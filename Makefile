@@ -12,7 +12,7 @@ check = cargo check --workspace --all-targets --frozen
 fmt = cargo fmt --all -- --check
 fmt-fix = cargo fmt --all
 # 生成器同样走受限 guard：python3 标准库脚本读 proto 生成 src/frames.rs 后格式化，verify 不重跑。
-gen-frames = python3 tools/generate_frames.py && cargo fmt --all
+gen-frames = cargo run --frozen --example gen_frames && cargo fmt --all
 lint = cargo clippy --workspace --all-targets --frozen -- -D warnings
 test = cargo test --workspace --frozen
 docs = cargo doc --workspace --no-deps --document-private-items --frozen

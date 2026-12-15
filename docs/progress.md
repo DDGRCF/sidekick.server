@@ -924,3 +924,11 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（真实临时 git 仓库的 branch/变更/diff 与 include_diff=false、帧路由）。
 - 未测/差异：nvim 当前文件快照（remote-expr）未查询；Host 浏览/AddWorkspace/OpenInNvim 未接；大仓库与二进制文件 diff 未压测。
 - 接力：C4 剩余（Host 浏览与打开），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。
+
+## 2026-12-15 · D1 帧生成器改为纯 Rust
+
+- 身份：任务 D1（第一部分），起点提交 58c276f。修改文件：`examples/gen_frames.rs`（新增）、`Makefile`、`src/frames.rs`（重生成，仅生成器路径注释变化）、`tools/generate_frames.py`（删除）、`README.md`、`docs/{agent-handoff,progress}.md`、`CHANGELOG.md`。
+- 设计：生成器零第三方依赖，1:1 复刻原 Python 的解析（proto 行扫描、字段选项剥离、map/repeated/single）、命名（camel/枚举变体/oneof 枚举）、编码/解码生成与 map helper；`make gen-frames` 改用 `cargo run --frozen --example gen_frames && cargo fmt --all`，仍在受限 guard 内。
+- 证据：`make verify` 退出 0；连续运行 `make gen-frames` 两次，`git diff --stat src/frames.rs` 只有生成器路径注释 1 行变化（生成逻辑逐字节一致）；`make lint` 覆盖 example。
+- 未测/差异：Rust 生成器仅覆盖当前 proto（14 枚举/100 消息）；proto 未来新增特性需同步两处逻辑（现只剩 Rust 一处）。
+- 接力：D1 剩余（CLI 入口完善、管理端静态资源、推送与 ctl 能力核对），或 C3 剩余（Screen/PTY 订阅与交接）。
