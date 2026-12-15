@@ -210,6 +210,18 @@ impl PiDriver {
 }
 
 impl Driver for PiDriver {
+    fn response_key(&mut self, line: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(line).ok()?;
+        if value.get("type").and_then(Value::as_str) != Some("response") {
+            return None;
+        }
+        match value.get("id")? {
+            Value::String(id) if !id.is_empty() => Some(id.clone()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }
+    }
+
     fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
@@ -356,6 +368,129 @@ impl Driver for PiDriver {
     }
 }
 
+/// 发起一次 RPC 请求并返回 `data`（失败/拒绝返回 None）。
+fn call_rpc(
+    agent: &crate::runtime::AgentSession,
+    command: &str,
+    timeout: std::time::Duration,
+) -> Option<Value> {
+    let id = agent.next_request_id();
+    let line = json!({ "type": command, "id": id }).to_string();
+    let response = agent.rpc_request(&line, id, timeout).ok()?;
+    if response.get("success").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    Some(response.get("data").cloned().unwrap_or(Value::Null))
+}
+
+/// 模型 slug：`provider/id`（provider 为空时只留 id）。
+fn model_slug(provider: &str, id: &str) -> String {
+    if provider.trim().is_empty() {
+        id.to_owned()
+    } else {
+        format!("{}/{}", provider.trim(), id)
+    }
+}
+
+/// 查询思考级别、可用模型与当前状态，并写回会话配置。
+fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
+    let agent = &session.agent;
+    let mut levels: Vec<String> = Vec::new();
+    let mut models: Vec<crate::frames::ModelOption> = Vec::new();
+    let mut current_model = String::new();
+    let mut current_thinking = String::new();
+    let mut conversation = String::new();
+
+    if let Some(data) = call_rpc(agent, "get_available_thinking_levels", timeout)
+        && let Some(items) = data.get("levels").and_then(Value::as_array)
+    {
+        levels = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(items) = call_rpc(agent, "get_available_models", timeout)
+        .as_ref()
+        .and_then(|data| data.get("models"))
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
+            let thinking_levels = item
+                .pointer("/thinking/efforts")
+                .and_then(Value::as_array)
+                .map(|efforts| {
+                    efforts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            models.push(crate::frames::ModelOption {
+                id: id.to_owned(),
+                provider: provider.to_owned(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_owned(),
+                reasoning: item
+                    .get("reasoning")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                thinking_levels,
+                current: false,
+            });
+        }
+    }
+    if let Some(data) = call_rpc(agent, "get_state", timeout) {
+        conversation = data
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        current_thinking = data
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Some(model) = data.get("model") {
+            let id = model.get("id").and_then(Value::as_str).unwrap_or("");
+            let provider = model.get("provider").and_then(Value::as_str).unwrap_or("");
+            current_model = model_slug(provider, id);
+        }
+    }
+
+    if !conversation.is_empty() {
+        agent.session().set_conversation_id(&conversation, 0);
+    }
+    let mut config = agent.session().config();
+    if !models.is_empty() {
+        if config.model.is_empty()
+            && let Some(first) = models.first()
+        {
+            config.model = model_slug(&first.provider, &first.id);
+        }
+        config.available_models = models;
+    }
+    if !levels.is_empty() {
+        config.available_thinking_levels = levels;
+    }
+    if !current_model.is_empty() {
+        config.model = current_model;
+    }
+    if !current_thinking.is_empty() {
+        config.thinking_level = current_thinking;
+    }
+    agent.session().update_config(config, 0);
+}
+
 /// 解析 Pi 消息的 content blocks（字符串或 `[{type,text,thinking,id,name,arguments}]`）。
 fn parse_parts(content: Option<&Value>) -> Vec<Part> {
     let Some(content) = content else {
@@ -457,10 +592,13 @@ impl PiSession {
         spec: crate::runtime::LaunchSpec,
         child: Box<dyn crate::runtime::ChildProcess>,
         stdout: Box<dyn std::io::BufRead + Send>,
+        timeout: std::time::Duration,
     ) -> std::sync::Arc<Self> {
         let agent =
             crate::runtime::AgentSession::start(spec, Box::new(PiDriver::new()), child, stdout);
-        std::sync::Arc::new(Self { agent })
+        let session = std::sync::Arc::new(Self { agent });
+        refresh_discovery(&session, timeout);
+        session
     }
 
     /// 受管的会话状态机。

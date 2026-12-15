@@ -259,4 +259,5 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **命令行**：`pi --mode rpc [--session <resume>]`；`omp --mode rpc --approval-mode <yolo|write|always-ask-cached> [--resume <resume>]`，approval-mode 由本会话运行时模式映射（FullAccess→yolo、Auto*→write、其余 always-ask-cached）。
 - **驱动**：`PiDriver` 翻译 RPC 事件——`agent_start/end`（Running + 草稿起止）、`message_start`（模型）、`message_update`（thinking/text 增量 → 草稿）、`message_end`（content blocks → 助手消息，`toolCall` 转工具部件、`errorMessage` 转 Error）、`available_commands_update`（命令目录）、`extension_ui_request`（confirm→审批、其余→用户输入）。
 - **写入**：提示 `{"type":"prompt","message":…,"streamingBehavior":"steer"}`；中断 `{"type":"abort"}`；UI 答复 `{"type":"extension_ui_response","id":…,"confirmed"|"value"|"cancelled"}`（由通用 `respond_once` 调用）。
-- **未完成**：RPC 发现（models/state/stats/context usage）、扩展注入（`pi-sidekick-rpc.ts`）、`/compact` 与旁白命令的特殊处理、工具结果块配对、idle settle；这些需要真实 `pi`/`omp` 进程验证。
+- **发现**：启动时依次发 `get_available_thinking_levels`、`get_available_models`、`get_state`，把思考级别、模型列表（含 provider/推理/efforts）与当前模型写回会话配置，`sessionId` 绑定为对话；请求通过 `response_key` 按 id 关联。
+- **未完成**：stats/context usage 刷新、扩展注入（`pi-sidekick-rpc.ts`）、`/compact` 与旁白命令的特殊处理、工具结果块配对、idle settle；需要真实 `pi`/`omp` 进程验证。

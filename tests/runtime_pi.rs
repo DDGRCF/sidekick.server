@@ -58,6 +58,7 @@ fn pi_events_update_session_state() -> TResult {
         launch(),
         Box::new(ChannelChild { sender }),
         Box::new(std::io::BufReader::new(reader)),
+        Duration::from_millis(50),
     );
 
     // agent_start → running，草稿开始。
@@ -127,18 +128,32 @@ fn pi_writes_prompt_interrupt_and_parses_commands_and_ui() -> TResult {
         launch(),
         Box::new(ChannelChild { sender }),
         Box::new(std::io::BufReader::new(reader)),
+        Duration::from_millis(50),
     );
 
+    // 启动时的 discovery 请求先于业务行到达，按类型跳过。
+    fn next_of(receiver: &std::sync::mpsc::Receiver<String>, kind: &str) -> serde_json::Value {
+        loop {
+            let Ok(line) = receiver.recv_timeout(Duration::from_secs(2)) else {
+                return serde_json::Value::Null;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if value["type"] == kind {
+                return value;
+            }
+        }
+    }
+
     session.send_prompt("hi")?;
-    let written = receiver.recv_timeout(Duration::from_secs(2))?;
-    let value: serde_json::Value = serde_json::from_str(&written)?;
+    let value = next_of(&receiver, "prompt");
     assert_eq!(value["type"], "prompt");
     assert_eq!(value["message"], "hi");
     assert_eq!(value["streamingBehavior"], "steer");
 
     session.interrupt()?;
-    let abort = receiver.recv_timeout(Duration::from_secs(2))?;
-    let value: serde_json::Value = serde_json::from_str(&abort)?;
+    let value = next_of(&receiver, "abort");
     assert_eq!(value["type"], "abort");
 
     // 命令目录与审批请求。
@@ -183,6 +198,7 @@ fn pi_message_end_parses_tool_call_parts() -> TResult {
         launch(),
         Box::new(ChannelChild { sender }),
         Box::new(std::io::BufReader::new(reader)),
+        Duration::from_millis(50),
     );
     writeln!(writer, r#"{{"type":"agent_start"}}"#)?;
     writeln!(
@@ -208,4 +224,67 @@ fn pi_message_end_parses_tool_call_parts() -> TResult {
     session.close("done");
     drop(writer);
     Ok(())
+}
+
+#[test]
+fn pi_discovery_populates_models_levels_and_conversation() -> TResult {
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    // responder：按命令类型回 response（id 用请求里的 id）。
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write;
+        for _ in 0..3 {
+            let Ok(line) = receiver.recv_timeout(Duration::from_secs(2)) else {
+                break;
+            };
+            let value: serde_json::Value =
+                serde_json::from_str(&line).map_err(|error| error.to_string())?;
+            let id = value["id"].clone();
+            let command = value["type"].as_str().unwrap_or("");
+            let data = match command {
+                "get_available_thinking_levels" => {
+                    r#"{"levels":["off","low","high"]}"#.to_owned()
+                }
+                "get_available_models" => {
+                    r#"{"models":[{"id":"gpt-5","name":"GPT-5","provider":"openai","reasoning":true,"thinking":{"efforts":["low","high"]}}]}"#.to_owned()
+                }
+                "get_state" => {
+                    r#"{"sessionId":"pi-sess-1","model":{"id":"gpt-5","provider":"openai"},"thinkingLevel":"high"}"#.to_owned()
+                }
+                _ => "{}".to_owned(),
+            };
+            writeln!(
+                writer,
+                "{{\"type\":\"response\",\"id\":{id},\"success\":true,\"data\":{data}}}"
+            )
+            .map_err(|error| error.to_string())?;
+            writer.flush().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    });
+    let session = PiSession::start(
+        launch(),
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        Duration::from_secs(2),
+    );
+    let config = session.agent().session().config();
+    assert_eq!(config.model, "openai/gpt-5");
+    assert_eq!(config.thinking_level, "high");
+    assert_eq!(
+        config.available_thinking_levels,
+        vec!["off".to_owned(), "low".to_owned(), "high".to_owned()]
+    );
+    assert_eq!(config.available_models.len(), 1);
+    assert_eq!(config.available_models[0].provider, "openai");
+    assert_eq!(
+        session.agent().session().conversation_id(),
+        "pi-sess-1",
+        "get_state 的 sessionId 应绑定为对话"
+    );
+    session.close("done");
+    responder
+        .join()
+        .map_err(|_| "responder panicked")?
+        .map_err(|error| error.into())
 }

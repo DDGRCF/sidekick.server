@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C2：Pi RPC 发现。启动时查询 `get_available_thinking_levels`/`get_available_models`/`get_state`，把思考级别、模型列表与当前模型写回配置，`sessionId` 绑定对话；`response_key` 按 id 关联响应。判据见 [设计文档](docs/design-v3.md#c2-pioomp-原生驱动)。
+
 - C2：Pi/OMP 原生驱动。新增 `src/runtime/pi.rs`：`PiDriver` 翻译 Pi RPC 事件（agent/message/命令/UI 请求），`PiSession` 编排提示与中断；`BridgeService` 的 `pi`/`omp` 启动改走 `--mode rpc`（omp 按运行时模式映射 `--approval-mode`），`ManagedAgent` 增加 Pi 分支。判据见 [设计文档](docs/design-v3.md#c2-pioomp-原生驱动)。
 
 - C3：会话交接。`HandoverSession` 经 `LocalBackend` 到 `BridgeService`：校验源/目标/备注，解析源会话（live Agent 或状态记录）并校验工作区，目标可指向现有会话或按工具启动新会话，提示 = 备注 +（可选）最近 200 条消息上下文后投递；单飞、参考文件与 `SwitchToTerminal` 未做。判据见 [设计文档](docs/design-v3.md#c3-会话交接第四部分)。

@@ -1004,3 +1004,11 @@
 - 证据：`make verify` 退出 0；`tests/runtime_pi.rs` 3 项覆盖事件→草稿/消息/running、提示与中断写入、命令目录与审批请求、toolCall 部件。
 - 未测/差异：RPC 发现（models/state/stats）、扩展注入、`/compact` 与旁白、工具结果配对、idle settle 未做；未跑真实 pi/omp 进程。
 - 接力：C2 的 RPC 发现与额度；B2 WSS/TLS；D2 验收。
+
+## 2026-12-15 · C2 Pi RPC 发现
+
+- 身份：任务 C2（第四部分），起点提交 72f2be7。修改文件：`src/runtime/pi.rs`、`src/bridge/service.rs`、`tests/runtime_pi.rs`、`docs/{design-v3,progress}.md`、`CHANGELOG.md`。
+- 设计：`PiSession::start` 增加 timeout，启动后依次请求思考级别/模型/状态，写回 `available_thinking_levels`/`available_models`/`model`/`thinking_level` 并绑定 `sessionId`；`PiDriver::response_key` 支持数字/字符串 id。
+- 证据：`make verify` 退出 0；新增 1 项测试（discovery 回复 → 模型/级别/对话绑定），`runtime_pi` 共 4 项通过。
+- 未测/差异：stats/context usage、扩展注入、`/compact` 与旁白、工具结果配对、idle settle 未做。
+- 接力：C2 剩余（stats/额度）；B2 WSS/TLS；D2 验收。

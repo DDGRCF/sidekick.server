@@ -666,6 +666,7 @@ impl LocalBackend for BridgeService {
                 launch,
                 Box::new(child),
                 stdout,
+                Duration::from_secs(10),
             )),
             _ => {
                 let acp = AcpSpec::for_tool(&tool)
