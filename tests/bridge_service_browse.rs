@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::bridge::service::BridgeService;
 use sidekick_core::config::BridgeConfig;
-use sidekick_core::frames::{ErrorCode, ListDirRequest, ListFilesRequest, ReadFileRequest};
+use sidekick_core::frames::{
+    ErrorCode, GetWorkspaceContextRequest, ListDirRequest, ListFilesRequest, ReadFileRequest,
+};
 use sidekick_core::local_rpc::LocalBackend;
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
@@ -172,6 +174,82 @@ fn list_files_filters_and_rejects_outside_cwd() -> TResult {
         Err(error) => assert_eq!(error.code(), ErrorCode::Forbidden),
         Ok(response) => return Err(format!("工作区外 cwd 不应成功: {response:?}").into()),
     }
+    let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
+    Ok(())
+}
+
+fn git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> TResult {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()?;
+    if !status.success() {
+        return Err(format!("git {args:?} 失败").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_context_reports_git_state() -> TResult {
+    if !git_available() {
+        return Ok(());
+    }
+    let workspace = workspace()?;
+    run_git(&workspace.dir, &["init", "-q"])?;
+    run_git(
+        &workspace.dir,
+        &["config", "user.email", "test@example.com"],
+    )?;
+    run_git(&workspace.dir, &["config", "user.name", "test"])?;
+    run_git(&workspace.dir, &["add", "."])?;
+    run_git(&workspace.dir, &["commit", "-qm", "init"])?;
+    std::fs::write(workspace.dir.join("hello.txt"), "changed")?;
+    std::fs::write(workspace.dir.join("new.txt"), "new")?;
+
+    let cwd = workspace.dir.to_string_lossy().into_owned();
+    let context = workspace
+        .service
+        .get_workspace_context(&GetWorkspaceContextRequest {
+            session_id: "s1".to_owned(),
+            cwd: cwd.clone(),
+            include_diff: true,
+        })?;
+    assert!(!context.git_branch.is_empty(), "应识别当前分支");
+    assert!(
+        context
+            .changed_files
+            .iter()
+            .any(|file| file.path == "hello.txt"),
+        "应包含已修改文件: {:?}",
+        context.changed_files
+    );
+    assert!(
+        context
+            .changed_files
+            .iter()
+            .any(|file| file.path == "new.txt"),
+        "应包含未跟踪文件: {:?}",
+        context.changed_files
+    );
+    assert!(!context.git_diff.is_empty(), "include_diff 应返回 diff");
+
+    let light = workspace
+        .service
+        .get_workspace_context(&GetWorkspaceContextRequest {
+            session_id: "s1".to_owned(),
+            cwd,
+            include_diff: false,
+        })?;
+    assert!(light.git_diff.is_empty(), "未请求 diff 时不返回正文");
     let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
     Ok(())
 }

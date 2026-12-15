@@ -175,4 +175,5 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **上传**：`upload_media` 从 `session_id` 解析会话 cwd（live Agent 优先，其次状态目录记录），再用 `validate_workspace` 校验；分块、总大小、偏移、并发块与 sha256 校验全部由 `UploadStaging::receive_upload_chunk` 负责，提交到 `.sidekick/attachments/` 且同名文件带哈希前缀避免覆盖。
 - **读取**：`get_media` 走 `MediaStore::get_chunk`（按偏移分块），未知 id 返回 `NOT_FOUND`。
 - **文件索引**：`ListFiles` 先校验 cwd，再走 `workspace_index::scan_workspace_files`（git 可用时 `git ls-files`，否则目录遍历，最多 4000 条），查询用 `filter_and_rank_files` 过滤排序，`limit` 默认 200、上限 1000。
-- **未完成**：GetWorkspaceContext、BrowseHostDirs/AddWorkspace/OpenInNvim；媒体 id 注册链路（消息内联图片 → MediaStore）未接。
+- **工作区上下文**：`GetWorkspaceContext` 校验 cwd 后跑 `git status --porcelain=v1 -z --branch`、`git diff [--cached] --numstat -z` 与（按需）两段 diff，经 `merge_git_workspace` 合并未跟踪文件预览；nvim 服务器按 `state_dir` 匹配，未连接时 `nvim_connected=false`。
+- **未完成**：BrowseHostDirs/AddWorkspace/OpenInNvim；媒体 id 注册链路（消息内联图片 → MediaStore）未接；nvim 当前文件快照未查询。

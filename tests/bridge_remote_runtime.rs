@@ -191,6 +191,18 @@ impl LocalBackend for RuntimeBackend {
         })
     }
 
+    fn get_workspace_context(
+        &self,
+        request: &sidekick_core::frames::GetWorkspaceContextRequest,
+    ) -> Result<sidekick_core::frames::WorkspaceContext, LocalError> {
+        self.record(&format!("context:{}:{}", request.cwd, request.include_diff));
+        Ok(sidekick_core::frames::WorkspaceContext {
+            cwd: request.cwd.clone(),
+            git_branch: "main".to_owned(),
+            ..Default::default()
+        })
+    }
+
     fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
         self.record("tool_quotas");
         vec![("codex".to_owned(), QuotaInfo::default())]
@@ -510,5 +522,30 @@ fn list_files_frame_reaches_backend() -> TResult {
     }
     let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
     assert!(calls.iter().any(|call| call == "list_files:/tmp/ws:hel"));
+    Ok(())
+}
+
+#[test]
+fn workspace_context_frame_reaches_backend() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::GetWorkspaceContext(sidekick_core::frames::GetWorkspaceContextRequest {
+            session_id: "s1".to_owned(),
+            cwd: "/tmp/ws".to_owned(),
+            include_diff: true,
+        }),
+    )))? {
+        FrameBody::WorkspaceContext(context) => {
+            assert_eq!(context.git_branch, "main");
+            assert_eq!(context.cwd, "/tmp/ws");
+        }
+        other => return Err(format!("期望 WorkspaceContext，得到 {other:?}").into()),
+    }
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(calls.iter().any(|call| call == "context:/tmp/ws:true"));
     Ok(())
 }

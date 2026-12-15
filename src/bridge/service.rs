@@ -999,6 +999,59 @@ impl LocalBackend for BridgeService {
         })
     }
 
+    fn get_workspace_context(
+        &self,
+        request: &crate::frames::GetWorkspaceContextRequest,
+    ) -> Result<crate::frames::WorkspaceContext, LocalError> {
+        use std::collections::BTreeMap;
+        let home = crate::home_from_env();
+        let root = self
+            .config
+            .validate_workspace(&request.cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        let cwd = root.to_string_lossy().into_owned();
+        let status =
+            run_git(&cwd, &["status", "--porcelain=v1", "-z", "--branch"]).unwrap_or_default();
+        let (branch, mut files) = crate::bridge::workspace_context::parse_git_porcelain_z(&status);
+        let mut numstat: BTreeMap<String, (i32, i32)> = BTreeMap::new();
+        if let Some(output) = run_git(&cwd, &["diff", "--numstat", "-z"]) {
+            crate::bridge::workspace_context::parse_git_numstat(&output, &mut numstat);
+        }
+        if let Some(output) = run_git(&cwd, &["diff", "--cached", "--numstat", "-z"]) {
+            crate::bridge::workspace_context::parse_git_numstat(&output, &mut numstat);
+        }
+        let (unstaged, staged) = if request.include_diff {
+            (
+                run_git(&cwd, &["diff"]).unwrap_or_default(),
+                run_git(&cwd, &["diff", "--cached"]).unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let diff = crate::bridge::workspace_context::merge_git_workspace(
+            &mut files,
+            &numstat,
+            &cwd,
+            request.include_diff,
+            &unstaged,
+            &staged,
+        );
+        let nvim_server =
+            crate::bridge::workspace_context::matching_nvim_servers(&self.state_dir, &cwd)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+        Ok(crate::frames::WorkspaceContext {
+            cwd,
+            git_branch: branch,
+            changed_files: files,
+            git_diff: diff,
+            nvim_connected: !nvim_server.is_empty(),
+            nvim_server,
+            ..Default::default()
+        })
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
@@ -1009,6 +1062,19 @@ impl LocalBackend for BridgeService {
             .filter(|limit| *limit > 0)
             .unwrap_or(crate::local_rpc::DEFAULT_MAX_INPUT_BYTES)
     }
+}
+
+fn run_git(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(output.stdout)
 }
 
 fn resolve_session_cwd(

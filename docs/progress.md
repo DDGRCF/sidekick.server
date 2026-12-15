@@ -916,3 +916,11 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（索引过滤与越界拒绝、帧路由）；`bridge_remote_runtime` 5 项、`bridge_service_browse` 3 项通过。
 - 未测/差异：GetWorkspaceContext、Host 浏览、OpenInNvim 未接；大仓库扫描未压测。
 - 接力：C4 剩余（上下文/Host 浏览），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。
+
+## 2026-12-15 · C4 工作区上下文
+
+- 身份：任务 C4（第四部分），起点提交 85995c3。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/{bridge_service_browse,bridge_remote_runtime}.rs`、`docs/{design-v3,progress}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend::get_workspace_context` 默认 `UNSUPPORTED`；`BridgeService` 校验 cwd 后用 `run_git` 采集 branch/status/numstat/diff，`merge_git_workspace` 负责填充与未跟踪预览，nvim 服务器按 `state_dir` 匹配；`RemoteHandler` 回 `WorkspaceContext` 帧。
+- 证据：`make verify` 退出 0；新增 2 项测试（真实临时 git 仓库的 branch/变更/diff 与 include_diff=false、帧路由）。
+- 未测/差异：nvim 当前文件快照（remote-expr）未查询；Host 浏览/AddWorkspace/OpenInNvim 未接；大仓库与二进制文件 diff 未压测。
+- 接力：C4 剩余（Host 浏览与打开），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。

@@ -363,6 +363,15 @@ impl RemoteHandler {
                     reply_frame(reply_to, self.next_event_id(), FrameBody::Files(response))
                 }))
             }
+            FrameBody::GetWorkspaceContext(request) => {
+                Some(self.backend.get_workspace_context(&request).map(|context| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::WorkspaceContext(context),
+                    )
+                }))
+            }
             FrameBody::Presence(_) if reply_to == 0 => None,
             FrameBody::Presence(_) => Some(Ok(ack_frame(reply_to, self.next_event_id()))),
             _ => Some(Err(crate::local_rpc::LocalError::unsupported(

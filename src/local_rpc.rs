@@ -520,6 +520,15 @@ pub trait LocalBackend: Send + Sync {
             "file index is not available in this backend",
         ))
     }
+    /// 工作区上下文（GetWorkspaceContext）：git 状态与 diff。
+    fn get_workspace_context(
+        &self,
+        _request: &crate::frames::GetWorkspaceContextRequest,
+    ) -> Result<crate::frames::WorkspaceContext, LocalError> {
+        Err(LocalError::unsupported(
+            "workspace context is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None
