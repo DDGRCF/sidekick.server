@@ -157,3 +157,12 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **写入**：复用器会话只接受文本（走 `mux.input` 字面粘贴）；含控制字节（除 `\t`/`\n`）时明确返回 `UNSUPPORTED`，不把控制序列当文本写入。原生 PTY 写入尚未接入。
 - **尺寸**：`pty_resize` 按 `clamp_pty_dimensions` 夹取后调用 `Tmux::resize_window`；`force` 目前只参与协议，不改变行为。
 - **未完成**：Screen/PTY 订阅、HandoverSession/SwitchToTerminal、写入所有者与只读观察者、断线释放、zellij 尺寸；在完成这些与端到端验证前不声明 terminal 能力。
+
+## C4 工作区浏览（第一部分）
+
+复现：`ListDir`/`ReadFile` 之前落到 `_ => unsupported`，App 的文件浏览与只读查看没有调用路径。
+
+- **契约**：`LocalBackend` 增加 `list_dir` / `read_file`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `ListDirResp`/`ReadFileResp` 或类型化错误帧。
+- **边界**：先用 `BridgeConfig::validate_workspace` 校验请求的 `cwd`（工作区外返回 `FORBIDDEN`），再交给 `workspace_browse` 的解析器；`../` 逃逸、符号链接指向工作区外、非目录/非普通文件都由该模块拒绝。
+- **读取**：`read_file` 的 `limit` 语义沿用浏览模块（0 为默认块、>= sentinel 为整包下载），越界偏移与缺失文件分别返回 `INVALID_ARGUMENT`/`NOT_FOUND`。
+- **未完成**：ListFiles（工作区索引）、GetWorkspaceContext（git/nvim 进程）、GetMedia/UploadMedia、BrowseHostDirs/AddWorkspace、OpenInNvim；这些能力在完成与端到端验证前不声明。

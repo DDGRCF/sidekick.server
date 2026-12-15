@@ -472,6 +472,25 @@ pub trait LocalBackend: Send + Sync {
             "pty resize is not available in this backend",
         ))
     }
+    /// 列出工作区目录（ListDir）。
+    fn list_dir(
+        &self,
+        _request: &crate::frames::ListDirRequest,
+    ) -> Result<crate::frames::ListDirResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "directory listing is not available in this backend",
+        ))
+    }
+
+    /// 读取工作区文件（ReadFile）。
+    fn read_file(
+        &self,
+        _request: &crate::frames::ReadFileRequest,
+    ) -> Result<crate::frames::ReadFileResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "file reading is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

@@ -892,3 +892,11 @@
 - 证据：`make verify` 退出 0；测试总数 608（+1：`tests/bridge_remote_runtime.rs` 覆盖文本写入 Ack、控制字节 Unsupported、尺寸参数透传）。
 - 未测/差异：Screen/PTY 订阅、HandoverSession/SwitchToTerminal、写入所有者/只读观察者、断线释放与 zellij 尺寸未做；原生 PTY 写入未接入。
 - 接力：C3 剩余（Screen/PTY 订阅 + 交接互斥），或 C4 工作区/文件（`workspace_browse/workspace_context/workspace_index/workspace_manage/media/media_upload`）。
+
+## 2026-12-15 · C4 工作区浏览（第一部分）
+
+- 身份：任务 C4（第一部分），起点提交 b79bceb。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/{bridge_remote_runtime,bridge_service_browse}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend` 默认 `list_dir`/`read_file` 为 `UNSUPPORTED`；`BridgeService` 用 `validate_workspace` 校验 cwd 后调 `workspace_browse::list_dir/read_file`；`BrowseError` 映射为类型化 `LocalError`；`RemoteHandler` 回 `ListDirResp`/`ReadFileResp`。
+- 证据：`make verify` 退出 0；测试总数 611（+3：`bridge_service_browse` 2 项覆盖列表/读取与越界/缺失拒绝；`bridge_remote_runtime` 1 项覆盖帧路由）。
+- 未测/差异：ListFiles、GetWorkspaceContext、GetMedia/UploadMedia、BrowseHostDirs/AddWorkspace、OpenInNvim 未接线；真实大文件与符号链接端到端未压测。
+- 接力：C4 剩余（媒体/上传/上下文），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。

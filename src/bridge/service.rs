@@ -893,6 +893,47 @@ impl LocalBackend for BridgeService {
             .map_err(Self::map_mux_error)
     }
 
+    fn list_dir(
+        &self,
+        request: &crate::frames::ListDirRequest,
+    ) -> Result<crate::frames::ListDirResponse, LocalError> {
+        let home = crate::home_from_env();
+        let root = self
+            .config
+            .validate_workspace(&request.cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        crate::bridge::workspace_browse::list_dir(&root, &request.rel_path)
+            .map_err(map_browse_error)
+    }
+
+    fn read_file(
+        &self,
+        request: &crate::frames::ReadFileRequest,
+    ) -> Result<crate::frames::ReadFileResponse, LocalError> {
+        let home = crate::home_from_env();
+        let root = self
+            .config
+            .validate_workspace(&request.cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        let workspaces: Vec<String> = self
+            .config
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                crate::bridge::workspace_manage::expand_path_with_home(workspace, &home)
+            })
+            .collect();
+        crate::bridge::workspace_browse::read_file(
+            &root,
+            &request.rel_path,
+            request.offset,
+            request.limit,
+            &workspaces,
+            &home,
+        )
+        .map_err(map_browse_error)
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
@@ -903,6 +944,10 @@ impl LocalBackend for BridgeService {
             .filter(|limit| *limit > 0)
             .unwrap_or(crate::local_rpc::DEFAULT_MAX_INPUT_BYTES)
     }
+}
+
+fn map_browse_error(error: crate::bridge::workspace_browse::BrowseError) -> LocalError {
+    LocalError::new(error.code, error.message)
 }
 
 fn map_service_error(error: crate::bridge::service_logic::ServiceError) -> LocalError {

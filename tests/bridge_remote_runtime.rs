@@ -142,6 +142,39 @@ impl LocalBackend for RuntimeBackend {
         Ok(())
     }
 
+    fn list_dir(
+        &self,
+        request: &sidekick_core::frames::ListDirRequest,
+    ) -> Result<sidekick_core::frames::ListDirResponse, LocalError> {
+        self.record(&format!("list_dir:{}:{}", request.cwd, request.rel_path));
+        Ok(sidekick_core::frames::ListDirResponse {
+            root_cwd: request.cwd.clone(),
+            rel_path: request.rel_path.clone(),
+            entries: vec![sidekick_core::frames::DirEntry {
+                name: "hello.txt".to_owned(),
+                is_dir: false,
+                size_bytes: 3,
+                ..Default::default()
+            }],
+            truncated: false,
+        })
+    }
+
+    fn read_file(
+        &self,
+        request: &sidekick_core::frames::ReadFileRequest,
+    ) -> Result<sidekick_core::frames::ReadFileResponse, LocalError> {
+        self.record(&format!("read_file:{}:{}", request.rel_path, request.limit));
+        Ok(sidekick_core::frames::ReadFileResponse {
+            rel_path: request.rel_path.clone(),
+            total_size: 3,
+            data: b"abc".to_vec(),
+            next_offset: 3,
+            eof: true,
+            ..Default::default()
+        })
+    }
+
     fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
         self.record("tool_quotas");
         vec![("codex".to_owned(), QuotaInfo::default())]
@@ -392,5 +425,48 @@ fn pty_frames_write_and_resize() -> TResult {
     let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
     assert!(calls.iter().any(|call| call == "pty_write:s1:6"));
     assert!(calls.iter().any(|call| call == "pty_resize:s1:120:40:true"));
+    Ok(())
+}
+
+#[test]
+fn browse_frames_reach_backend() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::ListDir(sidekick_core::frames::ListDirRequest {
+            session_id: "s1".to_owned(),
+            cwd: "/tmp/ws".to_owned(),
+            rel_path: ".".to_owned(),
+        }),
+    )))? {
+        FrameBody::ListDirResp(response) => {
+            assert_eq!(response.entries.len(), 1);
+            assert_eq!(response.entries[0].name, "hello.txt");
+        }
+        other => return Err(format!("期望 ListDirResp，得到 {other:?}").into()),
+    }
+    match body_of(conn.process_request(frame(
+        3,
+        FrameBody::ReadFile(sidekick_core::frames::ReadFileRequest {
+            session_id: "s1".to_owned(),
+            cwd: "/tmp/ws".to_owned(),
+            rel_path: "hello.txt".to_owned(),
+            offset: 0,
+            limit: 0,
+        }),
+    )))? {
+        FrameBody::ReadFileResp(response) => {
+            assert_eq!(response.data, b"abc");
+            assert!(response.eof);
+        }
+        other => return Err(format!("期望 ReadFileResp，得到 {other:?}").into()),
+    }
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(calls.iter().any(|call| call == "list_dir:/tmp/ws:."));
+    assert!(calls.iter().any(|call| call == "read_file:hello.txt:0"));
     Ok(())
 }
