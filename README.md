@@ -2,7 +2,7 @@
 
 目标是用 Rust 实现 Bridge、Relay 和开发工具，保持当前 Android 与 Neovim 的协议和用户行为。通过同一负载下的正确性、内存、延迟和构建成本对比，再决定是否替换 Go。
 
-**已完成实验环境、会话 ID、状态/配置（P0–P1）、V2 帧编解码与单会话事件（P2）、全部 8 个 Provider 的历史解析与订阅（P3），以及原生 Agent 进程生命周期与 codex/claude/ACP 三个协议驱动（P4 进行中）。目前仍没有可用的 Bridge 或 Relay，不能部署。** 下一步做 Agent 编排与额度/命令能力，再进入 P5 桥接层。不要一次生成整个服务。
+**P0–P4 已完成（环境、会话/状态/配置、帧编解码与单会话事件、8 个 Provider 历史、原生 Agent 生命周期与 codex/claude/ACP 驱动、额度/思考级别/压缩/旁路查询）。P5 把 bridge 的纯逻辑、relay 的存储/路由/客户端、认证与入口参数全部落地，共 570 项测试通过 `make verify`。** 剩余缺口是实体编排层：`bridge/service.rs` 与 `remote.rs` 的会话流、bridge 主循环（relayclient ↔ Service）、以及 `cmd/*` 的进程启动；尚无可用二进制，不能部署。
 
 ## 技术栈
 
@@ -35,6 +35,19 @@
 | `src/runtime/driver.rs` | `Driver` 契约：一行 ↔ 事件、提示/中断/关闭编码 |
 | `src/runtime/standard.rs` | 标准库子进程实现（stdin 写、stdout/stderr 收集） |
 | `src/runtime/codex.rs`、`claude.rs`、`acp.rs` | 各协议驱动（ACP 覆盖 opencode/antigravity/devin/grok） |
+| `src/runtime/local_thinking.rs`、`local_mode.rs`、`agent_default.rs` | 本地配置读取：思考级别/默认模型、运行时模式映射、手机默认偏好计划 |
+| `src/runtime/commands.rs`、`quota*.rs`、`usage.rs`、`compact.rs`、`btw.rs`、`http.rs`、`timefmt.rs` | 命令表、额度 Provider 与缓存、用量/上下文、压缩状态机、`/btw` 旁路、curl 传输、时间格式 |
+| `src/bridge/*.rs` | 桥接层纯逻辑：弹窗识别、散文尾部、草稿、偏好存储、串线日志、帧分派、媒体与分块上传、工作区浏览/管理/上下文/索引、PTY、凭据、交接、操作去重、ctl socket、配置桥、旁白/推送差分、会话扫描、`service_*`/`remote_*` 流程、二维码、`lease`/`rpc_socket` 辅助 |
+| `src/mux/` | 终端复用器抽象（tmux/zellij 后端） |
+| `src/agentstream/` | Agent 结构化事件翻译与五个适配器状态机 |
+| `src/auth/` | Relay 认证：JWT、令牌桶、路由表、TOTP/恢复码、HTTP 处理实体、GitHub OAuth、管理员接口 |
+| `src/noise/` | Noise 会话（XXpsk3/KK）、分块与对端公钥存储 |
+| `src/store/` | Relay SQLite 存储（迁移与全部查询） |
+| `src/relayhub/`、`src/relay/` | Relay 设备路由中心与服务骨架（HTTP + `/ws/device` 升级） |
+| `src/relayclient/` | Bridge 出站连接状态机（线缆压缩、会话管理、退避） |
+| `src/push/` | 离线推送（端点 SSRF 校验、限流、ntfy 文案） |
+| `src/net/` | 最小 HTTP/1.1 与 RFC 6455 WebSocket（无第三方网络栈） |
+| `src/cli/` | 两个二进制的参数解析 |
 | `tests/` | 与 `src` 一一对应的集成测试；`tests/common/` 放共享夹具 |
 | `fixtures/` | 与 Go 基线逐字节一致的样本（`history/`、`sid/`、`state/`、`noise/`、`bridge/`） |
 | `docs/` | `migration.md` 阶段、`progress.md` 交接、`verification.md` 验收手册、`frames.md` 帧覆盖、`go-tests.md` 用例映射、`tech-stack.md` 依赖审查、`build.md` 构建与工具链 |

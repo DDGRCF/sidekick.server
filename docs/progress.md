@@ -759,3 +759,10 @@
 - 验证：`make verify` 退出 0。新增 `tests/relay_server.rs` 4 项：回环 HTTP `/auth/relay` 与未鉴权 WS 401、bridge/phone 双连接全链路（握手 ack、ping/pong、上线广播、二进制转发前缀改写、同类 4404 关闭）、握手类型不符 1008 关闭、坏令牌 401。测试总数 570。
 - 未测/差异：服务端主动心跳（20s ping / 25s pong 超时）未实现，仅依赖读超时；WS 单连接单读线程已实现但写并发靠 `Mutex<TcpStream>`（慢消费者关闭在 Hub 内已有 4429 判定，写侧 send 恒返回 true）。
 - 下一项：`bridge/service.rs` 实体（会话编排）与 bridge 主循环（relayclient 接入 Service）。
+
+## 2026-12-14 · 阶段收尾（P5.27–P5.48）
+
+- 本轮从 `tests/agentstream_adapters` 收尾到 relay 服务骨架，共 22 个提交、测试 444 → 570。
+- 交付：agentstream 适配器、snow/relayhub 路由、HTTP/WS 基础层、relayclient、push、auth（路由/TOTP/GitHub/管理员/设备/开发登录）、bridge 纯逻辑 8 个模块、二维码、CLI 参数、relay 服务骨架。
+- 验证：`make verify` 退出 0（fmt → check → clippy -D warnings → test 570 → docs）。
+- 明确未完成（需要下一阶段）：`bridge/service.rs` 与 `remote.rs` 实体（会话编排/订阅流/RPC 分发）、bridge 主循环（relayclient ↔ Service ↔ socket）、`cmd/*` 启动编排、服务端主动 WS 心跳、`tools/generate_frames.py` 改 Rust、`_admin` 静态资源嵌入、`runtime` 的 pi RPC 驱动。
