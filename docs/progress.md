@@ -844,3 +844,11 @@
 - 证据：`make verify` 退出 0；测试总数 584（+8：`tests/bridge_dispatch.rs` 6 项覆盖不阻塞其他对端/队满/超时/取消/同会话串行/跨会话并行；`tests/runtime_acp.rs` +2 项覆盖缺失完成响应的超时与中断语义）。
 - 未测/差异：worker 处理中的慢操作本身不可抢占（子进程/磁盘调用需自行超时）；读循环在无订阅且无事件时最多 500 ms 才 drain 一次结果（有订阅时 40 ms）；Relay 服务端（`src/relay/server.rs`）仍是同步处理，A2 只覆盖 bridge 的 relayclient 读循环。
 - 接力：下一任务 A3 长会话内存（`SingleSession.messages`、订阅快照、慢消费者队列、缓存副本与大工具输出），第一条断言：长历史 + 一个不读的客户端时，队列字节与条数都受预算限制且旧页可恢复。
+
+## 2026-12-15 · A3 长会话内存
+
+- 身份：任务 A3，起点提交 7c67621（A2 已提交）。修改文件：`src/session.rs`、`src/history/incremental.rs`、`tests/{session_memory,history_concurrency}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：消息预算 10k 条 / 32 MiB（超限拒绝，不截断不重编号）；订阅队列 4 MiB 字节预算（超限丢弃非终态事件 + `Reset`）；订阅直达会话队列，删除每订阅 drain 线程与 128 条 `sync_channel`；`memory_usage()` 统计消息/订阅/队列字节与丢弃数；`TranscriptCache` 用 inflight 门合并同一文件并发解析，解析在全局锁外。
+- 证据：`make verify` 退出 0；测试总数 591（+7：`tests/session_memory.rs` 5 项覆盖条数上限、单条超字节预算、更新后字节重算、慢消费者丢弃+Reset、慢订阅者不阻塞他人且丢弃后回收；`tests/history_concurrency.rs` 2 项覆盖同文件并发只解析一次与不同文件并行）。
+- 未测/差异：真实设备 RSS、线程数、首屏耗时未测；阈值未做压力验证（`docs/design-v3.md` A3 已标注）；live 会话内存消息不淘汰，超限后客户端需要按 `before_seq` 从 Provider 补页。
+- 接力：下一任务 B1 配对公钥保存失败（`src/relayclient/client.rs` 的 `finalize_xx` 与 `noise/peers.rs`）；第一条断言：`peers.pin` 失败时不报告 Paired、清理半建立会话，重启后只有正确固定的设备能通过 KK。

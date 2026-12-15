@@ -63,10 +63,15 @@ impl std::fmt::Debug for CacheEntry {
     }
 }
 
+/// 在途解析门：`(完成标志, 条件变量)`。
+type InflightGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
 /// 解析结果 LRU 缓存。
 #[derive(Debug, Default)]
 pub struct TranscriptCache {
     inner: Mutex<CacheInner>,
+    /// 同一历史源的在途解析：并发读取合并为一次解析。
+    inflight: Mutex<HashMap<String, InflightGate>>,
 }
 
 #[derive(Debug, Default)]
@@ -128,18 +133,75 @@ impl TranscriptCache {
         F: FnOnce() -> Box<dyn IncrementalState>,
     {
         let key = format!("{provider}\u{0}{}", path.display());
+        let mut new_state = Some(new_state);
+        loop {
+            // 先尝试缓存命中；未命中时合并同一文件的并发解析。
+            if let Some(messages) = self.peek(&key, path)? {
+                return Ok(messages);
+            }
+            let (gate, owner) = self.acquire(&key);
+            if owner {
+                let factory = match new_state.take() {
+                    Some(factory) => factory,
+                    None => return Err(HistoryError::Parse("cache factory consumed".to_owned())),
+                };
+                let result = self.parse_snapshot(&key, path, factory);
+                self.release(&key, &gate);
+                return result;
+            }
+            try_wait(&gate);
+        }
+    }
+
+    /// 只查缓存（不触发解析）。
+    fn peek(&self, key: &str, path: &Path) -> Result<Option<Arc<Vec<Message>>>, HistoryError> {
+        let meta = std::fs::metadata(path)?;
+        let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        let mod_nano = mtime_nanos(&meta);
+        let inode = inode_of(&meta);
+        Ok(self.hit(key, size, mod_nano, inode))
+    }
+
+    fn acquire(&self, key: &str) -> (InflightGate, bool) {
+        let mut inflight = lock(&self.inflight);
+        if let Some(gate) = inflight.get(key) {
+            return (Arc::clone(gate), false);
+        }
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        inflight.insert(key.to_owned(), Arc::clone(&gate));
+        (gate, true)
+    }
+
+    fn release(&self, key: &str, gate: &InflightGate) {
+        lock(&self.inflight).remove(key);
+        let (done_lock, condvar) = &**gate;
+        if let Ok(mut done) = done_lock.lock() {
+            *done = true;
+        }
+        condvar.notify_all();
+    }
+
+    fn parse_snapshot<F>(
+        &self,
+        key: &str,
+        path: &Path,
+        new_state: F,
+    ) -> Result<Arc<Vec<Message>>, HistoryError>
+    where
+        F: FnOnce() -> Box<dyn IncrementalState>,
+    {
         let meta = std::fs::metadata(path)?;
         let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
         let mod_nano = mtime_nanos(&meta);
         let inode = inode_of(&meta);
 
         // 1) 完全命中：文件没有变化。
-        if let Some(messages) = self.hit(&key, size, mod_nano, inode) {
+        if let Some(messages) = self.hit(key, size, mod_nano, inode) {
             return Ok(messages);
         }
 
         // 2) 追加：把条目取出（独占状态机），校验锚点后只消费新增行。
-        if let Some(mut entry) = self.take_for_append(&key, inode, size) {
+        if let Some(mut entry) = self.take_for_append(key, inode, size) {
             let anchor_now = read_anchor(path, entry.offset);
             if anchor_now == entry.anchor {
                 entry.state.prepare_append();
@@ -147,9 +209,9 @@ impl TranscriptCache {
                     read_incremental_lines(path, entry.offset, |line| entry.state.consume(line))?;
                 let messages = Arc::new(entry.state.snapshot());
                 let anchor = read_anchor(path, offset);
-                let cost = estimate_cost(&key, &anchor, &messages);
+                let cost = estimate_cost(key, &anchor, &messages);
                 self.put(
-                    key,
+                    key.to_owned(),
                     CacheEntry {
                         messages: messages.clone(),
                         state: entry.state,
@@ -170,9 +232,9 @@ impl TranscriptCache {
         let offset = read_incremental_lines(path, 0, |line| state.consume(line))?;
         let messages = Arc::new(state.snapshot());
         let anchor = read_anchor(path, offset);
-        let cost = estimate_cost(&key, &anchor, &messages);
+        let cost = estimate_cost(key, &anchor, &messages);
         self.put(
-            key,
+            key.to_owned(),
             CacheEntry {
                 messages: messages.clone(),
                 state,
@@ -245,6 +307,19 @@ impl TranscriptCache {
                 inner.used -= removed.cost;
             }
         }
+    }
+}
+
+fn try_wait(gate: &InflightGate) {
+    let (done_lock, condvar) = &**gate;
+    let mut done = match done_lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    while !*done {
+        done = condvar
+            .wait(done)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 

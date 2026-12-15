@@ -15,7 +15,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -32,7 +31,12 @@ pub const CHAT_IDENTITY_CAPABILITY: &str = "chat_identity_v2";
 pub const SUBSCRIBER_QUEUE_SOFT_LIMIT: usize = 4096;
 /// 订阅队列硬上限：满时标记滞后并丢弃非终态事件，靠 after_seq 重订阅恢复。
 pub const SUBSCRIBER_QUEUE_HARD_LIMIT: usize = 16384;
-const SUBSCRIBER_CHANNEL_CAPACITY: usize = 128;
+/// 单会话保留消息条数上限：超限拒绝继续积压，不截断也不重新编号。
+pub const SESSION_MESSAGE_COUNT_LIMIT: usize = 10_000;
+/// 单会话保留消息字节预算（按 protobuf 编码估算，含固定开销）。
+pub const SESSION_MESSAGE_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+/// 单个订阅队列的字节预算：超限丢弃非终态事件并补 `Reset`。
+pub const SUBSCRIBER_BYTES_BUDGET: usize = 4 * 1024 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -103,6 +107,39 @@ impl Event {
     }
 }
 
+/// 单条消息的估算字节（protobuf 编码 + 固定开销）。
+fn message_bytes(message: &Message) -> usize {
+    message.encode().len().saturating_add(96)
+}
+
+/// 单个事件的估算字节（用于订阅队列预算）。
+fn event_bytes(event: &Event) -> usize {
+    match event {
+        Event::Message(message) => message_bytes(message),
+        Event::Draft(draft) => draft.encode().len().saturating_add(64),
+        Event::Config(config) => config.encode().len().saturating_add(32),
+        Event::Request(request) => request.encode().len().saturating_add(32),
+        Event::Updated(session) => session.encode().len().saturating_add(32),
+        Event::Closed(closed) => closed.encode().len().saturating_add(16),
+        Event::Reset => 16,
+    }
+}
+
+/// 会话内存占用快照（预算诊断与验收用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionMemory {
+    /// 保留的消息条数。
+    pub messages: usize,
+    /// 保留消息的估算字节。
+    pub message_bytes: usize,
+    /// 活跃订阅数。
+    pub subscribers: usize,
+    /// 全部订阅队列的估算字节。
+    pub subscriber_queue_bytes: usize,
+    /// 订阅队列累计丢弃事件数。
+    pub subscriber_dropped: u64,
+}
+
 /// 创建会话的输入（时间由调用方注入，不读取系统时钟）。
 #[derive(Clone, Debug)]
 pub struct SessionSpec {
@@ -165,6 +202,7 @@ impl PendingInput {
 
 struct SubState {
     queue: VecDeque<Event>,
+    bytes: usize,
     closed: bool,
     dropped: u64,
 }
@@ -183,6 +221,7 @@ impl SubscriberInner {
             notify_only,
             state: Mutex::new(SubState {
                 queue: VecDeque::new(),
+                bytes: 0,
                 closed: false,
                 dropped: 0,
             }),
@@ -237,6 +276,17 @@ impl SubscriberInner {
                 return;
             }
         }
+        let size = event_bytes(&ev);
+        if state.bytes.saturating_add(size) > SUBSCRIBER_BYTES_BUDGET && !ev.is_terminal() {
+            state.dropped += 1;
+            if !matches!(state.queue.back(), Some(Event::Reset)) {
+                state.bytes = state.bytes.saturating_add(16);
+                state.queue.push_back(Event::Reset);
+            }
+            drop(state);
+            self.ready.notify_one();
+            return;
+        }
         if state.queue.len() >= SUBSCRIBER_QUEUE_HARD_LIMIT && !ev.is_terminal() {
             state.dropped += 1;
             // 队列已满：丢弃非终态事件，并在尾部放一个 Reset（去重），
@@ -248,6 +298,7 @@ impl SubscriberInner {
             self.ready.notify_one();
             return;
         }
+        state.bytes = state.bytes.saturating_add(size);
         state.queue.push_back(ev);
         drop(state);
         self.ready.notify_one();
@@ -259,6 +310,18 @@ impl SubscriberInner {
         if state.closed || self.cancelled.load(Ordering::SeqCst) {
             return;
         }
+        let size = event_bytes(&ev);
+        if state.bytes.saturating_add(size) > SUBSCRIBER_BYTES_BUDGET && !ev.is_terminal() {
+            state.dropped += 1;
+            if !matches!(state.queue.back(), Some(Event::Reset)) {
+                state.bytes = state.bytes.saturating_add(16);
+                state.queue.push_back(Event::Reset);
+            }
+            drop(state);
+            self.ready.notify_one();
+            return;
+        }
+        state.bytes = state.bytes.saturating_add(size);
         state.queue.push_back(ev);
         drop(state);
         self.ready.notify_one();
@@ -268,6 +331,7 @@ impl SubscriberInner {
         let mut state = lock(&self.state);
         loop {
             if let Some(ev) = state.queue.pop_front() {
+                state.bytes = state.bytes.saturating_sub(event_bytes(&ev));
                 return Some(ev);
             }
             if state.closed || self.cancelled.load(Ordering::SeqCst) {
@@ -277,6 +341,40 @@ impl SubscriberInner {
                 .ready
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// 带超时的读取：发布端关闭且排空后返回 None。
+    fn pop_timeout(&self, timeout: Duration) -> Option<Event> {
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(ev) = state.queue.pop_front() {
+                state.bytes = state.bytes.saturating_sub(event_bytes(&ev));
+                return Some(ev);
+            }
+            if state.closed || self.cancelled.load(Ordering::SeqCst) {
+                return None;
+            }
+            if timeout.is_zero() {
+                return None;
+            }
+            let wait = deadline.map(|end| end.saturating_duration_since(std::time::Instant::now()));
+            if wait.is_some_and(|remaining| remaining.is_zero()) {
+                return None;
+            }
+            state = match wait {
+                Some(remaining) => {
+                    self.ready
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+                None => self
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            };
         }
     }
 
@@ -296,11 +394,19 @@ impl SubscriberInner {
         let state = lock(&self.state);
         (state.queue.len(), state.dropped)
     }
+
+    fn queue_bytes(&self) -> usize {
+        lock(&self.state).bytes
+    }
+
+    fn is_closed(&self) -> bool {
+        let state = lock(&self.state);
+        state.closed || self.cancelled.load(Ordering::SeqCst)
+    }
 }
 
-/// 订阅句柄：唯一所有者一方为消费者通道，丢弃即取消订阅。
+/// 订阅句柄：直接读取会话队列（无中转线程），丢弃即取消订阅。
 pub struct Subscription {
-    receiver: Receiver<Event>,
     pub(crate) snapshot_user_seq: u64,
     inner: Arc<SubscriberInner>,
 }
@@ -319,25 +425,21 @@ pub enum SubscriptionRecv {
 impl Subscription {
     /// 阻塞读取下一事件；发布端关闭且排空后返回 None。
     pub fn recv(&self) -> Option<Event> {
-        self.receiver.recv().ok()
+        self.inner.pop_wait()
     }
 
     /// 在 `timeout` 内读取；区分超时与终态关闭（测试与 watch 循环用）。
     pub fn recv_timeout(&self, timeout: Duration) -> SubscriptionRecv {
-        match self.receiver.recv_timeout(timeout) {
-            Ok(ev) => SubscriptionRecv::Event(ev),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => SubscriptionRecv::Timeout,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => SubscriptionRecv::Closed,
+        match self.inner.pop_timeout(timeout) {
+            Some(ev) => SubscriptionRecv::Event(ev),
+            None if self.inner.is_closed() => SubscriptionRecv::Closed,
+            None => SubscriptionRecv::Timeout,
         }
     }
 
     /// 非阻塞读取。
     pub fn try_recv(&self) -> SubscriptionRecv {
-        match self.receiver.try_recv() {
-            Ok(ev) => SubscriptionRecv::Event(ev),
-            Err(std::sync::mpsc::TryRecvError::Empty) => SubscriptionRecv::Timeout,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => SubscriptionRecv::Closed,
-        }
+        self.recv_timeout(Duration::ZERO)
     }
 
     /// 等待队列长度（drain 线程与通道之外的积压）。
@@ -350,9 +452,9 @@ impl Subscription {
         self.inner.stats().1
     }
 
-    /// 本订阅是否已被取消（句柄丢弃后 drain 线程退出）。
+    /// 本订阅是否已结束（关闭或取消）。
     pub fn is_finished(&self) -> bool {
-        self.inner.finished.load(Ordering::SeqCst)
+        !self.inner.is_active()
     }
 }
 
@@ -379,6 +481,7 @@ struct Inner {
     draft: Option<StreamingDraft>,
     draft_dirty: bool,
     messages: Vec<Message>,
+    message_bytes: usize,
     last_reply_preview: String,
     pending: Vec<RuntimeRequest>,
     approved_keys: Vec<String>,
@@ -560,10 +663,17 @@ fn append_locked(
         model: model.to_owned(),
         conversation_id: inner.conversation_id.clone(),
     };
+    let bytes = message_bytes(&message);
+    if inner.messages.len() >= SESSION_MESSAGE_COUNT_LIMIT
+        || inner.message_bytes.saturating_add(bytes) > SESSION_MESSAGE_BYTES_BUDGET
+    {
+        return None;
+    }
     let preview = message_reply_preview(&message, 180);
     if !preview.is_empty() {
         inner.last_reply_preview = preview;
     }
+    inner.message_bytes = inner.message_bytes.saturating_add(bytes);
     inner.messages.push(message.clone());
     flush_pending_draft_locked(inner);
     emit_locked(inner, Event::Message(message.clone()));
@@ -628,6 +738,7 @@ impl SingleSession {
                 draft: None,
                 draft_dirty: false,
                 messages: Vec::new(),
+                message_bytes: 0,
                 last_reply_preview: String::new(),
                 pending: Vec::new(),
                 approved_keys: Vec::new(),
@@ -639,6 +750,25 @@ impl SingleSession {
                 compact_instructions: String::new(),
                 id_counter: 0,
             }),
+        }
+    }
+
+    /// 当前内存占用（消息与订阅队列），用于预算诊断与验收。
+    pub fn memory_usage(&self) -> SessionMemory {
+        let mut inner = lock(&self.inner);
+        inner.subscribers.retain(|sub| sub.is_active());
+        let mut queue_bytes = 0usize;
+        let mut dropped = 0u64;
+        for sub in &inner.subscribers {
+            queue_bytes = queue_bytes.saturating_add(sub.queue_bytes());
+            dropped = dropped.saturating_add(sub.stats().1);
+        }
+        SessionMemory {
+            messages: inner.messages.len(),
+            message_bytes: inner.message_bytes,
+            subscribers: inner.subscribers.len(),
+            subscriber_queue_bytes: queue_bytes,
+            subscriber_dropped: dropped,
         }
     }
 
@@ -806,6 +936,12 @@ impl SingleSession {
         if !inner.messages.is_empty() {
             return;
         }
+        let total_bytes: usize = seed.iter().map(message_bytes).sum();
+        if seed.len() > SESSION_MESSAGE_COUNT_LIMIT
+            || inner.message_bytes.saturating_add(total_bytes) > SESSION_MESSAGE_BYTES_BUDGET
+        {
+            return;
+        }
         inner.messages.reserve(seed.len());
         for mut message in seed {
             message.seq = inner.messages.len() as u64 + 1;
@@ -822,6 +958,7 @@ impl SingleSession {
             if !inner.subscribers.is_empty() {
                 emit_locked(&mut inner, Event::Message(message.clone()));
             }
+            inner.message_bytes = inner.message_bytes.saturating_add(message_bytes(&message));
             inner.messages.push(message);
         }
     }
@@ -890,8 +1027,13 @@ impl SingleSession {
                         return;
                     }
 
+                    let old_bytes = message_bytes(&inner.messages[index]);
                     inner.messages[index].parts = vec![part];
                     let updated = inner.messages[index].clone();
+                    inner.message_bytes = inner
+                        .message_bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(message_bytes(&updated));
                     inner.last_activity_ms = now_ms;
                     flush_pending_draft_locked(&mut inner);
                     emit_locked(&mut inner, Event::Message(updated));
@@ -926,6 +1068,7 @@ impl SingleSession {
         }
         let index = (seq - 1) as usize;
         let current = &inner.messages[index];
+        let old_bytes = message_bytes(current);
         if !id.is_empty() && !current.id.is_empty() && current.id != id {
             return append_locked(&mut inner, role, id, model, parts, now_ms);
         }
@@ -946,6 +1089,10 @@ impl SingleSession {
             current.conversation_id = conversation_id;
         }
         let updated = current.clone();
+        inner.message_bytes = inner
+            .message_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(message_bytes(&updated));
         let preview = message_reply_preview(&updated, 180);
         if !preview.is_empty() {
             inner.last_reply_preview = preview;
@@ -986,10 +1133,15 @@ impl SingleSession {
         }
         // 广播完整消息（就地更新部件，不改变序号与 id）。
         inner.last_activity_ms = now_ms;
+        let old_bytes = message_bytes(&inner.messages[index]);
         let current = &mut inner.messages[index];
         current.parts = merged_parts;
         current.created_unix_ms = now_ms;
         let updated = current.clone();
+        inner.message_bytes = inner
+            .message_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(message_bytes(&updated));
         flush_pending_draft_locked(&mut inner);
         emit_locked(&mut inner, Event::Message(updated.clone()));
         Some(updated)
@@ -1361,7 +1513,6 @@ impl SingleSession {
         notify_only: bool,
     ) -> Subscription {
         let sub_inner = Arc::new(SubscriberInner::new(notify_only));
-        let (sender, receiver) = sync_channel::<Event>(SUBSCRIBER_CHANNEL_CAPACITY);
         let mut snapshot_user_seq = 0;
         {
             let mut inner = lock(&self.inner);
@@ -1416,18 +1567,8 @@ impl SingleSession {
                 }
             }
         }
-        let drain_inner = Arc::clone(&sub_inner);
-        std::thread::spawn(move || {
-            while let Some(ev) = drain_inner.pop_wait() {
-                if sender.send(ev).is_err() {
-                    break;
-                }
-            }
-            drain_inner.finished.store(true, Ordering::SeqCst);
-        });
         Subscription {
             snapshot_user_seq,
-            receiver,
             inner: sub_inner,
         }
     }
