@@ -37,7 +37,7 @@ ls docs/design-v3.md src/bridge/service.rs src/bridge/remote_handler/connection.
 | 完成 | B3 Relay 背压与退出 | 可独立 | relayhub、relay/server（见 progress.md 2026-12-15 B3） |
 | P1 | B2 WSS、认证与首次配对 | B1，依赖审查通过 | net、creds、relayclient/transport、CLI |
 | P1 | C1 Android V3 | 可先搭建独立分支，A1 后定稿 | Android 仓库 |
-| 进行中 | C2 Agent 与会话功能 | A2 接口稳定 | runtime、Bridge 服务（远端 9 个帧与命令缓存已接线；Pi/OMP 原生驱动未做） |
+| 进行中 | C2 Agent 与会话功能 | A2 接口稳定 | runtime、Bridge 服务（远端 9 个帧、命令缓存与 Pi/OMP 驱动已接线；RPC 发现与额度未做） |
 | 进行中 | C3 终端和交接 | A2，C1 配合 | mux、pty_stream、handover（PtyWrite/PtyResize、Screen/PTY 流与交接校验已接线；SwitchToTerminal 与所有者模型未做） |
 | 进行中 | C4 文件、附件与工作区 | A2，C1 配合 | ListDir/ReadFile、UploadMedia/GetMedia、ListFiles、GetWorkspaceContext、BrowseHostDirs、OpenInNvim、AddWorkspace 已接线 |
 | 进行中 | D1 工具及运维缺口 | 与协议生成改动错开 | 生成器已改 Rust、管理端挂载、信号退出已接；CLI/ctl 核对与真实执行路径未做 |

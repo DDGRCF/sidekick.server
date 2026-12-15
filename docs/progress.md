@@ -996,3 +996,11 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（空源/缺目标/未知源/同源/未知目标/超长备注；未启用工具拒绝）。
 - 未测/差异：完整交接（真实 Agent 启动 + 投递）、单飞去重、参考文件与审计、`SwitchToTerminal`、所有者模型未做。
 - 接力：`SwitchToTerminal` 与所有者模型；C2 的 Pi/OMP 驱动；D2 验收。
+
+## 2026-12-15 · C2 Pi/OMP 原生驱动
+
+- 身份：任务 C2（第三部分），起点提交 885f2c6。修改文件：`src/runtime/pi.rs`（新增）、`src/runtime/mod.rs`、`src/bridge/service.rs`、`tests/runtime_pi.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`PiDriver` 翻译 agent/message/命令/UI 事件（content blocks → 消息与工具部件、`errorMessage` → Error）；`PiSession` 编排提示/中断；service 的 `pi`/`omp` 启动走 `--mode rpc`（omp 映射 `--approval-mode`），`ManagedAgent` 增加 Pi 分支，UI 答复复用通用 `respond_once`。
+- 证据：`make verify` 退出 0；`tests/runtime_pi.rs` 3 项覆盖事件→草稿/消息/running、提示与中断写入、命令目录与审批请求、toolCall 部件。
+- 未测/差异：RPC 发现（models/state/stats）、扩展注入、`/compact` 与旁白、工具结果配对、idle settle 未做；未跑真实 pi/omp 进程。
+- 接力：C2 的 RPC 发现与额度；B2 WSS/TLS；D2 验收。

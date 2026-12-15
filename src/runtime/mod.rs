@@ -32,6 +32,7 @@ pub mod driver;
 pub mod http;
 pub mod local_mode;
 pub mod local_thinking;
+pub mod pi;
 pub mod quota;
 pub mod quota_acp;
 pub mod quota_claude;

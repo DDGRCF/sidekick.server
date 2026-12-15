@@ -251,3 +251,12 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **目标**：指定 `target_session_id` 时必须存在且可恢复；否则按 `target_tool` 启动新会话（工具必须启用，否则 `FORBIDDEN`）。
 - **提示**：备注 +（`include_context` 时）源会话最近 200 条消息的上下文；两者都空则 `INVALID_ARGUMENT`；提示通过 `input` 投递。
 - **未完成**：请求单飞去重（重试不重新启动）、`write_agent_reference` 参考文件与审计、`SwitchToTerminal`、所有者/观察者与断线释放；完整交接需要真实 Agent 进程，当前只覆盖校验与选择路径。
+
+## C2 Pi/OMP 原生驱动
+
+复现：`start_session` 只识别 codex/claude/ACP，`pi`/`omp` 会话走到 `ACP driver unavailable`；App 的 Pi 会话无法启动。
+
+- **命令行**：`pi --mode rpc [--session <resume>]`；`omp --mode rpc --approval-mode <yolo|write|always-ask-cached> [--resume <resume>]`，approval-mode 由本会话运行时模式映射（FullAccess→yolo、Auto*→write、其余 always-ask-cached）。
+- **驱动**：`PiDriver` 翻译 RPC 事件——`agent_start/end`（Running + 草稿起止）、`message_start`（模型）、`message_update`（thinking/text 增量 → 草稿）、`message_end`（content blocks → 助手消息，`toolCall` 转工具部件、`errorMessage` 转 Error）、`available_commands_update`（命令目录）、`extension_ui_request`（confirm→审批、其余→用户输入）。
+- **写入**：提示 `{"type":"prompt","message":…,"streamingBehavior":"steer"}`；中断 `{"type":"abort"}`；UI 答复 `{"type":"extension_ui_response","id":…,"confirmed"|"value"|"cancelled"}`（由通用 `respond_once` 调用）。
+- **未完成**：RPC 发现（models/state/stats/context usage）、扩展注入（`pi-sidekick-rpc.ts`）、`/compact` 与旁白命令的特殊处理、工具结果块配对、idle settle；这些需要真实 `pi`/`omp` 进程验证。

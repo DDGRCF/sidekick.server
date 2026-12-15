@@ -29,6 +29,7 @@ enum ManagedAgent {
     Codex(Arc<CodexSession>),
     Claude(Arc<ClaudeSession>),
     Acp(Arc<AcpSession>),
+    Pi(Arc<crate::runtime::pi::PiSession>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -56,6 +57,7 @@ impl ManagedAgent {
             Self::Codex(session) => session.agent(),
             Self::Claude(session) => session.agent(),
             Self::Acp(session) => session.agent(),
+            Self::Pi(session) => session.agent(),
         }
     }
 
@@ -64,6 +66,7 @@ impl ManagedAgent {
             Self::Codex(session) => session.send_prompt(text),
             Self::Claude(session) => session.send_prompt(text),
             Self::Acp(session) => session.submit_prompt(text),
+            Self::Pi(session) => session.send_prompt(text),
         }
     }
 
@@ -72,6 +75,7 @@ impl ManagedAgent {
             Self::Codex(session) => session.close(reason),
             Self::Claude(session) => session.close(reason),
             Self::Acp(session) => session.close(reason),
+            Self::Pi(session) => session.close(reason),
         }
     }
 
@@ -80,6 +84,7 @@ impl ManagedAgent {
             Self::Codex(session) => session.interrupt(),
             Self::Claude(session) => session.interrupt(),
             Self::Acp(session) => session.interrupt(),
+            Self::Pi(session) => session.interrupt(),
         }
     }
 }
@@ -613,8 +618,6 @@ impl LocalBackend for BridgeService {
         )
         .map_err(|_| LocalError::invalid("could not create session id"))?;
         let _start_guard = self.reserve_start(&sid, &tool, resume, true)?;
-        let (program, args) = launch_command(&tool, resume)?;
-        let initial_messages = self.resume_messages(&tool, resume, &workspace, &home)?;
         let mode = crate::runtime::local_mode::resolve_local_default_runtime_mode(
             &tool,
             &workspace,
@@ -622,6 +625,8 @@ impl LocalBackend for BridgeService {
             &self.config.tool_runtime_modes,
             &home,
         );
+        let (program, args) = launch_command(&tool, resume, mode)?;
+        let initial_messages = self.resume_messages(&tool, resume, &workspace, &home)?;
         let launch = LaunchSpec {
             sid: sid.clone(),
             tool: tool.clone(),
@@ -657,6 +662,11 @@ impl LocalBackend for BridgeService {
                 )
                 .map_err(Self::map_runtime_error)?,
             ),
+            "pi" | "omp" => ManagedAgent::Pi(crate::runtime::pi::PiSession::start(
+                launch,
+                Box::new(child),
+                stdout,
+            )),
             _ => {
                 let acp = AcpSpec::for_tool(&tool)
                     .ok_or_else(|| LocalError::unsupported("native Agent driver is unavailable"))?;
@@ -1511,9 +1521,41 @@ fn live_session(
         .find(|s| s.tool() == tool && s.conversation_id() == conv)
 }
 
-fn launch_command(tool: &str, resume: &str) -> Result<(String, Vec<String>), LocalError> {
+fn launch_command(
+    tool: &str,
+    resume: &str,
+    mode: crate::frames::RuntimeMode,
+) -> Result<(String, Vec<String>), LocalError> {
     match tool {
         "codex" => Ok(("codex".to_owned(), vec!["app-server".to_owned()])),
+        "pi" => {
+            let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
+            if !resume.is_empty() {
+                args.push("--session".to_owned());
+                args.push(resume.to_owned());
+            }
+            Ok(("pi".to_owned(), args))
+        }
+        "omp" => {
+            let approval = match mode {
+                crate::frames::RuntimeMode::FullAccess => "yolo",
+                crate::frames::RuntimeMode::AutoAcceptEdits | crate::frames::RuntimeMode::Auto => {
+                    "write"
+                }
+                _ => "always-ask-cached",
+            };
+            let mut args = vec![
+                "--mode".to_owned(),
+                "rpc".to_owned(),
+                "--approval-mode".to_owned(),
+                approval.to_owned(),
+            ];
+            if !resume.is_empty() {
+                args.push("--resume".to_owned());
+                args.push(resume.to_owned());
+            }
+            Ok(("omp".to_owned(), args))
+        }
         "claude" => {
             let mut args = vec![
                 "--print".to_owned(),
