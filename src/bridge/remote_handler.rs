@@ -342,6 +342,22 @@ impl RemoteHandler {
                     )
                 }))
             }
+            FrameBody::GetMedia(request) => {
+                Some(self.backend.get_media(&request).map(|response| {
+                    reply_frame(reply_to, self.next_event_id(), FrameBody::Media(response))
+                }))
+            }
+            FrameBody::UploadMedia(request) => Some(
+                self.backend
+                    .upload_media(peer_id, &request)
+                    .map(|response| {
+                        reply_frame(
+                            reply_to,
+                            self.next_event_id(),
+                            FrameBody::UploadMediaResp(response),
+                        )
+                    }),
+            ),
             FrameBody::Presence(_) if reply_to == 0 => None,
             FrameBody::Presence(_) => Some(Ok(ack_frame(reply_to, self.next_event_id()))),
             _ => Some(Err(crate::local_rpc::LocalError::unsupported(

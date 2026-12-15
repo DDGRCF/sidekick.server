@@ -166,3 +166,12 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **边界**：先用 `BridgeConfig::validate_workspace` 校验请求的 `cwd`（工作区外返回 `FORBIDDEN`），再交给 `workspace_browse` 的解析器；`../` 逃逸、符号链接指向工作区外、非目录/非普通文件都由该模块拒绝。
 - **读取**：`read_file` 的 `limit` 语义沿用浏览模块（0 为默认块、>= sentinel 为整包下载），越界偏移与缺失文件分别返回 `INVALID_ARGUMENT`/`NOT_FOUND`。
 - **未完成**：ListFiles（工作区索引）、GetWorkspaceContext（git/nvim 进程）、GetMedia/UploadMedia、BrowseHostDirs/AddWorkspace、OpenInNvim；这些能力在完成与端到端验证前不声明。
+
+## C4 媒体上传与读取（第二部分）
+
+复现：`GetMedia`/`UploadMedia` 之前落到 `_ => unsupported`，App 上传附件与取回媒体没有调用路径。
+
+- **契约**：`LocalBackend` 增加 `get_media` / `upload_media`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `Media`/`UploadMediaResp` 或类型化错误。
+- **上传**：`upload_media` 从 `session_id` 解析会话 cwd（live Agent 优先，其次状态目录记录），再用 `validate_workspace` 校验；分块、总大小、偏移、并发块与 sha256 校验全部由 `UploadStaging::receive_upload_chunk` 负责，提交到 `.sidekick/attachments/` 且同名文件带哈希前缀避免覆盖。
+- **读取**：`get_media` 走 `MediaStore::get_chunk`（按偏移分块），未知 id 返回 `NOT_FOUND`。
+- **未完成**：ListFiles/GetWorkspaceContext、BrowseHostDirs/AddWorkspace/OpenInNvim；媒体 id 注册链路（消息内联图片 → MediaStore）未接。

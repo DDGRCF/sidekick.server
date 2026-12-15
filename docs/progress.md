@@ -900,3 +900,11 @@
 - 证据：`make verify` 退出 0；测试总数 611（+3：`bridge_service_browse` 2 项覆盖列表/读取与越界/缺失拒绝；`bridge_remote_runtime` 1 项覆盖帧路由）。
 - 未测/差异：ListFiles、GetWorkspaceContext、GetMedia/UploadMedia、BrowseHostDirs/AddWorkspace、OpenInNvim 未接线；真实大文件与符号链接端到端未压测。
 - 接力：C4 剩余（媒体/上传/上下文），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。
+
+## 2026-12-15 · C4 媒体上传与读取（第二部分）
+
+- 身份：任务 C4（第二部分），起点提交 5dd1a37。修改文件：`Cargo.toml`（dev-dependency sha2）、`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/bridge_media_upload.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`upload_media` 由 session cwd（live Agent 优先，状态目录兜底）+ `validate_workspace` 定位工作区，`UploadStaging::receive_upload_chunk` 负责分块/总大小/偏移/并发/sha256/同名去重；`get_media` 走 `MediaStore::get_chunk`；错误映射 `INVALID_ARGUMENT`/`FORBIDDEN`/`NOT_FOUND`。
+- 证据：`make verify` 退出 0；`make test` 实测 605 项通过（+2：分块提交到 `.sidekick/attachments/` 并带哈希前缀、未知会话与超大块拒绝）。
+- 未测/差异：媒体 id 注册链路（消息内联图片 → MediaStore）未接，`get_media` 只对已注册/已上传媒体有效；ListFiles/GetWorkspaceContext/Host 浏览/OpenInNvim 未接。
+- 接力：C4 剩余（索引、上下文、Host 浏览），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。

@@ -491,6 +491,26 @@ pub trait LocalBackend: Send + Sync {
             "file reading is not available in this backend",
         ))
     }
+    /// 读取媒体分块（GetMedia）。
+    fn get_media(
+        &self,
+        _request: &crate::frames::GetMediaRequest,
+    ) -> Result<crate::frames::GetMediaResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "media streaming is not available in this backend",
+        ))
+    }
+
+    /// 接收上传分块（UploadMedia）。
+    fn upload_media(
+        &self,
+        _peer_id: &str,
+        _request: &crate::frames::UploadMediaRequest,
+    ) -> Result<crate::frames::UploadMediaResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "media upload is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

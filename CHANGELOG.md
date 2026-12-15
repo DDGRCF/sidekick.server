@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C4：媒体上传与读取。`UploadMedia` 经 `LocalBackend` 到 `BridgeService`，从 session 解析 cwd 并校验工作区后由 `UploadStaging` 处理分块/sha256/并发与同名去重（`.sidekick/attachments/`）；`GetMedia` 走 `MediaStore::get_chunk` 分块读取，未知 id 返回 `NOT_FOUND`。判据见 [设计文档](docs/design-v3.md#c4-媒体上传与读取第二部分)。
+
 - C4：工作区浏览接线。`ListDir`/`ReadFile` 经 `LocalBackend` 到达 `BridgeService`：先按 `validate_workspace` 校验 cwd（越界 `FORBIDDEN`），再由 `workspace_browse` 处理 `../` 逃逸、符号链接、非目录与缺失文件；读取沿用分块/整包语义。判据见 [设计文档](docs/design-v3.md#c4-工作区浏览第一部分)。
 
 - C3：终端输入与尺寸接线。`PtyWrite`/`PtyResize` 经 `LocalBackend` 到达 `BridgeService`：文本写入走复用器字面粘贴，控制字节明确返回 `UNSUPPORTED`（不静默错写），尺寸按 `clamp_pty_dimensions` 夹取后 `resize-window`。Screen/PTY 订阅与交接仍未完成。判据见 [设计文档](docs/design-v3.md#c3-终端输入与尺寸第一部分)。

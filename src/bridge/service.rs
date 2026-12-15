@@ -93,6 +93,7 @@ pub struct BridgeService {
     agents: Mutex<HashMap<String, ManagedAgent>>,
     starting: Starting,
     agent_defaults: Mutex<crate::bridge::agent_defaults::AgentDefaultStore>,
+    media: crate::bridge::media::MediaStore,
 }
 
 impl BridgeService {
@@ -117,6 +118,7 @@ impl BridgeService {
             .unwrap_or_else(|_| {
                 crate::bridge::agent_defaults::AgentDefaultStore::empty(&state_dir)
             });
+        let media = crate::bridge::media::MediaStore::new(&config.workspaces, &home);
         Ok(Self {
             state_dir,
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
@@ -124,6 +126,7 @@ impl BridgeService {
             history: Registry::new(tool_configs),
             agents: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashMap::new()),
+            media,
             agent_defaults: Mutex::new(agent_defaults),
         })
     }
@@ -934,6 +937,42 @@ impl LocalBackend for BridgeService {
         .map_err(map_browse_error)
     }
 
+    fn get_media(
+        &self,
+        request: &crate::frames::GetMediaRequest,
+    ) -> Result<crate::frames::GetMediaResponse, LocalError> {
+        match self
+            .media
+            .get_chunk(&request.media_id, request.offset, request.limit)
+        {
+            Ok(Some(response)) => Ok(response),
+            Ok(None) => Err(LocalError::not_found("media not found")),
+            Err(message) => Err(LocalError::invalid(message)),
+        }
+    }
+
+    fn upload_media(
+        &self,
+        peer_id: &str,
+        request: &crate::frames::UploadMediaRequest,
+    ) -> Result<crate::frames::UploadMediaResponse, LocalError> {
+        let cwd = resolve_session_cwd(&self.agents, &self.state_dir, &request.session_id)
+            .ok_or_else(|| LocalError::not_found("session not found"))?;
+        let home = crate::home_from_env();
+        let workspace = self
+            .config
+            .validate_workspace(&cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        self.media
+            .receive_upload_chunk(
+                peer_id,
+                &workspace.to_string_lossy(),
+                request,
+                Self::now_ms(),
+            )
+            .map_err(|error| LocalError::new(error.code(), error.to_string()))
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
@@ -944,6 +983,21 @@ impl LocalBackend for BridgeService {
             .filter(|limit| *limit > 0)
             .unwrap_or(crate::local_rpc::DEFAULT_MAX_INPUT_BYTES)
     }
+}
+
+fn resolve_session_cwd(
+    agents: &Mutex<HashMap<String, ManagedAgent>>,
+    state_dir: &std::path::Path,
+    sid: &str,
+) -> Option<String> {
+    if let Some(agent) = { lock(agents).get(sid).cloned() } {
+        return Some(agent.agent().session().cwd());
+    }
+    crate::state::list(state_dir)
+        .ok()?
+        .into_iter()
+        .find(|record| record.key == sid)
+        .map(|record| record.cwd)
 }
 
 fn map_browse_error(error: crate::bridge::workspace_browse::BrowseError) -> LocalError {
