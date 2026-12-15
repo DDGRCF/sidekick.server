@@ -20,6 +20,7 @@ pub mod prose_tail;
 pub mod pty_stream;
 pub mod push_watcher;
 pub mod qr;
+pub mod remote_frames;
 pub mod remote_logic;
 pub mod rpc_socket;
 pub mod runtime_bridge;

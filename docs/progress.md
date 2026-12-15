@@ -687,3 +687,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_service_flow.rs` 5 项：Hello 组装两态、缓存 TTL/失效/覆盖、绑定缓存、输入重路由六态、流目标七种来源。测试总数 534。
 - 未测/差异：会话扫描的并发单飞（`sessFlight`）与 runtime/mux/history 实体接线留给最终 `Service`。
 - 下一项：`Service` 实体（把已迁的纯逻辑与 store/runtime/mux/history 缝起来）与 `RemoteHandler` 实体。
+
+## 2026-12-14 · P5.40 回复帧与路由表
+
+- 任务与基线：起始 HEAD 为 c743055。对照 `remote.go` 的 `reply`/`replyAck`/`replyErr`/`sendEvent` 帧头与 `processFrame` 的 34 个分支。
+- 实现：`src/bridge/remote_frames.rs`。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_remote_frames.rs` 3 项：帧头盖章四态、34 分支路由全覆盖 + 3 种非请求归 unsupported、能力位图。测试总数 537。
+- 未测/差异：`processFrame` 每个分支对 Service 的调用与错误回复仍留在实体层。
+- 下一项：收束集成层——`Service`/`RemoteHandler` 实体与 HTTP/WS 接线。
