@@ -146,4 +146,5 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **Agent 默认**：读写状态目录的 `agent-defaults.json`（`agent_defaults_rpc`），工具不在允许名单返回 FORBIDDEN，写盘失败上报 UNAVAILABLE。
 - **旁白**：`BtwQuery` 校验问题与会话工具，复用 `runtime::btw::execute_btw`（ProcessRunner）；空问题 INVALID_ARGUMENT、未启用工具 FORBIDDEN。
 - **额度**：`quotas_only` 返回 `tool_quotas()`（无 Provider 时为空数组），不从模型或用量推断套餐。
-- **未完成**：驱动的 `available_commands_update` 尚未缓存（`ListCommands` 目前返回空表）；Pi/OMP 原生驱动仍未迁移；旁白真实 CLI 与额度 Provider 实例未做端到端验证。
+- **命令目录**：`AgentSession` 缓存 Agent 声明的斜杠命令（`DriverEvent::Commands`，整体替换含清空）；ACP 解析 `available_commands_update.availableCommands`，Claude 解析 `initialize` 响应的 `response.commands`，非法名称（空/含空白）被过滤；`ListCommands` 返回该快照。
+- **未完成**：Pi/OMP 原生驱动仍未迁移；旁白真实 CLI 与额度 Provider 实例未做端到端验证；Codex 没有命令声明协议。

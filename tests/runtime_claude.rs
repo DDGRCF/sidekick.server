@@ -303,3 +303,48 @@ fn claude_session_respond_rejects_unknown_request() -> TResult {
     drop(writer);
     Ok(())
 }
+
+#[test]
+fn claude_initialize_commands_populate_catalog() -> TResult {
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write;
+        while let Ok(line) = receiver.recv() {
+            let Some(value) = serde_json::from_str::<serde_json::Value>(&line).ok() else {
+                continue;
+            };
+            if value["type"] != "control_request" {
+                continue;
+            }
+            let request_id = value["request_id"].as_str().unwrap_or("").to_owned();
+            let subtype = value["request"]["subtype"].as_str().unwrap_or("");
+            let extra = if subtype == "initialize" {
+                ",\"response\":{\"commands\":[{\"name\":\"/compact\",\"description\":\"压缩上下文\"},{\"name\":\"bad name\"}]}"
+            } else {
+                ""
+            };
+            writeln!(
+                writer,
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{request_id}\"{extra}}}}}"
+            )
+            .map_err(|err| err.to_string())?;
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    });
+    let session = sidekick_core::runtime::claude::ClaudeSession::start(
+        launch(),
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        RuntimeMode::ApprovalRequired,
+        std::time::Duration::from_secs(2),
+    )?;
+    let commands = session.agent().commands_snapshot();
+    assert_eq!(commands.len(), 1, "非法名称必须被过滤");
+    assert_eq!(commands[0].name, "compact");
+    assert_eq!(commands[0].description, "压缩上下文");
+    session.close("done");
+    drop(responder);
+    Ok(())
+}

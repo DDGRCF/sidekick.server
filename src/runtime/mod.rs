@@ -154,6 +154,8 @@ pub enum DriverEvent {
     Closed(Box<SessionClosed>),
     /// 驱动层错误（记录后关闭会话）。
     Error(String),
+    /// 斜杠命令目录整体替换（空列表表示清空）。
+    Commands(Vec<crate::frames::SlashCommand>),
 }
 
 /// 一个受管的原生 Agent 会话。
@@ -172,6 +174,8 @@ pub struct AgentSession {
     >,
     /// 下一个可用请求 id。
     next_id: std::sync::atomic::AtomicU64,
+    /// 最近一次 Agent 声明的斜杠命令目录（整体替换语义）。
+    commands: Mutex<Vec<crate::frames::SlashCommand>>,
 }
 
 impl AgentSession {
@@ -197,6 +201,7 @@ impl AgentSession {
             responding: Mutex::new(()),
             pending: Mutex::new(std::collections::HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
+            commands: Mutex::new(Vec::new()),
         });
 
         // 驱动握手帧（例如 codex 的 initialize）。
@@ -288,6 +293,11 @@ impl AgentSession {
         Arc::clone(&self.inner)
     }
 
+    /// 最近一次 Agent 声明的斜杠命令目录（不可变快照）。
+    pub fn commands_snapshot(&self) -> Vec<crate::frames::SlashCommand> {
+        lock(&self.commands).clone()
+    }
+
     /// 是否已经关闭。
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst) || self.inner.is_closed()
@@ -332,6 +342,9 @@ impl AgentSession {
                 }
                 DriverEvent::Closed(closed) => {
                     self.close_with_reason(&closed.reason, now_ms);
+                }
+                DriverEvent::Commands(commands) => {
+                    *lock(&self.commands) = commands;
                 }
                 DriverEvent::Error(message) => {
                     self.close_with_reason(&format!("驱动错误: {message}"), now_ms);

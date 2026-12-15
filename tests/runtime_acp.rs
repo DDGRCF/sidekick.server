@@ -417,3 +417,69 @@ fn acp_interrupt_after_submit_leaves_delivery_unknown() -> TResult {
     drop(responder);
     Ok(())
 }
+
+#[test]
+fn acp_available_commands_update_populates_catalog() -> TResult {
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write;
+        while let Ok(line) = receiver.recv() {
+            let Some(value) = serde_json::from_str::<serde_json::Value>(&line).ok() else {
+                continue;
+            };
+            let method = value["method"].as_str().unwrap_or("").to_owned();
+            let id = value["id"].clone();
+            let reply = match method.as_str() {
+                "initialize" => {
+                    let notice = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "ses-new",
+                            "update": {
+                                "sessionUpdate": "available_commands_update",
+                                "availableCommands": [
+                                    {"name": "/compact", "description": "压缩上下文"},
+                                    {"name": "bad name"},
+                                    {"name": ""}
+                                ]
+                            }
+                        }
+                    });
+                    writeln!(writer, "{notice}").map_err(|err| err.to_string())?;
+                    Some(format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1}}}}"
+                    ))
+                }
+                "session/new" => Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-new\"}}}}"
+                )),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                writeln!(writer, "{reply}").map_err(|err| err.to_string())?;
+            }
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    });
+    let session = sidekick_core::runtime::acp::AcpSession::start(
+        launch(""),
+        AcpSpec::OPENCODE,
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        std::time::Duration::from_secs(2),
+    )?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && session.agent().commands_snapshot().is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let commands = session.agent().commands_snapshot();
+    assert_eq!(commands.len(), 1, "非法名称必须被过滤");
+    assert_eq!(commands[0].name, "compact");
+    assert_eq!(commands[0].description, "压缩上下文");
+    session.close("done");
+    drop(responder);
+    Ok(())
+}

@@ -876,3 +876,11 @@
 - 证据：`make verify` 退出 0；测试总数 604（+5：`tests/bridge_remote_runtime.rs` 2 项覆盖 8 个帧路由、配额透传与 ERROR 帧；`tests/bridge_service_runtime.rs` 3 项覆盖无会话 NOT_FOUND、Agent 默认往返与禁止名单、空问题/未启用工具拒绝与空额度）。
 - 未测/差异：`ListCommands` 仍返回空表（驱动 `available_commands_update` 未缓存）；Pi/OMP 原生驱动未迁；旁白真实 CLI 与额度 Provider 未端到端验证。
 - 接力：C2 剩余两项（驱动命令缓存、Pi/OMP 驱动拆分），或 C3 终端与交接（`src/mux/`、`pty_stream`、`handover`）。
+
+## 2026-12-15 · C2 命令目录缓存
+
+- 身份：任务 C2（第二部分），起点提交 8d8727e。修改文件：`src/runtime/mod.rs`、`src/runtime/{acp,claude}.rs`、`src/bridge/service.rs`、`tests/{runtime_acp,runtime_claude,runtime_session}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`DriverEvent::Commands` 整体替换 `AgentSession` 的命令缓存（空列表清空）；ACP 解析 `available_commands_update.availableCommands`，Claude 解析 `initialize` 的 `response.response.commands`；`commands::CommandSpec` 负责去 `/`、过滤空白与 `input.hint` 优先；`ListCommands` 返回快照，未知会话空表。
+- 证据：`make verify` 退出 0；测试总数 607（+3：`runtime_session` 整体替换/清空、`runtime_acp` 命令通知过滤、`runtime_claude` initialize 响应命令过滤）。
+- 未测/差异：Pi/OMP 原生驱动未迁；Codex 无命令声明协议；命令目录不跨进程持久化。
+- 接力：Pi/OMP 驱动拆分（`internal/runtime/pi_rpc.go` 1885 行）或 C3 终端与交接（`src/mux/`、`pty_stream`、`handover`）。

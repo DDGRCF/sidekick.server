@@ -282,15 +282,16 @@ fn shutdown_stops_accepting_and_frees_port() -> TResult {
     let mut client = WsClient::connect(addr, &relay.bridge_token)?;
     handshake(&mut client, &BRIDGE_UUID, "bridge")?;
     relay.state.shutdown();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && relay.state.connection_count() > 0 {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // serve 在 shutdown 后等待连接线程退出并释放监听套接字。
+    relay
+        .listener_thread
+        .join()
+        .map_err(|_| "serve 线程 panic")?
+        .map_err(|error| error.to_string())?;
     assert_eq!(relay.state.connection_count(), 0, "退出后连接线程必须清空");
     // 端口可复用。
     let rebound = TcpListener::bind(addr);
     assert!(rebound.is_ok(), "关闭后应能重新绑定同一端口: {rebound:?}");
     drop(rebound);
-    let _ = std::thread::spawn(move || relay.listener_thread.join());
     Ok(())
 }

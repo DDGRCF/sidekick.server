@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sidekick_core::frames::{
-    Part, Role, RuntimeRequest, SessionClosed, SessionConfig, StreamingDraft,
+    Part, Role, RuntimeRequest, SessionClosed, SessionConfig, SlashCommand, StreamingDraft,
 };
 use sidekick_core::runtime::driver::Driver;
 use sidekick_core::runtime::{
@@ -491,5 +491,33 @@ fn resumed_output_continues_seed_sequence() -> TResult {
     assert_eq!((page.len(), more, latest), (1, false, 2));
     assert_eq!(page[0].seq, 2);
     assert_eq!(page[0].conversation_id, "conv-1");
+    Ok(())
+}
+
+#[test]
+fn commands_catalog_replaces_and_clears() -> TResult {
+    let agent = start("", RecordingChild::default());
+    assert!(agent.commands_snapshot().is_empty());
+    agent.apply(
+        vec![DriverEvent::Commands(vec![
+            SlashCommand {
+                name: "compact".to_owned(),
+                description: "压缩上下文".to_owned(),
+                ..Default::default()
+            },
+            SlashCommand {
+                name: "btw".to_owned(),
+                ..Default::default()
+            },
+        ])],
+        NOW,
+    );
+    let snapshot = agent.commands_snapshot();
+    assert_eq!(snapshot.len(), 2);
+    assert_eq!(snapshot[0].name, "compact");
+    // 整体替换：新声明为空也要清空旧目录（不能残留已失效命令）。
+    agent.apply(vec![DriverEvent::Commands(Vec::new())], NOW);
+    assert!(agent.commands_snapshot().is_empty());
+    agent.close("done");
     Ok(())
 }

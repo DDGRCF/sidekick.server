@@ -476,7 +476,15 @@ impl AcpDriver {
                     self.usage = Some((used, size));
                 }
             }
-            "available_commands_update" | "config_option_update" => {}
+            "available_commands_update" => {
+                if let Some(array) = update.get("availableCommands") {
+                    let specs = crate::runtime::commands::CommandSpec::parse_list(array);
+                    events.push(DriverEvent::Commands(
+                        crate::runtime::commands::to_slash_commands(&specs),
+                    ));
+                }
+            }
+            "config_option_update" => {}
             _ => {}
         }
     }

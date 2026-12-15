@@ -758,12 +758,13 @@ impl LocalBackend for BridgeService {
         &self,
         request: &crate::frames::ListCommandsRequest,
     ) -> Result<Vec<crate::frames::SlashCommand>, LocalError> {
-        // 命令目录来自驱动的 available_commands_update；尚未接入时返回空表
-        // （客户端据此不展示斜杠命令入口）。
-        if lock(&self.agents).contains_key(&request.session_id) {
-            return Ok(Vec::new());
+        // 命令目录来自驱动的 available_commands_update / initialize 声明；
+        // 未知会话返回空表（客户端据此不展示斜杠命令入口）。
+        let agent = { lock(&self.agents).get(&request.session_id).cloned() };
+        match agent {
+            Some(agent) => Ok(agent.agent().commands_snapshot()),
+            None => Ok(Vec::new()),
         }
-        Ok(Vec::new())
     }
 
     fn btw_query(

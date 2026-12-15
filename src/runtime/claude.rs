@@ -406,11 +406,24 @@ impl ClaudeSession {
         };
         // 初始化失败只会少拿模型与能力信息，不影响后续对话（基线同样忽略）。
         let initialize_id = session.next_control_id("init");
-        let _ = session.agent.rpc_request_key(
+        if let Ok(response) = session.agent.rpc_request_key(
             &ClaudeDriver::initialize_line(&initialize_id),
             &initialize_id,
             timeout,
-        );
+        ) && let Some(array) = response
+            .get("response")
+            .and_then(|envelope| envelope.get("response"))
+            .and_then(|payload| payload.get("commands"))
+        {
+            // 命令目录整体替换；空数组同样清空旧目录。
+            let specs = crate::runtime::commands::CommandSpec::parse_list(array);
+            session.agent.apply(
+                vec![crate::runtime::DriverEvent::Commands(
+                    crate::runtime::commands::to_slash_commands(&specs),
+                )],
+                0,
+            );
+        }
         if ClaudeDriver::permission_mode(mode).is_some() {
             let mode_id = session.next_control_id("mode");
             if let Some(line) = ClaudeDriver::permission_mode_line(&mode_id, mode) {
