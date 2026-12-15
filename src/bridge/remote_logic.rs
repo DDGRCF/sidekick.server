@@ -182,20 +182,20 @@ impl ChatSeqTracker {
         let state = self.states.entry(key).or_default();
         state.event_seq += 1;
         event.event_seq = state.event_seq;
-        if let Some(SessionEventKind::Message(message)) = &event.kind {
-            if message.role == Role::User {
-                state.turn_id = message.seq.to_string();
-                state.draft_rev = 0;
-            }
+        if let Some(SessionEventKind::Message(message)) = &event.kind
+            && message.role == Role::User
+        {
+            state.turn_id = message.seq.to_string();
+            state.draft_rev = 0;
         }
         if matches!(event.kind, Some(SessionEventKind::Reset(_))) {
             state.turn_id.clear();
             state.draft_rev = 0;
         }
-        if let Some(SessionEventKind::Message(message)) = &event.kind {
-            if message.conversation_id.is_empty() {
-                return EventStamp::RefusedUnstampedMessage;
-            }
+        if let Some(SessionEventKind::Message(message)) = &event.kind
+            && message.conversation_id.is_empty()
+        {
+            return EventStamp::RefusedUnstampedMessage;
         }
         EventStamp::Emitted
     }
