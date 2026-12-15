@@ -655,3 +655,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_small_modules.rs` 5 项：偏好读写清与四种错误、归属解析六种输入、锚点改写检测与五种拒绝、工具输出四种截断（含中文）、六类控制帧 JSON。测试总数 514。
 - 未测/差异：`watchRPC` 的连接/事件循环与 `SocketServer` 订阅留给服务层；`ControlEvent::Updated` 发会话字段子集（基线是完整 proto JSON）。
 - 下一项：`cmd/sidekick-bridge` 与 `cmd/sidekick-relay` 的启动编排仍是最后一块，但需要先落 `bridge/service.rs` 实体与 HTTP 服务接线。
+
+## 2026-12-14 · P5.36 会话清单扫描
+
+- 任务与基线：起始 HEAD 为 db8695f。对照 `Service.scanSessionsRaw`（runtime+mux 合并、状态记录补齐、pid 反查绑定、原生活动细化）。
+- 实现：`src/bridge/session_scan.rs`（`ScanContext` 以闭包注入外部读取，便于离线测试）。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_session_scan.rs` 6 项：合并去重与默认值、状态记录覆盖与 control 事件路径及死 pane、shell 标题两态、绑定回退链与新绑定列表、远程 PTY 计入本地附着、排序与去重及后端名。测试总数 520。
+- 未测/差异：500ms 会话缓存与并发单飞（`sessFlight`）留给 `Service` 实体；`enrichActivityFromTranscript` 的存储读取部分需 `History` 注入。
+- 下一项：`bridge/service.rs` 实体的剩余可测部分（HelloInfo、会话缓存、resolve_stream_target）或 `cmd/*` 启动参数解析。
