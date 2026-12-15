@@ -4,12 +4,14 @@
 //! 远程同步。每个子模块都保持可离线测试（不联网、不依赖真实终端）。
 
 pub mod agent_defaults;
+pub mod agent_defaults_rpc;
 pub mod btw_compact;
 pub mod chat_trace;
 pub mod creds;
 pub mod dialog;
 pub mod dispatch;
 pub mod handover;
+pub mod leases;
 pub mod media;
 pub mod media_upload;
 pub mod operations;
@@ -18,6 +20,7 @@ pub mod prose_tail;
 pub mod pty_stream;
 pub mod push_watcher;
 pub mod remote_logic;
+pub mod rpc_socket;
 pub mod runtime_bridge;
 pub mod service_logic;
 pub mod socket;

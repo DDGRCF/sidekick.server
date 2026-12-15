@@ -647,3 +647,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/bridge_remote_logic.rs` 7 项：超时表 21 种 body、FNV 向量、订阅计划 6 种、能力校验与盖章、事件/回合/重置/缺 conversation_id 状态机、草稿单调修订、对端隔离。测试总数 509。
 - 未测/差异：`RemoteHandler` 实体（processFrame 分发、订阅生命周期、屏幕/消息/RPC 流）待与 `Service` 一起迁移。
 - 下一项：`cmd/sidekick-bridge/main.go` 与 `cmd/sidekick-relay/main.go` 的启动编排（需要 Service/HTTP 骨架）；先做 `bridge/leases.go`、`workspace_context.rs` 余下或 `operations` 收尾等小文件。
+
+## 2026-12-14 · P5.35 bridge 小模块（偏好 RPC、归属解析、控制帧）
+
+- 任务与基线：起始 HEAD 为 7c2c6fa。搬 `agent_defaults_rpc.go`（72 行）、`leases.go`（113 行）、`rpc_socket.go`（132 行）的纯逻辑。
+- 实现：`src/bridge/agent_defaults_rpc.rs`、`src/bridge/leases.rs`、`src/bridge/rpc_socket.rs`。
+- 验证：`make verify` 退出 0。新增 `tests/bridge_small_modules.rs` 5 项：偏好读写清与四种错误、归属解析六种输入、锚点改写检测与五种拒绝、工具输出四种截断（含中文）、六类控制帧 JSON。测试总数 514。
+- 未测/差异：`watchRPC` 的连接/事件循环与 `SocketServer` 订阅留给服务层；`ControlEvent::Updated` 发会话字段子集（基线是完整 proto JSON）。
+- 下一项：`cmd/sidekick-bridge` 与 `cmd/sidekick-relay` 的启动编排仍是最后一块，但需要先落 `bridge/service.rs` 实体与 HTTP 服务接线。
