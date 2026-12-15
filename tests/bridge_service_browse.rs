@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::bridge::service::BridgeService;
 use sidekick_core::config::BridgeConfig;
-use sidekick_core::frames::{ErrorCode, ListDirRequest, ReadFileRequest};
+use sidekick_core::frames::{ErrorCode, ListDirRequest, ListFilesRequest, ReadFileRequest};
 use sidekick_core::local_rpc::LocalBackend;
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
@@ -128,5 +128,50 @@ fn browse_rejects_escapes_and_missing_paths() -> TResult {
         Ok(response) => return Err(format!("缺失文件不应成功: {response:?}").into()),
     }
     let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.dir));
+    Ok(())
+}
+
+#[test]
+fn list_files_filters_and_rejects_outside_cwd() -> TResult {
+    let workspace = workspace()?;
+    let cwd = workspace.dir.to_string_lossy().into_owned();
+    let all = workspace.service.list_files(&ListFilesRequest {
+        session_id: "s1".to_owned(),
+        cwd: cwd.clone(),
+        query: String::new(),
+        limit: 0,
+    })?;
+    assert!(all.files.len() >= 2, "应至少列出两个文件: {:?}", all.files);
+    assert!(all.files.iter().any(|file| file.rel_path == "hello.txt"));
+    assert!(
+        all.files
+            .iter()
+            .any(|file| file.rel_path == "sub/nested.txt")
+    );
+
+    let filtered = workspace.service.list_files(&ListFilesRequest {
+        session_id: "s1".to_owned(),
+        cwd: cwd.clone(),
+        query: "hello".to_owned(),
+        limit: 10,
+    })?;
+    assert!(
+        filtered
+            .files
+            .iter()
+            .any(|file| file.rel_path == "hello.txt"),
+        "查询应命中 hello.txt: {:?}",
+        filtered.files
+    );
+    match workspace.service.list_files(&ListFilesRequest {
+        session_id: "s1".to_owned(),
+        cwd: "/etc".to_owned(),
+        query: String::new(),
+        limit: 0,
+    }) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::Forbidden),
+        Ok(response) => return Err(format!("工作区外 cwd 不应成功: {response:?}").into()),
+    }
+    let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
     Ok(())
 }

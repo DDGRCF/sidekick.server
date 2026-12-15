@@ -175,6 +175,22 @@ impl LocalBackend for RuntimeBackend {
         })
     }
 
+    fn list_files(
+        &self,
+        request: &sidekick_core::frames::ListFilesRequest,
+    ) -> Result<sidekick_core::frames::ListFilesResponse, LocalError> {
+        self.record(&format!("list_files:{}:{}", request.cwd, request.query));
+        Ok(sidekick_core::frames::ListFilesResponse {
+            root_cwd: request.cwd.clone(),
+            files: vec![sidekick_core::frames::FileEntry {
+                rel_path: "hello.txt".to_owned(),
+                is_dir: false,
+                size_bytes: 3,
+            }],
+            truncated: false,
+        })
+    }
+
     fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
         self.record("tool_quotas");
         vec![("codex".to_owned(), QuotaInfo::default())]
@@ -468,5 +484,31 @@ fn browse_frames_reach_backend() -> TResult {
     let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
     assert!(calls.iter().any(|call| call == "list_dir:/tmp/ws:."));
     assert!(calls.iter().any(|call| call == "read_file:hello.txt:0"));
+    Ok(())
+}
+
+#[test]
+fn list_files_frame_reaches_backend() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::ListFiles(sidekick_core::frames::ListFilesRequest {
+            session_id: "s1".to_owned(),
+            cwd: "/tmp/ws".to_owned(),
+            query: "hel".to_owned(),
+            limit: 10,
+        }),
+    )))? {
+        FrameBody::Files(response) => {
+            assert_eq!(response.files.len(), 1);
+            assert_eq!(response.files[0].rel_path, "hello.txt");
+        }
+        other => return Err(format!("期望 Files，得到 {other:?}").into()),
+    }
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(calls.iter().any(|call| call == "list_files:/tmp/ws:hel"));
     Ok(())
 }

@@ -511,6 +511,15 @@ pub trait LocalBackend: Send + Sync {
             "media upload is not available in this backend",
         ))
     }
+    /// 工作区文件索引（ListFiles）。
+    fn list_files(
+        &self,
+        _request: &crate::frames::ListFilesRequest,
+    ) -> Result<crate::frames::ListFilesResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "file index is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C4：工作区文件索引。`ListFiles` 经 `LocalBackend` 到 `BridgeService`：校验 cwd 后由 `workspace_index` 扫描（git 优先、否则遍历，上限 4000）并按查询过滤排序（`limit` 默认 200、上限 1000）。判据见 [设计文档](docs/design-v3.md#c4-媒体上传与读取第二部分)。
+
 - C4：媒体上传与读取。`UploadMedia` 经 `LocalBackend` 到 `BridgeService`，从 session 解析 cwd 并校验工作区后由 `UploadStaging` 处理分块/sha256/并发与同名去重（`.sidekick/attachments/`）；`GetMedia` 走 `MediaStore::get_chunk` 分块读取，未知 id 返回 `NOT_FOUND`。判据见 [设计文档](docs/design-v3.md#c4-媒体上传与读取第二部分)。
 
 - C4：工作区浏览接线。`ListDir`/`ReadFile` 经 `LocalBackend` 到达 `BridgeService`：先按 `validate_workspace` 校验 cwd（越界 `FORBIDDEN`），再由 `workspace_browse` 处理 `../` 逃逸、符号链接、非目录与缺失文件；读取沿用分块/整包语义。判据见 [设计文档](docs/design-v3.md#c4-工作区浏览第一部分)。

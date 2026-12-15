@@ -908,3 +908,11 @@
 - 证据：`make verify` 退出 0；`make test` 实测 605 项通过（+2：分块提交到 `.sidekick/attachments/` 并带哈希前缀、未知会话与超大块拒绝）。
 - 未测/差异：媒体 id 注册链路（消息内联图片 → MediaStore）未接，`get_media` 只对已注册/已上传媒体有效；ListFiles/GetWorkspaceContext/Host 浏览/OpenInNvim 未接。
 - 接力：C4 剩余（索引、上下文、Host 浏览），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。
+
+## 2026-12-15 · C4 工作区文件索引
+
+- 身份：任务 C4（第三部分），起点提交 3de10e3。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/{bridge_service_browse,bridge_remote_runtime}.rs`、`docs/{design-v3,progress}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend::list_files` 默认 `UNSUPPORTED`；`BridgeService` 校验 cwd 后调 `scan_workspace_files`（git 优先/遍历兜底，4000 条上限）与 `filter_and_rank_files`（limit 默认 200、上限 1000）；`RemoteHandler` 回 `Files` 帧。
+- 证据：`make verify` 退出 0；新增 2 项测试（索引过滤与越界拒绝、帧路由）；`bridge_remote_runtime` 5 项、`bridge_service_browse` 3 项通过。
+- 未测/差异：GetWorkspaceContext、Host 浏览、OpenInNvim 未接；大仓库扫描未压测。
+- 接力：C4 剩余（上下文/Host 浏览），C3 剩余（Screen/PTY 订阅与交接），或 D1（tools 改 Rust、CLI 入口）。

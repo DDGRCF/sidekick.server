@@ -973,6 +973,32 @@ impl LocalBackend for BridgeService {
             .map_err(|error| LocalError::new(error.code(), error.to_string()))
     }
 
+    fn list_files(
+        &self,
+        request: &crate::frames::ListFilesRequest,
+    ) -> Result<crate::frames::ListFilesResponse, LocalError> {
+        let home = crate::home_from_env();
+        let root = self
+            .config
+            .validate_workspace(&request.cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        let (entries, truncated) =
+            crate::bridge::workspace_index::scan_workspace_files(&root, 4000)
+                .map_err(LocalError::internal)?;
+        let limit = if request.limit == 0 {
+            200
+        } else {
+            request.limit.min(1000) as usize
+        };
+        let files =
+            crate::bridge::workspace_index::filter_and_rank_files(&entries, &request.query, limit);
+        Ok(crate::frames::ListFilesResponse {
+            root_cwd: root.to_string_lossy().into_owned(),
+            files,
+            truncated,
+        })
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
