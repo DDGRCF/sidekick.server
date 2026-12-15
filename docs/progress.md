@@ -868,3 +868,11 @@
 - 证据：`make verify` 退出 0；测试总数 599（+3：断连设备不阻塞正常设备并回 `peer_offline`、替换连接后旧连接退出不误删新连接、退出后连接清零且端口可重绑）。`tests/relayhub_routing.rs` 的状态广播测试改用锁外发送。
 - 未测/差异：真实慢读客户端（TCP 接收缓冲耗尽）未端到端压测；4429 只在 `relayhub` 的记录型传输上验证；WSS/TLS 未覆盖。
 - 接力：下一任务 C2 Agent/命令/运行时功能（拆分 Pi/OMP 驱动、补齐 ACP 完成响应与超时），或 C3 终端与交接（`src/mux/`、`pty_stream`、`handover`）；共享文件 `src/bridge/remote_handler.rs`、`src/runtime/mod.rs`。
+
+## 2026-12-15 · C2 远端运行时接线
+
+- 身份：任务 C2（第一部分），起点提交 8e07940（B3 已提交）。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`src/bridge/agent_defaults.rs`（`empty`）、`tests/{bridge_remote_runtime,bridge_service_runtime}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend` 增加 9 个默认 `unsupported` 方法，`BridgeService` 覆盖；`ListSessions.quotas_only` 返回 `tool_quotas()`；`SetSessionConfig` 只更新非空字段；`CompactSession` 返回 `(started, status)`；Agent 默认走 `agent_defaults_rpc` + `AgentDefaultStore`；`BtwQuery` 复用 `execute_btw`。
+- 证据：`make verify` 退出 0；测试总数 604（+5：`tests/bridge_remote_runtime.rs` 2 项覆盖 8 个帧路由、配额透传与 ERROR 帧；`tests/bridge_service_runtime.rs` 3 项覆盖无会话 NOT_FOUND、Agent 默认往返与禁止名单、空问题/未启用工具拒绝与空额度）。
+- 未测/差异：`ListCommands` 仍返回空表（驱动 `available_commands_update` 未缓存）；Pi/OMP 原生驱动未迁；旁白真实 CLI 与额度 Provider 未端到端验证。
+- 接力：C2 剩余两项（驱动命令缓存、Pi/OMP 驱动拆分），或 C3 终端与交接（`src/mux/`、`pty_stream`、`handover`）。

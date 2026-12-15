@@ -21,6 +21,14 @@ pub struct AgentDefaultStore {
 }
 
 impl AgentDefaultStore {
+    /// 空存储（不读磁盘；写入仍落 `state_dir`）。
+    pub fn empty(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join(FILE_NAME),
+            data: BTreeMap::new(),
+        }
+    }
+
     /// 打状态目录里的 `agent-defaults.json`；文件不存在即空存储。
     ///
     /// # Errors

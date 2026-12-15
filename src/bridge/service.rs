@@ -92,6 +92,7 @@ pub struct BridgeService {
     state_dir: PathBuf,
     agents: Mutex<HashMap<String, ManagedAgent>>,
     starting: Starting,
+    agent_defaults: Mutex<crate::bridge::agent_defaults::AgentDefaultStore>,
 }
 
 impl BridgeService {
@@ -112,6 +113,10 @@ impl BridgeService {
         } else {
             PathBuf::from(&config.state_dir)
         };
+        let agent_defaults = crate::bridge::agent_defaults::AgentDefaultStore::new(&state_dir)
+            .unwrap_or_else(|_| {
+                crate::bridge::agent_defaults::AgentDefaultStore::empty(&state_dir)
+            });
         Ok(Self {
             state_dir,
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
@@ -119,6 +124,7 @@ impl BridgeService {
             history: Registry::new(tool_configs),
             agents: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashMap::new()),
+            agent_defaults: Mutex::new(agent_defaults),
         })
     }
 
@@ -714,6 +720,152 @@ impl LocalBackend for BridgeService {
         })
     }
 
+    fn session_config(&self, id: &str) -> Result<crate::frames::SessionConfig, LocalError> {
+        let agent = { lock(&self.agents).get(id).cloned() };
+        match agent {
+            Some(agent) => Ok(agent.agent().session().config()),
+            None => Err(LocalError::not_found("session not found")),
+        }
+    }
+
+    fn set_session_config(
+        &self,
+        id: &str,
+        model: &str,
+        thinking: &str,
+        runtime_mode: crate::frames::RuntimeMode,
+    ) -> Result<crate::frames::SessionConfig, LocalError> {
+        let agent = { lock(&self.agents).get(id).cloned() };
+        let Some(agent) = agent else {
+            return Err(LocalError::not_found("session not found"));
+        };
+        let session = agent.agent().session();
+        let mut config = session.config();
+        if !model.trim().is_empty() {
+            config.model = model.trim().to_owned();
+        }
+        if !thinking.trim().is_empty() {
+            config.thinking_level = thinking.trim().to_owned();
+        }
+        if runtime_mode != crate::frames::RuntimeMode::Unspecified {
+            config.runtime_mode = runtime_mode;
+        }
+        session.update_config(config.clone(), Self::now_ms());
+        Ok(config)
+    }
+
+    fn list_commands(
+        &self,
+        request: &crate::frames::ListCommandsRequest,
+    ) -> Result<Vec<crate::frames::SlashCommand>, LocalError> {
+        // 命令目录来自驱动的 available_commands_update；尚未接入时返回空表
+        // （客户端据此不展示斜杠命令入口）。
+        if lock(&self.agents).contains_key(&request.session_id) {
+            return Ok(Vec::new());
+        }
+        Ok(Vec::new())
+    }
+
+    fn btw_query(
+        &self,
+        request: &crate::frames::BtwQueryRequest,
+    ) -> Result<crate::frames::BtwQueryResponse, LocalError> {
+        use crate::runtime::btw::{BtwInput, ProcessRunner, execute_btw};
+        if request.question.trim().is_empty() {
+            return Err(LocalError::invalid("question required"));
+        }
+        let tool = crate::runtime::local_thinking::canonical_tool(&request.tool);
+        if !self.config.validate_tool(&tool) {
+            return Err(LocalError::forbidden("tool is not enabled"));
+        }
+        let cwd = if request.cwd.trim().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+        } else {
+            std::path::PathBuf::from(&request.cwd)
+        };
+        let messages = {
+            let agents = lock(&self.agents);
+            live_session(&agents, &tool, &request.conversation_id)
+                .map(|session| session.messages(0, 200))
+                .unwrap_or_default()
+        };
+        let input = BtwInput {
+            tool: tool.clone(),
+            model: String::new(),
+            cwd,
+            messages,
+            fallback_context: String::new(),
+            question: request.question.clone(),
+            quote_author: request.quote_author.clone(),
+            quote_excerpt: String::new(),
+            history: Vec::new(),
+        };
+        let answer = execute_btw(&ProcessRunner::default(), &input)
+            .map_err(|error| LocalError::unavailable(format!("btw failed: {error}")))?;
+        Ok(crate::frames::BtwQueryResponse {
+            answer,
+            model: String::new(),
+            tool,
+        })
+    }
+
+    fn compact_session(&self, id: &str, instructions: &str) -> Result<(bool, String), LocalError> {
+        let agent = { lock(&self.agents).get(id).cloned() };
+        let Some(agent) = agent else {
+            return Err(LocalError::not_found("session not found"));
+        };
+        let model = agent.agent().session().config().model;
+        match agent.agent().session().begin_compact(&model, instructions) {
+            Ok((_seq, status)) => Ok((true, status)),
+            Err(crate::runtime::compact::CompactError::Busy) => {
+                Ok((false, "压缩已在进行中".to_owned()))
+            }
+            Err(crate::runtime::compact::CompactError::Closed) => {
+                Err(LocalError::not_found("session not found"))
+            }
+        }
+    }
+
+    fn agent_default(&self, tool: &str) -> Result<crate::frames::AgentDefaultResponse, LocalError> {
+        let store = lock(&self.agent_defaults);
+        crate::bridge::agent_defaults_rpc::get_agent_default(&self.config, &store, tool)
+            .map_err(map_service_error)
+    }
+
+    fn set_agent_default(
+        &self,
+        tool: &str,
+        model: &str,
+        thinking: &str,
+    ) -> Result<crate::frames::AgentDefaultResponse, LocalError> {
+        let request = crate::frames::SetAgentDefaultRequest {
+            tool: tool.to_owned(),
+            model: model.to_owned(),
+            thinking_level: thinking.to_owned(),
+        };
+        let mut store = lock(&self.agent_defaults);
+        crate::bridge::agent_defaults_rpc::set_agent_default(
+            &self.config,
+            &mut store,
+            Some(&request),
+        )
+        .map_err(map_service_error)
+    }
+
+    fn clear_agent_default(&self, tool: &str) -> Result<(), LocalError> {
+        let request = crate::frames::ClearAgentDefaultRequest {
+            tool: tool.to_owned(),
+        };
+        let mut store = lock(&self.agent_defaults);
+        crate::bridge::agent_defaults_rpc::clear_agent_default(
+            &self.config,
+            &mut store,
+            Some(&request),
+        )
+        .map(|_| ())
+        .map_err(map_service_error)
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
@@ -724,6 +876,10 @@ impl LocalBackend for BridgeService {
             .filter(|limit| *limit > 0)
             .unwrap_or(crate::local_rpc::DEFAULT_MAX_INPUT_BYTES)
     }
+}
+
+fn map_service_error(error: crate::bridge::service_logic::ServiceError) -> LocalError {
+    LocalError::new(error.code, error.message)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

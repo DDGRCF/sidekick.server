@@ -135,3 +135,15 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **退出**：`RelayState::shutdown` 置位后 `serve` 停止接入（nonblocking accept + 20 ms 轮询），连接线程在一个读轮询周期内以 `1001 server shutting down` 关闭，`wait_idle(5 s)` 等待线程退出，端口立即可复用。
 - **验收**：`tests/relay_backpressure.rs` 覆盖「对端断开后正常设备不阻塞且收到 `peer_offline`」「替换连接后旧连接退出不误删新连接」「shutdown 后连接线程清零且端口可重绑」；慢消费者 4429 由 `tests/relayhub_routing.rs` 的记录型传输覆盖。
 - **未测**：真实慢读客户端（TCP 接收缓冲耗尽）未做端到端压力验证；WSS/TLS 与多用户并发未覆盖。
+
+## C2 远端运行时接线
+
+复现：远端 `GetSessionConfig/SetSessionConfig/ListCommands/BtwQuery/CompactSession/Get/Set/ClearAgentDefault` 与 `ListSessions.quotas_only` 全部落到 `_ => unsupported`，App 面板能发出的操作在 Bridge 侧根本没有调用路径。
+
+- **契约**：`LocalBackend` 为这 9 个能力提供默认 `unsupported` 方法，`BridgeService` 覆盖实现；错误带类型化 `ErrorCode`（NOT_FOUND / FORBIDDEN / INVALID_ARGUMENT / UNAVAILABLE）。
+- **配置**：`GetSessionConfig` 返回 live 会话的实时配置；`SetSessionConfig` 只更新非空字段（模型、思考级别、运行时模式），未知会话返回 NOT_FOUND。
+- **压缩**：`CompactSession` 在 live 会话上走 `SingleSession::begin_compact`；忙时返回 `started=false` 加状态文案，关闭/未知会话返回 NOT_FOUND。
+- **Agent 默认**：读写状态目录的 `agent-defaults.json`（`agent_defaults_rpc`），工具不在允许名单返回 FORBIDDEN，写盘失败上报 UNAVAILABLE。
+- **旁白**：`BtwQuery` 校验问题与会话工具，复用 `runtime::btw::execute_btw`（ProcessRunner）；空问题 INVALID_ARGUMENT、未启用工具 FORBIDDEN。
+- **额度**：`quotas_only` 返回 `tool_quotas()`（无 Provider 时为空数组），不从模型或用量推断套餐。
+- **未完成**：驱动的 `available_commands_update` 尚未缓存（`ListCommands` 目前返回空表）；Pi/OMP 原生驱动仍未迁移；旁白真实 CLI 与额度 Provider 实例未做端到端验证。

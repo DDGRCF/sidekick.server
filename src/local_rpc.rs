@@ -368,6 +368,90 @@ pub trait LocalBackend: Send + Sync {
             rewritten: false,
         })
     }
+    /// 会话配置（GetSessionConfig）。
+    fn session_config(&self, _id: &str) -> Result<crate::frames::SessionConfig, LocalError> {
+        Err(LocalError::unsupported(
+            "session config is not available in this backend",
+        ))
+    }
+
+    /// 更新会话配置（SetSessionConfig），返回更新后的配置。
+    fn set_session_config(
+        &self,
+        _id: &str,
+        _model: &str,
+        _thinking: &str,
+        _runtime_mode: crate::frames::RuntimeMode,
+    ) -> Result<crate::frames::SessionConfig, LocalError> {
+        Err(LocalError::unsupported(
+            "session config is not available in this backend",
+        ))
+    }
+
+    /// 斜杠命令目录（ListCommands）。
+    fn list_commands(
+        &self,
+        _request: &crate::frames::ListCommandsRequest,
+    ) -> Result<Vec<crate::frames::SlashCommand>, LocalError> {
+        Err(LocalError::unsupported(
+            "commands are not available in this backend",
+        ))
+    }
+
+    /// 旁白查询（BtwQuery）。
+    fn btw_query(
+        &self,
+        _request: &crate::frames::BtwQueryRequest,
+    ) -> Result<crate::frames::BtwQueryResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "btw query is not available in this backend",
+        ))
+    }
+
+    /// 压缩会话（CompactSession）；返回（是否开始, 状态文案）。
+    fn compact_session(
+        &self,
+        _id: &str,
+        _instructions: &str,
+    ) -> Result<(bool, String), LocalError> {
+        Err(LocalError::unsupported(
+            "compaction is not available in this backend",
+        ))
+    }
+
+    /// 读取 Agent 默认模型/思考级别（GetAgentDefault）。
+    fn agent_default(
+        &self,
+        _tool: &str,
+    ) -> Result<crate::frames::AgentDefaultResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "agent defaults are not available in this backend",
+        ))
+    }
+
+    /// 写入 Agent 默认（SetAgentDefault）。
+    fn set_agent_default(
+        &self,
+        _tool: &str,
+        _model: &str,
+        _thinking: &str,
+    ) -> Result<crate::frames::AgentDefaultResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "agent defaults are not available in this backend",
+        ))
+    }
+
+    /// 清空 Agent 默认（ClearAgentDefault）。
+    fn clear_agent_default(&self, _tool: &str) -> Result<(), LocalError> {
+        Err(LocalError::unsupported(
+            "agent defaults are not available in this backend",
+        ))
+    }
+
+    /// 工具额度快照（ListSessions.quotas_only）；无 Provider 时为空。
+    fn tool_quotas(&self) -> Vec<(String, crate::frames::QuotaInfo)> {
+        Vec::new()
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

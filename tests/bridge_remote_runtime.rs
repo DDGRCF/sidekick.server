@@ -1,0 +1,330 @@
+//! 远端运行时帧接线：会话配置、命令、旁白、压缩与 Agent 默认。
+#![forbid(unsafe_code)]
+
+use std::sync::{Arc, Mutex};
+
+use sidekick_core::bridge::remote_handler::{RemoteConnection, RemoteHandler};
+use sidekick_core::bridge::remote_logic::CHAT_IDENTITY_CAP;
+use sidekick_core::frames::{
+    AgentDefault, AgentDefaultResponse, BtwQueryRequest, BtwQueryResponse,
+    ClearAgentDefaultRequest, CompactSessionRequest, CompactSessionResponse, ErrorCode, Frame,
+    FrameBody, GetAgentDefaultRequest, GetSessionConfigRequest, Hello, ListCommandsRequest,
+    ListCommandsResponse, ListSessionsRequest, ProtocolVersion, QuotaInfo, RuntimeMode,
+    SessionConfig, SetAgentDefaultRequest, SetSessionConfigRequest, SlashCommand,
+};
+use sidekick_core::local_rpc::{LocalBackend, LocalError};
+
+type TResult = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Default)]
+struct RuntimeBackend {
+    calls: Mutex<Vec<String>>,
+}
+
+impl RuntimeBackend {
+    fn record(&self, call: &str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(call.to_owned());
+        }
+    }
+}
+
+impl LocalBackend for RuntimeBackend {
+    fn session_config(&self, id: &str) -> Result<SessionConfig, LocalError> {
+        self.record(&format!("session_config:{id}"));
+        if id != "s1" {
+            return Err(LocalError::not_found("session not found"));
+        }
+        Ok(SessionConfig {
+            session_id: id.to_owned(),
+            model: "gpt-5".to_owned(),
+            thinking_level: "high".to_owned(),
+            ..Default::default()
+        })
+    }
+
+    fn set_session_config(
+        &self,
+        id: &str,
+        model: &str,
+        thinking: &str,
+        runtime_mode: RuntimeMode,
+    ) -> Result<SessionConfig, LocalError> {
+        self.record(&format!(
+            "set_session_config:{id}:{model}:{thinking}:{:?}",
+            runtime_mode
+        ));
+        Ok(SessionConfig {
+            session_id: id.to_owned(),
+            model: model.to_owned(),
+            thinking_level: thinking.to_owned(),
+            runtime_mode,
+            ..Default::default()
+        })
+    }
+
+    fn list_commands(
+        &self,
+        request: &ListCommandsRequest,
+    ) -> Result<Vec<SlashCommand>, LocalError> {
+        self.record(&format!("list_commands:{}", request.session_id));
+        Ok(vec![SlashCommand {
+            name: "compact".to_owned(),
+            description: "压缩上下文".to_owned(),
+            ..Default::default()
+        }])
+    }
+
+    fn btw_query(&self, request: &BtwQueryRequest) -> Result<BtwQueryResponse, LocalError> {
+        self.record(&format!("btw_query:{}", request.question));
+        if request.question.trim().is_empty() {
+            return Err(LocalError::invalid("question required"));
+        }
+        Ok(BtwQueryResponse {
+            answer: "旁白答案".to_owned(),
+            model: "gpt-5".to_owned(),
+            tool: "codex".to_owned(),
+        })
+    }
+
+    fn compact_session(&self, id: &str, instructions: &str) -> Result<(bool, String), LocalError> {
+        self.record(&format!("compact:{id}:{instructions}"));
+        Ok((true, "压缩已开始".to_owned()))
+    }
+
+    fn agent_default(&self, tool: &str) -> Result<AgentDefaultResponse, LocalError> {
+        self.record(&format!("agent_default:{tool}"));
+        Ok(AgentDefaultResponse {
+            default: Some(Box::new(AgentDefault {
+                tool: tool.to_owned(),
+                model: "gpt-5".to_owned(),
+                thinking_level: "xhigh".to_owned(),
+            })),
+        })
+    }
+
+    fn set_agent_default(
+        &self,
+        tool: &str,
+        model: &str,
+        thinking: &str,
+    ) -> Result<AgentDefaultResponse, LocalError> {
+        self.record(&format!("set_agent_default:{tool}:{model}:{thinking}"));
+        Ok(AgentDefaultResponse {
+            default: Some(Box::new(AgentDefault {
+                tool: tool.to_owned(),
+                model: model.to_owned(),
+                thinking_level: thinking.to_owned(),
+            })),
+        })
+    }
+
+    fn clear_agent_default(&self, tool: &str) -> Result<(), LocalError> {
+        self.record(&format!("clear_agent_default:{tool}"));
+        Ok(())
+    }
+
+    fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
+        self.record("tool_quotas");
+        vec![("codex".to_owned(), QuotaInfo::default())]
+    }
+
+    fn list_sessions(&self) -> Result<Vec<sidekick_core::frames::Session>, LocalError> {
+        Ok(Vec::new())
+    }
+}
+
+fn frame(id: u64, body: FrameBody) -> Frame {
+    Frame {
+        version: ProtocolVersion::V3,
+        id,
+        reply_to: 0,
+        body: Some(body),
+    }
+}
+
+fn hello() -> Frame {
+    frame(
+        1,
+        FrameBody::Hello(Hello {
+            agent: "sidekick-android/0.1.0".to_owned(),
+            capabilities: vec![CHAT_IDENTITY_CAP.to_owned()],
+            ..Default::default()
+        }),
+    )
+}
+
+fn body_of(frame: Option<Frame>) -> Result<FrameBody, Box<dyn std::error::Error>> {
+    let frame = frame.ok_or("缺少响应")?;
+    frame.body.ok_or_else(|| "缺少响应 body".into())
+}
+
+#[test]
+fn runtime_frames_are_routed_to_backend() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    let mut id = 2;
+
+    let config = match body_of(conn.process_request(frame(
+        id,
+        FrameBody::GetSessionConfig(GetSessionConfigRequest {
+            session_id: "s1".to_owned(),
+        }),
+    )))? {
+        FrameBody::SessionConfig(config) => config,
+        other => return Err(format!("期望 SessionConfig，得到 {other:?}").into()),
+    };
+    assert_eq!(config.model, "gpt-5");
+    id += 1;
+
+    let updated = match body_of(conn.process_request(frame(
+        id,
+        FrameBody::SetSessionConfig(SetSessionConfigRequest {
+            session_id: "s1".to_owned(),
+            model: "gpt-6".to_owned(),
+            thinking_level: "low".to_owned(),
+            runtime_mode: RuntimeMode::Auto,
+        }),
+    )))? {
+        FrameBody::SessionConfig(config) => config,
+        other => return Err(format!("期望 SessionConfig，得到 {other:?}").into()),
+    };
+    assert_eq!(updated.model, "gpt-6");
+    assert_eq!(updated.runtime_mode, RuntimeMode::Auto);
+    id += 1;
+
+    let commands = match body_of(conn.process_request(frame(
+        id,
+        FrameBody::ListCommands(ListCommandsRequest {
+            session_id: "s1".to_owned(),
+            tool: "codex".to_owned(),
+            cwd: "/tmp/ws".to_owned(),
+        }),
+    )))? {
+        FrameBody::Commands(ListCommandsResponse { commands }) => commands,
+        other => return Err(format!("期望 Commands，得到 {other:?}").into()),
+    };
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].name, "compact");
+    id += 1;
+
+    let btw = match body_of(conn.process_request(frame(
+        id,
+        FrameBody::BtwQuery(BtwQueryRequest {
+            session_id: "s1".to_owned(),
+            tool: "codex".to_owned(),
+            cwd: "/tmp/ws".to_owned(),
+            conversation_id: "conv-1".to_owned(),
+            question: "为什么".to_owned(),
+            quote_author: "me".to_owned(),
+            ..Default::default()
+        }),
+    )))? {
+        FrameBody::BtwQueryResp(response) => response,
+        other => return Err(format!("期望 BtwQueryResp，得到 {other:?}").into()),
+    };
+    assert_eq!(btw.answer, "旁白答案");
+    id += 1;
+
+    let compact = match body_of(conn.process_request(frame(
+        id,
+        FrameBody::CompactSession(CompactSessionRequest {
+            session_id: "s1".to_owned(),
+            instructions: "压缩".to_owned(),
+        }),
+    )))? {
+        FrameBody::CompactSessionResp(CompactSessionResponse { started, status }) => {
+            (started, status)
+        }
+        other => return Err(format!("期望 CompactSessionResp，得到 {other:?}").into()),
+    };
+    assert!(compact.0);
+    assert_eq!(compact.1, "压缩已开始");
+    id += 1;
+
+    let default = match body_of(conn.process_request(frame(
+        id,
+        FrameBody::GetAgentDefault(GetAgentDefaultRequest {
+            tool: "codex".to_owned(),
+        }),
+    )))? {
+        FrameBody::AgentDefaultResp(AgentDefaultResponse { default }) => {
+            default.ok_or("缺 default")?
+        }
+        other => return Err(format!("期望 AgentDefaultResp，得到 {other:?}").into()),
+    };
+    assert_eq!(default.thinking_level, "xhigh");
+    id += 1;
+
+    let saved = match body_of(conn.process_request(frame(
+        id,
+        FrameBody::SetAgentDefault(SetAgentDefaultRequest {
+            tool: "codex".to_owned(),
+            model: "gpt-6".to_owned(),
+            thinking_level: "low".to_owned(),
+        }),
+    )))? {
+        FrameBody::AgentDefaultResp(AgentDefaultResponse { default }) => {
+            default.ok_or("缺 default")?
+        }
+        other => return Err(format!("期望 AgentDefaultResp，得到 {other:?}").into()),
+    };
+    assert_eq!(saved.model, "gpt-6");
+    id += 1;
+
+    match body_of(conn.process_request(frame(
+        id,
+        FrameBody::ClearAgentDefault(ClearAgentDefaultRequest {
+            tool: "codex".to_owned(),
+        }),
+    )))? {
+        FrameBody::Ack(_) => {}
+        other => return Err(format!("期望 Ack，得到 {other:?}").into()),
+    }
+    id += 1;
+
+    // quotas_only 走 tool_quotas，而不是报不支持。
+    match body_of(conn.process_request(frame(
+        id,
+        FrameBody::ListSessions(ListSessionsRequest { quotas_only: true }),
+    )))? {
+        FrameBody::Sessions(response) => {
+            assert_eq!(response.tool_quotas.len(), 1);
+            assert_eq!(response.tool_quotas[0].0, "codex");
+        }
+        other => return Err(format!("期望 Sessions，得到 {other:?}").into()),
+    }
+
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(calls.iter().any(|call| call == "session_config:s1"));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("set_session_config:s1"))
+    );
+    assert!(calls.iter().any(|call| call == "btw_query:为什么"));
+    assert!(calls.iter().any(|call| call == "tool_quotas"));
+    Ok(())
+}
+
+#[test]
+fn backend_errors_become_error_frames() -> TResult {
+    let handler = Arc::new(RemoteHandler::new(
+        "sidekick-bridge/0.1.0",
+        Arc::new(RuntimeBackend::default()),
+    ));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::GetSessionConfig(GetSessionConfigRequest {
+            session_id: "missing".to_owned(),
+        }),
+    )))? {
+        FrameBody::Error(error) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => return Err(format!("期望 Error，得到 {other:?}").into()),
+    }
+    Ok(())
+}

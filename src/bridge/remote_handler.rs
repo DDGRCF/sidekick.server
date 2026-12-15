@@ -90,20 +90,18 @@ impl RemoteHandler {
                 )))
             }
             FrameBody::ListSessions(request) => {
-                let sessions = if request.quotas_only {
-                    Err(crate::local_rpc::LocalError::unsupported(
-                        "tool quota snapshots are not available in this backend",
-                    ))
+                let tool_quotas = if request.quotas_only {
+                    self.backend.tool_quotas()
                 } else {
-                    self.backend.list_sessions()
+                    Vec::new()
                 };
-                Some(sessions.map(|sessions| {
+                Some(self.backend.list_sessions().map(|sessions| {
                     reply_frame(
                         reply_to,
                         self.next_event_id(),
                         FrameBody::Sessions(ListSessionsResponse {
                             sessions,
-                            tool_quotas: Vec::new(),
+                            tool_quotas,
                         }),
                     )
                 }))
@@ -229,6 +227,90 @@ impl RemoteHandler {
                 let response = self.backend.respond_runtime_request(&request);
                 Some(response.map(|()| ack_frame(reply_to, self.next_event_id())))
             }
+            FrameBody::GetSessionConfig(request) => Some(
+                self.backend
+                    .session_config(&request.session_id)
+                    .map(|config| {
+                        reply_frame(
+                            reply_to,
+                            self.next_event_id(),
+                            FrameBody::SessionConfig(config),
+                        )
+                    }),
+            ),
+            FrameBody::SetSessionConfig(request) => Some(
+                self.backend
+                    .set_session_config(
+                        &request.session_id,
+                        &request.model,
+                        &request.thinking_level,
+                        request.runtime_mode,
+                    )
+                    .map(|config| {
+                        reply_frame(
+                            reply_to,
+                            self.next_event_id(),
+                            FrameBody::SessionConfig(config),
+                        )
+                    }),
+            ),
+            FrameBody::ListCommands(request) => {
+                Some(self.backend.list_commands(&request).map(|commands| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::Commands(crate::frames::ListCommandsResponse { commands }),
+                    )
+                }))
+            }
+            FrameBody::BtwQuery(request) => {
+                Some(self.backend.btw_query(&request).map(|response| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::BtwQueryResp(response),
+                    )
+                }))
+            }
+            FrameBody::CompactSession(request) => Some(
+                self.backend
+                    .compact_session(&request.session_id, &request.instructions)
+                    .map(|(started, status)| {
+                        reply_frame(
+                            reply_to,
+                            self.next_event_id(),
+                            FrameBody::CompactSessionResp(crate::frames::CompactSessionResponse {
+                                started,
+                                status,
+                            }),
+                        )
+                    }),
+            ),
+            FrameBody::GetAgentDefault(request) => {
+                Some(self.backend.agent_default(&request.tool).map(|response| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::AgentDefaultResp(response),
+                    )
+                }))
+            }
+            FrameBody::SetAgentDefault(request) => Some(
+                self.backend
+                    .set_agent_default(&request.tool, &request.model, &request.thinking_level)
+                    .map(|response| {
+                        reply_frame(
+                            reply_to,
+                            self.next_event_id(),
+                            FrameBody::AgentDefaultResp(response),
+                        )
+                    }),
+            ),
+            FrameBody::ClearAgentDefault(request) => Some(
+                self.backend
+                    .clear_agent_default(&request.tool)
+                    .map(|()| ack_frame(reply_to, self.next_event_id())),
+            ),
             FrameBody::Presence(_) if reply_to == 0 => None,
             FrameBody::Presence(_) => Some(Ok(ack_frame(reply_to, self.next_event_id()))),
             _ => Some(Err(crate::local_rpc::LocalError::unsupported(

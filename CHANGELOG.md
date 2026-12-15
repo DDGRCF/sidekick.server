@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C2：远端运行时接线。`Get/SetSessionConfig`、`ListCommands`、`BtwQuery`、`CompactSession`、`Get/Set/ClearAgentDefault` 与 `ListSessions.quotas_only` 从「不支持」改为经 `LocalBackend` 路由到 `BridgeService`；配置只更新非空字段、压缩返回忙/开始状态、Agent 默认读写 `agent-defaults.json`、额度无 Provider 时返回空数组。判据见 [设计文档](docs/design-v3.md#c2-远端运行时接线)。
+
 - B3：Relay 背压与退出。Hub 锁内只计算目标（`status_broadcast`/`plan_route`），帧在锁外发送；每连接有界写队列（默认 256 条）+ 写线程 + 5 s 写截止，队列满回 `4429`、写失败回 `1001` 并尽力发出关闭帧；服务端 20 s 主动心跳、55 s 空闲关闭；`RelayState::shutdown` 停止接入、连接限时退出、端口可复用。判据见 [设计文档](docs/design-v3.md#b3-relay-背压与退出)。
 
 - B1：配对公钥持久化。`PeerStore::pin` 改为先落盘、成功后才更新内存（无路径/写盘失败返回错误）；`finalize_xx` 在缺少存储、公钥长度错误或写盘失败时清理半建立会话、消费一次性 PSK、返回 `Rejected` 并丢弃完成包，不再误报 `Paired`；过期 PSK 拒绝时立即擦除。判据见 [设计文档](docs/design-v3.md#b1-配对公钥保存失败)。
