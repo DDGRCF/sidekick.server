@@ -275,7 +275,10 @@ fn slow_consumer_is_disconnected() -> TResult {
 #[test]
 fn status_broadcast_targets_opposite_kind() -> TResult {
     let (hub, phone_recorder, bridge_recorder, _, _) = hub_with_peers();
-    hub.broadcast_status("u1", &device_id(1), "phone", true);
+    let (payload, targets) = hub.status_broadcast("u1", &device_id(1), "phone", true);
+    for target in targets {
+        target.transport.send(MessageKind::Text, &payload);
+    }
     // 手机上线 → 通知 bridge，手机自己不受影响。
     assert!(phone_recorder.sent().is_empty());
     let sent = bridge_recorder.sent();
@@ -285,7 +288,10 @@ fn status_broadcast_targets_opposite_kind() -> TResult {
     assert_eq!(payload["device_id"], device_id(1));
     assert_eq!(payload["online"], true);
     // 其他用户的连接不受影响。
-    hub.broadcast_status("u2", "phone-9", "phone", false);
+    let (payload, targets) = hub.status_broadcast("u2", "phone-9", "phone", false);
+    for target in targets {
+        target.transport.send(MessageKind::Text, &payload);
+    }
     assert_eq!(bridge_recorder.sent().len(), 1);
     Ok(())
 }

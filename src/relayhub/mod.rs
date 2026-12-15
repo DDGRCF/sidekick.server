@@ -107,6 +107,22 @@ pub struct PeerEntry {
     pub transport: std::sync::Arc<dyn PeerTransport>,
 }
 
+/// 路由计划：锁内只计算目标与载荷，发送由调用方在锁外完成。
+pub enum RoutePlan {
+    /// 转发给在线目标。
+    Forward {
+        /// 目标连接。
+        target: std::sync::Arc<PeerEntry>,
+        /// 已改写来源前缀的帧。
+        frame: Vec<u8>,
+    },
+    /// 目标离线：给发送方一条文本提示。
+    Offline {
+        /// `peer_offline` 文本载荷（由调用方发给 `sender`）。
+        notice: Vec<u8>,
+    },
+}
+
 /// 设备 id → 在线连接。
 #[derive(Default)]
 pub struct Hub {
@@ -198,7 +214,14 @@ impl Hub {
     }
 
     /// 广播「设备上线/离线」给同一用户的异类对端。
-    pub fn broadcast_status(&self, user_id: &str, device_id: &str, kind: &str, online: bool) {
+    /// 计算在线状态广播：锁内只收集目标与载荷，发送由调用方在锁外完成。
+    pub fn status_broadcast(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        kind: &str,
+        online: bool,
+    ) -> (Vec<u8>, Vec<std::sync::Arc<PeerEntry>>) {
         let payload = serde_json::json!({
             "event": "updated",
             "device_id": device_id,
@@ -206,26 +229,27 @@ impl Hub {
             "online": online,
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        for entry in self.peers.values() {
-            if entry.user_id == user_id && entry.kind != kind && entry.device_id != device_id {
-                entry.transport.send(MessageKind::Text, &bytes);
-            }
-        }
+        let targets = self
+            .peers
+            .values()
+            .filter(|entry| {
+                entry.user_id == user_id && entry.kind != kind && entry.device_id != device_id
+            })
+            .cloned()
+            .collect();
+        (bytes, targets)
     }
 
-    /// 按 16 字节目标前缀转发二进制帧。
-    ///
-    /// 目标在线时直接转发（在线连接已通过鉴权且吊销时会同步断开）；目标离线时
-    /// 回一条 `peer_offline` 文本，让发送方知道对方不在。
+    /// 锁内计算路由结果；发送由调用方在锁外完成。
     ///
     /// # Errors
     /// 帧太短、目标越权（跨用户/同类设备）时返回带关闭码的错误。
-    pub fn route_binary(
+    pub fn plan_route(
         &self,
         sender: &PeerEntry,
         data: &[u8],
         lookup_device: impl Fn(&str) -> Option<crate::store::Device>,
-    ) -> Result<(), RouteError> {
+    ) -> Result<RoutePlan, RouteError> {
         if data.len() < 17 {
             return Err(RouteError::new(
                 CLOSE_FORBIDDEN_ROUTE,
@@ -244,11 +268,10 @@ impl Hub {
             }
             let mut forwarded = data.to_vec();
             forwarded[..16].copy_from_slice(&sender.device_uuid);
-            if !target.transport.send(MessageKind::Binary, &forwarded) {
-                // 消费者落后：Noise 是有序 AEAD 流，丢一帧就永久失步，只能断开。
-                target.transport.close(CLOSE_BACKPRESSURE, "slow consumer");
-            }
-            return Ok(());
+            return Ok(RoutePlan::Forward {
+                target: std::sync::Arc::clone(target),
+                frame: forwarded,
+            });
         }
 
         let unauthorized = || RouteError::new(CLOSE_FORBIDDEN_ROUTE, "unauthorized target device");
@@ -263,8 +286,33 @@ impl Hub {
         }
         let notice = serde_json::json!({ "error": "peer_offline", "to_device_id": target_id });
         let bytes = serde_json::to_vec(&notice).unwrap_or_default();
-        sender.transport.send(MessageKind::Text, &bytes);
-        Ok(())
+        Ok(RoutePlan::Offline { notice: bytes })
+    }
+
+    /// 同步执行路由（测试与单线程调用方用）；服务端应使用 [`Hub::plan_route`]，
+    /// 在锁外发送，避免慢设备阻塞其他连接。
+    ///
+    /// # Errors
+    /// 帧太短或目标越权时返回带关闭码的错误。
+    pub fn route_binary(
+        &self,
+        sender: &PeerEntry,
+        data: &[u8],
+        lookup_device: impl Fn(&str) -> Option<crate::store::Device>,
+    ) -> Result<(), RouteError> {
+        match self.plan_route(sender, data, lookup_device)? {
+            RoutePlan::Forward { target, frame } => {
+                if !target.transport.send(MessageKind::Binary, &frame) {
+                    // 消费者落后：Noise 是有序 AEAD 流，丢一帧就永久失步，只能断开。
+                    target.transport.close(CLOSE_BACKPRESSURE, "slow consumer");
+                }
+                Ok(())
+            }
+            RoutePlan::Offline { notice } => {
+                sender.transport.send(MessageKind::Text, &notice);
+                Ok(())
+            }
+        }
     }
 
     /// 处理一条文本控制帧（`ping` / `push_notify`）；返回是否被识别。

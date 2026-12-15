@@ -34,6 +34,7 @@ ls docs/design-v3.md src/bridge/service.rs src/bridge/remote_handler/connection.
 | 完成 | A2 慢任务与心跳 | A1 后 | relayclient/dispatch、remote_handler/connection（见 progress.md 2026-12-15 A2） |
 | 完成 | A3 长会话内存 | A1 后 | session、history/incremental（见 progress.md 2026-12-15 A3） |
 | 完成 | B1 配对公钥保存失败 | 可独立 | relayclient/client、noise/peers（见 progress.md 2026-12-15 B1） |
+| 完成 | B3 Relay 背压与退出 | 可独立 | relayhub、relay/server（见 progress.md 2026-12-15 B3） |
 | P0 | A2 慢任务与心跳 | 可与 A1 分开设计 | relayclient/router、remote_handler/connection |
 | P0 | A3 长会话内存 | A1 确定序号与补页规则 | session、history、订阅 |
 | P0 | B1 配对失败处理 | 可独立先做 | relayclient/client、noise/peers |

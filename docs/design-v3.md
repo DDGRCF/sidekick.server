@@ -124,3 +124,14 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **一次性凭据**：PSK 使用一次即消费——成功、失败都清零；过期的 PSK 在拒绝时立即擦除。
 - **重启**：只有固定成功的设备能通过 KK；错误身份返回 `PinMismatch`。
 - **未测**：真实磁盘满/只读挂载只以 `/proc` 不可写路径模拟；多设备并发固定同一文件未做压力测试。
+
+## B3 Relay 背压与退出
+
+复现：`Hub::broadcast_status` 与 `route_binary` 在 `Mutex<Hub>` 内直接调用 `transport.send`，慢设备的写阻塞会占住锁，其他设备的路由与广播一起停摆；服务端没有主动心跳、没有写队列上限，进程也没有退出路径。
+
+- **锁内只取句柄**：`Hub::status_broadcast` 返回 `(载荷, 目标列表)`，`Hub::plan_route` 返回 `Forward{目标,帧}`/`Offline{提示}`；发送全部在读循环的锁外完成，慢设备不影响其他连接。`route_binary` 保留为单线程便捷入口，测试直接覆盖 4429 路径。
+- **有界写队列**：每连接一个写线程与 `SyncSender` 队列（默认 256 条），`send` 不阻塞；队列满（`try_send` Full）或连接已关闭时按 `CLOSE_BACKPRESSURE=4429` 标记关闭，写失败按 `1001`。写线程在退出前尽力发出关闭帧（`write_timeout` 默认 5 s）。
+- **服务端心跳**：20 s 主动 `ping`，55 s 无入站关闭为 `1001 idle timeout`；读循环按 200 ms 轮询，兼顾心跳精度与退出延迟。参数由 `RelayLimits` 注入（测试用小值）。
+- **退出**：`RelayState::shutdown` 置位后 `serve` 停止接入（nonblocking accept + 20 ms 轮询），连接线程在一个读轮询周期内以 `1001 server shutting down` 关闭，`wait_idle(5 s)` 等待线程退出，端口立即可复用。
+- **验收**：`tests/relay_backpressure.rs` 覆盖「对端断开后正常设备不阻塞且收到 `peer_offline`」「替换连接后旧连接退出不误删新连接」「shutdown 后连接线程清零且端口可重绑」；慢消费者 4429 由 `tests/relayhub_routing.rs` 的记录型传输覆盖。
+- **未测**：真实慢读客户端（TCP 接收缓冲耗尽）未做端到端压力验证；WSS/TLS 与多用户并发未覆盖。

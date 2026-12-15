@@ -860,3 +860,11 @@
 - 证据：`make verify` 退出 0；测试总数 596（+5：`tests/relayclient_pin.rs` 覆盖缺存储拒绝、写盘失败拒绝并清理、长度校验、重启后固定与 KK/身份不符、过期凭据拒绝与擦除）。`tests/noise_transport.rs` 无路径 pin 断言改为失败；`tests/relayclient.rs` 配对/重连改用临时落盘存储。
 - 未测/差异：磁盘满与只读挂载只用 `/proc` 不可写路径模拟；多设备并发写同一 `peers.json` 未做压力验证（当前每次 pin 重写整表）。
 - 接力：下一任务 B3 Relay 背压与退出（`src/relayhub/mod.rs`、`src/relay/server.rs`）；第一条断言：慢设备有界队列达到上限时按明确原因关闭，正常设备路由不断流，旧连接退出不会误删新连接。
+
+## 2026-12-15 · B3 Relay 背压与退出
+
+- 身份：任务 B3，起点提交 609f686（B1 已提交）。修改文件：`src/relayhub/mod.rs`、`src/relay/server.rs`、`tests/{relayhub_routing,relay_backpressure}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`Hub::status_broadcast`/`plan_route` 锁内只返回目标与载荷，发送在锁外；`WsPeerTransport` 有界写队列（默认 256）+ 写线程 + `write_timeout`，队列满标记 4429、写失败 1001 并在退出前发关闭帧；服务端 20 s 心跳、55 s 空闲关闭；`RelayState::shutdown` 停止接入、`wait_idle(5 s)`、端口可复用；`RelayLimits` 注入测试参数。
+- 证据：`make verify` 退出 0；测试总数 599（+3：断连设备不阻塞正常设备并回 `peer_offline`、替换连接后旧连接退出不误删新连接、退出后连接清零且端口可重绑）。`tests/relayhub_routing.rs` 的状态广播测试改用锁外发送。
+- 未测/差异：真实慢读客户端（TCP 接收缓冲耗尽）未端到端压测；4429 只在 `relayhub` 的记录型传输上验证；WSS/TLS 未覆盖。
+- 接力：下一任务 C2 Agent/命令/运行时功能（拆分 Pi/OMP 驱动、补齐 ACP 完成响应与超时），或 C3 终端与交接（`src/mux/`、`pty_stream`、`handover`）；共享文件 `src/bridge/remote_handler.rs`、`src/runtime/mod.rs`。
