@@ -177,3 +177,12 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **文件索引**：`ListFiles` 先校验 cwd，再走 `workspace_index::scan_workspace_files`（git 可用时 `git ls-files`，否则目录遍历，最多 4000 条），查询用 `filter_and_rank_files` 过滤排序，`limit` 默认 200、上限 1000。
 - **工作区上下文**：`GetWorkspaceContext` 校验 cwd 后跑 `git status --porcelain=v1 -z --branch`、`git diff [--cached] --numstat -z` 与（按需）两段 diff，经 `merge_git_workspace` 合并未跟踪文件预览；nvim 服务器按 `state_dir` 匹配，未连接时 `nvim_connected=false`。
 - **未完成**：BrowseHostDirs/AddWorkspace/OpenInNvim；媒体 id 注册链路（消息内联图片 → MediaStore）未接；nvim 当前文件快照未查询。
+
+## C3 屏幕订阅（第二部分）
+
+复现：`Subscribe` 里 `streams=[SCREEN]` 之前直接返回 `UNSUPPORTED`，App 的终端面板没有数据源。
+
+- **契约**：`LocalBackend` 增加 `capture_screen(id, lines)`（默认 `UNSUPPORTED`），`BridgeService` 用 `mux.capture` 返回 `Screen`。
+- **订阅**：`RemoteConnection` 为每个 `session_id` 维护一条屏幕订阅；`Subscribe` 里只要 `plan.want_screen` 就登记，若同时没有 messages/notify 流则只回 Ack（不占消息订阅配额）。`Unsubscribe` 同时移除屏幕订阅。
+- **轮询与去重**：每 120 ms 抓一次屏幕，按 ANSI 内容 FNV-1a 哈希去重；内容变化才发 `SessionEvent::Screen` 并递增 `revision`（从 1 起单调递增）。事件仍走 `ChatSeqTracker` 盖 `event_seq`，并做 V3 身份校验。
+- **未完成**：`STREAM_PTY` 真字节流（需要原生 PTY 会话与所有者模型）、HandoverSession/SwitchToTerminal、只读观察者/写入所有者与断线释放；`BridgeService::capture_screen` 的 tmux 端到端未测。

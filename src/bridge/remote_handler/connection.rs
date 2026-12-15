@@ -1,6 +1,6 @@
 //! 连接独占请求水位与会话订阅，断开时统一释放。
 use super::{
-    ErrorCode, Frame, FrameBody, RemoteHandler, RemoteReceive, RemoteSubscription, ack_frame,
+    ErrorCode, Frame, FrameBody, RemoteHandler, RemoteReceive, RemoteSubscription, ack_frame, lock,
 };
 use std::collections::VecDeque;
 use std::sync::{
@@ -9,6 +9,17 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 屏幕轮询间隔：屏幕是渲染态，无需逐行推送。
+const SCREEN_POLL: Duration = Duration::from_millis(120);
+
+/// 单条 STREAM_SCREEN 订阅：按内容哈希去重并递增 revision。
+struct ScreenSubscription {
+    session_id: String,
+    last_hash: Option<u64>,
+    revision: u64,
+    last_at: Option<Instant>,
+}
 /// 单条远端连接的协议 actor。
 ///
 /// 请求处理与事件取出由同一个 owner 串行调用；网络层据此只需使用一个写循环，
@@ -17,6 +28,7 @@ pub struct RemoteConnection {
     handler: Arc<RemoteHandler>,
     peer_id: String,
     subscriptions: VecDeque<RemoteSubscription>,
+    screens: VecDeque<ScreenSubscription>,
     /// 异步慢请求的已完成响应（读循环转成写帧）。
     outbox: VecDeque<Frame>,
     last_request: u64,
@@ -34,6 +46,7 @@ impl RemoteConnection {
             handler,
             peer_id: connection_peer_id,
             subscriptions: VecDeque::new(),
+            screens: VecDeque::new(),
             outbox: VecDeque::new(),
             last_request: 0,
         }
@@ -66,6 +79,20 @@ impl RemoteConnection {
         match body {
             FrameBody::Subscribe(subscribe) => {
                 let reply_to = request.id;
+                let plan = crate::bridge::remote_logic::plan_subscribe(&subscribe.streams);
+                if plan.want_screen {
+                    self.screens
+                        .retain(|sub| sub.session_id != subscribe.session_id);
+                    self.screens.push_back(ScreenSubscription {
+                        session_id: subscribe.session_id.clone(),
+                        last_hash: None,
+                        revision: 0,
+                        last_at: None,
+                    });
+                }
+                if !plan.want_messages && !plan.want_notify {
+                    return Some(ack_frame(reply_to, self.handler.next_event_id()));
+                }
                 let existing = self
                     .subscriptions
                     .iter()
@@ -83,6 +110,8 @@ impl RemoteConnection {
             FrameBody::Unsubscribe(unsubscribe) => {
                 self.subscriptions
                     .retain(|s| s.session_id != unsubscribe.session_id);
+                self.screens
+                    .retain(|sub| sub.session_id != unsubscribe.session_id);
                 Some(ack_frame(request.id, self.handler.next_event_id()))
             }
             _ => {
@@ -114,12 +143,68 @@ impl RemoteConnection {
     }
 
     pub(crate) fn has_subscriptions(&self) -> bool {
-        !self.subscriptions.is_empty()
+        !self.subscriptions.is_empty() || !self.screens.is_empty()
+    }
+
+    /// 轮询屏幕订阅：内容未变化不重复发送，revision 单调递增。
+    fn next_screen_frame(&mut self) -> Result<Option<Frame>, &'static str> {
+        if self.screens.is_empty() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        for _ in 0..self.screens.len() {
+            let Some(mut sub) = self.screens.pop_front() else {
+                break;
+            };
+            let due = sub
+                .last_at
+                .is_none_or(|at| now.duration_since(at) >= SCREEN_POLL);
+            if !due {
+                self.screens.push_back(sub);
+                continue;
+            }
+            sub.last_at = Some(now);
+            let Some(mut screen) = self.handler.capture_screen(&sub.session_id) else {
+                self.screens.push_back(sub);
+                continue;
+            };
+            let hash = crate::bridge::remote_logic::fnv64(&screen.ansi);
+            if sub.last_hash == Some(hash) {
+                self.screens.push_back(sub);
+                continue;
+            }
+            sub.last_hash = Some(hash);
+            sub.revision += 1;
+            screen.revision = sub.revision;
+            let session_id = sub.session_id.clone();
+            self.screens.push_back(sub);
+            let mut event = crate::frames::SessionEvent {
+                session_id,
+                event_seq: 0,
+                kind: Some(crate::frames::SessionEventKind::Screen(screen)),
+            };
+            let stamped = {
+                let mut tracker = lock(&self.handler.sequence_tracker);
+                tracker.stamp_event(&self.peer_id, &mut event)
+            };
+            if !matches!(stamped, crate::bridge::remote_logic::EventStamp::Emitted) {
+                return Err("peer capability changed during subscription");
+            }
+            let frame = crate::bridge::remote_frames::event_frame(event);
+            frame
+                .validate_v3()
+                .map_err(|_| "internal screen event is missing V3 identity fields")?;
+            return Ok(Some(frame));
+        }
+        Ok(None)
     }
 
     /// 从已安装订阅中公平轮询下一条事件；超时返回 `None`。
     pub fn next_event(&mut self, timeout: Duration) -> Result<Option<Frame>, &'static str> {
         if let Some(frame) = self.outbox.pop_front() {
+            return Ok(Some(frame));
+        }
+        if let Some(frame) = self.next_screen_frame()? {
             return Ok(Some(frame));
         }
         let deadline = Instant::now().checked_add(timeout);

@@ -1052,6 +1052,18 @@ impl LocalBackend for BridgeService {
         })
     }
 
+    fn capture_screen(&self, id: &str, lines: i64) -> Result<crate::frames::Screen, LocalError> {
+        let capture = self.mux.capture(id, lines).map_err(Self::map_mux_error)?;
+        Ok(crate::frames::Screen {
+            revision: 0,
+            cols: capture.cols,
+            rows: capture.rows,
+            ansi: capture.ansi,
+            cursor_row: capture.cursor_row,
+            cursor_col: capture.cursor_col,
+        })
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }

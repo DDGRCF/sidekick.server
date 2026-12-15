@@ -529,6 +529,12 @@ pub trait LocalBackend: Send + Sync {
             "workspace context is not available in this backend",
         ))
     }
+    /// 抓取终端屏幕（STREAM_SCREEN 订阅）。
+    fn capture_screen(&self, _id: &str, _lines: i64) -> Result<crate::frames::Screen, LocalError> {
+        Err(LocalError::unsupported(
+            "screen capture is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

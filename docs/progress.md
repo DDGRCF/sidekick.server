@@ -932,3 +932,11 @@
 - 证据：`make verify` 退出 0；连续运行 `make gen-frames` 两次，`git diff --stat src/frames.rs` 只有生成器路径注释 1 行变化（生成逻辑逐字节一致）；`make lint` 覆盖 example。
 - 未测/差异：Rust 生成器仅覆盖当前 proto（14 枚举/100 消息）；proto 未来新增特性需同步两处逻辑（现只剩 Rust 一处）。
 - 接力：D1 剩余（CLI 入口完善、管理端静态资源、推送与 ctl 能力核对），或 C3 剩余（Screen/PTY 订阅与交接）。
+
+## 2026-12-15 · C3 屏幕订阅（第二部分）
+
+- 身份：任务 C3（第二部分），起点提交 37fcb66。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`src/bridge/remote_handler/connection.rs`、`tests/bridge_screen_subscribe.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`LocalBackend::capture_screen` 默认 `UNSUPPORTED`，`BridgeService` 用 `mux.capture` 返回 `Screen`；`RemoteConnection` 维护屏幕订阅，`Subscribe` 只登记屏幕流时直接 Ack（不占消息配额），`Unsubscribe` 一并移除；120 ms 轮询 + ANSI FNV-1a 去重，内容变化才发 `SessionEvent::Screen` 并递增 `revision`，事件经 `ChatSeqTracker` 盖戳并做 V3 校验。
+- 证据：`make verify` 退出 0；新增 1 项测试覆盖首帧 revision=1、轮询间隔内不重复、内容未变不重复、内容变化 revision=2、退订后停止。
+- 未测/差异：`STREAM_PTY` 真字节流、Handover/SwitchToTerminal、只读观察者/写入所有者与断线释放未做；`BridgeService::capture_screen` 的 tmux 端到端未测（需真实 tmux）。
+- 接力：C3 剩余（PTY 流与交接互斥），D1 剩余（CLI/静态资源/ctl），或 C2 的 Pi/OMP 驱动。

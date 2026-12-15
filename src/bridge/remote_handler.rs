@@ -405,9 +405,9 @@ impl RemoteHandler {
             ));
         }
         let plan = crate::bridge::remote_logic::plan_subscribe(&request.streams);
-        if plan.want_screen || plan.want_pty {
+        if plan.want_pty {
             return Err(crate::local_rpc::LocalError::unsupported(
-                "screen and pty subscriptions are not available in this adapter",
+                "pty subscriptions are not available in this adapter",
             ));
         }
         let handle = self
@@ -447,6 +447,11 @@ impl RemoteHandler {
             notify_only,
             permit,
         })
+    }
+
+    /// 抓取一次屏幕供 STREAM_SCREEN 订阅轮询（失败时该轮跳过）。
+    pub(super) fn capture_screen(&self, session_id: &str) -> Option<crate::frames::Screen> {
+        self.backend.capture_screen(session_id, 2000).ok()
     }
 
     fn disconnect_peer(&self, peer_id: &str) {
