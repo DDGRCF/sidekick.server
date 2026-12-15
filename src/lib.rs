@@ -39,6 +39,8 @@ pub mod net;
 pub mod noise;
 /// 离线推送：端点校验、限流与 ntfy 文案。
 pub mod push;
+/// Relay 服务骨架（HTTP 监听与 WS 升级）。
+pub mod relay;
 /// Bridge 侧出站 relay 连接状态机。
 pub mod relayclient;
 /// Relay 的 WSS 设备路由中心，对照基线 `internal/relayhub`。

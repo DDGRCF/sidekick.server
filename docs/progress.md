@@ -751,3 +751,11 @@
 - 验证：`make verify` 退出 0。新增 `tests/auth_dev_login.rs` 2 项：开关关闭/默认 dev 账号/管理员账号可访问 `/admin/users`、四种代理头与远程/伪造客户端拒绝。测试总数 566。
 - 未测/差异：`/ws/device` 仍返回 501（WebSocket 升级交给 relay 服务骨架）。
 - 下一项：relay 服务骨架（HTTP 监听 + WS 升级接线 `AuthServer` 与 `relayhub`）与 `bridge/service.rs` 实体。
+
+## 2026-12-14 · P5.48 Relay 服务骨架
+
+- 任务与基线：起始 HEAD 为 ae95a8d。对照 `cmd/sidekick-relay/main.go` 与 `relayhub.ServeGin` / `writeLoop` / `pingLoop` 之外的接线。
+- 实现：`src/relay/server.rs`（`RelayState`、`handle_connection`、`serve`、`WsPeerTransport` 写半部）。
+- 验证：`make verify` 退出 0。新增 `tests/relay_server.rs` 4 项：回环 HTTP `/auth/relay` 与未鉴权 WS 401、bridge/phone 双连接全链路（握手 ack、ping/pong、上线广播、二进制转发前缀改写、同类 4404 关闭）、握手类型不符 1008 关闭、坏令牌 401。测试总数 570。
+- 未测/差异：服务端主动心跳（20s ping / 25s pong 超时）未实现，仅依赖读超时；WS 单连接单读线程已实现但写并发靠 `Mutex<TcpStream>`（慢消费者关闭在 Hub 内已有 4429 判定，写侧 send 恒返回 true）。
+- 下一项：`bridge/service.rs` 实体（会话编排）与 bridge 主循环（relayclient 接入 Service）。
