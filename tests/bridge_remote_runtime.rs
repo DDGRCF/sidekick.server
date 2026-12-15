@@ -238,6 +238,20 @@ impl LocalBackend for RuntimeBackend {
         })
     }
 
+    fn switch_to_terminal(
+        &self,
+        request: &sidekick_core::frames::SwitchToTerminalRequest,
+    ) -> Result<sidekick_core::frames::SwitchToTerminalResponse, LocalError> {
+        self.record(&format!("switch_terminal:{}", request.session_id));
+        Ok(sidekick_core::frames::SwitchToTerminalResponse {
+            session: Some(Box::new(sidekick_core::frames::Session {
+                id: request.session_id.clone(),
+                live: true,
+                ..Default::default()
+            })),
+        })
+    }
+
     fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
         self.record("tool_quotas");
         vec![("codex".to_owned(), QuotaInfo::default())]
@@ -638,5 +652,31 @@ fn open_in_nvim_frame_reaches_backend() -> TResult {
             .iter()
             .any(|call| call == "open_in_nvim:codex:/tmp/ws")
     );
+    Ok(())
+}
+
+#[test]
+fn switch_to_terminal_frame_reaches_backend() -> TResult {
+    let backend = Arc::new(RuntimeBackend::default());
+    let handler = Arc::new(RemoteHandler::new("sidekick-bridge/0.1.0", backend.clone()));
+    let mut conn = RemoteConnection::new(handler, "peer-1");
+    assert!(conn.process_request(hello()).is_some());
+    match body_of(conn.process_request(frame(
+        2,
+        FrameBody::SwitchToTerminal(sidekick_core::frames::SwitchToTerminalRequest {
+            session_id: "s1".to_owned(),
+            cols: 80,
+            rows: 24,
+        }),
+    )))? {
+        FrameBody::SwitchToTerminalResp(response) => {
+            let session = response.session.ok_or("缺 session")?;
+            assert_eq!(session.id, "s1");
+            assert!(session.live);
+        }
+        other => return Err(format!("期望 SwitchToTerminalResp，得到 {other:?}").into()),
+    }
+    let calls = backend.calls.lock().map_err(|_| "calls")?.clone();
+    assert!(calls.iter().any(|call| call == "switch_terminal:s1"));
     Ok(())
 }

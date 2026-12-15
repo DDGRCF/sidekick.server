@@ -261,3 +261,12 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 - **写入**：提示 `{"type":"prompt","message":…,"streamingBehavior":"steer"}`；中断 `{"type":"abort"}`；UI 答复 `{"type":"extension_ui_response","id":…,"confirmed"|"value"|"cancelled"}`（由通用 `respond_once` 调用）。
 - **发现**：启动时依次发 `get_available_thinking_levels`、`get_available_models`、`get_state`，把思考级别、模型列表（含 provider/推理/efforts）与当前模型写回会话配置，`sessionId` 绑定为对话；请求通过 `response_key` 按 id 关联。
 - **未完成**：stats/context usage 刷新、扩展注入（`pi-sidekick-rpc.ts`）、`/compact` 与旁白命令的特殊处理、工具结果块配对、idle settle；需要真实 `pi`/`omp` 进程验证。
+
+## C3 切换到终端（第五部分）
+
+复现：`SwitchToTerminal` 之前落到 `_ => unsupported`，App 无法把 headless RPC 会话变成可 attach 的原生终端。
+
+- **契约**：`LocalBackend::switch_to_terminal`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `SwitchToTerminalResp`。
+- **已是终端会话**：若 `list_sessions` 里存在同 id 的非 live 会话，直接返回现状，不重启。
+- **热切换**：live Agent 正在运行 → `UNAVAILABLE`（切换会杀进程，不能静默丢弃本轮）；否则校验工具与工作区，停止 RPC 进程并从登记中移除，再用交互式命令（codex `resume`、claude `--resume`、pi `--session`、omp `--resume`）在 tmux 里重建会话并返回。
+- **未完成**：`waitWriterLockReleased` 的 etc/锁等待、`PtyAttachCounts` 本地 attach 计数、远端观察者与写入所有者模型、审计动作；tmux 端到端需要真实 tmux。

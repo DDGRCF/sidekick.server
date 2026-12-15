@@ -1434,6 +1434,77 @@ impl LocalBackend for BridgeService {
         })
     }
 
+    fn switch_to_terminal(
+        &self,
+        request: &crate::frames::SwitchToTerminalRequest,
+    ) -> Result<crate::frames::SwitchToTerminalResponse, LocalError> {
+        let sid = request.session_id.trim();
+        if sid.is_empty() {
+            return Err(LocalError::invalid("session_id is required"));
+        }
+        let (cols, rows) =
+            crate::bridge::pty_stream::clamp_pty_dimensions(request.cols, request.rows);
+        // 已经是终端会话：直接返回现状，不重启。
+        if let Ok(sessions) = self.list_sessions()
+            && let Some(session) = sessions
+                .into_iter()
+                .find(|session| session.id == sid && !session.live)
+        {
+            return Ok(crate::frames::SwitchToTerminalResponse {
+                session: Some(Box::new(session)),
+            });
+        }
+        let agent = { lock(&self.agents).get(sid).cloned() };
+        let Some(agent) = agent else {
+            return Err(LocalError::not_found("session not found"));
+        };
+        let session = agent.agent().session();
+        if session.config().is_running {
+            return Err(LocalError::unavailable(
+                "会话正在运行，等本轮结束后再切换终端（切换会重启 agent 进程）",
+            ));
+        }
+        let tool = session.tool();
+        if !self.config.validate_tool(&tool) {
+            return Err(LocalError::forbidden("tool is not allowlisted"));
+        }
+        let home = crate::home_from_env();
+        let workspace = self
+            .resolve_workspace(&session.cwd(), &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+        let conversation = session.conversation_id();
+        // 热切换是进程接力：先停掉 RPC 进程，再用交互式命令重建终端会话。
+        session.close("switched to terminal", Self::now_ms());
+        lock(&self.agents).remove(sid);
+        let (program, args) = terminal_command(&tool, &conversation);
+        let mut cmd = vec![program];
+        cmd.extend(args);
+        let started = self
+            .mux
+            .start(&crate::mux::StartSpec {
+                sid: sid.to_owned(),
+                cwd: workspace.to_string_lossy().into_owned(),
+                cmd,
+                env: crate::bridge::pty_stream::pty_attach_env(&[])
+                    .into_iter()
+                    .map(|(key, value)| (key, Some(value)))
+                    .collect(),
+                mux_focus: false,
+                cols,
+                rows,
+            })
+            .map_err(Self::map_mux_error)?;
+        let _ = started;
+        let session = self
+            .list_sessions()?
+            .into_iter()
+            .find(|session| session.id == sid)
+            .ok_or_else(|| LocalError::internal("started terminal session not found"))?;
+        Ok(crate::frames::SwitchToTerminalResponse {
+            session: Some(Box::new(session)),
+        })
+    }
+
     fn validate_tool(&self, tool: &str) -> bool {
         self.config.validate_tool(tool)
     }
@@ -1520,6 +1591,23 @@ fn live_session(
         .filter(|a| !a.is_closed())
         .map(|a| a.session())
         .find(|s| s.tool() == tool && s.conversation_id() == conv)
+}
+
+fn terminal_command(tool: &str, conversation: &str) -> (String, Vec<String>) {
+    let resume_args = |flag: &str| {
+        if conversation.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![flag.to_owned(), conversation.trim().to_owned()]
+        }
+    };
+    match tool {
+        "codex" => ("codex".to_owned(), resume_args("resume")),
+        "claude" => ("claude".to_owned(), resume_args("--resume")),
+        "pi" => ("pi".to_owned(), resume_args("--session")),
+        "omp" => ("omp".to_owned(), resume_args("--resume")),
+        other => (other.to_owned(), Vec::new()),
+    }
 }
 
 fn launch_command(

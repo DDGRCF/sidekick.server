@@ -587,6 +587,15 @@ pub trait LocalBackend: Send + Sync {
             "session handover is not available in this backend",
         ))
     }
+    /// 把 headless 会话切换到终端 TUI（SwitchToTerminal）。
+    fn switch_to_terminal(
+        &self,
+        _request: &crate::frames::SwitchToTerminalRequest,
+    ) -> Result<crate::frames::SwitchToTerminalResponse, LocalError> {
+        Err(LocalError::unsupported(
+            "terminal switch is not available in this backend",
+        ))
+    }
     /// rpc 句柄查询（rpc_watch/rpc_result/rpc_send 守卫）。
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None

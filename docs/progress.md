@@ -1012,3 +1012,11 @@
 - 证据：`make verify` 退出 0；新增 1 项测试（discovery 回复 → 模型/级别/对话绑定），`runtime_pi` 共 4 项通过。
 - 未测/差异：stats/context usage、扩展注入、`/compact` 与旁白、工具结果配对、idle settle 未做。
 - 接力：C2 剩余（stats/额度）；B2 WSS/TLS；D2 验收。
+
+## 2026-12-15 · C3 切换到终端
+
+- 身份：任务 C3（第五部分），起点提交 a2f895e。修改文件：`src/local_rpc.rs`、`src/bridge/service.rs`、`src/bridge/remote_handler.rs`、`tests/{bridge_switch_terminal,bridge_remote_runtime}.rs`、`docs/{design-v3,progress,agent-handoff}.md`、`CHANGELOG.md`。
+- 设计：`SwitchToTerminal` 先返回已存在的终端会话；live 会话运行中 `UNAVAILABLE`，否则停 RPC、校验工具/工作区，用交互式命令在 tmux 重建并返回。
+- 证据：`make verify` 退出 0；新增 2 项测试（空 id/未知会话、帧路由）。
+- 未测/差异：写锁等待、attach 计数、观察者/所有者、审计未做；tmux 端到端需真实 tmux。
+- 接力：所有者模型、B2 WSS/TLS、D2 验收。

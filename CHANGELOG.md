@@ -6,6 +6,8 @@
 
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
+- C3：切换到终端。`SwitchToTerminal` 经 `LocalBackend` 到 `BridgeService`：已是终端会话直接返回；live 会话运行中返回 `UNAVAILABLE`，否则校验工具/工作区后停止 RPC 进程并用交互式命令（codex resume、claude --resume、pi --session、omp --resume 按工具）在 tmux 重建。判据见 [设计文档](docs/design-v3.md#c3-切换到终端第五部分)。
+
 - C2：Pi RPC 发现。启动时查询 `get_available_thinking_levels`/`get_available_models`/`get_state`，把思考级别、模型列表与当前模型写回配置，`sessionId` 绑定对话；`response_key` 按 id 关联响应。判据见 [设计文档](docs/design-v3.md#c2-pioomp-原生驱动)。
 
 - C2：Pi/OMP 原生驱动。新增 `src/runtime/pi.rs`：`PiDriver` 翻译 Pi RPC 事件（agent/message/命令/UI 请求），`PiSession` 编排提示与中断；`BridgeService` 的 `pi`/`omp` 启动改走 `--mode rpc`（omp 按运行时模式映射 `--approval-mode`），`ManagedAgent` 增加 Pi 分支。判据见 [设计文档](docs/design-v3.md#c2-pioomp-原生驱动)。
