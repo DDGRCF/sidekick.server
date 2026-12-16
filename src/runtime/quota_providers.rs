@@ -60,6 +60,7 @@ pub fn fetch_for_tool(
 /// 每个工具的 TTL（毫秒）与失败退避（毫秒）。
 pub fn cache_policy(tool: &str) -> Option<(i64, i64)> {
     let ttl_secs = match canonical_tool(tool).as_str() {
+        "codex" | "omp" | "antigravity" => 60,
         "opencode" => OPENCODE_TTL_SECS,
         "devin" => DEVIN_TTL_SECS,
         "claude" => CLAUDE_TTL_SECS,
@@ -168,5 +169,42 @@ pub fn data_dirs(tool: &str, home: &Path) -> Vec<PathBuf> {
         "claude" => vec![crate::runtime::quota_claude::credentials_path(home)],
         "grok" => crate::runtime::quota_acp::binary_candidates(home),
         _ => Vec::new(),
+    }
+}
+
+/// CLI 使用量查询有独立时限和输出上限，不传入聊天内容。
+pub(crate) fn cli_quota(tool: &str, model: &str, now: i64) -> Option<QuotaInfo> {
+    use crate::runtime::usage;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let (binary, limit) = match tool {
+        "omp" => ("omp", usage::OMP_USAGE_TIMEOUT),
+        "antigravity" => ("agy", usage::AGY_USAGE_TIMEOUT),
+        _ => return None,
+    };
+    let mut child = Command::new("timeout")
+        .args([
+            "-k",
+            "1s",
+            &limit.as_secs().to_string(),
+            binary,
+            "usage",
+            "--json",
+        ])
+        .current_dir(default_home())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut raw = Vec::new();
+    const MAX: u64 = 1024 * 1024;
+    let read = child.stdout.take()?.take(MAX + 1).read_to_end(&mut raw);
+    if !child.wait().ok()?.success() || read.ok()? as u64 > MAX {
+        return None;
+    }
+    match tool {
+        "omp" => usage::parse_omp_usage_json(&raw, model, now),
+        _ => usage::parse_antigravity_usage_json(&raw, model, now),
     }
 }

@@ -63,7 +63,10 @@ impl CurlTransport {
     /// 生成 curl 参数（单独暴露便于测试）。
     pub fn args(request: &HttpRequest) -> Vec<String> {
         let mut args = vec![
+            "--disable".to_owned(),
             "-sS".to_owned(),
+            "--max-filesize".to_owned(),
+            request.max_body_bytes.to_string(),
             "--max-time".to_owned(),
             request.timeout_secs.max(1).to_string(),
             "--write-out".to_owned(),
@@ -71,11 +74,13 @@ impl CurlTransport {
             "-X".to_owned(),
             request.method.to_uppercase(),
         ];
-        for (name, value) in &request.headers {
-            args.push("-H".to_owned());
-            args.push(format!("{name}: {value}"));
-        }
-        if request.body.is_some() {
+        if request.body.is_none() {
+            args.extend(["--header".to_owned(), "@-".to_owned()]);
+        } else {
+            for (name, value) in &request.headers {
+                args.push("-H".to_owned());
+                args.push(format!("{name}: {value}"));
+            }
             args.push("--data-binary".to_owned());
             args.push("@-".to_owned());
         }
@@ -96,16 +101,25 @@ impl HttpTransport for CurlTransport {
             .args(Self::args(request))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if request.body.is_some() {
-            command.stdin(Stdio::piped());
-        }
+        // GET 的授权头与 POST 的凭据正文只经 stdin 传递。
+        let payload = if let Some(body) = &request.body {
+            body.clone()
+        } else {
+            let mut headers = Vec::new();
+            for (name, value) in &request.headers {
+                if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+                    return Err("invalid header".to_owned());
+                }
+                writeln!(&mut headers, "{name}: {value}").map_err(|e| e.to_string())?;
+            }
+            headers
+        };
+        command.stdin(Stdio::piped());
         let mut child = command
             .spawn()
             .map_err(|error| format!("{binary}: {error}"))?;
-        if let Some(body) = &request.body
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            let _ = stdin.write_all(body);
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&payload);
         }
         let output = child
             .wait_with_output()

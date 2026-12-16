@@ -95,7 +95,12 @@ impl RemoteHandler {
                 } else {
                     Vec::new()
                 };
-                Some(self.backend.list_sessions().map(|sessions| {
+                let sessions = if request.quotas_only {
+                    Ok(Vec::new())
+                } else {
+                    self.backend.list_sessions()
+                };
+                Some(sessions.map(|sessions| {
                     reply_frame(
                         reply_to,
                         self.next_event_id(),

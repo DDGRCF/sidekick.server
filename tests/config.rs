@@ -378,7 +378,7 @@ fn default_paths_and_expand_home() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_eq!(
         default_bridge_socket_path_with("/run/user/1000", "/tmp", 1000).to_string_lossy(),
-        "/run/user/1000/sidekick-bridge.sock"
+        "/run/user/1000/oms-v3/bridge.sock"
     );
     assert_eq!(
         default_bridge_socket_path_with("", "/tmp", 1000).to_string_lossy(),

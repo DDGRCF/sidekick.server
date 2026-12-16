@@ -295,7 +295,7 @@ V3 中 Pi 的 ModelOption.id、SessionConfig.model 和选择请求都使用 prov
 
 - Pi、OMP 在启动、恢复和切换模型时使用有截止时间的 get_session_stats，读取 contextUsage；流式阶段只在 assistant 消息结束时更新用量。不能把会话累计 tokens 当成当前上下文。
 - Codex 使用当前线程的 tokenUsage.last；Claude 使用最近 assistant 的输入与缓存，result 中的 modelUsage 提供窗口，不累加多个工具轮次。
-- ACP 的 usage_update 经同一条路径推送，session/load 接受用量、跳过重复消息。恢复时只从已验证的历史句柄补缺，在线数据优先。JSONL 仅读末尾 256 KiB，OpenCode 只查该会话最近的记录。没有后台轮询。
+- ACP 的 usage_update 经同一条路径推送，session/load 接受用量、跳过重复消息。恢复时只从已验证的历史句柄补缺，在线数据优先。JSONL 先读末尾 256 KiB，Codex 缺失时最多回看末尾 2 MiB，OpenCode 只查该会话最近的记录。没有后台轮询。
 
 ### Bridge 内存与流式路径
 
@@ -350,3 +350,22 @@ Android 打开已有历史时先请求 attach_existing，只有该请求返回 N
 NativeStart.source_terminal_id 绑定实际终端。Pi Free 通过受控扩展按实例发布会话号、是否有记录及忙闲，禁止采集终端正文。Bridge 校验来源、工具、目录和活动状态，先准备 RPC，再核对来源，成功才关闭原终端。禁止自动按同目录猜测其他历史。空会话不复用不存在的历史。模型目录延后发现，保留首次身份确认；可选任务每个会话最多一个，共用启动截止时间，关闭会话中止等待。
 
 Pi 扩展通知附带 id 但不要求回复。旧驱动把 notify 等通知当作问题，select 只读取对象选项且写入审批列表，自定义输入开头多出分隔符。验证必须覆盖字符串选项、纯文本回复、无响应通知以及确认对话框。仅按扩展明确的四个交互方法建立待答请求，复用现有卡片，保留工具自身的提问记录。
+
+### 运行指标与工具详情
+
+上下文属于会话，只从当前线程的最近一次用量或该会话的转录恢复。缺少窗口时传实际 token 数和未知百分比。账户额度属于工作站工具，优先消费 Codex 主账户通知，按请求在后台复用已连接的 Agent 或已有 Provider，合并并发刷新并限制失败重试。失败保留最近的真实快照，不从模型名称推测套餐。只查询额度时跳过会话枚举。每次快照按观测时间合并，经 Config 更新会话并供列表读取。读取配置不应重置草稿或活跃状态。
+
+展开状态由 App 用户交互控制。Codex 和 Claude 终态结果按调用 ID 更新原记录，空输出也能完成。ACP 增量结果保持运行直至显式完成。
+
+| Agent | 会话上下文 | 额度与套餐 |
+| --- | --- | --- |
+| Codex | 当前线程最近请求和恢复记录 | 账户事件、按当前线程读取限额，缺套餐时只读查询账户 |
+| Claude | assistant 用量和 modelUsage | 复用 CLI 现有访问令牌，过期时仅显示已知套餐，由 CLI 管理令牌轮换 |
+| OpenCode | ACP 用量和会话历史 | 仅 OpenCode Go 额度源，套餐取服务显式返回的 plan |
+| Pi | RPC 会话统计和消息结束事件 | 未提供跨供应商统一账户接口 |
+| OMP | Pi RPC | 限时读取 usage --json |
+| Antigravity | ACP 用量和转录 | 限时读取 agy usage --json |
+| Grok、Devin | ACP 用量 | 分别读取 ACP 账单和用户状态 |
+| 其他 ACP 驱动 | 依赖 usage_update | 未提供账户接口时不显示套餐和额度 |
+
+同工具在一个工作站内共享额度，默认有效期 60 秒。失败至少退避 15 秒，Grok 退避 30 秒。账户查询不触发新对话。不同账号并行使用同一工具时，此粒度无法区分账号。

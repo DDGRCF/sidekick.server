@@ -3,6 +3,7 @@
 //! 这里先将既有历史注册表接到本地控制面。协议字段、socket 路径与现有命令名保持不变。
 
 mod pi_terminal;
+mod quotas;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -115,6 +116,7 @@ impl ManagedAgent {
 pub struct BridgeService {
     config: BridgeConfig,
     history: Registry,
+    quotas: crate::runtime::quota_providers::ProviderQuotas,
     mux: Tmux,
     state_dir: PathBuf,
     agents: Mutex<HashMap<String, ManagedAgent>>,
@@ -155,6 +157,7 @@ impl BridgeService {
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
             config,
             history: Registry::new(tool_configs),
+            quotas: crate::runtime::quota_providers::ProviderQuotas::new(Arc::new(Self::now_ms)),
             agents: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashMap::new()),
             media,
@@ -364,7 +367,12 @@ impl BridgeService {
 }
 
 impl LocalBackend for BridgeService {
+    fn tool_quotas(&self) -> Vec<(String, crate::frames::QuotaInfo)> {
+        self.quota_snapshots(true).into_iter().collect()
+    }
+
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
+        let quotas = self.quota_snapshots(false);
         let workspaces =
             crate::bridge::service_logic::proto_workspaces(&self.workspaces_snapshot());
         let tools = self
@@ -375,12 +383,13 @@ impl LocalBackend for BridgeService {
                 name: tool.clone(),
                 installed: executable_available(&binary_for_tool(tool)),
                 structured_history: self.history.supports_structured(tool),
-                ..Default::default()
+                quota: quotas.get(tool).cloned().map(Box::new),
             })
             .collect();
         let mut capabilities = vec![
             "history".to_owned(),
             "rpc_runtime".to_owned(),
+            "session_config".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
         if executable_available(self.mux.binary_path()) && executable_available("setsid") {
@@ -829,7 +838,11 @@ impl LocalBackend for BridgeService {
     fn session_config(&self, id: &str) -> Result<crate::frames::SessionConfig, LocalError> {
         let agent = { lock(&self.agents).get(id).cloned() };
         match agent {
-            Some(agent) => Ok(agent.agent().session().config()),
+            Some(agent) => {
+                let runtime = agent.agent();
+                self.refresh_quota(&runtime);
+                Ok(runtime.session().config())
+            }
             None => Err(LocalError::not_found("session not found")),
         }
     }
@@ -853,17 +866,7 @@ impl LocalBackend for BridgeService {
                 .map_err(Self::map_runtime_error);
         }
         let session = agent.agent().session();
-        let mut config = session.config();
-        if !model.trim().is_empty() {
-            config.model = model.trim().to_owned();
-        }
-        if !thinking.trim().is_empty() {
-            config.thinking_level = thinking.trim().to_owned();
-        }
-        if runtime_mode != crate::frames::RuntimeMode::Unspecified {
-            config.runtime_mode = runtime_mode;
-        }
-        session.update_config(config.clone(), Self::now_ms());
+        let config = session.configure(model.trim(), thinking.trim(), runtime_mode, Self::now_ms());
         Ok(config)
     }
 

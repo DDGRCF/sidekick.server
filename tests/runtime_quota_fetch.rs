@@ -482,3 +482,23 @@ fn grok_fetch_requires_binary_and_parses_reply() -> TResult {
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn authorization_stays_out_of_get_arguments() {
+    let args = CurlTransport::args(&HttpRequest {
+        method: "GET".into(),
+        headers: vec![("Authorization".into(), "Bearer demo".into())],
+        ..Default::default()
+    });
+    assert!(!args.join(" ").contains("Bearer demo"));
+    assert!(args.iter().any(|arg| arg == "@-"));
+}
+
+#[test]
+fn opencode_reports_only_explicit_plan_and_measured_windows() {
+    let info = sidekick_core::runtime::quota_opencode::parse_usage_json(
+        br#"{"plan":"go","usage":{"rolling":{"percent":12},"weekly":{}}}"#,
+        1,
+    );
+    assert!(info.is_some_and(|q| q.plan == "go" && q.windows.len() == 1));
+}

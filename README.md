@@ -1,12 +1,12 @@
-# Sidekick Server · Rust 实验分支
+# Sidekick Server · Rust
 
-Rust 实验分支与新 App 使用 V3。开发前先读[协议与模块设计](docs/design-v3.md)。Go 主线和生产连接独立运行。历史 570 项验证属于升级前的基线。Bridge 与 Relay 已有入口，真实设备联调尚未完成。
+主仓库、Android 与服务端以 `rust` 分支和 V3 协议为准。Go 已冻结。开发前先读[协议与模块设计](docs/design-v3.md)和[当前进度](docs/progress.md)。
 
 下一位 Agent 请从[剩余任务与接手顺序](docs/agent-handoff.md)开始，先核对工作树。
 
 ## 实验连接
 
-独立 Android 分支为 experiment/rust-v3。参阅 [Docker 与手机浏览验收](docs/verification.md#docker-与手机浏览验收)。
+Android 子模块使用 rust 分支。参阅 [Docker 与手机浏览验收](docs/verification.md#docker-与手机浏览验收)。
 
 默认 serve 仅监听本地 socket。使用 `serve --config /tmp/sk-lab/config.toml --socket /tmp/sk-lab/bridge.sock --relay-dir /tmp/sk-lab/identity` 显式启用回环 Relay。要求配置中的 relay_url 和已登记设备一致，例如 `ws://127.0.0.1:8080`。仅使用隔离环境已配对设备，目录格式见[出站连接设计](docs/design-v3.md#r36-出站连接)。当前没有 WSS 或自动令牌刷新。
 
@@ -94,7 +94,7 @@ make verify
 
 ## 分支边界
 
-- 后端仓库为 `sidekick.server`，实验分支为 `experiment/rust`。Go 对照提交固定为 `a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3`。使用完整 Git 历史，避免在实验目录切回 master。
+- 后端仓库为 `sidekick.server`，当前分支为 `rust`。Go 对照提交固定为 `a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3`。使用完整 Git 历史，避免在实验目录切回 master。
 - 当前树只使用 Rust 编写程序。保留 [应用协议](proto/sidekick/v1/remote.proto)、[SQL](migrations/)、[固定样本](fixtures/) 和构建配置。协议里的 go_package 是生成器元数据。Go、旧管理端和部署脚本仅在基线历史里。
 - Android、Neovim 及外部 Agent 不迁移。管理端的功能和 Pi 扩展的行为仍须验收。无法纯 Rust 实现时记录阻塞，不能隐式调用旧服务。
 - 本分支通过独立工作树开发。不要改父项目的子模块指针、生产服务、密钥或真实用户数据。

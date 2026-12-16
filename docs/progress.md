@@ -1,6 +1,12 @@
 # 进度与交接
 
-基线为 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3。分支为 experiment/rust。
+当前分支为 `rust`，迁移前 Go 对照基线为 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3。
+
+## 2026-12-17　会话用量与工具状态
+
+以 1fb198c 为起点。原有 Codex 限额通知未转发，后端额度入口返回空列表，空输出命令跳过收尾。修复与观测范围见 [运行指标与工具详情](design-v3.md#运行指标与工具详情)。配套 Android f5a7a2f 为正式版 0.3.2。
+
+通过 make verify 655 项、隔离 Docker 646 项、发布二进制容器启动检查。发布 Bridge SHA-256 前缀 8c723ee4。原始日志在本机临时目录 `/tmp/oms-clean.v3JyOLQo` 的 final-verify.log、docker-test.log、docker-release.log。未经真实计费接口和手机实测。仅授权切换本机 Bridge，Relay 和实验容器不变，部署结果以用户服务和切换日志为准。
 
 ## 当前交接（2026-12-16）
 2026-12-17 00:18 切换结果 CUTOVER_OK。Rust Bridge ca6284cf、Relay 5778e36f，设备握手成功，原 Go Relay 已停用，旧 Bridge 已冻结并定时退出。

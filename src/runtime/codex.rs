@@ -161,8 +161,9 @@ impl CodexDriver {
             .and_then(Value::as_str)
             .or_else(|| thread.get("threadId").and_then(Value::as_str))?;
         self.thread_id = id.to_owned();
-        if let Some(model) = thread
+        if let Some(model) = result
             .get("model")
+            .or_else(|| thread.get("model"))
             .and_then(Value::as_str)
             .filter(|model| !model.is_empty())
         {
@@ -361,10 +362,18 @@ impl CodexDriver {
                         let is_error = item
                             .get("status")
                             .and_then(Value::as_str)
-                            .map(|status| status.eq_ignore_ascii_case("failed"))
+                            .map(|status| {
+                                matches!(status, "failed" | "declined" | "cancelled" | "canceled")
+                            })
                             .unwrap_or(false)
+                            || item["exitCode"].as_i64().is_some_and(|code| code != 0)
                             || item.get("error").is_some_and(|error| !error.is_null());
-                        if call_id.is_empty() || (output.is_empty() && !is_error) {
+                        if call_id.is_empty()
+                            || self.calls.get(&call_id) == Some(&true)
+                            || (output.is_empty()
+                                && !is_error
+                                && !self.calls.contains_key(&call_id))
+                        {
                             return;
                         }
                         self.calls.insert(call_id.clone(), true);
@@ -507,6 +516,9 @@ impl CodexSession {
             ));
         };
         agent.session().set_conversation_id(&bound, 0);
+        if let Some(model) = response["result"]["model"].as_str() {
+            agent.session().update_activity(false, model, 0);
+        }
         Ok(std::sync::Arc::new(Self { agent, timeout }))
     }
 
@@ -725,7 +737,11 @@ impl Driver for CodexDriver {
                     }
                     let usage = &params["tokenUsage"];
                     let last = &usage["last"];
-                    if let Some(used) = last["totalTokens"].as_u64() {
+                    if let Some(used) = last["totalTokens"].as_u64().or_else(|| {
+                        last["inputTokens"].as_u64().map(|input| {
+                            input.saturating_add(last["outputTokens"].as_u64().unwrap_or_default())
+                        })
+                    }) {
                         let window = usage["modelContextWindow"].as_u64().unwrap_or_default();
                         events.push(DriverEvent::Context(Box::new(
                             crate::frames::ContextUsage {
@@ -779,6 +795,7 @@ impl Driver for CodexDriver {
                         )];
                     }
                     let failed = method == "turn/failed";
+                    self.calls.clear();
                     self.turn_id.clear();
                     self.status.clear();
                     events.push(DriverEvent::Draft(Box::new(StreamingDraft {
@@ -852,6 +869,9 @@ impl Driver for CodexDriver {
                 }
                 "account/rateLimits/updated" => {
                     self.rate_limits = Some(params.clone());
+                    if let Some(quota) = super::usage::codex_quota(&params["rateLimits"], now_ms) {
+                        events.push(DriverEvent::Quota(Box::new(quota)));
+                    }
                 }
                 "thread/model/updated" => {
                     if let Some(model) = params.get("model").and_then(Value::as_str) {
@@ -873,4 +893,51 @@ impl Driver for CodexDriver {
     fn encode_interrupt(&mut self) -> Option<String> {
         self.interrupt_line(0)
     }
+}
+
+/// 在已有 app-server 进程内读取当前线程所属账户。不使用主动令牌刷新。
+/// 只允许后台限频任务调用，不能放到处理 stdout 的线程中。
+pub fn read_account_quota(
+    agent: &super::AgentSession,
+    now: i64,
+) -> Option<crate::frames::QuotaInfo> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let read = |method: &str, params: Value| -> Option<Value> {
+        let timeout = Duration::from_secs(5).checked_sub(started.elapsed())?;
+        let id = agent.next_request_id();
+        let line = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+        agent.rpc_request(&line, id, timeout).ok()
+    };
+    let session = agent.session();
+    let limits = read(
+        "account/rateLimits/read",
+        json!({
+            "threadId": session.conversation_id(), "excludeResetCreditDetails": true
+        }),
+    )?;
+    let mut quota =
+        super::usage::codex_quota(&limits["result"]["rateLimits"], now).unwrap_or_else(|| {
+            crate::frames::QuotaInfo {
+                updated_unix_ms: now,
+                ..Default::default()
+            }
+        });
+    if quota.plan.is_empty()
+        && let Some(account) = read("account/read", json!({"refreshToken":false}))
+        && let Some(plan) = account["result"]["account"]["planType"].as_str()
+    {
+        quota.plan = plan.trim().to_owned();
+    }
+    if quota.windows.is_empty() && quota.summary.is_empty() {
+        if quota.plan.is_empty() {
+            return None;
+        }
+        if let Some(current) = session.config().quota
+            && current.plan == quota.plan
+        {
+            return None;
+        }
+    }
+    Some(quota)
 }

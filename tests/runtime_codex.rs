@@ -331,6 +331,8 @@ fn boot_observed(
                 tx.send(value.clone()).map_err(|err| err.to_string())?;
             }
             let reply = match method.as_str() {
+                "account/rateLimits/read" if value["params"]["threadId"] == "thr-new" => Some(serde_json::json!({"id":id,"result":{"rateLimits":{"primary":{"usedPercent":18,"windowDurationMins":300}}}}).to_string()),
+                "account/read" if value["params"]["refreshToken"] == false => Some(serde_json::json!({"id":id,"result":{"account":{"planType":"pro"}}}).to_string()),
                 "initialize" => Some(format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"
                 )),
@@ -517,6 +519,75 @@ fn compact_command_waits_for_native_completion() -> TResult {
         }
     }
     assert_eq!(agent.session().messages(0, 0).len(), 3);
+    session.close("done");
+    Ok(())
+}
+
+#[test]
+fn live_usage_and_quota_are_independent_and_survive_wire_roundtrip() -> TResult {
+    use sidekick_core::frames::SessionConfig;
+    let (session, _responder) = boot("")?;
+    let agent = session.agent();
+    let mut driver = driver();
+    for (ms, line) in [
+        (
+            20,
+            r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"plus","primary":{"windowDurationMins":300,"usedPercent":12,"resetsAt":100},"secondary":{"windowDurationMins":10080,"usedPercent":75}}}}"#,
+        ),
+        (
+            21,
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","tokenUsage":{"last":{"totalTokens":300},"modelContextWindow":1000}}}"#,
+        ),
+        (
+            22,
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","tokenUsage":{"last":{"inputTokens":350,"outputTokens":50}}}}"#,
+        ),
+        (
+            19,
+            r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"old"}}}"#,
+        ),
+    ] {
+        agent.apply(driver.on_json(serde_json::from_str(line)?, ms), ms);
+    }
+    let cfg = SessionConfig::decode(&agent.session().config().encode())?;
+    let quota = cfg.quota.ok_or("缺少额度")?;
+    assert_eq!(quota.plan, "plus");
+    assert_eq!(quota.windows.len(), 2);
+    assert_eq!(quota.windows[0].resets_at_unix_sec, 100);
+    assert_eq!(quota.windows[1].used_percent, 75);
+    assert_eq!(cfg.context_usage.ok_or("缺少上下文")?.percent, 40);
+    session.close("done");
+    Ok(())
+}
+
+#[test]
+fn silent_completion_closes_original_call_once() -> TResult {
+    let (session, _responder) = boot("")?;
+    let agent = session.agent();
+    let mut driver = driver();
+    let start = r#"{"method":"item/started","params":{"item":{"id":"c","type":"commandExecution","command":"true"}}}"#;
+    let done = r#"{"method":"item/completed","params":{"item":{"id":"c","type":"commandExecution","exitCode":0,"aggregatedOutput":""}}}"#;
+    for line in [start, done, done] {
+        agent.apply(driver.on_line(line), 1);
+    }
+    let messages = agent.session().messages(0, 10);
+    assert_eq!(messages.len(), 2);
+    assert!(
+        matches!(&messages[0].parts[0],Part::ToolCall(call) if call.status == ToolCallStatus::Completed)
+    );
+    assert!(matches!(&messages[1].parts[0],Part::ToolResult(result) if !result.is_error));
+    session.close("done");
+    Ok(())
+}
+
+#[test]
+fn cold_account_read_uses_thread_and_fills_missing_plan() -> TResult {
+    let (session, _responder) = boot("")?;
+    let info = sidekick_core::runtime::codex::read_account_quota(&session.agent(), 123)
+        .ok_or("missing quota")?;
+    assert_eq!(info.plan, "pro");
+    assert_eq!(info.windows[0].used_percent, 18);
+    assert_eq!(info.updated_unix_ms, 123);
     session.close("done");
     Ok(())
 }

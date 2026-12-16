@@ -82,7 +82,7 @@ pub fn parse_usage_json(raw: &[u8], updated_unix_ms: i64) -> Option<QuotaInfo> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
-            percent: entry.get("percent").and_then(Value::as_f64).unwrap_or(0.0),
+            percent: entry.get("percent")?.as_f64()?,
             resets_at: entry
                 .get("resetsAt")
                 .and_then(Value::as_str)
@@ -107,14 +107,20 @@ pub fn parse_usage_json(raw: &[u8], updated_unix_ms: i64) -> Option<QuotaInfo> {
     push(read_window("rolling"), "5h", 5 * 60);
     push(read_window("weekly"), "7d", 7 * 24 * 60);
     push(read_window("monthly"), "30d", 30 * 24 * 60);
-    if windows.is_empty() {
+    let plan = parsed["plan"]
+        .as_str()
+        .or_else(|| parsed["usage"]["plan"].as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if windows.is_empty() && plan.is_empty() {
         return None;
     }
     // 按消耗排序，最紧张的最前：紧凑界面只渲染 Windows[0]，接近闲置的 5h
     // 不能盖住已经打满的月度额度。用量相同时短窗口在前（稳定排序）。
     windows.sort_by_key(|window| -window.used_percent);
     Some(QuotaInfo {
-        plan: String::new(),
+        plan,
         windows,
         summary: String::new(),
         updated_unix_ms,

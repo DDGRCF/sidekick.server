@@ -662,6 +662,31 @@ fn with_parts(current: &Message, parts: Vec<Part>) -> Message {
     }
 }
 
+fn finish_call_locked(inner: &mut Inner, result: &crate::frames::ToolResultPart, now_ms: i64) {
+    use crate::frames::ToolCallStatus::{Completed, Failed, Pending, Running};
+    let Some((index, old)) = inner.messages.iter().enumerate().rev().find(|(_, msg)| {
+        msg.conversation_id == inner.conversation_id
+            && msg
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::ToolCall(c) if c.call_id == result.call_id))
+    }) else {
+        return;
+    };
+    let mut updated = old.clone();
+    for part in &mut updated.parts {
+        if let Part::ToolCall(call) = part
+            && call.call_id == result.call_id
+            && matches!(call.status, Running | Pending)
+        {
+            call.status = if result.is_error { Failed } else { Completed };
+        }
+    }
+    if updated != *old && replace_locked(inner, index, updated, now_ms).is_none() {
+        require_history(inner);
+    }
+}
+
 fn replace_locked(
     inner: &mut Inner,
     index: usize,
@@ -861,7 +886,7 @@ impl SingleSession {
     ///
     /// 迟到的旧快照（`updated_unix_ms` 更小）会被丢弃，避免面板被改回旧值。
     /// 返回是否真的写入。
-    pub fn set_quota(&self, quota: crate::frames::QuotaInfo) -> bool {
+    pub fn set_quota(&self, mut quota: crate::frames::QuotaInfo) -> bool {
         let mut inner = lock(&self.inner);
         if inner.closed {
             return false;
@@ -870,6 +895,15 @@ impl SingleSession {
             && existing.updated_unix_ms >= quota.updated_unix_ms
         {
             return false;
+        }
+        if let Some(existing) = &inner.config.quota {
+            if quota.plan.is_empty() {
+                quota.plan.clone_from(&existing.plan);
+            }
+            if quota.plan == existing.plan && quota.windows.is_empty() && quota.summary.is_empty() {
+                // 仅有套餐的刷新不能清掉同一套餐已有的实时用量。
+                return false;
+            }
         }
         inner.config.quota = Some(Box::new(quota));
         let config = inner.config.clone();
@@ -934,6 +968,14 @@ impl SingleSession {
             usage.percent =
                 crate::runtime::usage::compute_context_percent(usage.used_tokens, usage.max_tokens);
         }
+        if usage.max_tokens == 0
+            && inner.tool == "codex"
+            && let Some(current) = inner.config.context_usage.as_ref()
+        {
+            usage.max_tokens = current.max_tokens;
+            usage.percent =
+                crate::runtime::usage::compute_context_percent(usage.used_tokens, usage.max_tokens);
+        }
         inner.config.context_usage = Some(usage);
         let snapshot = inner.config.clone();
         emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
@@ -964,6 +1006,32 @@ impl SingleSession {
         }
         let snapshot = cfg.clone();
         emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+    }
+
+    /// 配置写入与运行指标共用同一把锁，不能把读取后到达的指标覆盖掉。
+    pub(crate) fn configure(
+        &self,
+        model: &str,
+        thinking: &str,
+        mode: RuntimeMode,
+        now_ms: i64,
+    ) -> SessionConfig {
+        let mut inner = lock(&self.inner);
+        let cfg = &mut inner.config;
+        if !model.is_empty() && cfg.model != model {
+            cfg.model = model.to_owned();
+            cfg.context_usage = None;
+        }
+        if !thinking.is_empty() {
+            cfg.thinking_level = thinking.to_owned();
+        }
+        if mode != RuntimeMode::Unspecified {
+            cfg.runtime_mode = mode;
+        }
+        let snapshot = cfg.clone();
+        inner.last_activity_ms = now_ms;
+        emit_locked(&mut inner, Event::Config(Box::new(snapshot.clone())));
+        snapshot
     }
 
     /// 整体替换配置并向订阅者广播 Config 事件。
@@ -1118,6 +1186,16 @@ impl SingleSession {
                 emit_locked(&mut inner, Event::Reset);
             }
             return;
+        }
+        // ACP 可先发部分输出，只有终态结果协议可以据此结束调用。
+        if matches!(inner.tool.as_str(), "codex" | "claude") {
+            for part in &message.parts {
+                if let Part::ToolResult(result) = part
+                    && !result.call_id.is_empty()
+                {
+                    finish_call_locked(&mut inner, result, now_ms);
+                }
+            }
         }
         if !message.id.is_empty()
             && matches!(

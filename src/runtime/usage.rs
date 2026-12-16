@@ -164,13 +164,7 @@ fn unix_ms_now() -> i64 {
 
 /// 解析 Codex rollout 文件里的 `rate_limits`（取最后一条）。
 pub fn parse_codex_rollout_rate_limits(path: &Path, fallback_ms: i64) -> Option<QuotaInfo> {
-    let raw = std::fs::read(path).ok()?;
-    let raw = if raw.len() as u64 > CODEX_ROLLOUT_TAIL_BYTES {
-        let drop = raw.len() - CODEX_ROLLOUT_TAIL_BYTES as usize;
-        raw[drop..].to_vec()
-    } else {
-        raw
-    };
+    let raw = read_file_tail(path, CODEX_ROLLOUT_TAIL_BYTES)?;
     if raw.is_empty() {
         return None;
     }
@@ -192,59 +186,73 @@ pub fn parse_codex_rollout_rate_limits(path: &Path, fallback_ms: i64) -> Option<
         if rate_limits.is_null() {
             continue;
         }
-        let mut quota = QuotaInfo {
-            plan: text_of(rate_limits.get("plan_type")),
-            updated_unix_ms: fallback_ms,
-            ..Default::default()
-        };
-        if let Some(timestamp) = row.get("timestamp").and_then(Value::as_str)
-            && let Some(ms) = parse_rfc3339_nanos_ms(timestamp)
-        {
-            quota.updated_unix_ms = ms;
-        }
-        for (key, fallback_label) in [("primary", "5h"), ("secondary", "7d")] {
-            if let Some(window) = rate_limits.get(key).filter(|value| !value.is_null()) {
-                let minutes = window
-                    .get("window_minutes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                quota.windows.push(QuotaWindow {
-                    label: format_quota_window_label(minutes, fallback_label),
-                    used_percent: round_to_percent(
-                        window
-                            .get("used_percent")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0),
-                    ),
-                    window_minutes: minutes,
-                    resets_at_unix_sec: window
-                        .get("resets_at")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
-                });
-            }
-        }
-        if let Some(credits) = rate_limits.get("credits").filter(|value| !value.is_null()) {
-            let unlimited = credits
-                .get("unlimited")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let has_credits = credits
-                .get("has_credits")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let balance = text_of(credits.get("balance"));
-            if unlimited {
-                quota.summary = "Unlimited".to_owned();
-            } else if has_credits && !balance.is_empty() {
-                quota.summary = balance;
-            }
-        }
-        if !quota.windows.is_empty() || !quota.summary.is_empty() {
+        let ms = row["timestamp"]
+            .as_str()
+            .and_then(parse_rfc3339_nanos_ms)
+            .unwrap_or(fallback_ms);
+        if let Some(quota) = codex_quota(rate_limits, ms) {
             return Some(quota);
         }
     }
     None
+}
+
+/// Codex 原生 app-server 通知和 rollout 分别使用 camelCase 与 snake_case。
+pub(crate) fn codex_quota(rate_limits: &Value, updated_unix_ms: i64) -> Option<QuotaInfo> {
+    let mut quota = QuotaInfo {
+        plan: text_of(
+            rate_limits
+                .get("planType")
+                .or_else(|| rate_limits.get("plan_type")),
+        ),
+        updated_unix_ms,
+        ..Default::default()
+    };
+    for (key, fallback_label) in [("primary", "5h"), ("secondary", "7d")] {
+        if let Some(window) = rate_limits.get(key).filter(|value| !value.is_null()) {
+            let Some(percent) = window
+                .get("usedPercent")
+                .or_else(|| window.get("used_percent"))
+                .and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            let minutes = window
+                .get("windowDurationMins")
+                .or_else(|| window.get("window_minutes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            quota.windows.push(QuotaWindow {
+                label: format_quota_window_label(minutes, fallback_label),
+                used_percent: round_to_percent(percent),
+                window_minutes: minutes,
+                resets_at_unix_sec: window
+                    .get("resetsAt")
+                    .or_else(|| window.get("resets_at"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    if let Some(credits) = rate_limits.get("credits").filter(|value| !value.is_null()) {
+        let unlimited = credits
+            .get("unlimited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_credits = credits
+            .get("hasCredits")
+            .or_else(|| credits.get("has_credits"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let balance = text_of(credits.get("balance"));
+        if unlimited {
+            quota.summary = "Unlimited".to_owned();
+        } else if has_credits && !balance.is_empty() {
+            quota.summary = balance;
+        }
+    }
+    (!quota.windows.is_empty() || !quota.summary.is_empty() || !quota.plan.is_empty())
+        .then_some(quota)
 }
 
 /// 解析带纳秒的 RFC3339（超出基础解析范围时回落到秒级）。
@@ -781,7 +789,16 @@ pub fn read_codex_transcript_snapshot_from_path(path: &Path) -> TranscriptSnapsh
     let Some(raw) = read_file_tail(path, TRANSCRIPT_TAIL_BYTES) else {
         return TranscriptSnapshot::default();
     };
-    let text = String::from_utf8_lossy(&raw);
+    let snapshot = codex_snapshot(&raw);
+    if snapshot.usage.is_some() || (raw.len() as u64) < TRANSCRIPT_TAIL_BYTES {
+        return snapshot;
+    }
+    // 大段工具输出有时覆盖尾部，恢复只追加一次有界读取。
+    read_file_tail(path, 8 * TRANSCRIPT_TAIL_BYTES).map_or(snapshot, |bytes| codex_snapshot(&bytes))
+}
+
+fn codex_snapshot(raw: &[u8]) -> TranscriptSnapshot {
+    let text = String::from_utf8_lossy(raw);
     let mut snapshot = TranscriptSnapshot::default();
     for line in text.lines().rev() {
         let line = line.trim();

@@ -69,7 +69,9 @@ pub struct ProcessAcpStdio;
 
 impl AcpStdio for ProcessAcpStdio {
     fn call(&self, binary: &Path, args: &[String], method: &str) -> Result<Value, String> {
-        let mut child = Command::new(binary)
+        let mut child = Command::new("timeout")
+            .args(["-k", "1s", "10s"])
+            .arg(binary)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

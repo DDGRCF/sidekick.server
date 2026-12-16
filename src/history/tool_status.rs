@@ -66,7 +66,10 @@ pub fn reconcile_tool_call_statuses(messages: &mut [Message]) {
                         continue;
                     };
                     if is_question_tool_name(&call.name)
-                        || call.status == ToolCallStatus::Failed
+                        || matches!(
+                            call.status,
+                            ToolCallStatus::Failed | ToolCallStatus::Completed
+                        )
                         || call.call_id.is_empty()
                     {
                         continue;

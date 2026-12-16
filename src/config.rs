@@ -934,7 +934,7 @@ pub fn default_bridge_config_dir_with(
     ])))
 }
 
-/// 桥接 socket 路径：优先 `$XDG_RUNTIME_DIR/sidekick-bridge.sock`，
+/// 桥接 socket 路径：优先 `$XDG_RUNTIME_DIR/oms-v3/bridge.sock`，
 /// 否则系统临时目录下的 `sidekick-bridge-<uid>.sock`。
 pub fn default_bridge_socket_path() -> PathBuf {
     default_bridge_socket_path_with(
@@ -947,7 +947,7 @@ pub fn default_bridge_socket_path() -> PathBuf {
 /// [`default_bridge_socket_path`] 的注入版本。
 pub fn default_bridge_socket_path_with(runtime_dir: &str, temp_dir: &str, uid: u32) -> PathBuf {
     if !runtime_dir.is_empty() {
-        return PathBuf::from(crate::join_clean(&[runtime_dir, "sidekick-bridge.sock"]));
+        return PathBuf::from(crate::join_clean(&[runtime_dir, "oms-v3", "bridge.sock"]));
     }
     PathBuf::from(crate::join_clean(&[
         temp_dir,

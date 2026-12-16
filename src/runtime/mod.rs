@@ -152,6 +152,8 @@ pub enum DriverEvent {
     Draft(Box<StreamingDraft>),
     /// 单次上下文观测，不影响运行状态。
     Context(Box<crate::frames::ContextUsage>),
+    /// 当前工具的账户额度观测。
+    Quota(Box<crate::frames::QuotaInfo>),
     /// 驱动只报告当前模型和运行状态。
     Config(Box<SessionConfig>),
     /// 阻塞式运行时请求（审批/提问）。
@@ -333,6 +335,9 @@ impl AgentSession {
                 DriverEvent::Message(message) => self.inner.apply_runtime_message(*message, now_ms),
                 DriverEvent::Draft(draft) => {
                     self.inner.publish_draft(*draft, now_ms);
+                }
+                DriverEvent::Quota(quota) => {
+                    self.inner.set_quota(*quota);
                 }
                 DriverEvent::Context(usage) => self.inner.update_context(usage, false),
                 DriverEvent::Config(config) => {

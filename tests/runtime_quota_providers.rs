@@ -52,8 +52,8 @@ fn policy_covers_four_providers() {
     // Grok 要驱动整个 ACP 进程，失败后额外退避 30s。
     assert_eq!(cache_policy("grok"), Some((60_000, 30_000)));
     // 别名归一化。
-    assert_eq!(cache_policy("agy"), None);
-    assert_eq!(cache_policy("codex"), None);
+    assert_eq!(cache_policy("agy"), Some((60_000, 0)));
+    assert_eq!(cache_policy("codex"), Some((60_000, 0)));
     assert!(!provider_supports("pi"));
     assert!(provider_supports("claude"));
 }
@@ -170,7 +170,7 @@ fn unsupported_tool_never_fetches() {
     let now = Arc::new(AtomicI64::new(0));
     let quotas = ProviderQuotas::new(clock_ref(now));
     let called = Arc::new(AtomicU32::new(0));
-    let value = quotas.get("codex", false, {
+    let value = quotas.get("unknown", false, {
         let called = Arc::clone(&called);
         move || {
             called.fetch_add(1, Ordering::SeqCst);
@@ -179,7 +179,7 @@ fn unsupported_tool_never_fetches() {
     });
     assert!(value.is_none());
     assert_eq!(called.load(Ordering::SeqCst), 0);
-    assert!(quotas.peek("codex").is_none());
+    assert!(quotas.peek("unknown").is_none());
 }
 
 struct StubHttp {

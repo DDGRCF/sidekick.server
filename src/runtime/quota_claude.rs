@@ -428,3 +428,26 @@ pub fn fetch_quota(
     }
     Some(info)
 }
+
+/// 后台观察只使用 CLI 现有访问令牌，避免与正在运行的 CLI 同时轮换刷新令牌。
+pub(crate) fn observe(transport: &dyn HttpTransport, home: &Path, now: i64) -> Option<QuotaInfo> {
+    let credentials = read_credentials(home)?;
+    let mut quota = if credentials.expires_at == 0 || credentials.expires_at > now {
+        transport
+            .request(&usage_request(&credentials.access_token))
+            .ok()
+            .filter(|response| response.status == 200)
+            .and_then(|response| parse_usage_json(&response.body, now))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| QuotaInfo {
+        updated_unix_ms: now,
+        ..Default::default()
+    });
+    if quota.plan.is_empty() {
+        quota.plan = credentials.subscription_type;
+    }
+    (!quota.plan.is_empty() || !quota.windows.is_empty() || !quota.summary.is_empty())
+        .then_some(quota)
+}

@@ -413,3 +413,18 @@ fn tail_reader_keeps_last_bytes() -> TResult {
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn resume_context_behind_large_tool_output() -> TResult {
+    let root = temp_dir("long-codex")?;
+    let count = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":200000,"last_token_usage":{"total_tokens":50000}}}}"#;
+    write(
+        &root,
+        "thread.jsonl",
+        &format!("{count}\n{}\n", "x".repeat(300_000)),
+    )?;
+    let snap = read_codex_transcript_snapshot_from_path(&root.join("thread.jsonl"));
+    assert_eq!(snap.usage.ok_or("missing context")?.percent, 25);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
