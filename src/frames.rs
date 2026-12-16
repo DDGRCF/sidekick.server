@@ -4697,7 +4697,10 @@ impl StartSessionRequest {
 
 /// Proto 消息 `NativeStart`（字段号与 remote.proto 一致）。
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct NativeStart {}
+pub struct NativeStart {
+    /// 字段 `source_terminal_id`（1）。
+    pub source_terminal_id: String,
+}
 
 impl NativeStart {
     /// 编码为 protobuf wire 字节（proto3 默认值省略）。
@@ -4709,7 +4712,9 @@ impl NativeStart {
 
     /// 把编码追加到 `out`。
     pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
-        let _ = out;
+        if !self.source_terminal_id.is_empty() {
+            put_len_field(out, 1, self.source_terminal_id.as_bytes());
+        }
     }
 
     /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
@@ -4717,8 +4722,17 @@ impl NativeStart {
     /// # Errors
     /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        decode_fields(bytes, |_field_number, _value| Ok(()))?;
-        Ok(Self::default())
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            if field_number == 1 {
+                match value {
+                    FieldValue::Len(bytes) => out.source_terminal_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
     }
 }
 

@@ -132,6 +132,8 @@ pub struct SessionMemory {
     pub messages: usize,
     /// 保留消息的估算字节。
     pub message_bytes: usize,
+    /// 草稿正文和思考缓冲已分配的容量。
+    pub draft_bytes: usize,
     /// 活跃订阅数。
     pub subscribers: usize,
     /// 全部订阅队列的估算字节。
@@ -200,8 +202,24 @@ impl PendingInput {
     }
 }
 
+// 发布时只估算一次大小。各订阅者共享事件，出队后才取得可盖戳的独占副本。
+#[derive(Clone)]
+struct QueuedEvent {
+    event: Arc<Event>,
+    bytes: usize,
+}
+
+impl From<Event> for QueuedEvent {
+    fn from(event: Event) -> Self {
+        Self {
+            bytes: event_bytes(&event),
+            event: Arc::new(event),
+        }
+    }
+}
+
 struct SubState {
-    queue: VecDeque<Event>,
+    queue: VecDeque<QueuedEvent>,
     bytes: usize,
     closed: bool,
     dropped: u64,
@@ -235,94 +253,77 @@ impl SubscriberInner {
         !self.cancelled.load(Ordering::SeqCst) && !self.finished.load(Ordering::SeqCst)
     }
 
-    /// 实时入队（发布者路径）：不阻塞；慢队列按草稿折叠→软丢弃→硬滞后处理，
-    /// 终态事件（Closed、非激活草稿）始终保留。
-    fn push(&self, ev: Event) {
-        let mut ev = ev;
+    fn push(&self, ev: impl Into<QueuedEvent>) {
+        let ev = ev.into();
         if self.notify_only {
-            match &ev {
+            match ev.event.as_ref() {
                 Event::Message(_) => return,
                 Event::Draft(draft) => {
-                    ev = Event::Draft(StreamingDraft {
-                        active: draft.active,
-                        status: draft.status.clone(),
-                        ..Default::default()
-                    });
+                    self.enqueue(
+                        Event::Draft(StreamingDraft {
+                            active: draft.active,
+                            status: draft.status.clone(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        false,
+                    );
+                    return;
                 }
                 _ => {}
             }
         }
+        self.enqueue(ev, false);
+    }
+
+    fn push_snapshot(&self, ev: Event) {
+        self.enqueue(ev.into(), true);
+    }
+
+    fn enqueue(&self, ev: QueuedEvent, snapshot: bool) {
         let mut state = lock(&self.state);
         if state.closed || self.cancelled.load(Ordering::SeqCst) {
             return;
         }
-        if let Event::Draft(draft) = &ev
+        let mut replace = false;
+        if !snapshot
             && state.queue.len() >= 32
+            && let Event::Draft(draft) = ev.event.as_ref()
         {
-            let replaced = match state.queue.back_mut() {
-                Some(Event::Draft(last)) if last.active && last.turn_id == draft.turn_id => {
-                    *last = draft.clone();
-                    true
-                }
-                _ => false,
-            };
-            if replaced {
-                drop(state);
-                self.ready.notify_one();
-                return;
-            }
-            if state.queue.len() >= SUBSCRIBER_QUEUE_SOFT_LIMIT && draft.active {
+            replace = matches!(state.queue.back().map(|e|e.event.as_ref()),
+                Some(Event::Draft(last)) if last.active && last.turn_id==draft.turn_id);
+            if !replace && state.queue.len() >= SUBSCRIBER_QUEUE_SOFT_LIMIT && draft.active {
                 state.dropped += 1;
                 return;
             }
         }
-        let size = event_bytes(&ev);
-        if state.bytes.saturating_add(size) > SUBSCRIBER_BYTES_BUDGET && !ev.is_terminal() {
+        let previous = if replace {
+            state.queue.back().map_or(0, |e| e.bytes)
+        } else {
+            0
+        };
+        let next = state
+            .bytes
+            .saturating_sub(previous)
+            .saturating_add(ev.bytes);
+        let full = !snapshot && !replace && state.queue.len() >= SUBSCRIBER_QUEUE_HARD_LIMIT;
+        if (next > SUBSCRIBER_BYTES_BUDGET || full) && !ev.event.is_terminal() {
             state.dropped += 1;
-            if !matches!(state.queue.back(), Some(Event::Reset)) {
-                state.bytes = state.bytes.saturating_add(16);
-                state.queue.push_back(Event::Reset);
+            if !matches!(
+                state.queue.back().map(|e| e.event.as_ref()),
+                Some(Event::Reset)
+            ) {
+                let reset = QueuedEvent::from(Event::Reset);
+                state.bytes = state.bytes.saturating_add(reset.bytes);
+                state.queue.push_back(reset);
             }
-            drop(state);
-            self.ready.notify_one();
-            return;
-        }
-        if state.queue.len() >= SUBSCRIBER_QUEUE_HARD_LIMIT && !ev.is_terminal() {
-            state.dropped += 1;
-            // 队列已满：丢弃非终态事件，并在尾部放一个 Reset（去重），
-            // 消费者收到后重拉快照，避免静默丢消息。
-            if !matches!(state.queue.back(), Some(Event::Reset)) {
-                state.queue.push_back(Event::Reset);
+        } else {
+            if replace {
+                state.queue.pop_back();
             }
-            drop(state);
-            self.ready.notify_one();
-            return;
+            state.bytes = next;
+            state.queue.push_back(ev);
         }
-        state.bytes = state.bytes.saturating_add(size);
-        state.queue.push_back(ev);
-        drop(state);
-        self.ready.notify_one();
-    }
-
-    /// 快照入队：按订阅窗口整体排队，不受实时硬上限影响（窗口由调用方控制）。
-    fn push_snapshot(&self, ev: Event) {
-        let mut state = lock(&self.state);
-        if state.closed || self.cancelled.load(Ordering::SeqCst) {
-            return;
-        }
-        let size = event_bytes(&ev);
-        if state.bytes.saturating_add(size) > SUBSCRIBER_BYTES_BUDGET && !ev.is_terminal() {
-            state.dropped += 1;
-            if !matches!(state.queue.back(), Some(Event::Reset)) {
-                state.bytes = state.bytes.saturating_add(16);
-                state.queue.push_back(Event::Reset);
-            }
-            drop(state);
-            self.ready.notify_one();
-            return;
-        }
-        state.bytes = state.bytes.saturating_add(size);
-        state.queue.push_back(ev);
         drop(state);
         self.ready.notify_one();
     }
@@ -331,8 +332,9 @@ impl SubscriberInner {
         let mut state = lock(&self.state);
         loop {
             if let Some(ev) = state.queue.pop_front() {
-                state.bytes = state.bytes.saturating_sub(event_bytes(&ev));
-                return Some(ev);
+                state.bytes = state.bytes.saturating_sub(ev.bytes);
+                drop(state);
+                return Some(Arc::unwrap_or_clone(ev.event));
             }
             if state.closed || self.cancelled.load(Ordering::SeqCst) {
                 return None;
@@ -350,8 +352,9 @@ impl SubscriberInner {
         let mut state = lock(&self.state);
         loop {
             if let Some(ev) = state.queue.pop_front() {
-                state.bytes = state.bytes.saturating_sub(event_bytes(&ev));
-                return Some(ev);
+                state.bytes = state.bytes.saturating_sub(ev.bytes);
+                drop(state);
+                return Some(Arc::unwrap_or_clone(ev.event));
             }
             if state.closed || self.cancelled.load(Ordering::SeqCst) {
                 return None;
@@ -482,6 +485,7 @@ struct Inner {
     draft_dirty: bool,
     messages: Vec<Message>,
     message_bytes: usize,
+    history_only: bool,
     last_reply_preview: String,
     pending: Vec<RuntimeRequest>,
     approved_keys: Vec<String>,
@@ -620,9 +624,12 @@ fn proto_session_locked(inner: &Inner) -> crate::frames::Session {
 
 fn emit_locked(inner: &mut Inner, ev: Event) {
     inner.subscribers.retain(|sub| sub.is_active());
-    let targets: Vec<Arc<SubscriberInner>> = inner.subscribers.clone();
-    for sub in &targets {
-        sub.push(ev.clone());
+    if let Some((last, rest)) = inner.subscribers.split_last() {
+        let shared = QueuedEvent::from(ev);
+        for sub in rest {
+            sub.push(shared.clone());
+        }
+        last.push(shared);
     }
 }
 
@@ -634,6 +641,48 @@ fn flush_pending_draft_locked(inner: &mut Inner) {
     if let Some(draft) = inner.draft.clone() {
         emit_locked(inner, Event::Draft(draft));
     }
+}
+
+// 超限时不改写已有消息或序号。已有订阅者重新通过历史接口取分页。
+fn require_history(inner: &mut Inner) {
+    inner.history_only = true;
+    flush_pending_draft_locked(inner);
+    emit_locked(inner, Event::Reset);
+}
+
+fn with_parts(current: &Message, parts: Vec<Part>) -> Message {
+    Message {
+        parts,
+        id: current.id.clone(),
+        role: current.role,
+        model: current.model.clone(),
+        seq: current.seq,
+        created_unix_ms: current.created_unix_ms,
+        conversation_id: current.conversation_id.clone(),
+    }
+}
+
+fn replace_locked(
+    inner: &mut Inner,
+    index: usize,
+    updated: Message,
+    now_ms: i64,
+) -> Option<Message> {
+    let bytes = inner
+        .message_bytes
+        .saturating_sub(message_bytes(&inner.messages[index]))
+        .saturating_add(message_bytes(&updated));
+    if bytes > SESSION_MESSAGE_BYTES_BUDGET {
+        return None;
+    }
+    inner.messages[index] = updated.clone();
+    inner.message_bytes = bytes;
+    inner.last_activity_ms = now_ms;
+    flush_pending_draft_locked(inner);
+    if !inner.subscribers.is_empty() {
+        emit_locked(inner, Event::Message(updated.clone()));
+    }
+    Some(updated)
 }
 
 fn append_locked(
@@ -676,7 +725,9 @@ fn append_locked(
     inner.message_bytes = inner.message_bytes.saturating_add(bytes);
     inner.messages.push(message.clone());
     flush_pending_draft_locked(inner);
-    emit_locked(inner, Event::Message(message.clone()));
+    if !inner.subscribers.is_empty() {
+        emit_locked(inner, Event::Message(message.clone()));
+    }
     Some(message)
 }
 
@@ -739,6 +790,7 @@ impl SingleSession {
                 draft_dirty: false,
                 messages: Vec::new(),
                 message_bytes: 0,
+                history_only: false,
                 last_reply_preview: String::new(),
                 pending: Vec::new(),
                 approved_keys: Vec::new(),
@@ -751,6 +803,11 @@ impl SingleSession {
                 id_counter: 0,
             }),
         }
+    }
+
+    /// 内存快照已停止增长，分页必须回到 Agent 自身的持久历史。
+    pub(crate) fn history_only(&self) -> bool {
+        lock(&self.inner).history_only
     }
 
     /// 当前内存占用（消息与订阅队列），用于预算诊断与验收。
@@ -766,6 +823,9 @@ impl SingleSession {
         SessionMemory {
             messages: inner.messages.len(),
             message_bytes: inner.message_bytes,
+            draft_bytes: inner.draft.as_ref().map_or(0, |d| {
+                d.text.capacity().saturating_add(d.thinking.capacity())
+            }),
             subscribers: inner.subscribers.len(),
             subscriber_queue_bytes: queue_bytes,
             subscriber_dropped: dropped,
@@ -860,6 +920,52 @@ impl SingleSession {
         lock(&self.inner).config.clone()
     }
 
+    /// 恢复时仅补缺。OpenCode 可能只回传窗口和零占位，已校验的历史提供占用。
+    pub(crate) fn update_context(&self, mut usage: Box<crate::frames::ContextUsage>, seed: bool) {
+        let mut inner = lock(&self.inner);
+        if inner.closed || inner.config.context_usage.as_ref() == Some(&usage) {
+            return;
+        }
+        if seed && let Some(current) = inner.config.context_usage.as_ref() {
+            if inner.tool != "opencode" || current.used_tokens != 0 || usage.used_tokens == 0 {
+                return;
+            }
+            usage.max_tokens = current.max_tokens;
+            usage.percent =
+                crate::runtime::usage::compute_context_percent(usage.used_tokens, usage.max_tokens);
+        }
+        inner.config.context_usage = Some(usage);
+        let snapshot = inner.config.clone();
+        emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+    }
+
+    // 目录迟到时不能回写旧的运行状态、模型和上下文。
+    pub(crate) fn update_catalog(
+        &self,
+        mut models: Vec<crate::frames::ModelOption>,
+        levels: Vec<String>,
+    ) {
+        let mut inner = lock(&self.inner);
+        if inner.closed || (models.is_empty() && levels.is_empty()) {
+            return;
+        }
+        let cfg = &mut inner.config;
+        if let Some(first) = models.first() {
+            if cfg.model.is_empty() {
+                cfg.model.clone_from(&first.id);
+            }
+            for option in &mut models {
+                option.current = option.id == cfg.model;
+            }
+            cfg.available_models = models;
+        }
+        if !levels.is_empty() {
+            cfg.available_thinking_levels = levels;
+        }
+        let snapshot = cfg.clone();
+        emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+    }
+
     /// 整体替换配置并向订阅者广播 Config 事件。
     pub fn update_config(&self, config: SessionConfig, now_ms: i64) {
         let mut inner = lock(&self.inner);
@@ -872,9 +978,22 @@ impl SingleSession {
     /// 设置运行状态：开始时只发 Config 并冻结轮次开始时间；结束时先发
     /// Updated 再发 Config（基线顺序）。重复设置同一状态不发事件。
     pub fn set_running(&self, running: bool, now_ms: i64) {
+        self.update_activity(running, "", now_ms);
+    }
+
+    /// 驱动的轮次边界只修改活动字段，保留能力、用量及会话标识。
+    pub(crate) fn update_activity(&self, running: bool, model: &str, now_ms: i64) {
         let mut inner = lock(&self.inner);
         inner.last_activity_ms = now_ms;
+        let changed = !model.is_empty() && model != inner.config.model;
+        if changed {
+            inner.config.model = model.to_owned();
+        }
         if inner.config.is_running == running {
+            if changed {
+                let snapshot = inner.config.clone();
+                emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+            }
             return;
         }
         inner.activity_since_ms = now_ms;
@@ -888,6 +1007,9 @@ impl SingleSession {
         }
         inner.config.turn_started_unix_ms = inner.turn_started_ms;
         if !running {
+            if inner.history_only {
+                emit_locked(&mut inner, Event::Reset);
+            }
             let updated = proto_session_locked(&inner);
             emit_locked(&mut inner, Event::Updated(Box::new(updated)));
         }
@@ -931,36 +1053,41 @@ impl SingleSession {
 
     /// 仅当当前无消息时灌入初始历史（seq 按顺序重排 1..），并广播各消息。
     /// 已有消息时整体忽略（基线 seedMessages 守卫）。
-    pub fn seed_messages(&self, seed: Vec<Message>, now_ms: i64) {
+    pub fn seed_messages(&self, mut seed: Vec<Message>, now_ms: i64) {
         let mut inner = lock(&self.inner);
         if !inner.messages.is_empty() {
             return;
         }
-        let total_bytes: usize = seed.iter().map(message_bytes).sum();
-        if seed.len() > SESSION_MESSAGE_COUNT_LIMIT
-            || inner.message_bytes.saturating_add(total_bytes) > SESSION_MESSAGE_BYTES_BUDGET
-        {
+        if seed.len() > SESSION_MESSAGE_COUNT_LIMIT {
+            require_history(&mut inner);
             return;
         }
-        inner.messages.reserve(seed.len());
-        for mut message in seed {
-            message.seq = inner.messages.len() as u64 + 1;
+        let mut total = 0usize;
+        for (i, message) in seed.iter_mut().enumerate() {
+            message.seq = i as u64 + 1;
             if message.conversation_id.is_empty() {
-                message.conversation_id = inner.conversation_id.clone();
+                message.conversation_id.clone_from(&inner.conversation_id);
             }
             if message.created_unix_ms == 0 {
                 message.created_unix_ms = now_ms;
             }
-            let preview = message_reply_preview(&message, 180);
+            total = total.saturating_add(message_bytes(message));
+            if total > SESSION_MESSAGE_BYTES_BUDGET {
+                require_history(&mut inner);
+                return;
+            }
+        }
+        for message in &seed {
+            let preview = message_reply_preview(message, 180);
             if !preview.is_empty() {
                 inner.last_reply_preview = preview;
             }
             if !inner.subscribers.is_empty() {
                 emit_locked(&mut inner, Event::Message(message.clone()));
             }
-            inner.message_bytes = inner.message_bytes.saturating_add(message_bytes(&message));
-            inner.messages.push(message);
         }
+        inner.message_bytes = total;
+        inner.messages = seed;
     }
 
     /// 追加一条已提交消息并广播。`parts` 为空时返回 None 且不广播。
@@ -983,7 +1110,13 @@ impl SingleSession {
     /// Agent 单工具快照按当前轮次合并。只在同一会话锁下查找和更新。
     pub(crate) fn apply_runtime_message(&self, message: Message, now_ms: i64) {
         let mut inner = lock(&self.inner);
-        if inner.closed {
+        if inner.closed || message.parts.is_empty() {
+            return;
+        }
+        if inner.history_only {
+            if !inner.config.is_running {
+                emit_locked(&mut inner, Event::Reset);
+            }
             return;
         }
         if !message.id.is_empty()
@@ -1027,28 +1160,26 @@ impl SingleSession {
                         return;
                     }
 
-                    let old_bytes = message_bytes(&inner.messages[index]);
-                    inner.messages[index].parts = vec![part];
-                    let updated = inner.messages[index].clone();
-                    inner.message_bytes = inner
-                        .message_bytes
-                        .saturating_sub(old_bytes)
-                        .saturating_add(message_bytes(&updated));
-                    inner.last_activity_ms = now_ms;
-                    flush_pending_draft_locked(&mut inner);
-                    emit_locked(&mut inner, Event::Message(updated));
+                    let updated = with_parts(old, vec![part]);
+                    if replace_locked(&mut inner, index, updated, now_ms).is_none() {
+                        require_history(&mut inner);
+                    }
                     return;
                 }
             }
         }
-        append_locked(
+        if append_locked(
             &mut inner,
             message.role,
             &message.id,
             &message.model,
             message.parts,
             now_ms,
-        );
+        )
+        .is_none()
+        {
+            require_history(&mut inner);
+        }
     }
 
     /// 就地改写 seq 指向的消息并广播。目标 id 与更新 id 都非空且不一致时
@@ -1068,13 +1199,10 @@ impl SingleSession {
         }
         let index = (seq - 1) as usize;
         let current = &inner.messages[index];
-        let old_bytes = message_bytes(current);
         if !id.is_empty() && !current.id.is_empty() && current.id != id {
             return append_locked(&mut inner, role, id, model, parts, now_ms);
         }
-        inner.last_activity_ms = now_ms;
-        let conversation_id = inner.conversation_id.clone();
-        let current = &mut inner.messages[index];
+        let mut current = with_parts(current, parts);
         if !id.is_empty() {
             current.id = id.to_owned();
         }
@@ -1084,21 +1212,14 @@ impl SingleSession {
         if role != Role::Unspecified {
             current.role = role;
         }
-        current.parts = parts;
         if current.conversation_id.is_empty() {
-            current.conversation_id = conversation_id;
+            current.conversation_id.clone_from(&inner.conversation_id);
         }
-        let updated = current.clone();
-        inner.message_bytes = inner
-            .message_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(message_bytes(&updated));
+        let updated = replace_locked(&mut inner, index, current, now_ms)?;
         let preview = message_reply_preview(&updated, 180);
         if !preview.is_empty() {
             inner.last_reply_preview = preview;
         }
-        flush_pending_draft_locked(&mut inner);
-        emit_locked(&mut inner, Event::Message(updated.clone()));
         Some(updated)
     }
 
@@ -1117,34 +1238,24 @@ impl SingleSession {
             return None;
         }
         let index = (seq - 1) as usize;
-        let mut merged_parts: Vec<Part> = Vec::new();
+        if inner.closed {
+            return None;
+        }
+        let mut updated = inner.messages[index].clone();
         let mut found = false;
-        for part in &inner.messages[index].parts {
-            match part {
-                Part::ToolCall(existing) if existing.call_id == call_id => {
-                    found = true;
-                    merged_parts.push(Part::ToolCall(merge_tool_call(existing, &update)));
-                }
-                other => merged_parts.push(other.clone()),
+        for part in &mut updated.parts {
+            if let Part::ToolCall(existing) = part
+                && existing.call_id == call_id
+            {
+                *existing = merge_tool_call(existing, &update);
+                found = true;
             }
         }
         if !found {
             return None;
         }
-        // 广播完整消息（就地更新部件，不改变序号与 id）。
-        inner.last_activity_ms = now_ms;
-        let old_bytes = message_bytes(&inner.messages[index]);
-        let current = &mut inner.messages[index];
-        current.parts = merged_parts;
-        current.created_unix_ms = now_ms;
-        let updated = current.clone();
-        inner.message_bytes = inner
-            .message_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(message_bytes(&updated));
-        flush_pending_draft_locked(&mut inner);
-        emit_locked(&mut inner, Event::Message(updated.clone()));
-        Some(updated)
+        updated.created_unix_ms = now_ms;
+        replace_locked(&mut inner, index, updated, now_ms)
     }
 
     /// 正向增量读：seq > after_seq 起取至多 limit 条（0/>500 按 500）。
@@ -1309,6 +1420,20 @@ impl SingleSession {
         }
     }
 
+    /// 驱动已合并同类增量，首段和终态直接可见，避免二次合并一直等到提交。
+    pub(crate) fn publish_draft(&self, draft: StreamingDraft, now_ms: i64) {
+        let mut inner = lock(&self.inner);
+        if inner.closed || (draft.active && inner.stopping) {
+            return;
+        }
+        inner.last_activity_ms = now_ms;
+        inner.draft_dirty = false;
+        if !inner.subscribers.is_empty() {
+            emit_locked(&mut inner, Event::Draft(draft.clone()));
+        }
+        inner.draft = Some(draft);
+    }
+
     /// 合并流式草稿：状态翻转（active 变化，或新激活且无正文/思考）立即广播；
     /// 其余只标脏，等待 `flush_draft_now` 或下一次提交前刷新。
     /// 已关闭或停止中的激活草稿被丢弃。
@@ -1318,16 +1443,16 @@ impl SingleSession {
             return;
         }
         let prev_active = inner.draft.as_ref().is_some_and(|d| d.active);
-        inner.draft = Some(draft.clone());
         inner.last_activity_ms = now_ms;
         if prev_active != draft.active
             || (draft.active && draft.text.is_empty() && draft.thinking.is_empty())
         {
             inner.draft_dirty = false;
-            emit_locked(&mut inner, Event::Draft(draft));
+            emit_locked(&mut inner, Event::Draft(draft.clone()));
         } else {
             inner.draft_dirty = true;
         }
+        inner.draft = Some(draft);
     }
 
     /// 立即刷新当前草稿（即使未标脏，只要存在草稿就广播，基线语义）。
@@ -1495,9 +1620,7 @@ impl SingleSession {
             Role::User,
             &pending.request_id,
             "",
-            vec![Part::Text(crate::frames::TextPart {
-                text: pending.text.clone(),
-            })],
+            vec![Part::Text(crate::frames::TextPart { text: pending.text })],
             now_ms,
         )
     }
@@ -1523,7 +1646,11 @@ impl SingleSession {
                 inner.subscribers.push(Arc::clone(&sub_inner));
                 sub_inner.push_snapshot(Event::Config(Box::new(inner.config.clone())));
                 if !notify_only {
-                    let messages = &inner.messages;
+                    let messages: &[Message] = if inner.history_only {
+                        &[]
+                    } else {
+                        &inner.messages
+                    };
                     snapshot_user_seq = messages
                         .iter()
                         .rev()
@@ -1544,7 +1671,7 @@ impl SingleSession {
                         };
                         start = messages.len().saturating_sub(tail as usize);
                     }
-                    for message in inner.messages[start..].iter() {
+                    for message in &messages[start..] {
                         sub_inner.push_snapshot(Event::Message(message.clone()));
                     }
                     if let Some(draft) = &inner.draft
@@ -1596,8 +1723,7 @@ impl SingleSession {
                 reason: reason.to_owned(),
             }),
         );
-        let targets = inner.subscribers.clone();
-        for sub in &targets {
+        for sub in &inner.subscribers {
             sub.close();
         }
         inner.subscribers.clear();
@@ -2209,7 +2335,11 @@ mod tests {
     use super::*;
 
     fn queue_snapshot(inner: &SubscriberInner) -> Vec<Event> {
-        lock(&inner.state).queue.iter().cloned().collect()
+        lock(&inner.state)
+            .queue
+            .iter()
+            .map(|e| e.event.as_ref().clone())
+            .collect()
     }
 
     #[test]
@@ -2244,10 +2374,13 @@ mod tests {
         {
             let mut state = lock(&sub.state);
             for i in 0..SUBSCRIBER_QUEUE_SOFT_LIMIT {
-                state.queue.push_back(Event::Message(Message {
-                    seq: i as u64 + 1,
-                    ..Default::default()
-                }));
+                state.queue.push_back(
+                    Event::Message(Message {
+                        seq: i as u64 + 1,
+                        ..Default::default()
+                    })
+                    .into(),
+                );
             }
             assert!(!state.queue.is_empty());
             if let Some(back) = state.queue.back_mut() {
@@ -2256,7 +2389,8 @@ mod tests {
                     turn_id: "7".to_owned(),
                     revision: 3,
                     ..Default::default()
-                });
+                })
+                .into();
             }
         }
         sub.push(Event::Draft(StreamingDraft {
@@ -2313,5 +2447,75 @@ mod tests {
             matches!(queue_snapshot(&sub).last(), Some(Event::Closed(_))),
             "Closed 排在 Reset 之后"
         );
+    }
+
+    #[test]
+    fn draft_replacement_charges_new_size_and_releases_it() {
+        let sub = SubscriberInner::new(false);
+        for _ in 0..31 {
+            sub.push(Event::Reset);
+        }
+        let draft = |size| {
+            Event::Draft(StreamingDraft {
+                active: true,
+                text: "x".repeat(size),
+                ..Default::default()
+            })
+        };
+        sub.push(draft(20));
+        sub.push(draft(1024));
+        assert_eq!(sub.queue_bytes(), 31 * 16 + event_bytes(&draft(1024)));
+        sub.push(draft(SUBSCRIBER_BYTES_BUDGET));
+        assert_eq!(sub.stats(), (33, 1));
+        for _ in 0..33 {
+            assert!(sub.pop_timeout(Duration::ZERO).is_some());
+        }
+        assert_eq!(sub.queue_bytes(), 0);
+    }
+
+    #[test]
+    fn live_subscribers_share_events_until_dequeue() -> Result<(), Box<dyn std::error::Error>> {
+        let session = SingleSession::new(SessionSpec::default(), 0);
+        let a = session.subscribe_window(0, 1, false);
+        let b = session.subscribe_window(0, 1, false);
+        session.append_message(
+            Role::User,
+            "id",
+            "",
+            vec![Part::Text(crate::frames::TextPart {
+                text: "test".to_owned(),
+            })],
+            0,
+        );
+        let left = lock(&a.inner.state);
+        let right = lock(&b.inner.state);
+        assert!(Arc::ptr_eq(
+            &left.queue.back().ok_or("missing event")?.event,
+            &right.queue.back().ok_or("missing event")?.event
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_budget_requests_history_without_renumbering() {
+        let s = SingleSession::new(SessionSpec::default(), 0);
+        s.seed_messages(vec![Message::default(); SESSION_MESSAGE_COUNT_LIMIT], 0);
+        let sub = s.subscribe_window(SESSION_MESSAGE_COUNT_LIMIT as u64, 1, false);
+        s.apply_runtime_message(
+            Message {
+                role: Role::User,
+                parts: vec![Part::Text(crate::frames::TextPart {
+                    text: "next".into(),
+                })],
+                ..Default::default()
+            },
+            1,
+        );
+        assert!(s.history_only());
+        assert_eq!(s.latest_seq(), SESSION_MESSAGE_COUNT_LIMIT as u64);
+        assert!(matches!(
+            queue_snapshot(&sub.inner).last(),
+            Some(Event::Reset)
+        ));
     }
 }

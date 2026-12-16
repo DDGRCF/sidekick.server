@@ -348,3 +348,11 @@ fn claude_initialize_commands_populate_catalog() -> TResult {
     drop(responder);
     Ok(())
 }
+
+#[test]
+fn context_counts_cached_input_once_and_ignores_turn_total() {
+    let mut driver = ClaudeDriver::new(RuntimeMode::ApprovalRequired);
+    driver.on_line(r#"{"type":"assistant","message":{"model":"a","usage":{"input_tokens":100,"cache_read_input_tokens":380,"cache_creation_input_tokens":20,"output_tokens":50}}}"#);
+    let events=driver.on_line(r#"{"type":"result","usage":{"input_tokens":9999},"modelUsage":{"a":{"contextWindow":2000}}}"#);
+    assert!(events.iter().any(|event|matches!(event,DriverEvent::Context(u) if u.percent==25 && u.used_tokens==500 && u.output_tokens==50)));
+}

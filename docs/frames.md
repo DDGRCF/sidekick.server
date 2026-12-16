@@ -11,7 +11,7 @@
 | 21 | `sessions` | `ListSessionsResponse` | 待 V3 联调 |
 | 22 | `list_history` | `ListHistoryRequest` | 待 V3 联调 |
 | 23 | `history` | `ListHistoryResponse` | 待 V3 联调 |
-| 24 | `get_messages` | `GetMessagesRequest` | `anchor`（`MessageAnchor{seq,message_id}`）必填并校验历史链，缺失/空返回 `INVALID_ARGUMENT`（全新协议，不兼容旧客户端）；用例见 `tests/frames.rs`、`tests/history_registry.rs`、`tests/bridge_remote_anchor.rs` |
+| 24 | `get_messages` | `GetMessagesRequest` | `anchor`（`MessageAnchor{seq,message_id}`）仅在首屏 before_seq=0 可省略，其余请求缺失或显式空锚点返回 `INVALID_ARGUMENT`（全新协议，不兼容旧客户端）；用例见 `tests/frames.rs`、`tests/history_registry.rs`、`tests/bridge_remote_anchor.rs` |
 | 25 | `messages` | `GetMessagesResponse` | `reset_reason` 新增 `RESET_REASON_HISTORY_REWRITE=2`（携带当前尾窗）；`tests/bridge_remote_anchor.rs` |
 | 30 | `subscribe` | `SubscribeRequest` | 待 V3 联调 |
 | 31 | `unsubscribe` | `UnsubscribeRequest` | 待 V3 联调 |
@@ -61,3 +61,9 @@
 | 87 | `agent_default_resp` | `AgentDefaultResponse` | 待 V3 联调 |
 | 88 | `set_agent_default` | `SetAgentDefaultRequest` | 待 V3 联调 |
 | 89 | `clear_agent_default` | `ClearAgentDefaultRequest` | 待 V3 联调 |
+
+### NativeStart 从 Pi 终端切回
+
+Hello 的 pi_terminal_return_v1 表示可以在 NativeStart 的字段 1 传 source_terminal_id。必须是同一工作区的活动 Pi 终端，resume_conversation_id 留空。Bridge 从终端实例读取实际的会话号和落盘状态，已落盘时恢复该历史，否则创建空会话。返回 SessionStarted 中的真实 RPC 标识。客户端收到成功后替换路由。未声明能力时保留原终端并提示升级，禁止拿旧会话号发起新建。普通新建与历史恢复不传来源终端。
+
+Rust 和 Android 实验分支对应的 remote.proto SHA-256 为 42d7d5805ed6db5a0c9097da0c92a81bf1f984d51007587ee62d6d7e757784ff。

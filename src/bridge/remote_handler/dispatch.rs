@@ -37,7 +37,9 @@ pub fn is_slow(body: &FrameBody) -> bool {
             | FrameBody::ReadFile(_)
             | FrameBody::GetWorkspaceContext(_)
             | FrameBody::ListCommands(_)
+            | FrameBody::RespondRuntimeRequest(_)
             | FrameBody::StartSession(_)
+            | FrameBody::SwitchToTerminal(_)
             | FrameBody::HandoverSession(_)
             | FrameBody::CompactSession(_)
             | FrameBody::BtwQuery(_)
@@ -67,6 +69,8 @@ pub fn session_key(body: &FrameBody) -> String {
         FrameBody::HandoverSession(request) => {
             format!("handover:{}", request.source_session_id)
         }
+        FrameBody::RespondRuntimeRequest(request) => format!("session:{}", request.session_id),
+        FrameBody::SwitchToTerminal(request) => format!("session:{}", request.session_id),
         FrameBody::CompactSession(request) => format!("session:{}", request.session_id),
         FrameBody::BtwQuery(request) => format!("btw:{}", request.session_id),
         FrameBody::BrowseHostDirs(_) | FrameBody::AddWorkspace(_) => "workspace-admin".to_owned(),
@@ -90,7 +94,6 @@ struct State {
     results: VecDeque<(String, Frame)>,
     pending: BTreeMap<(String, u64), Instant>,
     busy: BTreeSet<String>,
-    cancelled: BTreeSet<String>,
     closed: bool,
 }
 
@@ -119,7 +122,6 @@ impl Dispatcher {
                 results: VecDeque::new(),
                 pending: BTreeMap::new(),
                 busy: BTreeSet::new(),
-                cancelled: BTreeSet::new(),
                 closed: false,
             }),
             Condvar::new(),
@@ -136,7 +138,7 @@ impl Dispatcher {
         })
     }
 
-    /// 提交一个慢请求；队列满或连接已取消时返回错误（由调用方转成错误帧）。
+    /// 提交一个慢请求；队列满或分发器已关闭时返回错误（由调用方转成错误帧）。
     pub fn submit(&self, instance: &str, request: Frame) -> Result<(), LocalError> {
         let bytes = request.encode().len();
         let body = request
@@ -148,7 +150,7 @@ impl Dispatcher {
             .timeout_override
             .unwrap_or_else(|| crate::bridge::remote_logic::frame_timeout(Some(body)));
         let mut state = lock(&self.state.0);
-        if state.closed || state.cancelled.contains(instance) {
+        if state.closed {
             return Err(LocalError::unavailable("connection closed"));
         }
         if state.pending.len() >= MAX_QUEUED_REQUESTS || state.bytes + bytes > MAX_QUEUED_BYTES {
@@ -208,9 +210,10 @@ impl Dispatcher {
     /// 连接断开：取消该实例所有未完成请求，之后回送的结果一并丢弃。
     pub fn cancel_instance(&self, instance: &str) {
         let mut state = lock(&self.state.0);
-        state.cancelled.insert(instance.to_owned());
+        state.results.retain(|(owner, _)| owner != instance);
         state.pending.retain(|(owner, _), _| owner != instance);
         state.queue.retain(|job| job.instance != instance);
+        state.bytes = state.queue.iter().map(|job| job.bytes).sum();
         self.state.1.notify_all();
     }
 
@@ -239,30 +242,28 @@ fn worker_loop(handler: Arc<RemoteHandler>, state: Arc<(Mutex<State>, Condvar)>)
                 if guard.closed {
                     return;
                 }
-                if let Some(job) = guard.queue.pop_front() {
+                // 在同一临界区领取任务并占键。相同会话保持 FIFO，其它会话可越过被阻塞的键。
+                if let Some(index) = guard
+                    .queue
+                    .iter()
+                    .position(|job| !guard.busy.contains(&job.session))
+                    && let Some(job) = guard.queue.remove(index)
+                {
                     guard.bytes = guard.bytes.saturating_sub(job.bytes);
+                    if !guard
+                        .pending
+                        .contains_key(&(job.instance.clone(), job.request.id))
+                    {
+                        continue;
+                    }
+                    guard.busy.insert(job.session.clone());
                     break job;
                 }
                 guard = wait(&state.1, guard);
             }
         };
-        // 同会话串行：等前序慢操作退出后再执行。
-        {
-            let mut guard = lock(&state.0);
-            while guard.busy.contains(&job.session) && !guard.closed {
-                guard = wait(&state.1, guard);
-            }
-            if guard.closed {
-                return;
-            }
-            guard.busy.insert(job.session.clone());
-        }
-        let cancelled = {
-            let guard = lock(&state.0);
-            guard.cancelled.contains(&job.instance)
-        };
-        let expired = Instant::now() > job.deadline;
-        let response = if cancelled || expired {
+        let request_id = job.request.id;
+        let response = if Instant::now() >= job.deadline {
             None
         } else {
             handler.process(&job.instance, job.request)
@@ -272,7 +273,9 @@ fn worker_loop(handler: Arc<RemoteHandler>, state: Arc<(Mutex<State>, Condvar)>)
         state.1.notify_all();
         let finished = Instant::now() > job.deadline;
         if !guard.closed
-            && !guard.cancelled.contains(&job.instance)
+            && guard
+                .pending
+                .contains_key(&(job.instance.clone(), request_id))
             && !finished
             && let Some(frame) = response
         {

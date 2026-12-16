@@ -1,6 +1,6 @@
 # Rust 实验分支 · 剩余任务与接手顺序
 
-交接日期为 2026-12-15。当前进度到 R3.7。下一位 Agent 先做 **A1 历史改写与断线恢复**。如果已有负责人认领 A1，按下表选无冲突任务。本文是任务分配建议，尚未派发。以 [progress.md](progress.md) 最新交接记录判断任务是否已完成。
+2026-12-16 已完成 A1 与隔离浏览联调。下一步验证 C1 真机和 B2 正式配对。如果已有负责人认领 A1，按下表选无冲突任务。本文是任务分配建议，尚未派发。以 [progress.md](progress.md) 最新交接记录判断任务是否已完成。
 
 ## 1. 先确认你拿到了工作成果
 
@@ -36,7 +36,7 @@ ls docs/design-v3.md src/bridge/service.rs src/bridge/remote_handler/connection.
 | 完成 | B1 配对公钥保存失败 | 可独立 | relayclient/client、noise/peers（见 progress.md 2026-12-15 B1） |
 | 完成 | B3 Relay 背压与退出 | 可独立 | relayhub、relay/server（见 progress.md 2026-12-15 B3） |
 | P1 | B2 WSS、认证与首次配对 | B1，依赖审查通过 | net、creds、relayclient/transport、CLI |
-| P1 | C1 Android V3 | 可先搭建独立分支，A1 后定稿 | Android 仓库 |
+| 已打包，待真机 | C1 Android V3 | 可先搭建独立分支，A1 后定稿 | Android 仓库 |
 | 进行中 | C2 Agent 与会话功能 | A2 接口稳定 | runtime、Bridge 服务（远端 9 个帧、命令缓存与 Pi/OMP 驱动已接线；RPC 发现与额度未做） |
 | 进行中 | C3 终端和交接 | A2，C1 配合 | mux、pty_stream、handover（PtyWrite/PtyResize、Screen/PTY 流、交接校验与 SwitchToTerminal 已接线；所有者模型未做） |
 | 进行中 | C4 文件、附件与工作区 | A2，C1 配合 | ListDir/ReadFile、UploadMedia/GetMedia、ListFiles、GetWorkspaceContext、BrowseHostDirs、OpenInNvim、AddWorkspace 已接线 |

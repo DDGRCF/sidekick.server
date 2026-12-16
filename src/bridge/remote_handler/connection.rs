@@ -112,7 +112,8 @@ impl RemoteConnection {
                         last_at: None,
                     });
                 }
-                if !plan.want_messages && !plan.want_notify {
+                // 交互进程没有 RPC 消息句柄。结构化历史仍可按 conversation 分页。
+                if plan.want_pty || (!plan.want_messages && !plan.want_notify) {
                     return Some(ack_frame(reply_to, self.handler.next_event_id()));
                 }
                 let existing = self
@@ -349,6 +350,9 @@ impl Drop for RemoteConnection {
     fn drop(&mut self) {
         for sub in &self.ptys {
             self.handler.close_pty(&sub.session_id);
+        }
+        if let Some(dispatcher) = self.handler.dispatcher() {
+            dispatcher.cancel_instance(self.instance());
         }
         self.handler.disconnect_peer(&self.peer_id);
     }

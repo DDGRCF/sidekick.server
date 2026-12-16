@@ -6,11 +6,13 @@ Rust 实验分支与新 App 使用 V3。开发前先读[协议与模块设计](d
 
 ## 实验连接
 
+独立 Android 分支为 experiment/rust-v3。参阅 [Docker 与手机浏览验收](docs/verification.md#docker-与手机浏览验收)。
+
 默认 serve 仅监听本地 socket。使用 `serve --config /tmp/sk-lab/config.toml --socket /tmp/sk-lab/bridge.sock --relay-dir /tmp/sk-lab/identity` 显式启用回环 Relay。要求配置中的 relay_url 和已登记设备一致，例如 `ws://127.0.0.1:8080`。仅使用隔离环境已配对设备，目录格式见[出站连接设计](docs/design-v3.md#r36-出站连接)。当前没有 WSS 或自动令牌刷新。
 
 ctl 支持 sessions、start、capture、input、keys、stop、status、messages、history。停止单个会话使用 `ctl stop --id <sid>`，顶层 stop 退出本地进程。
 
-原生恢复要求工具、对话和工作目录匹配。历史超过 16384 条或估算 8 MiB 时仅支持分页浏览。订阅首屏默认 100 条，游标超前或缺口超过 500 条时按 [R3.7 恢复规则](docs/design-v3.md#r37-恢复与分页一致性) 重取尾窗。
+原生恢复要求工具、对话和工作目录匹配。历史超过 10000 条或估算超过工具上限（Codex 32 MiB，其他 8 MiB）时仅支持分页浏览。订阅首屏默认 100 条，游标超前或缺口超过 500 条时按 [R3.7 恢复规则](docs/design-v3.md#r37-恢复与分页一致性) 重取尾窗。
 
 ## 技术栈
 
@@ -22,6 +24,7 @@ ctl 支持 sessions、start、capture、input、keys、stop、status、messages�
 
 | 路径 | 职责 |
 |---|---|
+| `examples/oms_lab.rs`、`examples/oms_pi.rs` | Docker 实验登录和合成 Pi 会话，仅用于隔离对比 |
 | `src/lib.rs` | crate 根：模块声明与共享路径工具（`clean_path`、`join_clean`、环境读取） |
 | `src/atomic.rs` | 原子写（临时文件 + 同步 + 重命名 + `.bak`），状态与配置共用 |
 | `src/sid.rs` | 会话身份：路径规整、SID 生成与解析 |

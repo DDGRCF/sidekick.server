@@ -27,6 +27,7 @@ pub mod config;
 pub mod frames;
 /// Provider 原生日志的解析基础设施（预览、时间戳、分页窗口与注入信封清洗）。
 pub mod history;
+mod inline_questions;
 /// 本地 Unix socket 控制面与 rpc_watch 长连接。
 pub mod local_rpc;
 /// 结构化日志（级别过滤、文本/JSON 输出）与查询参数脱敏。
@@ -60,6 +61,7 @@ pub mod writerlock;
 
 use std::env;
 mod atomic;
+mod pi_text;
 
 /// 读取环境变量，缺失时为空字符串（与 Go `os.Getenv` 一致）。
 pub(crate) fn env_str(name: &str) -> String {

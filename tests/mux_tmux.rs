@@ -74,9 +74,8 @@ fn ok(stdout: &[u8]) -> RunOutput {
 fn parses_session_list_with_pane_metadata() -> TResult {
     let sid = sidekick_core::sid::generate_sid("codex", "/repo", "/root", "/", Some("deadbeef"))?;
     let other = sidekick_core::sid::generate_sid("claude", "/repo2", "/root", "/", None)?;
-    let sessions =
-        format!("{sid}\t2\t1700000000\t3\n{other}\t0\t1700000100\t1\nnot-a-sid\t0\t0\t1\n");
-    let panes = format!("{sid}\t%1\t4242\t/repo\t0\n{other}\t%2\t5252\t/repo2\t1\n");
+    let sessions = format!("{sid}:2:1700000000:3\n{other}:0:1700000100:1\nnot-a-sid:0:0:1\n");
+    let panes = format!("{sid}:%1:4242:0:/repo:lab\n{other}:%2:5252:1:/repo2\n");
     let parsed = parse_list(sessions.as_bytes(), Some(panes.as_bytes()));
     assert_eq!(parsed.len(), 2, "非法 SID 应被跳过");
     assert_eq!(parsed[0].id, sid);
@@ -88,7 +87,7 @@ fn parses_session_list_with_pane_metadata() -> TResult {
     assert_eq!(parsed[0].windows, 3);
     assert_eq!(parsed[0].pane_id, "%1");
     assert_eq!(parsed[0].pane_pid, 4242);
-    assert_eq!(parsed[0].cwd, "/repo");
+    assert_eq!(parsed[0].cwd, "/repo:lab");
     assert!(!parsed[0].dead);
     assert_eq!(parsed[1].instance_id, "");
     assert!(parsed[1].dead, "pane_dead=1 应标记为 dead");
@@ -103,7 +102,7 @@ fn parses_session_list_with_pane_metadata() -> TResult {
 
 #[test]
 fn parses_pane_info_and_error_markers() -> TResult {
-    assert_eq!(parse_pane_info(b"120\t40\t3\n"), (120, 40, 3));
+    assert_eq!(parse_pane_info(b"120:40:3\n"), (120, 40, 3));
     assert_eq!(parse_pane_info(b"bad"), (0, 0, 0));
     assert!(is_no_server_err(b"no server running on /tmp/tmux"));
     assert!(is_no_server_err(b"error connecting to /tmp/tmux"));
@@ -127,10 +126,10 @@ fn maps_allowed_keys_only() -> TResult {
 #[test]
 fn lists_sessions_and_treats_no_server_as_empty() -> TResult {
     let sid = sidekick_core::sid::generate_sid("codex", "/repo", "/root", "/", None)?;
-    let sessions = format!("{sid}\t0\t1000\t1\n");
+    let sessions = format!("{sid}:0:1000:1\n");
     let runner = ScriptedRunner::with(vec![
         ok(sessions.as_bytes()),
-        ok(format!("{sid}\t%9\t42\t/repo\t0\n").as_bytes()),
+        ok(format!("{sid}:%9:42:0:/repo\n").as_bytes()),
     ]);
     let tmux = Tmux::new("", runner.clone());
     let listed = tmux.list()?;
@@ -158,7 +157,7 @@ fn capture_queries_pane_and_size() -> TResult {
     let runner = ScriptedRunner::with(vec![
         ok(b"%5\n"),
         ok(b"frame one\nframe two\n"),
-        ok(b"100\t30\t2\t7\n"),
+        ok(b"100:30:2:7\n"),
     ]);
     let tmux = Tmux::new("sock", runner.clone());
     let capture = tmux.capture("sid", 500)?;
@@ -193,8 +192,8 @@ fn start_builds_new_session_invocation() -> TResult {
         ok(b""), // set-option status
         ok(b""), // set-option detach
         ok(b""), // set-option mouse
-        ok(format!("{sid}\t1\t1000\t1\n").as_bytes()),
-        ok(format!("{sid}\t%1\t7\t/repo\t0\n").as_bytes()),
+        ok(format!("{sid}:1:1000:1\n").as_bytes()),
+        ok(format!("{sid}:%1:7:0:/repo\n").as_bytes()),
     ]);
     let tmux = Tmux::new("", runner.clone());
     let session = tmux.start(&StartSpec {
@@ -270,11 +269,11 @@ fn keys_send_navigation_then_enter() -> TResult {
 #[test]
 fn stop_and_misc_commands() -> TResult {
     let runner = ScriptedRunner::with(vec![
-        ok(b""),             // resize-window
-        ok(b""),             // refresh-client
-        ok(b""),             // set-option mouse
-        ok(b""),             // kill-session
-        ok(b"120\t40\t2\n"), // display-message
+        ok(b""),           // resize-window
+        ok(b""),           // refresh-client
+        ok(b""),           // set-option mouse
+        ok(b""),           // kill-session
+        ok(b"120:40:2\n"), // display-message
     ]);
     let tmux = Tmux::new("s", runner.clone());
     tmux.resize_window("sid", 100, 30)?;

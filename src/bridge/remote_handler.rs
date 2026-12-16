@@ -138,22 +138,19 @@ impl RemoteHandler {
                         ));
                     }
                 };
-                let Some(anchor) = request.anchor.as_deref() else {
+                let anchor = request.anchor.map(|a| crate::history::MessageAnchor {
+                    seq: a.seq,
+                    message_id: a.message_id,
+                });
+                if (anchor.is_none() && (after != 0 || before != 0))
+                    || anchor
+                        .as_ref()
+                        .is_some_and(crate::history::MessageAnchor::is_empty)
+                {
                     return Some(self.error(
                         reply_to,
                         ErrorCode::InvalidArgument,
-                        "anchor with seq and message_id is required",
-                    ));
-                };
-                let anchor = crate::history::MessageAnchor {
-                    seq: anchor.seq,
-                    message_id: anchor.message_id.clone(),
-                };
-                if anchor.is_empty() {
-                    return Some(self.error(
-                        reply_to,
-                        ErrorCode::InvalidArgument,
-                        "anchor with seq and message_id is required",
+                        "anchor with seq and message_id is required for paging",
                     ));
                 }
                 Some(
@@ -164,7 +161,7 @@ impl RemoteHandler {
                             after,
                             before,
                             request.limit,
-                            Some(&anchor),
+                            anchor.as_ref(),
                         )
                         .map(|page| {
                             let mut messages = page.messages;

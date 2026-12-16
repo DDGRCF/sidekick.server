@@ -65,7 +65,7 @@ impl Driver for FakeDriver {
         Some("hello".to_owned())
     }
 
-    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+    fn on_text(&mut self, line: &str) -> Vec<DriverEvent> {
         let Some((kind, rest)) = line.split_once(' ') else {
             return Vec::new();
         };
@@ -319,8 +319,7 @@ fn parts_are_preserved_for_message_events() -> TResult {
 struct RpcDriver;
 
 impl Driver for RpcDriver {
-    fn response_key(&mut self, line: &str) -> Option<String> {
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    fn response_id(&self, value: &serde_json::Value) -> Option<String> {
         if value.get("result").is_none() && value.get("error").is_none() {
             return None;
         }
@@ -330,7 +329,7 @@ impl Driver for RpcDriver {
             .map(|id| id.to_string())
     }
 
-    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+    fn on_text(&mut self, line: &str) -> Vec<DriverEvent> {
         if line.contains("msg") {
             return vec![DriverEvent::Message(Box::new(text_message(
                 "m",
@@ -447,7 +446,7 @@ fn pending_requests_fail_when_process_exits() -> TResult {
 struct OrchestratedOnlyDriver;
 
 impl Driver for OrchestratedOnlyDriver {
-    fn on_line(&mut self, _line: &str) -> Vec<DriverEvent> {
+    fn on_text(&mut self, _line: &str) -> Vec<DriverEvent> {
         Vec::new()
     }
 
@@ -518,6 +517,45 @@ fn commands_catalog_replaces_and_clears() -> TResult {
     // 整体替换：新声明为空也要清空旧目录（不能残留已失效命令）。
     agent.apply(vec![DriverEvent::Commands(Vec::new())], NOW);
     assert!(agent.commands_snapshot().is_empty());
+    agent.close("done");
+    Ok(())
+}
+
+#[test]
+fn context_survives_turn_config_and_preserves_session_capabilities() -> TResult {
+    let (reader, _writer) = std::io::pipe()?;
+    let agent = AgentSession::start(
+        spec("", Vec::new()),
+        Box::new(FakeDriver),
+        Box::new(RecordingChild::default()),
+        Box::new(std::io::BufReader::new(reader)),
+    );
+    agent.apply(
+        vec![
+            DriverEvent::Context(Box::new(sidekick_core::frames::ContextUsage {
+                used_tokens: 100,
+                max_tokens: 1000,
+                percent: 10,
+                ..Default::default()
+            })),
+            DriverEvent::Config(Box::new(SessionConfig {
+                is_running: true,
+                ..Default::default()
+            })),
+        ],
+        NOW,
+    );
+    let running = agent.session().config();
+    assert!(running.is_running && running.supports_interrupt);
+    assert_eq!(running.turn_started_unix_ms, NOW);
+    agent.apply(vec![DriverEvent::Config(Box::default())], NOW + 1);
+    let idle = agent.session().config();
+    assert_eq!(idle.session_id, "fake abc 12345678");
+    assert_eq!(
+        idle.context_usage.ok_or("轮次结束丢失用量")?.used_tokens,
+        100
+    );
+    assert!(!idle.is_running);
     agent.close("done");
     Ok(())
 }

@@ -88,3 +88,132 @@ git grep -n '^func Test' "$BASE" -- 'internal/sid/*_test.go'
 建议替换门槛为全部关键断言通过、丢失与重复均为 0、没有未解释的持续增长，且主要负载下主进程 PSS 中位数下降至少 20%，端到端 p95 回退不超过 5%。低内存构建必须成功。不达标就保留实验分支，说明瓶颈。
 
 回退演练先停止实验进程，确认写锁和端口释放，再用原版程序与测试前快照恢复，验证历史游标、配对、授权和消息补齐。两版禁止并发写同一库。不可逆迁移在演练成功前不得进入发布流程。
+
+## Docker 与手机浏览验收
+
+使用同架构的 Fedora 43 或兼容运行库，宿主机安装 jq。下列步骤在 Rust 根目录串行执行。测试镜像从标准输入读取构建文件，不向 Docker 传整个仓库。
+
+```sh
+docker build -t oms-rust-tests:43 - < deploy/Dockerfile.tests
+make docker-test
+```
+
+受限 make 在宿主编译，测试清单由 Cargo JSON 生成。测试进程只在禁网、只读、单 CPU、768 MiB 内存的 Docker 中运行。临时副本保留编译时绝对路径，退出时清理。可通过 OMS_TEST_IMAGE 选择离线镜像。此次使用本地 Fedora 43 镜像加入 tmux 3.8、git、kill、terminfo 和对应动态库。doctest 在 make verify 中另验。
+
+### 初版单模型实验记录
+
+2026-12-16 实验 Bridge 已由样例程序切换到 Pi 1.10.0。启动时直接执行 serve，不再执行 pi --seed。以独立目录提供 Node 24、Pi 及启动脚本，优先放在 PATH 前端。只读挂载权限 0600 的单供应商 models.json，仅保留 commandcode 的 recursive/flint-v1.1:free。此版本显式指定 provider、model 和 session-dir，清除容器内指向宿主回环的代理变量。禁用工具、扩展、MCP、技能、上下文文件和提示模板。禁止把密钥写入镜像、仓库、日志或 APK。实验环境使用外部推理服务，请用非敏感内容试用。
+
+Pi 1.10.0 恢复样例时需要版本 3 的 JSONL、ISO 时间、正确的父节点和助手消息用量。样例用量填零，保留模拟来源。请勿对真实历史执行转换。连接码、Relay 身份及应用均保留。旧 APK 登录页仍显示模拟说明，离线预览和预置消息为合成内容，连接后新回复由真实模型生成。
+
+### 局域网试用
+
+本次实验使用 Docker 网络 oms-rust-v3。Relay 只监听共享命名空间的 127.0.0.1:18093，TLS 入口仅在指定局域网地址和本机回环开放 18443。独立数据库、签名密钥、Bridge 身份、模拟工作区全部为临时数据，重启主机后不可依赖。禁止挂载真实用户目录或用生产凭据。Bridge 仅允许 pi。登录程序只监听回环 18094，最多接受 64 次请求，连接码有效 24 小时，成功后自行退出。登录后使用已固定公钥的 Noise KK。实验 Bridge 的访问令牌有效 7 天。
+
+1. 保留原版，另装 OMS Rust。在同一局域网使用默认地址。USB 调试可执行 `adb reverse tcp:18443 tcp:18443` 并改填 `https://127.0.0.1:18443`。
+2. 在 Docker 主机执行 `docker exec oms-rust-login cat /run/oms/code`，只在手机输入。需要新码时执行 `docker restart oms-rust-login` 再获取。换码不会吊销已登记的手机。
+3. 打开 Rust 工作区的 Pi 历史，先检查两条消息的连接测试，再依次查看 10、120 和 550 条样本。验证首次打开、快速翻页、返回阅读位置、切后台重连和流式结束。相同机型和网络下记录冷开首屏耗时、分页耗时、掉帧与峰值内存。离线预览只验证界面。
+4. 结束试用可单独停止 `docker stop oms-rust-login oms-rust-bridge oms-rust-tls oms-rust-relay`。不要停止生产服务或清理共享 Docker 数据。
+
+### Command Code 免费模型实验
+
+使用独立实验目录，保留原 Bridge、Pi 进程和手机配对。登记器启用 OMS_LAB_FREE=1 时使用名称 OMS Rust · Pi Free。每次只运行一个登记器。实验 Pi 禁用工具、扩展和 MCP。不要复制生产会话或输出密钥。
+
+1. 以 0700 的实验目录准备 Pi 配置。执行 `deploy/pi-free-models.sh "$PI_SOURCE" "$LAB/home/.pi/agent/models.json"`。两个文件必须不同，源文件包含 Command Code 的 OpenAI 兼容配置。脚本无需账户令牌查询公开目录，只将免费条目及该供应商的配置写到目标文件，权限 0600。目录变更时重跑脚本，新建会话读取。不要将输出文件放进仓库。若单文件挂载，原子替换不会更新容器内旧 inode，应挂载实验目录。
+2. 在实验 Docker 内运行 `pi --list-models`，核对所有 ID 都有 :free 后缀，与 https://api.commandcode.ai/provider/v1/models 的免费聊天目录一致。确认默认模型仍在列表。不能使用宿主回环代理地址。
+3. 使用临时设备完成 TLS、Noise KK、V3 Hello。新建 Pi 会话，读取 SessionConfig。对每项依次通过 SetSessionConfig 设置 ModelOption.id，并核对响应中只有一项 current 且 id 与 model 相同。提交目录外模型应报错，重读配置保持原选择。
+4. 用合成提示检查回包中的模型，确认每个免费模型均可真实推理。结束测试会话并撤销测试设备，清理临时配对记录。新的实验实例需要独立配对，旧端登录状态不会自动迁移。
+
+### 上下文用量验收
+
+1. 仅在 Pi Free 隔离实例中将 `deploy/pi-free.sh` 安装为 `/pi/bin/pi`。Node 位于 `/pi/node`，默认免费模型 ID 存在 `/pi/bin/model`。新建会话指定默认模型，恢复走 Pi 自带的模型选择。只配置免费模型，不挂载宿主 Agent 目录。
+2. 新建 Pi 会话后 GetSessionConfig 应有初始用量和模型窗口，依次切换每个可用型号，对比公开目录 context_length。未知占用不能显示为已用 0。重复用量不触发额外广播。
+3. 订阅 STREAM_MESSAGES 后发送合成输入。检查运行中和运行结束的 ConfigUpdated，结束后 GetSessionConfig 中的 used_tokens、max_tokens 一致。按原会话 ID 恢复，再核对模型与占用。上限较大时整数百分比可能为 0，需同时核对实际 token 数。
+4. 运行 tests/runtime_pi.rs、runtime_acp.rs、runtime_codex.rs、runtime_claude.rs 与 runtime_session.rs 对应的受限测试。覆盖跨线程通知、累计用量与最后请求的区分、缓存统计、恢复时空占位和运行状态变更。ACP 未声明窗口时只显示 token 数。历史回填沿用已有解析器，Claude 和 Antigravity 历史上限可能是按模型推断值。
+
+## Bridge 内存专项
+
+2026-12-16 在 experiment/rust 的 3f0595b 加已有上下文改动上比较优化前后两个 dev 构建。运行 `make verify`、`make lab-build`、`OMS_TEST_IMAGE=oms-rust-tests:local make docker-test`。宿主 634 项通过，含 9 项文档测试，Docker 625 项通过。专项覆盖 Pi 树分支追加与循环、流式增量和终稿、事件共享、慢订阅合并与超限、会话预算和 Reset。
+
+每版使用独立 Fedora 43 Docker 容器，1 CPU、192 MiB、禁用网络和交换，仅通过 Unix socket 调用。放入 10、120、550 条三份 Pi 合成历史。启动 1.5 秒后采样，循环十轮，每轮请求一次 history 并断言有三项，再对同一份 550 条历史按 after 为 0、50 至 500 请求 messages，每页断言返回 50 条。计时排除启动和最后等待，完成后等一秒再读取 /proc 下 smaps_rollup 的 Pss 和 status 的 VmHWM。新旧交替，各运行三次取中位数。
+
+| 指标 | 优化前 | 优化后 |
+| --- | ---: | ---: |
+| 空闲 PSS（MiB） | 6.96 | 6.91 |
+| 读取后 PSS（MiB） | 11.06 | 8.50 |
+| 峰值 RSS（MiB） | 12.66 | 10.07 |
+| 十轮总耗时（秒） | 1.657 | 0.209 |
+
+空闲差异在采样波动内。结果只覆盖 Bridge 重复读取未变化的历史，不含 Agent 子进程、真实模型或手机。原始对照记录位于本机临时目录 /tmp/oms-memory.z0qodn/paired.log。
+
+连续同类型增量按 40 毫秒间隔发送快照，后续已增加停顿补发，详见下节。新启动按活跃消息、草稿、订阅逻辑字节及每个在途恢复 8 MiB 预留做 96 MiB 软准入。该值不限制整个进程 RSS。单会话超限后分页依赖 Agent 已保存的历史。后续用真实 Agent 核对落盘晚于 Reset、重连和轮次结束时的可见性。
+
+## Pi Free 文本调用与流式停顿
+
+在 3f0595b 加已有内存优化的工作树先回放两项失败。将调用标签拆分后旧草稿显示半截标记，连续写入三个字后保持管道开启，订阅者一秒内未收到完整短句。复现只使用合成数据，不读取用户对话。
+
+- 运行 runtime_pi 的 pi_dsml、pi_burst、pi_message_end_parses_tool_call_parts 和 rapid_pi_deltas 用例。确认用户没有收到伪造的工具执行结果，在 message_end 前即可收到最后一个突发片段，完整提交不会少字。
+- history_pi 的 pi_history_preserves_examples 用例覆盖缺等号、空格分隔和用户引用，保留代码围栏内的原始示例。历史文件不做写回。旧 App 本地缓存仍可能保留已展示的文本。
+- 禁网 Docker 使用 Pi 1.10.0、临时 HOME、离线模拟供应商与占位密钥。以 deploy/pi-free.sh --mode rpc 发送 get_state，核验返回 success 和预设模型。新增系统指令仅适用于无工具实验环境。没有供应商配置的空 HOME 会被 Pi 拒绝。
+- 40 毫秒是 Bridge 内部补发定时，网络、模型首字耗时和 Android 渲染需独立测量。更新实验环境时应同步替换启动脚本及 Bridge 二进制。
+
+## Pi Free 工作区工具验收
+
+2026-12-16 依授权替换公网 Pi Free Bridge 并重启该容器一次。检查进程二进制 SHA-256、本地 status、已建立的 Bridge TCP 连接、身份及配对文件摘要、历史文件 inode 和其余容器的启动时间。随后仅替换目录挂载的 Pi 入口与扩展，无需再次重启。两文件必须一并发布，先放入 deploy/pi-workspace.mjs，再将 deploy/pi-free.sh 安装为 /pi/bin/pi。
+
+使用禁网 Docker、独立临时 HOME 和工作区、Pi 1.10.0、回环模拟 OpenAI 流式响应。新建及恢复旧会话分别验证模型可见工具只含 read、write、edit、ls。按顺序创建 check.svg、回读、替换内容、列目录，断言最终内容与预期一致。检查上级目录、指向 /lab 的符号链接和模型配置文件访问均返回错误。注入扩展加载失败后 Pi 拒绝启动。测试使用合成响应，未调用公网模型，未写入用户工作区。
+
+先前无工具实验只适用于旧配置。当前 RPC 禁用默认内置工具，通过显式加载的 Pi 扩展注册四个带路径检查的工具。非 RPC 场景继续禁用工具。工作区由同一实验 Bridge 的会话共享，不适用于多租户隔离。
+
+## 会话进入与消息延迟验收
+
+基于 3f0595b 加已有 Pi Free 变更。复现方法为向阻塞历史后端提交 6 个同会话请求，再提交另一个不阻塞的会话请求。旧版第二个会话 1 秒内未返回，断开旧连接后仍残留一个在途请求。修复后 bridge_dispatch 两项均通过，保留同一会话串行、排队上限、超时与迟到结果隔离测试。
+
+- 运行 make verify、make lab-build、OMS_TEST_IMAGE=oms-rust-tests:local make docker-test。宿主 640 项，Docker 631 项，均 0 失败、0 忽略，测试编译峰值 1038024704 字节。测试记录在本机临时目录 /tmp/oms-latency-1797417331386。
+- pending_history_never_uses_idle_wait 验证有异步请求时使用 8 毫秒读等待，空闲无订阅时仍为 500 毫秒。这是调度参数，不能换算为手机端的实际耗时。
+- 已按授权只重启 oms-free-bridge。运行中进程与测试构建摘要一致。本地 status 正常，Bridge 已有 TCP 连接，配对及身份文件摘要、原 7 个历史文件 inode 和其它 OMS 容器启动时间检查通过。Pi 启动脚本及工作区扩展未改。没有读取会话正文。
+- 仍需分别记录真实手机冷启动与热进入、模型首字、断线重连、大附件下载中的消息延迟。未用公网连接运行压测。
+
+## 历史会话恢复验收
+
+2026-12-16 在 3f0595b 加已有实验改动上运行 make verify、make lab-build、OMS_TEST_IMAGE=oms-rust-tests:local make docker-test，均返回 0。宿主 641 项、隔离 Docker 632 项均通过，测试编译峰值 1074122752 字节。
+
+使用独立禁网容器、Pi 1.10.0、占位模型和同一目录下 10 条与 120 条的合成历史。通过本地控制接口先恢复第一段，核对读取 10 条，重复启动必须失败。保持第一段活跃，恢复第二段。旧版本运行 ID 冲突，新版本两段 ID 不同。分别停止并重复两次，缺失历史明确返回失败。Android 使用 Release 编译产物运行 18 项定向 JUnit 测试，涉及活跃复用、并发点击、恢复失败、权限拒绝、超时、取消、同步和媒体导出。未做手机端到端验证。
+
+### 手动压缩期间发送验收
+
+1. 使用 make verify，串行执行 make lab-build 和 OMS_TEST_IMAGE=oms-rust-tests:local make docker-test。检查 runtime_codex 的 compact_command_waits_for_native_completion 与 runtime_pi 的 native_compact_batches_or_reports_unsent_input。旧代码将 /compact 作为普通输入，前者在原生压缩状态断言失败。
+2. 用隔离 Docker、无网络、合成历史启动 Bridge。Pi RPC 用临时测试扩展在 session_before_compact 处等待放行，返回合成摘要，由 input 事件记录模拟输入并拦截模型调用。Codex 用模拟 app-server 发 turn/started 和 thread/compacted，暂缓 turn/completed。均从本地 socket 发送 /compact 和两条不同输入。放行前没有模型输入，放行后仅一批，顺序一致。确认跨线程和过期回合完成不会提前释放输入。
+3. 检查 Pi 拒绝、停止、队列字节超限和重复压缩。失败应保留可复制的原文，显示错误分隔条，不自动重发。关闭会话结束待发队列。队列不跨 Bridge 重启。
+4. 本次验证仅覆盖手动压缩。Pi 支持传入关注点，Codex 的 thread/compact/start 只发送 threadId。自动压缩、真实 Codex 服务、OMP 实机、手机端显示需分别验证。
+
+### Docker 终端挂接验收
+
+- 回归用例为 tests/bridge_pty_subscribe.rs 的 mixed_subscription_attaches_existing_tmux_without_state。在独立 tmux socket 中创建没有状态文件的会话。按 Android 实际请求组合订阅 Pty 和 Messages，检查首屏目标标记、按键、退订、重新挂接。旧实现稳定返回 NotFound。
+- 隔离复现要求探针进程为容器 PID 1，禁网、只读根目录、无额外 capabilities、普通 UID。使用实验环境的 Fedora 43、tmux 3.8、terminfo、setsid、Pi 1.10.0、独立临时 HOME 和合成历史。不得使用真实配对或凭据。以 BridgeService 启动 Pi RPC，分别从历史和空会话 switch_to_terminal，检查历史关联，连续两次 open_pty、读取 Pi 首屏、调整尺寸、写入无回车的测试标记、确认回显并 close_pty。最后 stop_session 回收进程。只记录通过状态，不保存终端内容。
+- 宿主通过但容器初始失败时，检查打开 slave 的进程是否是会话首进程。未设置 O_NOCTTY 时，后续 setsid -c 可能收到 EPERM。禁止通过增加容器权限绕开。
+- 独立 Shell 需要在测试配置显式允许 shell，再从 start_remote 传 PtyStart。隔离验证后按授权为公网 Pi Free 单独启用了 shell，部署后从 status 核对工具名单。移动设备还需验证键盘、前后台切换与重连。
+
+### Pi 回切与问答验收
+
+在隔离环境运行 make verify、make lab-build、OMS_TEST_IMAGE=oms-rust-tests:local make docker-test。专项关注以下行为。
+
+- tests/bridge_switch_terminal.rs 使用独立 tmux socket 和合成忙碌状态、过期 PID。回切必须报错，原终端仍在。
+- 沿用 Docker 终端挂接验收的真实 Pi 探针，在两次挂接后用 StartSessionRequest 的 NativeStart.source_terminal_id 传入终端 SID。空会话必须获得非空的新会话编号，有历史时必须精确恢复原编号，旧 tmux 不再活动。容器挂载独立状态目录，Pi 扩展由 Bridge 写入该目录。探针只输出结果及字节数。
+- 让 Pi 的目录请求保持未回应。get_state 返回空会话和上下文窗口后应能直接提交第一条输入。目录迟到时检查是否保留了当前模型、上下文和运行状态。验证 Pi 通知不产生待答，选择和输入回复保持原始选项或文本。
+- 用合成管道驱动 Codex 原生提问和 agentMessage.questions。核对原生 RPC id、回合内 turn/steer 的 expectedTurnId、回合外 turn/start、重复提交拒绝、带关联号的历史重放。Android InlineAnswerTest 验证多题、乱序回答和插入普通消息，HistoryResumerTest 验证重复进入只产生一次恢复通知。
+- 真机需验证前后台恢复、慢网重连、工具活动中拒绝切换、原位问答展开与复制。未在生产连接跑测试。既有缺少问题关联标识的旧文本不做推测性改写。
+
+## Linux amd64 发布文件验收
+
+串行运行 `make release-build`、`make verify`、`OMS_TEST_IMAGE=oms-rust-tests:local make docker-test`，最后运行 `OMS_TEST_IMAGE=oms-rust-tests:local deploy/test-release.sh`。前三者分别生成发布文件、执行质量检查和运行隔离测试。最后一项单独验证发布文件，比较输出摘要与待部署文件，确认容器内 Bridge status 和 stop 成功、Relay 对未知路由返回 404，两个进程正常退出。仅使用临时配置、回环地址、无外部网络的只读容器。以上不覆盖原设备授权迁移、手机续接和公网 TLS。
+
+## 正式环境并行部署
+
+Rust Relay 用独立账号和服务 oms-v3-relay，仅监听服务器回环 18083。工作站用户服务 oms-v3-link 经 SSH 将本机回环 18083 转发给该 Relay。oms-v3-bridge 通过独立控制套接字、状态目录和 tmux 名称启动，不与旧服务争用套接字。部署时核对发布摘要、systemd 运行状态及重启次数、Relay 登记时间和跨心跳的连接一致性。禁止用真实会话试发消息。
+
+并行期间保留旧认证服务签发和轮换，Bridge 只读取现有身份、令牌和配对。Rust Relay 以系统凭据加载原签名密钥，设备表为独立快照，不含刷新令牌及待处理登录票据。撤销、新增设备与令牌刷新不由快照接管。公网入口切换前须处理设备状态同步，避免授权过期。不得把全部 HTTP 流量指向这份快照，也不得在此时关停旧版。回退先撤销新入口，再按 Bridge、隧道、Relay 顺序停用三个独立服务，保留原服务和数据。
+
+## 2026-12-17 全量替换
+
+本次以全量替换取代上述并行部署。恢复超过 8 MiB 的 Codex 合成历史，校验不提高全局准入上限，thread/resume 只返回元数据。测试结果见 /tmp/oms-031.9m3Rew68 下的 rust.log、docker.log 和 smoke.log。切换前停止旧 Relay 写入，SQLite backup 之后比较完整性和用户、设备、令牌、审计行数，沿用原签名密钥，旧数据库只作离线回退。切换后核对工作站状态、设备登记时间和服务状态。回退时应先停止新写入并迁回最新授权状态，避免重放旧刷新令牌。手机端真实恢复未自动验证。

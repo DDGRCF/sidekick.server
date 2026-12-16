@@ -75,7 +75,7 @@ impl RelayClient {
     fn peers(&self) -> io::Result<PeerStore> {
         let peers =
             PeerStore::load(Some(&self.dir.join("peers.json"))).map_err(|_| identity_error())?;
-        if peers.list().is_empty() {
+        if !self.dir.join("peers.json").is_file() {
             return Err(identity_error());
         }
         Ok(peers)
@@ -138,14 +138,8 @@ impl RelayClient {
                 ws.write_message(Opcode::Text, br#"{"ping":true}"#)?;
                 heartbeat = Instant::now();
             }
-            let sent = router.flush_events(&mut ws)?;
-            let wait = if sent {
-                1
-            } else if router.subscribed() {
-                40
-            } else {
-                500
-            };
+            let backlog = router.flush_events(&mut ws)?;
+            let wait = read_wait_ms(backlog, router.pending(), router.subscribed());
             if wait != timeout {
                 ws.stream_mut()
                     .set_read_timeout(Some(Duration::from_millis(wait)))?;
@@ -225,4 +219,25 @@ fn upgrade(addr: SocketAddr, token: &str) -> io::Result<WsStream> {
         return Err(invalid());
     }
     Ok(WsStream::client(stream, bytes.split_off(end)))
+}
+
+// 慢请求在工作线程上完成，不能等新入站帧或空闲超时才回送。
+fn read_wait_ms(backlog: bool, pending: bool, subscribed: bool) -> u64 {
+    if backlog {
+        1
+    } else if pending {
+        8
+    } else if subscribed {
+        40
+    } else {
+        500
+    }
+}
+
+#[test]
+fn pending_history_never_uses_idle_wait() {
+    assert_eq!(read_wait_ms(false, true, false), 8);
+    assert_eq!(read_wait_ms(false, true, true), 8);
+    assert_eq!(read_wait_ms(true, false, true), 1);
+    assert_eq!(read_wait_ms(false, false, false), 500);
 }

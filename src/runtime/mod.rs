@@ -28,6 +28,8 @@ pub mod claude;
 pub mod codex;
 pub mod commands;
 pub mod compact;
+mod compact_input;
+mod draft_timer;
 pub mod driver;
 pub mod http;
 pub mod local_mode;
@@ -50,6 +52,8 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// 运行时错误（边界处转成协议错误或本地 RPC 错误）。
 #[derive(Debug)]
 pub enum RuntimeError {
+    /// 待发队列已满或正在取消。
+    QueueUnavailable,
     /// 进程写入失败。
     Io(std::io::Error),
     /// 会话已经关闭或未启动。
@@ -63,6 +67,7 @@ pub enum RuntimeError {
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::QueueUnavailable => f.write_str("压缩待发队列已满或已停止"),
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Closed => write!(f, "session is closed"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
@@ -137,13 +142,17 @@ pub trait ChildProcess: Send {
 /// 一条会话事件（驱动事件落到状态机之前的形态）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum DriverEvent {
+    /// 原生压缩回合结束，通知等待任务。
+    CompactFinished(bool),
     /// 仅更新运行状态，保留已有配置。
     Running(bool),
     /// 已提交消息。
     Message(Box<Message>),
     /// 流式草稿。
     Draft(Box<StreamingDraft>),
-    /// 会话配置（含运行状态）。
+    /// 单次上下文观测，不影响运行状态。
+    Context(Box<crate::frames::ContextUsage>),
+    /// 驱动只报告当前模型和运行状态。
     Config(Box<SessionConfig>),
     /// 阻塞式运行时请求（审批/提问）。
     Request(Box<RuntimeRequest>),
@@ -164,8 +173,11 @@ pub struct AgentSession {
     inner: Arc<SingleSession>,
     writer: Mutex<Option<Box<dyn ChildProcess>>>,
     driver: Mutex<Box<dyn driver::Driver>>,
+    draft_timer: draft_timer::DraftTimer,
     closed: AtomicBool,
     responding: Mutex<()>,
+    input_gate: Mutex<()>,
+    compact_batch: Mutex<Option<compact_input::Batch>>,
     /// 等待 JSON-RPC 响应的调用方（id → 结果通道）。
     pending: Mutex<
         std::collections::HashMap<
@@ -198,8 +210,11 @@ impl AgentSession {
             inner: Arc::clone(&session),
             writer: Mutex::new(Some(writer)),
             driver: Mutex::new(driver),
+            draft_timer: Default::default(),
             closed: AtomicBool::new(false),
             responding: Mutex::new(()),
+            input_gate: Mutex::new(()),
+            compact_batch: Mutex::new(None),
             pending: Mutex::new(std::collections::HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
             commands: Mutex::new(Vec::new()),
@@ -222,6 +237,10 @@ impl AgentSession {
             let mut raw: Vec<u8> = Vec::new();
             loop {
                 raw.clear();
+                // 偶发的大工具结果不应让整个会话一直持有峰值缓冲。
+                if raw.capacity() > 256 * 1024 {
+                    raw.shrink_to(16 * 1024);
+                }
                 // 有界读取：超过上限即视为协议错误，避免无限累积。
                 let read = match read_bounded_line(&mut output, &mut raw, MAX_LINE_BYTES) {
                     Ok(0) => break,
@@ -242,29 +261,30 @@ impl AgentSession {
                 if trimmed.is_empty() {
                     continue;
                 }
-                // 响应行交给等待中的调用方；其余行交给驱动翻译成事件。
-                let response = {
-                    let mut driver = lock(&agent_thread.driver);
-                    driver.response_key(trimmed)
-                };
-                if let Some(id) = response {
-                    let value: Result<serde_json::Value, String> =
-                        match serde_json::from_str::<serde_json::Value>(trimmed) {
-                            Ok(value) => Ok(value),
-                            Err(err) => Err(err.to_string()),
-                        };
-                    deliver_response(&agent_thread, &id, value);
-                    continue;
-                }
-                let events = {
-                    let mut driver = lock(&agent_thread.driver);
-                    driver.on_line(trimmed)
+                let event_ms = now_ms
+                    .saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+                let events = match serde_json::from_str(trimmed) {
+                    Ok(value) => {
+                        let mut driver = lock(&agent_thread.driver);
+                        if let Some(id) = driver.response_id(&value) {
+                            drop(driver);
+                            deliver_response(&agent_thread, &id, Ok(value));
+                            continue;
+                        }
+                        let events = driver.on_json(value, event_ms);
+                        agent_thread.draft_timer.observe(
+                            &agent_thread,
+                            driver.as_mut(),
+                            &events,
+                            event_ms,
+                        );
+                        events
+                    }
+                    Err(_) => lock(&agent_thread.driver).on_text(trimmed),
                 };
                 let fatal = events
                     .iter()
                     .any(|event| matches!(event, DriverEvent::Error(_) | DriverEvent::Closed(_)));
-                let event_ms = now_ms
-                    .saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
                 agent_thread.apply(events, event_ms);
                 if fatal {
                     break;
@@ -308,15 +328,16 @@ impl AgentSession {
     pub fn apply(&self, events: Vec<DriverEvent>, now_ms: i64) {
         for event in events {
             match event {
+                DriverEvent::CompactFinished(ok) => self.compact_done(ok),
                 DriverEvent::Running(running) => self.inner.set_running(running, now_ms),
                 DriverEvent::Message(message) => self.inner.apply_runtime_message(*message, now_ms),
                 DriverEvent::Draft(draft) => {
-                    self.inner.update_draft_coalesced(*draft, now_ms);
+                    self.inner.publish_draft(*draft, now_ms);
                 }
+                DriverEvent::Context(usage) => self.inner.update_context(usage, false),
                 DriverEvent::Config(config) => {
-                    let running = config.is_running;
-                    self.inner.update_config(*config, now_ms);
-                    self.inner.set_running(running, now_ms);
+                    self.inner
+                        .update_activity(config.is_running, &config.model, now_ms);
                 }
                 DriverEvent::Request(request) => {
                     if request.resolved {
@@ -482,6 +503,11 @@ impl AgentSession {
         self.fail_pending(reason);
         if let Some(mut child) = lock(&self.writer).take() {
             let _ = child.kill();
+        }
+        if let Some(batch) = lock(&self.compact_batch).take() {
+            self.inner
+                .finish_compact(&self.inner.config().model, "会话已关闭", 0);
+            self.report_batch(&batch, "未发送");
         }
         self.inner.close(reason, now_ms);
     }

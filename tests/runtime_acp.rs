@@ -189,7 +189,12 @@ fn permission_request_maps_options_and_replies_with_option_id() -> TResult {
 fn usage_update_and_response_identification() -> TResult {
     let mut driver = driver();
     let usage = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1234,"size":200000}}}"#;
-    driver.on_line(usage);
+    let events = driver.on_line(usage);
+    assert!(
+        matches!(events.as_slice(), [DriverEvent::Context(u)] if u.used_tokens==1234 && u.max_tokens==200000 && u.percent==1)
+    );
+    let missing=driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","size":200000}}}"#);
+    assert!(missing.is_empty(), "未报告用量不能覆盖已有值");
     assert_eq!(driver.usage(), Some((1234, 200000)));
 
     assert_eq!(
@@ -255,6 +260,10 @@ fn boot_acp(resume: &str) -> Result<AcpBoot, Box<dyn std::error::Error>> {
             if method == "session/load" {
                 let replay = r#"{"method":"session/update","params":{"sessionId":"ses-resumed","update":{"sessionUpdate":"tool_call","toolCallId":"replayed","title":"edit"}}}"#;
                 writeln!(writer, "{replay}").map_err(|err| err.to_string())?;
+                for used in [1200, 0] {
+                    let event = serde_json::json!({"method":"session/update","params":{"sessionId":"ses-resumed","update":{"sessionUpdate":"usage_update","used":used,"size":12000}}});
+                    writeln!(writer, "{event}").map_err(|err| err.to_string())?;
+                }
             }
             let reply = match method.as_str() {
                 "initialize" => Some(format!(
@@ -306,6 +315,13 @@ fn acp_session_orchestrates_session_new_and_prompt() -> TResult {
 fn acp_session_resume_uses_session_load() -> TResult {
     let (session, responder) = boot_acp("ses-resumed")?;
     assert_eq!(session.session_id(), "ses-resumed");
+    let usage = session
+        .agent()
+        .session()
+        .config()
+        .context_usage
+        .ok_or("恢复丢失用量")?;
+    assert_eq!((usage.used_tokens, usage.percent), (1200, 10));
     assert_eq!(
         session.agent().session().latest_seq(),
         0,

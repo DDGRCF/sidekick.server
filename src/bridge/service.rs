@@ -2,6 +2,7 @@
 //!
 //! 这里先将既有历史注册表接到本地控制面。协议字段、socket 路径与现有命令名保持不变。
 
+mod pi_terminal;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,27 @@ use crate::state;
 
 /// 单个 Bridge 进程可同时监督的 native Agent 会话数。
 const MAX_MANAGED_AGENT_SESSIONS: usize = 16;
+const RESUME_BYTES: usize = 8 << 20;
+const NATIVE_ADMISSION_BYTES: usize = 96 << 20;
+
+// 只在启动路径统计，不在每次增量到达时扫描会话。按最坏情况预留在途恢复量。
+fn admission_fits(used: usize, pending_bytes: usize) -> bool {
+    used.saturating_add(pending_bytes) < NATIVE_ADMISSION_BYTES
+}
+
+fn resume_budget(tool: &str) -> usize {
+    if tool == "codex" {
+        crate::session::SESSION_MESSAGE_BYTES_BUDGET
+    } else {
+        RESUME_BYTES
+    }
+}
+
+fn resume_fits(tool: &str, messages: &[Message]) -> bool {
+    messages.len() <= crate::session::SESSION_MESSAGE_COUNT_LIMIT
+        && crate::history::incremental::estimate_cost("", &[], messages)
+            <= resume_budget(tool) as i64
+}
 
 #[derive(Clone)]
 enum ManagedAgent {
@@ -192,6 +214,24 @@ impl BridgeService {
         if native && agents.len() + starting.len() >= MAX_MANAGED_AGENT_SESSIONS {
             return Err(LocalError::unavailable("native Agent capacity reached"));
         }
+        if native {
+            let pending = starting
+                .values()
+                .flatten()
+                .chain(key.iter())
+                .fold(0usize, |sum, k| sum.saturating_add(resume_budget(&k.tool)));
+            let used = agents.values().fold(0usize, |sum, agent| {
+                let memory = agent.agent().session().memory_usage();
+                sum.saturating_add(memory.message_bytes)
+                    .saturating_add(memory.subscriber_queue_bytes)
+                    .saturating_add(memory.draft_bytes)
+            });
+            if !admission_fits(used, pending) {
+                return Err(LocalError::unavailable(
+                    "active sessions exceed memory budget",
+                ));
+            }
+        }
         starting.insert(sid.to_owned(), key);
         Ok(StartGuard {
             starting: &self.starting,
@@ -205,9 +245,9 @@ impl BridgeService {
         conv: &str,
         workspace: &std::path::Path,
         home: &str,
-    ) -> Result<Vec<Message>, LocalError> {
+    ) -> Result<(Vec<Message>, Option<crate::frames::ContextUsage>), LocalError> {
         if conv.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let (handle, _) = self
             .history
@@ -226,9 +266,7 @@ impl BridgeService {
             .history
             .snapshot(&handle)
             .map_err(Self::map_history_error)?;
-        if snapshot.len() > 16_384
-            || crate::history::incremental::estimate_cost("", &[], &snapshot) > 8 << 20
-        {
+        if !resume_fits(tool, &snapshot) {
             return Err(LocalError::unavailable(
                 "conversation exceeds resume budget",
             ));
@@ -240,14 +278,19 @@ impl BridgeService {
                 "inconsistent history identity or sequence",
             ));
         }
-        Ok(Arc::unwrap_or_clone(snapshot))
+        let usage = if tool == "opencode" {
+            crate::history::opencode::context_usage(&handle.path, conv).map(|(_, _, usage)| usage)
+        } else {
+            crate::runtime::usage::read_transcript_snapshot(tool, &handle.path).usage
+        };
+        Ok((Arc::unwrap_or_clone(snapshot), usage))
     }
 
     fn raw_sessions(&self) -> Result<Vec<Session>, LocalError> {
         let mux_sessions = self.mux.list().map_err(Self::map_mux_error)?;
         let state_records = state::list(&self.state_dir)
             .map_err(|_| LocalError::internal("session state could not be read"))?;
-        let empty_attach_count = |_id: &str| 0;
+        let attach_count = |id: &str| i64::from(lock(&self.ptys).contains_key(id));
         let no_conversation = |_tool: &str, _pid: i64| String::new();
         let no_remembered_conversation = |_id: &str| String::new();
         let now_ms = Self::now_ms();
@@ -262,7 +305,7 @@ impl BridgeService {
         };
         let context = crate::bridge::session_scan::ScanContext {
             state_records: &state_records,
-            remote_pty_attach_count: &empty_attach_count,
+            remote_pty_attach_count: &attach_count,
             resolve_conv_from_pid: &no_conversation,
             remembered_conversation: &no_remembered_conversation,
             native_activity: &native_activity,
@@ -306,6 +349,7 @@ impl BridgeService {
     fn map_runtime_error(error: RuntimeError) -> LocalError {
         match error {
             RuntimeError::Unsupported(_) => LocalError::unsupported("Agent operation unsupported"),
+            RuntimeError::QueueUnavailable => LocalError::unavailable("压缩待发队列已满或已停止"),
             RuntimeError::Closed => LocalError::unavailable("Agent session is closed"),
             RuntimeError::Io(_) => LocalError::unavailable("Agent process could not be started"),
             RuntimeError::TimedOut(_) => {
@@ -334,13 +378,18 @@ impl LocalBackend for BridgeService {
                 ..Default::default()
             })
             .collect();
+        let mut capabilities = vec![
+            "history".to_owned(),
+            "rpc_runtime".to_owned(),
+            crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
+        ];
+        if executable_available(self.mux.binary_path()) && executable_available("setsid") {
+            capabilities.push(crate::bridge::service_flow::NATIVE_PTY_CAPABILITY.to_owned());
+            capabilities.push("pi_terminal_return_v1".into());
+        }
         crate::frames::Hello {
             agent: agent.to_owned(),
-            capabilities: vec![
-                "history".to_owned(),
-                "rpc_runtime".to_owned(),
-                crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
-            ],
+            capabilities,
             tools,
             workspaces,
         }
@@ -450,6 +499,7 @@ impl LocalBackend for BridgeService {
             }
             return Ok(());
         }
+        self.close_pty(id);
         self.mux.stop(id).map_err(Self::map_mux_error)
     }
 
@@ -513,6 +563,12 @@ impl LocalBackend for BridgeService {
             .to_string_lossy()
             .into_owned();
         match target {
+            Target::Native(source) if !source.source_terminal_id.is_empty() => {
+                if tool != "pi" || !resume.is_empty() {
+                    return Err(LocalError::invalid("无效的终端切换请求"));
+                }
+                self.take_over_pi(&source.source_terminal_id, &cwd)
+            }
             Target::Native(_) => self.start_session(tool, &cwd, resume, ""),
             Target::AttachExisting(_) => {
                 if resume.trim().is_empty() {
@@ -609,12 +665,13 @@ impl LocalBackend for BridgeService {
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
         let cwd = workspace.to_string_lossy().into_owned();
         let tool = crate::runtime::local_thinking::canonical_tool(tool);
+        let instance = runtime_instance(instance, resume);
         let sid = crate::sid::generate_sid(
             &tool,
             &cwd,
             &home,
             &cwd,
-            (!instance.is_empty()).then_some(instance),
+            (!instance.is_empty()).then_some(instance.as_str()),
         )
         .map_err(|_| LocalError::invalid("could not create session id"))?;
         let _start_guard = self.reserve_start(&sid, &tool, resume, true)?;
@@ -626,12 +683,13 @@ impl LocalBackend for BridgeService {
             &home,
         );
         let (program, args) = launch_command(&tool, resume, mode)?;
-        let initial_messages = self.resume_messages(&tool, resume, &workspace, &home)?;
+        let (initial_messages, initial_usage) =
+            self.resume_messages(&tool, resume, &workspace, &home)?;
         let launch = LaunchSpec {
             sid: sid.clone(),
             tool: tool.clone(),
             cwd: cwd.clone(),
-            instance_id: instance.to_owned(),
+            instance_id: instance,
             resume_conversation: resume.to_owned(),
             initial_messages,
             now_ms: Self::now_ms(),
@@ -683,8 +741,23 @@ impl LocalBackend for BridgeService {
                 )
             }
         };
+        // 已加载的历史 id 不能替代真实的 Pi 启动确认。身份不符时保留原终端。
+        if tool == "pi"
+            && let ManagedAgent::Pi(pi) = &managed
+            && (!pi.identity_confirmed
+                || (!resume.is_empty() && pi.agent().session().conversation_id() != resume))
+        {
+            managed.close("Pi identity unavailable");
+            return Err(LocalError::unavailable("Pi 未确认会话编号，请重试"));
+        }
         if managed.agent().is_closed() {
             return Err(LocalError::unavailable("Agent exited during startup"));
+        }
+        if let Some(usage) = initial_usage {
+            managed
+                .agent()
+                .session()
+                .update_context(Box::new(usage), true);
         }
         let session = Self::runtime_session(&managed);
         lock(&self.agents).insert(sid, managed);
@@ -731,7 +804,7 @@ impl LocalBackend for BridgeService {
         }
         let tool = crate::runtime::local_thinking::canonical_tool(tool);
         let session = live_session(&lock(&self.agents), &tool, conv);
-        if let Some(session) = session {
+        if let Some(session) = session.filter(|s| !s.history_only()) {
             let (messages, has_more, latest_seq, rewritten) =
                 session.messages_page_anchored(after, before, limit, anchor);
             return Ok(crate::history::AnchoredPage {
@@ -772,6 +845,13 @@ impl LocalBackend for BridgeService {
         let Some(agent) = agent else {
             return Err(LocalError::not_found("session not found"));
         };
+        if let ManagedAgent::Pi(pi) = &agent
+            && (!model.trim().is_empty() || !thinking.trim().is_empty())
+        {
+            return pi
+                .configure(model.trim(), thinking.trim(), runtime_mode)
+                .map_err(Self::map_runtime_error);
+        }
         let session = agent.agent().session();
         let mut config = session.config();
         if !model.trim().is_empty() {
@@ -848,16 +928,10 @@ impl LocalBackend for BridgeService {
         let Some(agent) = agent else {
             return Err(LocalError::not_found("session not found"));
         };
-        let model = agent.agent().session().config().model;
-        match agent.agent().session().begin_compact(&model, instructions) {
-            Ok((_seq, status)) => Ok((true, status)),
-            Err(crate::runtime::compact::CompactError::Busy) => {
-                Ok((false, "压缩已在进行中".to_owned()))
-            }
-            Err(crate::runtime::compact::CompactError::Closed) => {
-                Err(LocalError::not_found("session not found"))
-            }
-        }
+        agent
+            .agent()
+            .compact(instructions)
+            .map_err(Self::map_runtime_error)
     }
 
     fn agent_default(&self, tool: &str) -> Result<crate::frames::AgentDefaultResponse, LocalError> {
@@ -1296,35 +1370,64 @@ impl LocalBackend for BridgeService {
     }
 
     fn open_pty(&self, id: &str) -> Result<(), LocalError> {
-        let mut ptys = lock(&self.ptys);
-        if ptys.contains_key(id) {
+        if lock(&self.ptys).contains_key(id) {
             return Ok(());
         }
-        let cwd = resolve_session_cwd(&self.agents, &self.state_dir, id)
-            .ok_or_else(|| LocalError::not_found("session not found"))?;
-        let home = crate::home_from_env();
+        let target = self
+            .mux
+            .list()
+            .map_err(Self::map_mux_error)?
+            .into_iter()
+            .find(|s| s.id == id && !s.dead);
+        let (cwd, command, env) = if let Some(target) = target {
+            if !self.config.validate_tool(&target.tool) {
+                return Err(LocalError::forbidden("terminal tool is not enabled"));
+            }
+            // setsid 清空环境，容器里的 tmux 依赖独立的 PATH 与动态库目录。
+            let env = [
+                "PATH",
+                "HOME",
+                "LD_LIBRARY_PATH",
+                "TMUX_TMPDIR",
+                "TERMINFO",
+                "TERMINFO_DIRS",
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+            .collect::<Vec<_>>();
+            (target.cwd, self.mux.attach_args(id), env)
+        } else {
+            if lock(&self.agents).contains_key(id) {
+                return Err(LocalError::unavailable("请先将对话切换到终端"));
+            }
+            // 失效的 Agent 记录不应打开一个与原会话无关的 shell。
+            let record = state::read(&self.state_dir, id)
+                .filter(|r| r.tool == "shell" && self.config.validate_tool(&r.tool))
+                .ok_or_else(|| LocalError::not_found("terminal session not found"))?;
+            let shell = crate::bridge::pty_stream::resolve_default_shell(
+                std::env::var("SHELL").ok().as_deref(),
+                |p| std::path::Path::new(p).exists(),
+            );
+            (record.cwd, vec![shell], Vec::new())
+        };
         let workspace = self
-            .resolve_workspace(&cwd, &home)
+            .resolve_workspace(&cwd, &crate::home_from_env())
             .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
-        let shell_env = crate::env_str("SHELL");
-        let shell = crate::bridge::pty_stream::resolve_default_shell(
-            if shell_env.is_empty() {
-                None
-            } else {
-                Some(&shell_env)
-            },
-            |candidate| std::path::Path::new(candidate).exists(),
-        );
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| LocalError::internal("terminal command missing"))?;
         let pty = crate::bridge::pty_stream::PtyAttachment::open(
-            &shell,
-            &[],
+            program,
+            args,
             &workspace,
-            &crate::bridge::pty_stream::pty_attach_env(&[]),
+            &crate::bridge::pty_stream::pty_attach_env(&env),
             120,
             40,
         )
         .map_err(|error| LocalError::new(error.code, error.message))?;
-        ptys.insert(id.to_owned(), Arc::new(pty));
+        lock(&self.ptys)
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(pty));
         Ok(())
     }
 
@@ -1333,14 +1436,16 @@ impl LocalBackend for BridgeService {
         let Some(pty) = pty else {
             return Ok(None);
         };
-        let mut buffer = vec![0u8; max.max(1)];
-        match pty.read_chunk(&mut buffer) {
-            Ok(Some(read)) => {
-                buffer.truncate(read);
+        match pty.poll_chunk(max) {
+            Ok(Some(buffer)) if buffer.is_empty() => Ok(None),
+            Ok(Some(buffer)) => {
                 let (cols, rows, _) = pty.meta();
                 Ok(Some((buffer, cols, rows)))
             }
-            Ok(None) => Ok(None),
+            Ok(None) => {
+                self.close_pty(id);
+                Err(LocalError::unavailable("terminal closed"))
+            }
             Err(error) => {
                 lock(&self.ptys).remove(id);
                 pty.close();
@@ -1350,7 +1455,8 @@ impl LocalBackend for BridgeService {
     }
 
     fn close_pty(&self, id: &str) {
-        if let Some(pty) = lock(&self.ptys).remove(id) {
+        let attachment = lock(&self.ptys).remove(id);
+        if let Some(pty) = attachment {
             pty.close();
         }
     }
@@ -1470,34 +1576,93 @@ impl LocalBackend for BridgeService {
         let workspace = self
             .resolve_workspace(&session.cwd(), &home)
             .map_err(|error| LocalError::forbidden(error.to_string()))?;
-        let conversation = session.conversation_id();
-        // 热切换是进程接力：先停掉 RPC 进程，等写锁释放，再用新实例启动终端会话。
-        session.close("switched to terminal", Self::now_ms());
-        lock(&self.agents).remove(sid);
-        wait_writer_lock_released(&self.state_dir, &tool, &conversation);
-        let cwd = workspace.to_string_lossy().into_owned();
+        if !executable_available(self.mux.binary_path())
+            || !executable_available("setsid")
+            || !executable_available(&binary_for_tool(&tool))
+        {
+            return Err(LocalError::unavailable("终端启动程序不可用"));
+        }
+        self.mux.list().map_err(Self::map_mux_error)?;
+        let mut conversation = session.conversation_id();
+        // Pi 在第一轮完成前可能只有内存中的会话号，不能用它恢复不存在的文件。
+        if tool == "pi"
+            && session.latest_seq() == 0
+            && self.history.find(&tool, &conversation).is_err()
+        {
+            conversation.clear();
+        }
+        let original = session.proto_session();
         let instance = random_instance_hex();
-        let new_sid = crate::sid::generate_sid(&tool, &cwd, &home, &cwd, Some(&instance))
-            .map_err(|_| LocalError::invalid("could not create session id"))?;
+        let new_sid = crate::sid::generate_sid(
+            &tool,
+            &session.cwd(),
+            &home,
+            &session.cwd(),
+            Some(&instance),
+        )
+        .map_err(|_| LocalError::invalid("could not create session id"))?;
         let (program, args) = terminal_command(&tool, &conversation);
         let mut cmd = vec![program];
         cmd.extend(args);
+        let mut env = crate::bridge::pty_stream::pty_attach_env(&[])
+            .into_iter()
+            .map(|(k, v)| (k, Some(v)))
+            .collect();
+        if tool == "pi" {
+            self.prepare_pi_terminal(&instance, &mut cmd, &mut env)?;
+        }
+        // 热切换是进程接力：先停掉 RPC 进程，等写锁释放，再用新实例启动终端会话。
+        {
+            let mut agents = lock(&self.agents);
+            if !agents
+                .get(sid)
+                .is_some_and(|a| Arc::ptr_eq(&a.agent(), &agent.agent()))
+                || session.config().is_running
+            {
+                return Err(LocalError::unavailable("会话状态已变化，请重试"));
+            }
+            agents.remove(sid);
+        }
+        agent.close("switched to terminal");
+        wait_writer_lock_released(&self.state_dir, &tool, &conversation);
+        let cwd = workspace.to_string_lossy().into_owned();
         let started = self
             .mux
             .start(&crate::mux::StartSpec {
                 sid: new_sid.clone(),
                 cwd: cwd.clone(),
                 cmd,
-                env: crate::bridge::pty_stream::pty_attach_env(&[])
-                    .into_iter()
-                    .map(|(key, value)| (key, Some(value)))
-                    .collect(),
+                env,
                 mux_focus: false,
                 cols,
                 rows,
             })
             .map_err(Self::map_mux_error)?;
+        {
+            state::save(
+                &self.state_dir,
+                &state::Record {
+                    key: new_sid.clone(),
+                    tool: tool.clone(),
+                    cwd: cwd.clone(),
+                    instance_id: instance,
+                    title: original.title.clone(),
+                    conversation: (!conversation.is_empty()).then(|| state::Conversation {
+                        id: conversation.clone(),
+                        provider: tool.clone(),
+                        resumable: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| LocalError::internal("终端已启动，会话标识保存失败"))?;
+        }
         let session = crate::frames::Session {
+            title: original.title,
+            conversation: original
+                .conversation
+                .filter(|c| !conversation.is_empty() && c.id == conversation),
             id: new_sid,
             tool: started.tool,
             cwd: if started.cwd.is_empty() {
@@ -1603,6 +1768,15 @@ fn live_session(
         .filter(|a| !a.is_closed())
         .map(|a| a.session())
         .find(|s| s.tool() == tool && s.conversation_id() == conv)
+}
+
+// 工作目录不唯一标识一段历史。重复恢复同一对话仍由 reserve_start 按工具和对话 ID 拒绝。
+fn runtime_instance(requested: &str, resume: &str) -> String {
+    if requested.is_empty() && !resume.is_empty() {
+        random_instance_hex()
+    } else {
+        requested.to_owned()
+    }
 }
 
 fn random_instance_hex() -> String {
@@ -1752,5 +1926,46 @@ fn executable_available(program: &str) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod session_start_tests {
+    use super::*;
+
+    #[test]
+    fn history_has_a_runtime_instance_even_with_default_workspace() {
+        let instance = runtime_instance("", "history");
+        assert_eq!(instance.len(), 8);
+        assert!(instance.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(runtime_instance("explicit", "history"), "explicit");
+        assert_eq!(runtime_instance("", ""), "");
+    }
+
+    #[test]
+    fn codex_restores_large_threads_without_expanding_other_tools() {
+        let seed = vec![
+            Message {
+                parts: vec![crate::frames::Part::Text(crate::frames::TextPart {
+                    text: "x".repeat(2048),
+                })],
+                ..Message::default()
+            };
+            4097
+        ];
+        assert!(resume_fits("codex", &seed));
+        assert!(!resume_fits("pi", &seed));
+        assert!(!resume_fits("codex", &vec![Message::default(); 10_001]));
+        assert!(!admission_fits(0, 3 * resume_budget("codex")));
+    }
+
+    #[test]
+    fn reserve_pending_restores_without_overflow() {
+        assert!(admission_fits(0, RESUME_BYTES));
+        assert!(!admission_fits(
+            NATIVE_ADMISSION_BYTES - RESUME_BYTES,
+            RESUME_BYTES
+        ));
+        assert!(!admission_fits(usize::MAX, usize::MAX));
     }
 }

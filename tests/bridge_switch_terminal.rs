@@ -25,7 +25,7 @@ fn service_with_socket(
     std::fs::create_dir_all(&state_dir)?;
     let config = BridgeConfig {
         workspaces: vec![dir.to_string_lossy().into_owned()],
-        tools: vec!["codex".to_owned()],
+        tools: vec!["codex".to_owned(), "pi".to_owned()],
         state_dir: state_dir.to_string_lossy().into_owned(),
         tmux_socket: socket.to_owned(),
         ..Default::default()
@@ -106,5 +106,59 @@ fn switch_to_terminal_returns_existing_terminal_session() -> TResult {
     assert_eq!(session.id, sid, "已存在的终端会话应原样返回");
     assert!(session.live, "活着的 tmux 会话应为 live");
     let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[test]
+fn pi_busy_and_stale_status_never_replace_the_terminal() -> TResult {
+    use sidekick_core::frames::{NativeStart, StartSessionRequest, StartSessionRequestTarget};
+    let socket = format!("sidekick-pi-{}", std::process::id());
+    let (service, base, cwd) = service_with_socket(&socket)?;
+    let sid = sidekick_core::sid::generate_sid("pi", &cwd, "/home/test", &cwd, Some("a1b2c3d4"))
+        .map_err(|e| format!("sid: {e}"))?;
+    let tmux = || {
+        let mut cmd = std::process::Command::new("tmux");
+        cmd.args(["-L", &socket]);
+        cmd
+    };
+    let pane = tmux()
+        .args([
+            "new-session",
+            "-d",
+            "-s",
+            &sid,
+            "-c",
+            &cwd,
+            "-P",
+            "-F",
+            "#{pane_pid}",
+            "sleep",
+            "30",
+        ])
+        .output()?;
+    assert!(pane.status.success());
+    let pid = String::from_utf8(pane.stdout)?.trim().parse::<i64>()?;
+    let dir = base.join("state/pi-terminal");
+    std::fs::create_dir_all(&dir)?;
+    let request = StartSessionRequest {
+        tool: "pi".into(),
+        cwd,
+        target: Some(StartSessionRequestTarget::Native(NativeStart {
+            source_terminal_id: sid.clone(),
+        })),
+        ..Default::default()
+    };
+    for (busy, process) in [(true, pid), (false, pid + 1)] {
+        std::fs::write(
+            dir.join("a1b2c3d4.status"),
+            serde_json::json!({"pid":process,"revision":1,"busy":busy,"id":"mock","saved":false})
+                .to_string(),
+        )?;
+        let response = service.start_remote(&request);
+        assert!(matches!(response,Err(ref e) if e.code()==ErrorCode::Unavailable));
+        assert!(tmux().args(["has-session", "-t", &sid]).status()?.success());
+    }
+    service.stop_session(&sid)?;
+    std::fs::remove_dir_all(base)?;
     Ok(())
 }

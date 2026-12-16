@@ -40,7 +40,7 @@ impl LocalBackend for BlockingBackend {
     fn get_messages_page_anchored(
         &self,
         _tool: &str,
-        _conv: &str,
+        conv: &str,
         _after: u64,
         _before: u64,
         _limit: u32,
@@ -48,7 +48,7 @@ impl LocalBackend for BlockingBackend {
     ) -> Result<AnchoredPage, LocalError> {
         let (lock, condvar) = &*self.gate;
         let mut open = lock.lock().map_err(|_| LocalError::internal("gate"))?;
-        while !*open {
+        while !*open && conv != "ready" {
             let (next, timed) = condvar
                 .wait_timeout(open, Duration::from_secs(5))
                 .map_err(|_| LocalError::internal("gate"))?;
@@ -362,6 +362,47 @@ fn different_conversations_run_in_parallel() -> TResult {
         backend.peak() >= 2,
         "不同会话应能并行，实际峰值 {}",
         backend.peak()
+    );
+    Ok(())
+}
+
+#[test]
+fn dropping_connection_releases_slow_request_capacity() {
+    let backend = Arc::new(BlockingBackend::new());
+    let handler = Arc::new(RemoteHandler::new("test", backend.clone()));
+    let dispatcher = handler.ensure_dispatcher();
+    let mut conn = RemoteConnection::new(handler, "peer");
+    assert!(conn.process_request(hello()).is_some());
+    assert!(conn.process_request(slow_request(2)).is_none());
+    drop(conn);
+    backend.release();
+    assert_eq!(
+        dispatcher.in_flight(),
+        0,
+        "断线不能占用下一次进入会话的请求额度"
+    );
+}
+
+#[test]
+fn queued_history_does_not_starve_other_conversations() -> TResult {
+    let backend = Arc::new(BlockingBackend::new());
+    let handler = Arc::new(RemoteHandler::new("test", backend.clone()));
+    let dispatcher = handler.ensure_dispatcher();
+    let mut conn = RemoteConnection::new(handler, "peer");
+    assert!(conn.process_request(hello()).is_some());
+    for id in 2..=7 {
+        assert!(conn.process_request(slow_request(id)).is_none());
+    }
+    assert!(
+        conn.process_request(slow_request_conv(8, "ready"))
+            .is_none()
+    );
+    let first = wait_for_response(&mut conn, &dispatcher, Duration::from_secs(1));
+    backend.release();
+    assert_eq!(
+        first.map(|f| f.reply_to),
+        Some(8),
+        "独立会话不应等待前一会话解锁"
     );
     Ok(())
 }

@@ -24,7 +24,7 @@ pub const TRANSCRIPT_CACHE_BUDGET: i64 = 24 << 20;
 /// 断点锚点长度。
 const ANCHOR_BYTES: u64 = 256;
 /// 单行上限（与基线 scanner 缓冲一致）。
-const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 可增量消费的解析状态。
 pub trait IncrementalState: Send {
@@ -41,7 +41,7 @@ pub trait IncrementalState: Send {
 
 struct CacheEntry {
     messages: Arc<Vec<Message>>,
-    state: Box<dyn IncrementalState>,
+    state: Option<Box<dyn IncrementalState>>,
     size: i64,
     mod_nano: i64,
     inode: u64,
@@ -132,20 +132,52 @@ impl TranscriptCache {
     where
         F: FnOnce() -> Box<dyn IncrementalState>,
     {
+        self.cached(provider, path, |key| {
+            self.parse_snapshot(key, path, new_state)
+        })
+    }
+
+    // 树形 JSONL 追加也可能切换分支，只缓存最终消息，不保留整棵树。
+    pub(super) fn tree_snapshot(
+        &self,
+        provider: &str,
+        path: &Path,
+    ) -> Result<Arc<Vec<Message>>, HistoryError> {
+        self.cached(provider, path, |key| {
+            let meta = std::fs::metadata(path)?;
+            let messages = Arc::new(super::tree::parse_tree_file(path)?.msgs);
+            let cost = estimate_cost(key, &[], &messages);
+            self.put(
+                key.to_owned(),
+                CacheEntry {
+                    messages: Arc::clone(&messages),
+                    state: None,
+                    size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+                    mod_nano: mtime_nanos(&meta),
+                    inode: inode_of(&meta),
+                    offset: 0,
+                    anchor: Vec::new(),
+                    cost,
+                },
+            );
+            Ok(messages)
+        })
+    }
+
+    fn cached(
+        &self,
+        provider: &str,
+        path: &Path,
+        load: impl FnOnce(&str) -> Result<Arc<Vec<Message>>, HistoryError>,
+    ) -> Result<Arc<Vec<Message>>, HistoryError> {
         let key = format!("{provider}\u{0}{}", path.display());
-        let mut new_state = Some(new_state);
         loop {
-            // 先尝试缓存命中；未命中时合并同一文件的并发解析。
             if let Some(messages) = self.peek(&key, path)? {
                 return Ok(messages);
             }
             let (gate, owner) = self.acquire(&key);
             if owner {
-                let factory = match new_state.take() {
-                    Some(factory) => factory,
-                    None => return Err(HistoryError::Parse("cache factory consumed".to_owned())),
-                };
-                let result = self.parse_snapshot(&key, path, factory);
+                let result = load(&key);
                 self.release(&key, &gate);
                 return result;
             }
@@ -204,10 +236,14 @@ impl TranscriptCache {
         if let Some(mut entry) = self.take_for_append(key, inode, size) {
             let anchor_now = read_anchor(path, entry.offset);
             if anchor_now == entry.anchor {
-                entry.state.prepare_append();
+                let state = entry
+                    .state
+                    .as_mut()
+                    .ok_or_else(|| HistoryError::Parse("missing incremental state".into()))?;
+                state.prepare_append();
                 let offset =
-                    read_incremental_lines(path, entry.offset, |line| entry.state.consume(line))?;
-                let messages = Arc::new(entry.state.snapshot());
+                    read_incremental_lines(path, entry.offset, |line| state.consume(line))?;
+                let messages = Arc::new(state.snapshot());
                 let anchor = read_anchor(path, offset);
                 let cost = estimate_cost(key, &anchor, &messages);
                 self.put(
@@ -237,7 +273,7 @@ impl TranscriptCache {
             key.to_owned(),
             CacheEntry {
                 messages: messages.clone(),
-                state,
+                state: Some(state),
                 size,
                 mod_nano,
                 inode,
@@ -264,6 +300,7 @@ impl TranscriptCache {
     fn take_for_append(&self, key: &str, inode: u64, size: i64) -> Option<CacheEntry> {
         let mut inner = lock(&self.inner);
         let entry = inner.entries.get(key)?;
+        entry.state.as_ref()?;
         if entry.inode != 0 && inode != 0 && entry.inode != inode {
             return None;
         }

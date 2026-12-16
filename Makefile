@@ -1,6 +1,6 @@
 # One cgroup per run. A second invocation fails instead of doubling the budget.
 .NOTPARALLEL:
-.PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames
+.PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames release-build lab-build docker-prepare docker-test
 .DEFAULT_GOAL := check
 
 guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
@@ -11,7 +11,10 @@ guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
 check = cargo check --workspace --all-targets --frozen
 fmt = cargo fmt --all -- --check
 fmt-fix = cargo fmt --all
-# 生成器同样走受限 guard：python3 标准库脚本读 proto 生成 src/frames.rs 后格式化，verify 不重跑。
+# 实验程序和容器测试二进制仍使用同一受限构建队列。
+release-build = CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release --bin sidekick-bridge --bin sidekick-relay --frozen
+lab-build = cargo build --bins --example oms_lab --example oms_pi --frozen
+docker-prepare = cargo test --workspace --tests --lib --bins --no-run --frozen --message-format=json >target/docker-tests.jsonl
 gen-frames = cargo run --frozen --example gen_frames && cargo fmt --all
 lint = cargo clippy --workspace --all-targets --frozen -- -D warnings
 test = cargo test --workspace --frozen
@@ -23,7 +26,7 @@ fetch = cargo fetch --locked
 tree = cargo tree --workspace --frozen -e features
 verify = $(fmt) && $(check) && $(lint) && $(test)
 
-check fetch lock lock-update test fmt fmt-fix lint tree gen-frames:
+check fetch lock lock-update test fmt fmt-fix lint tree gen-frames release-build lab-build docker-prepare:
 	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\
@@ -51,3 +54,6 @@ verify:
 	@$(MAKE) --no-print-directory lint
 	@$(MAKE) --no-print-directory test
 	@$(MAKE) --no-print-directory docs
+
+docker-test: docker-prepare
+	@deploy/docker-test.sh

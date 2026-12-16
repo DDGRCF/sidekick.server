@@ -396,7 +396,7 @@ message GetMessagesRequest {
     uint64 after_seq = 3;
     uint64 before_seq = 5;
   }
-  // Required client-confirmed anchor (V3 has no legacy clients). Missing or
+  // Required except for the initial tail (before_seq = 0). An explicitly
   // empty anchor is rejected with INVALID_ARGUMENT; a mismatching anchor is
   // answered with RESET_REASON_HISTORY_REWRITE and the current tail window.
   MessageAnchor anchor = 6;
@@ -578,6 +578,7 @@ message StartSessionRequest {
 }
 
 message NativeStart {
+  string source_terminal_id = 1;
 }
 message AttachExisting {
 }

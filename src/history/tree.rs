@@ -77,7 +77,7 @@ struct PiNode {
 }
 
 impl PiNode {
-    fn from_value(raw: &Value) -> Self {
+    fn from_value(mut raw: Value) -> Self {
         Self {
             kind: raw
                 .get("type")
@@ -105,7 +105,7 @@ impl PiNode {
                 .unwrap_or("")
                 .to_owned(),
             timestamp: raw.get("timestamp").cloned().unwrap_or(Value::Null),
-            message: raw.get("message").cloned(),
+            message: raw.get_mut("message").map(Value::take),
         }
     }
 }
@@ -134,13 +134,27 @@ pub struct TreeParsed {
 /// # Errors
 /// 文件读取失败时返回 `Io` 错误。
 pub fn parse_tree_file(path: &Path) -> Result<TreeParsed, HistoryError> {
-    let bytes = std::fs::read(path)?;
-    let text = String::from_utf8_lossy(&bytes);
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut buffer = Vec::new();
     let mut parsed = TreeParsed::default();
-    let mut nodes: HashMap<String, PiNode> = HashMap::new();
+    let mut nodes = HashMap::new();
     let mut last_message_id = String::new();
 
-    for line in text.lines() {
+    loop {
+        buffer.clear();
+        let limit = super::incremental::MAX_LINE_BYTES;
+        let n = reader
+            .by_ref()
+            .take(limit as u64 + 2)
+            .read_until(b'\n', &mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        if n > limit + usize::from(buffer.last() == Some(&b'\n')) {
+            return Err(HistoryError::Parse("tree JSONL line exceeds limit".into()));
+        }
+        let line = String::from_utf8_lossy(&buffer);
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -148,7 +162,7 @@ pub fn parse_tree_file(path: &Path) -> Result<TreeParsed, HistoryError> {
         let Ok(raw) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let node = PiNode::from_value(&raw);
+        let node = PiNode::from_value(raw);
         let ts = parse_timestamp(&node.timestamp);
         if ts > 0 {
             if parsed.created_ms == 0 {
@@ -180,36 +194,30 @@ pub fn parse_tree_file(path: &Path) -> Result<TreeParsed, HistoryError> {
         if node.id.is_empty() {
             continue;
         }
-        if node.kind == "message" && node.message.is_some() {
-            last_message_id = node.id.clone();
-        }
-        nodes.insert(node.id.clone(), node);
+        let message = if node.kind == "message" && node.message.is_some() {
+            last_message_id.clone_from(&node.id);
+            convert_tree_node(&node)
+        } else {
+            None
+        };
+        nodes.insert(node.id, (node.parent_id, message));
     }
 
-    // 从最后一个消息节点沿 parentId 回溯到根，只有这条链是主链。
-    let mut chain: Vec<PiNode> = Vec::new();
-    let mut visited: Vec<String> = Vec::new();
+    // 移出已访问节点，循环引用会自然终止，主链回溯只需一次遍历。
     let mut current = last_message_id;
-    while !current.is_empty() && !visited.contains(&current) {
-        visited.push(current.clone());
-        let Some(node) = nodes.get(&current) else {
+    while !current.is_empty() {
+        let Some((parent, message)) = nodes.remove(&current) else {
             break;
         };
-        if node.kind == "message" && node.message.is_some() {
-            chain.push(node.clone());
+        if let Some(message) = message {
+            parsed.msgs.push(message);
         }
-        current = node.parent_id.clone();
+        current = parent;
     }
-    chain.reverse();
-
-    let mut seq = 0u64;
-    for node in &chain {
-        let Some(message) = convert_tree_node(node) else {
-            continue;
-        };
-        seq += 1;
-        let mut message = message;
-        message.seq = seq;
+    drop(nodes);
+    parsed.msgs.reverse();
+    for (index, message) in parsed.msgs.iter_mut().enumerate() {
+        message.seq = index as u64 + 1;
         if parsed.title.is_empty() && message.role == Role::User {
             for part in &message.parts {
                 if let Part::Text(text) = part
@@ -220,8 +228,7 @@ pub fn parse_tree_file(path: &Path) -> Result<TreeParsed, HistoryError> {
                 }
             }
         }
-        parsed.chain_ids.push(node.id.clone());
-        parsed.msgs.push(message);
+        parsed.chain_ids.push(message.id.clone());
     }
     if parsed.updated_ms == 0
         && let Ok(meta) = std::fs::metadata(path)
@@ -261,6 +268,9 @@ fn convert_tree_node(node: &PiNode) -> Option<Message> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     );
+    if role == Role::Assistant {
+        crate::pi_text::normalize(&mut parts);
+    }
     if role == Role::User {
         let mut cleaned = Vec::with_capacity(parts.len());
         for part in parts.drain(..) {
@@ -454,7 +464,7 @@ fn read_tree_header_meta(path: &Path) -> (String, String) {
         let Ok(raw) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let node = PiNode::from_value(&raw);
+        let node = PiNode::from_value(raw);
         if node.kind == "session" {
             return (node.id, node.cwd);
         }
@@ -540,7 +550,7 @@ fn parse_tree_summary(
                 let Ok(raw) = serde_json::from_str::<Value>(line) else {
                     continue;
                 };
-                let node = PiNode::from_value(&raw);
+                let node = PiNode::from_value(raw);
                 let ts = parse_timestamp(&node.timestamp);
                 if ts > 0 {
                     if created_ms == 0 {
@@ -677,11 +687,9 @@ impl Parser for TreeJsonlParser {
     fn snapshot(
         &self,
         handle: &Handle,
-        _cache: &crate::history::incremental::TranscriptCache,
+        cache: &crate::history::incremental::TranscriptCache,
     ) -> Result<std::sync::Arc<Vec<Message>>, HistoryError> {
-        // 树状记录需要先收集全部节点才能确定主链，暂不支持增量缓存。
-        let parsed = parse_tree_file(&handle.path)?;
-        Ok(std::sync::Arc::new(parsed.msgs))
+        cache.tree_snapshot(self.provider, &handle.path)
     }
 
     fn watch(

@@ -48,6 +48,15 @@ pub fn compute_context_percent(used: u64, limit: u64) -> i32 {
     clamp_percent(round_to_percent(used as f64 * 100.0 / limit as f64))
 }
 
+pub(super) fn context(used_tokens: u64, max_tokens: u64) -> ContextUsage {
+    ContextUsage {
+        used_tokens,
+        max_tokens,
+        percent: compute_context_percent(used_tokens, max_tokens),
+        ..Default::default()
+    }
+}
+
 /// 窗口分钟数转紧凑标签（`5h`/`7d`/`30m`），0 时用回退值。
 pub fn format_quota_window_label(window_minutes: u64, fallback: &str) -> String {
     if window_minutes == 0 {
@@ -125,11 +134,17 @@ pub fn split_antigravity_model_and_thinking(raw_model: &str) -> (String, String)
 
 /// 读取文件尾部（最多 `max_tail` 字节）；读不到返回 `None`。
 pub fn read_file_tail(path: &Path, max_tail: u64) -> Option<Vec<u8>> {
-    let mut bytes = std::fs::read(path).ok()?;
-    if max_tail > 0 && bytes.len() as u64 > max_tail {
-        let drop = bytes.len() - max_tail as usize;
-        bytes.drain(..drop);
-    }
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let limit = if max_tail == 0 {
+        size
+    } else {
+        max_tail.min(size)
+    };
+    file.seek(SeekFrom::Start(size - limit)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -887,7 +902,9 @@ pub fn read_claude_transcript_snapshot_from_path(path: &Path) -> TranscriptSnaps
             .get("output_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let used = input_tokens + cache_read_tokens + cache_write_tokens;
+        let used = input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
         if used > 0 {
             let max_window = infer_claude_context_window(&model);
             snapshot.usage = Some(ContextUsage {

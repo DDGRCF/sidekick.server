@@ -103,6 +103,7 @@ pub struct AcpDriver {
     thinking: String,
     text: String,
     status: String,
+    pacer: super::driver::DraftPacer,
     /// 当前轮已发出的工具调用 ID。
     tool_messages: std::collections::HashSet<String>,
     /// 运行时请求 id → 待回复权限。
@@ -173,6 +174,7 @@ impl AcpDriver {
             thinking: String::new(),
             text: String::new(),
             status: String::new(),
+            pacer: Default::default(),
             tool_messages: std::collections::HashSet::new(),
             permissions: std::collections::HashMap::new(),
             usage: None,
@@ -351,7 +353,12 @@ impl AcpDriver {
     }
 
     /// `session/update` 通知。
-    fn handle_session_update(&mut self, params: &Value, events: &mut Vec<DriverEvent>) {
+    fn handle_session_update(
+        &mut self,
+        params: &Value,
+        events: &mut Vec<DriverEvent>,
+        now_ms: i64,
+    ) {
         let update = params.get("update").unwrap_or(params);
         let kind = update
             .get("sessionUpdate")
@@ -365,16 +372,24 @@ impl AcpDriver {
             "agent_thought_chunk" => {
                 let text = extract_text(update.get("content")).unwrap_or_default();
                 if !text.is_empty() {
+                    let first = self.thinking.is_empty() || self.status != "思考中…";
                     self.thinking.push_str(&text);
-                    self.status = "思考中…".to_owned();
+                    if !self.pacer.ready(true, first, now_ms) {
+                        return;
+                    }
+                    "思考中…".clone_into(&mut self.status);
                     self.push_draft(events);
                 }
             }
             "agent_message_chunk" => {
                 let text = extract_text(update.get("content")).unwrap_or_default();
                 if !text.is_empty() {
+                    let first = self.text.is_empty() || self.status != "正在生成回复…";
                     self.text.push_str(&text);
-                    self.status = "正在生成回复…".to_owned();
+                    if !self.pacer.ready(false, first, now_ms) {
+                        return;
+                    }
+                    "正在生成回复…".clone_into(&mut self.status);
                     self.push_draft(events);
                 }
             }
@@ -470,10 +485,20 @@ impl AcpDriver {
                 }
             }
             "usage_update" => {
-                let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
-                let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
-                if used > 0 || size > 0 {
+                if let Some(used) = update["used"].as_u64() {
+                    // OpenCode 恢复末尾可能补发空占位，不能冲掉回放中的有效用量。
+                    if used == 0
+                        && self.loading_history
+                        && self.spec.tool == "opencode"
+                        && self.usage.is_some_and(|(previous, _)| previous > 0)
+                    {
+                        return;
+                    }
+                    let size = update["size"].as_u64().unwrap_or_default();
                     self.usage = Some((used, size));
+                    events.push(DriverEvent::Context(Box::new(super::usage::context(
+                        used, size,
+                    ))));
                 }
             }
             "available_commands_update" => {
@@ -842,8 +867,7 @@ impl Driver for AcpDriver {
         Some(self)
     }
 
-    fn response_key(&mut self, line: &str) -> Option<String> {
-        let value: Value = serde_json::from_str(line).ok()?;
+    fn response_id(&self, value: &Value) -> Option<String> {
         if value.get("method").is_some() {
             return None;
         }
@@ -858,10 +882,15 @@ impl Driver for AcpDriver {
         (!self.active_prompt.as_ref().is_some_and(|p| p.id == key)).then_some(key)
     }
 
-    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
+    fn take_deferred(&mut self) -> bool {
+        std::mem::take(&mut self.pacer.deferred)
+    }
+
+    fn draft_snapshot(&mut self) -> Option<crate::frames::StreamingDraft> {
+        Some(self.current_draft())
+    }
+
+    fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         let Some(method) = value.get("method").and_then(Value::as_str) else {
             if self
@@ -908,8 +937,8 @@ impl Driver for AcpDriver {
         }
         match method {
             "session/update" => {
-                let params = value.get("params").cloned().unwrap_or(Value::Null);
-                self.handle_session_update(&params, &mut events);
+                let params = value.get("params").unwrap_or(&Value::Null);
+                self.handle_session_update(params, &mut events, now_ms);
             }
             "_x.ai/models/update" => {}
             _ => {}

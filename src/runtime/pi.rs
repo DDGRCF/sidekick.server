@@ -4,10 +4,7 @@
 //! 是 JSON 事件流；用户提示写成 `{"type":"prompt","message":...,"streamingBehavior":"steer"}`，
 //! 中断写 `{"type":"abort"}`，UI 答复写 `{"type":"extension_ui_response",...}`。
 //!
-//! 与基线的差异：RPC 发现（models/state/stats）尚未接入，模型与思考级别以
-//! 配置值为准；`/compact` 与旁白命令走普通提示文本。
-
-use std::collections::HashMap;
+//! 模型与思考级别由 Pi RPC 发现和确认。手动压缩走原生 compact 请求。
 
 use serde_json::{Value, json};
 
@@ -25,9 +22,10 @@ pub struct PiDriver {
     text: String,
     thinking: String,
     status: String,
+    pacer: super::driver::DraftPacer,
     model: String,
-    /// UI 请求 id → (method, tool, multi-select)。
-    ui: HashMap<String, (String, String, bool)>,
+    context_window: u64,
+    batch_echo: Vec<String>,
 }
 
 impl PiDriver {
@@ -36,19 +34,36 @@ impl PiDriver {
         Self::default()
     }
 
-    fn draft(&self, active: bool) -> Box<StreamingDraft> {
+    fn draft(&mut self, active: bool) -> Box<StreamingDraft> {
+        let thinking = self.thinking.trim().to_owned();
+        let rendered = crate::pi_text::render(&self.text, active);
+        if !active {
+            self.thinking = String::new();
+            if rendered.is_some() {
+                self.text = String::new();
+            }
+        }
         Box::new(StreamingDraft {
             active,
-            text: self.text.clone(),
-            thinking: self.thinking.trim().to_owned(),
+            text: rendered.unwrap_or_else(|| {
+                if active {
+                    self.text.clone()
+                } else {
+                    std::mem::take(&mut self.text)
+                }
+            }),
+            thinking,
             status: self.status.clone(),
             model: self.model.clone(),
             ..Default::default()
         })
     }
 
-    fn on_update(&mut self, line: &Value) -> Vec<DriverEvent> {
-        let event = line.get("message").unwrap_or(line);
+    fn on_update(&mut self, line: &Value, now_ms: i64) -> Vec<DriverEvent> {
+        let event = line
+            .get("assistantMessageEvent")
+            .or_else(|| line.get("message"))
+            .unwrap_or(line);
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
         match kind {
@@ -58,15 +73,23 @@ impl PiDriver {
                 }
             }
             "thinking_delta" => {
+                let first = self.thinking.is_empty() || self.status != "思考中…";
                 self.thinking.push_str(delta);
-                self.status = "思考中…".to_owned();
+                if !self.pacer.ready(true, first, now_ms) {
+                    return Vec::new();
+                }
+                "思考中…".clone_into(&mut self.status);
             }
             "text_start" => {
                 self.status = "正在生成回复…".to_owned();
             }
             "text_delta" => {
+                let first = self.text.is_empty() || self.status != "正在生成回复…";
                 self.text.push_str(delta);
-                self.status = "正在生成回复…".to_owned();
+                if !self.pacer.ready(false, first, now_ms) {
+                    return Vec::new();
+                }
+                "正在生成回复…".clone_into(&mut self.status);
             }
             "toolcall_start" => {
                 if let Some(name) = event.get("toolName").and_then(Value::as_str) {
@@ -83,12 +106,45 @@ impl PiDriver {
         vec![DriverEvent::Draft(self.draft(true))]
     }
 
+    pub(super) fn expect_batch(&mut self, inputs: &[String]) {
+        self.batch_echo = inputs.to_vec();
+    }
+
     fn on_end(&mut self, line: &Value) -> Vec<DriverEvent> {
         let Some(message) = line.get("message") else {
             return Vec::new();
         };
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            return Vec::new();
+        match message.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                let parts = parse_parts(message.get("content"));
+                // 合批只改变一次 RPC。按原始输入回显，保证逐条消除 App 的乐观气泡。
+                let batch = std::mem::take(&mut self.batch_echo);
+                if !batch.is_empty()
+                    && matches!(parts.as_slice(),[Part::Text(part)] if part.text==batch.join("\n\n"))
+                {
+                    return batch
+                        .into_iter()
+                        .map(|text| {
+                            DriverEvent::Message(Box::new(Message {
+                                role: Role::User,
+                                parts: vec![Part::Text(TextPart { text })],
+                                ..Default::default()
+                            }))
+                        })
+                        .collect();
+                }
+                if parts.is_empty() {
+                    return Vec::new();
+                }
+                return vec![DriverEvent::Message(Box::new(Message {
+                    role: Role::User,
+                    id: message["id"].as_str().unwrap_or_default().to_owned(),
+                    parts,
+                    ..Default::default()
+                }))];
+            }
+            Some("assistant") => {}
+            _ => return Vec::new(),
         }
         if let Some(model) = message
             .get("model")
@@ -107,7 +163,8 @@ impl PiDriver {
                 DriverEvent::Error(format!("[Pi 错误] {}", error.trim())),
             ];
         }
-        let parts = parse_parts(message.get("content"));
+        let mut parts = parse_parts(message.get("content"));
+        crate::pi_text::normalize(&mut parts);
         if parts.is_empty() {
             return vec![DriverEvent::Draft(self.draft(false))];
         }
@@ -132,86 +189,76 @@ impl PiDriver {
         else {
             return Vec::new();
         };
-        let method = line
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let tool = line
-            .get("toolName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let multi = line
-            .get("multiSelect")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        self.ui
-            .insert(request_id.to_owned(), (method.clone(), tool.clone(), multi));
-        // confirm 视为审批，其余视为用户输入；选项按 order 给出 accept/reject。
-        let (kind, title, options) = if method == "confirm" {
-            (
-                RuntimeRequestKind::Approval,
-                if tool.is_empty() {
-                    "等待审批".to_owned()
-                } else {
-                    format!("申请执行 {tool}")
-                },
-                vec![
-                    RuntimeRequestOption {
-                        id: "accept".to_owned(),
-                        label: "允许".to_owned(),
+        let method = line["method"].as_str().unwrap_or_default();
+        if !matches!(method, "select" | "input" | "editor" | "confirm") {
+            return Vec::new();
+        }
+        let tool = line["toolName"].as_str().unwrap_or_default();
+        let title = line["title"]
+            .as_str()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or("等待你的确认");
+        if method == "confirm" {
+            return vec![DriverEvent::Request(Box::new(RuntimeRequest {
+                request_id: request_id.into(),
+                kind: RuntimeRequestKind::Approval,
+                title: title.into(),
+                detail: line["message"].as_str().unwrap_or_default().into(),
+                tool_name: tool.into(),
+                approval_options: [("accept", "允许"), ("reject", "拒绝")]
+                    .into_iter()
+                    .map(|(id, label)| RuntimeRequestOption {
+                        id: id.into(),
+                        label: label.into(),
                         ..Default::default()
-                    },
-                    RuntimeRequestOption {
-                        id: "reject".to_owned(),
-                        label: "拒绝".to_owned(),
-                        ..Default::default()
-                    },
-                ],
-            )
-        } else {
-            (
-                RuntimeRequestKind::UserInput,
-                line.get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("等待你的选择")
-                    .to_owned(),
-                line.get("options")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| {
-                                Some(RuntimeRequestOption {
-                                    id: item.get("id")?.as_str()?.to_owned(),
-                                    label: item
-                                        .get("label")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_owned(),
-                                    ..Default::default()
-                                })
-                            })
-                            .collect()
                     })
-                    .unwrap_or_default(),
-            )
-        };
-        vec![DriverEvent::Request(Box::new(RuntimeRequest {
-            request_id: request_id.to_owned(),
-            kind,
-            title,
-            approval_options: options,
-            tool_name: tool,
-            ..Default::default()
-        }))]
+                    .collect(),
+                dismissible: true,
+                ..Default::default()
+            }))];
+        }
+        let options: Vec<_> = line["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| json!({"label":s}))
+            .collect();
+        let input = json!({"questions":[{"id":request_id,"question":title,"isOther":method!="select","options":options}]});
+        let mut events = Vec::new();
+        // editor 可能是整份文档；原工具已有问题卡片时也不重复落一份。
+        let inline =
+            method != "editor" && !crate::history::tool_status::is_question_tool_name(tool);
+        if inline {
+            events.push(DriverEvent::Message(Box::new(Message {
+                id: request_id.into(),
+                role: Role::Assistant,
+                parts: vec![crate::inline_questions::call(request_id, &input)],
+                model: self.model.clone(),
+                ..Default::default()
+            })));
+        }
+        events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+            request_id: request_id.into(),
+            title: title.into(),
+            tool_name: if inline {
+                "request_user_input".into()
+            } else {
+                tool.into()
+            },
+            ..super::response::describe(&input, true, false)
+        })));
+        events
     }
 }
 
 impl Driver for PiDriver {
-    fn response_key(&mut self, line: &str) -> Option<String> {
-        let value: Value = serde_json::from_str(line).ok()?;
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn response_id(&self, value: &Value) -> Option<String> {
         if value.get("type").and_then(Value::as_str) != Some("response") {
             return None;
         }
@@ -222,10 +269,15 @@ impl Driver for PiDriver {
         }
     }
 
-    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
+    fn take_deferred(&mut self) -> bool {
+        std::mem::take(&mut self.pacer.deferred)
+    }
+
+    fn draft_snapshot(&mut self) -> Option<crate::frames::StreamingDraft> {
+        Some(*self.draft(true))
+    }
+
+    fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "agent_start" => {
                 self.text.clear();
@@ -246,9 +298,29 @@ impl Driver for PiDriver {
                 }
                 Vec::new()
             }
-            "message_update" => self.on_update(&value),
-            "message_end" => self.on_end(&value),
+            "message_update" => self.on_update(&value, now_ms),
+            "message_end" => {
+                let mut events = self.on_end(&value);
+                let message = &value["message"];
+                let usage = &message["usage"];
+                if message["role"] == "assistant"
+                    && message.get("errorMessage").is_none()
+                    && let Some(total) = usage["totalTokens"].as_u64().filter(|n| *n > 0)
+                {
+                    events.push(DriverEvent::Context(Box::new(
+                        crate::frames::ContextUsage {
+                            input_tokens: usage["input"].as_u64().unwrap_or_default(),
+                            output_tokens: usage["output"].as_u64().unwrap_or_default(),
+                            cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or_default(),
+                            cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or_default(),
+                            ..super::usage::context(total, self.context_window)
+                        },
+                    )));
+                }
+                events
+            }
             "agent_end" => {
+                self.batch_echo.clear();
                 self.status.clear();
                 vec![
                     DriverEvent::Draft(self.draft(false)),
@@ -308,10 +380,6 @@ impl Driver for PiDriver {
         reply: &RespondRuntimeRequestResponse,
     ) -> Option<String> {
         use RespondRuntimeRequestResponse as Reply;
-        let multi = self
-            .ui
-            .get(&pending.request_id)
-            .is_some_and(|(_, _, multi)| *multi);
         match reply {
             Reply::Approval(approval) => {
                 let decision = approval.decision.to_lowercase();
@@ -337,20 +405,7 @@ impl Driver for PiDriver {
                 .to_string(),
             ),
             Reply::Answers(answers) => {
-                let mut value = String::new();
-                if let Some(answer) = answers.items.first() {
-                    if !answer.selected_values.is_empty() {
-                        value = answer.selected_values.join(", ");
-                    }
-                    if !answer.custom_text.trim().is_empty() {
-                        if value.is_empty() {
-                            value = format!("; {}", answer.custom_text.trim());
-                        } else {
-                            value = format!("{value}; {}", answer.custom_text.trim());
-                        }
-                    }
-                }
-                let _ = multi;
+                let value = super::response::values(answers.items.first()?).join(", ");
                 Some(
                     json!({
                         "type": "extension_ui_response",
@@ -361,10 +416,6 @@ impl Driver for PiDriver {
                 )
             }
         }
-    }
-
-    fn finish_response(&mut self, id: &str) {
-        self.ui.remove(id);
     }
 }
 
@@ -395,19 +446,120 @@ fn model_slug(provider: &str, id: &str) -> String {
     }
 }
 
-/// 查询思考级别、可用模型与当前状态，并写回会话配置。
-fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
-    let agent = &session.agent;
+// 只读当前上下文。stats.tokens 是会话累计计费量，不能用作窗口占用。
+fn read_context(
+    agent: &crate::runtime::AgentSession,
+    state: &Value,
+    timeout: std::time::Duration,
+) -> Option<Box<crate::frames::ContextUsage>> {
+    let stats = if state["messageCount"].as_u64() == Some(0)
+        && state
+            .pointer("/model/contextWindow")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > 0)
+    {
+        None
+    } else {
+        call_rpc(
+            agent,
+            "get_session_stats",
+            timeout.min(std::time::Duration::from_millis(750)),
+        )
+    };
+    let usage = stats
+        .as_ref()
+        .map(|s| &s["contextUsage"])
+        .unwrap_or(&Value::Null);
+    let window = usage["contextWindow"]
+        .as_u64()
+        .filter(|w| *w > 0)
+        .or_else(|| {
+            state
+                .pointer("/model/contextWindow")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or_default();
+    agent.with_driver(|d| {
+        if let Some(pi) = d
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<PiDriver>())
+        {
+            pi.context_window = window;
+        }
+    });
+    let used = usage["tokens"]
+        .as_u64()
+        .or_else(|| (window > 0 && state["messageCount"].as_u64() == Some(0)).then_some(0))?;
+    Some(Box::new(super::usage::context(used, window)))
+}
+
+// 先确认会话标识。可选目录不能挡住首条输入，后台只合并目录字段。
+fn refresh_discovery(
+    agent: &std::sync::Arc<crate::runtime::AgentSession>,
+    timeout: std::time::Duration,
+) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
-    let mut levels: Vec<String> = Vec::new();
-    let mut models: Vec<crate::frames::ModelOption> = Vec::new();
     let mut current_model = String::new();
     let mut current_thinking = String::new();
     let mut conversation = String::new();
 
-    if let Some(data) = call_rpc(agent, "get_available_thinking_levels", remaining())
-        && let Some(items) = data.get("levels").and_then(Value::as_array)
+    let mut context = None;
+    if let Some(data) = call_rpc(agent, "get_state", remaining()) {
+        context = read_context(agent, &data, remaining());
+        conversation = data
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        current_thinking = data
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Some(model) = data.get("model") {
+            let id = model.get("id").and_then(Value::as_str).unwrap_or("");
+            let provider = model.get("provider").and_then(Value::as_str).unwrap_or("");
+            current_model = model_slug(provider, id);
+        }
+    }
+
+    if !conversation.is_empty() {
+        agent.session().set_conversation_id(&conversation, 0);
+    }
+    let mut config = agent.session().config();
+    config.context_usage = context;
+    if !current_model.is_empty() {
+        config.model = current_model;
+    }
+    if !current_thinking.is_empty() {
+        config.thinking_level = current_thinking;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0);
+    agent.session().update_config(config, now_ms);
+    if remaining().is_zero() || agent.is_closed() {
+        return !conversation.is_empty();
+    }
+    let agent = std::sync::Arc::clone(agent);
+    // 每个受管会话至多一个短期任务。会话关闭唤醒所有 RPC 等待者。
+    let _ = std::thread::Builder::new()
+        .name("pi-catalog".into())
+        .spawn(move || load_catalog(&agent, deadline));
+    !conversation.is_empty()
+}
+
+fn load_catalog(agent: &crate::runtime::AgentSession, deadline: std::time::Instant) {
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let mut levels: Vec<String> = Vec::new();
+    let mut models: Vec<crate::frames::ModelOption> = Vec::new();
+    if let Some(data) = call_rpc(
+        agent,
+        "get_available_thinking_levels",
+        remaining().min(std::time::Duration::from_secs(2)),
+    ) && let Some(items) = data.get("levels").and_then(Value::as_array)
     {
         levels = items
             .iter()
@@ -438,7 +590,7 @@ fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
                 })
                 .unwrap_or_default();
             models.push(crate::frames::ModelOption {
-                id: id.to_owned(),
+                id: model_slug(provider, id),
                 provider: provider.to_owned(),
                 name: item
                     .get("name")
@@ -454,50 +606,7 @@ fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
             });
         }
     }
-    if let Some(data) = call_rpc(agent, "get_state", remaining()) {
-        conversation = data
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        current_thinking = data
-            .get("thinkingLevel")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if let Some(model) = data.get("model") {
-            let id = model.get("id").and_then(Value::as_str).unwrap_or("");
-            let provider = model.get("provider").and_then(Value::as_str).unwrap_or("");
-            current_model = model_slug(provider, id);
-        }
-    }
-
-    if !conversation.is_empty() {
-        agent.session().set_conversation_id(&conversation, 0);
-    }
-    let mut config = agent.session().config();
-    if !models.is_empty() {
-        if config.model.is_empty()
-            && let Some(first) = models.first()
-        {
-            config.model = model_slug(&first.provider, &first.id);
-        }
-        config.available_models = models;
-    }
-    if !levels.is_empty() {
-        config.available_thinking_levels = levels;
-    }
-    if !current_model.is_empty() {
-        config.model = current_model;
-    }
-    if !current_thinking.is_empty() {
-        config.thinking_level = current_thinking;
-    }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis() as i64)
-        .unwrap_or(0);
-    agent.session().update_config(config, now_ms);
+    agent.session().update_catalog(models, levels);
 }
 
 /// 解析 Pi 消息的 content blocks（字符串或 `[{type,text,thinking,id,name,arguments}]`）。
@@ -592,6 +701,8 @@ fn parse_parts(content: Option<&Value>) -> Vec<Part> {
 
 /// Pi/OMP 会话编排（进程与读线程由 [`crate::runtime::AgentSession`] 持有）。
 pub struct PiSession {
+    pub(crate) identity_confirmed: bool,
+    configuring: std::sync::Mutex<()>,
     agent: std::sync::Arc<crate::runtime::AgentSession>,
 }
 
@@ -605,9 +716,12 @@ impl PiSession {
     ) -> std::sync::Arc<Self> {
         let agent =
             crate::runtime::AgentSession::start(spec, Box::new(PiDriver::new()), child, stdout);
-        let session = std::sync::Arc::new(Self { agent });
-        refresh_discovery(&session, timeout);
-        session
+        let identity_confirmed = refresh_discovery(&agent, timeout);
+        std::sync::Arc::new(Self {
+            identity_confirmed,
+            agent,
+            configuring: std::sync::Mutex::new(()),
+        })
     }
 
     /// 受管的会话状态机。
@@ -615,12 +729,95 @@ impl PiSession {
         std::sync::Arc::clone(&self.agent)
     }
 
+    /// 按发现目录切换模型和思考级别。超时后不自动重复写入。
+    pub(crate) fn configure(
+        &self,
+        model: &str,
+        thinking: &str,
+        mode: crate::frames::RuntimeMode,
+    ) -> Result<crate::frames::SessionConfig, crate::runtime::RuntimeError> {
+        use crate::runtime::RuntimeError;
+        use std::time::{Duration, Instant};
+        let rejected = || RuntimeError::Unsupported("Pi configuration rejected".into());
+        let _guard = self.configuring.try_lock().map_err(|_| rejected())?;
+        let session = self.agent.session();
+        let cfg = session.config();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let send = |mut request: Value| {
+            let id = self.agent.next_request_id();
+            request["id"] = json!(id);
+            let timeout = remaining();
+            if timeout.is_zero() {
+                return Err(RuntimeError::TimedOut("Pi configuration".into()));
+            }
+            let reply = self.agent.rpc_request(&request.to_string(), id, timeout)?;
+            if reply["success"] != true {
+                return Err(rejected());
+            }
+            Ok(())
+        };
+        if !thinking.is_empty() && !cfg.available_thinking_levels.iter().any(|l| l == thinking) {
+            return Err(rejected());
+        }
+        if !model.is_empty() {
+            let entry = cfg
+                .available_models
+                .iter()
+                .find(|m| m.id == model)
+                .ok_or_else(rejected)?;
+            let id = model
+                .strip_prefix(&entry.provider)
+                .and_then(|s| s.strip_prefix('/'))
+                .ok_or_else(rejected)?;
+            send(json!({"type":"set_model","provider":entry.provider,"modelId":id}))?;
+        }
+        let level_result = if thinking.is_empty() {
+            Ok(())
+        } else {
+            send(json!({"type":"set_thinking_level","level":thinking}))
+        };
+        let state = call_rpc(&self.agent, "get_state", remaining()).ok_or_else(rejected)?;
+        let actual = model_slug(
+            state["model"]["provider"].as_str().ok_or_else(rejected)?,
+            state["model"]["id"].as_str().ok_or_else(rejected)?,
+        );
+        let switched = cfg.model != actual;
+        let context = switched.then(|| read_context(&self.agent, &state, remaining()));
+        let mut config = session.config();
+        if let Some(usage) = context {
+            config.context_usage = usage;
+        }
+        config.model = actual;
+        for item in &mut config.available_models {
+            item.current = item.id == config.model;
+        }
+        config.thinking_level = state["thinkingLevel"]
+            .as_str()
+            .ok_or_else(rejected)?
+            .to_owned();
+        if mode != crate::frames::RuntimeMode::Unspecified {
+            config.runtime_mode = mode;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        session.update_config(config.clone(), now.as_millis() as i64);
+        level_result?;
+        if (!model.is_empty() && config.model != model)
+            || (!thinking.is_empty() && config.thinking_level != thinking)
+        {
+            return Err(rejected());
+        }
+        Ok(config)
+    }
+
     /// 发送提示（写一行 `prompt`）。
     ///
     /// # Errors
     /// 会话已关闭或写入失败时返回错误。
     pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
-        self.agent.send_prompt(text)
+        self.agent.submit(text, || self.agent.send_prompt(text))
     }
 
     /// 中断当前轮次（写 `abort`）。
@@ -628,6 +825,7 @@ impl PiSession {
     /// # Errors
     /// 会话已关闭或写入失败时返回错误。
     pub fn interrupt(&self) -> Result<(), crate::runtime::RuntimeError> {
+        self.agent.stop_batch();
         self.agent.interrupt()
     }
 

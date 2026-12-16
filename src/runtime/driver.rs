@@ -5,11 +5,45 @@
 //! 生命周期与事件广播共用 [`crate::runtime::AgentSession`]。
 
 use crate::runtime::DriverEvent;
+use serde_json::Value;
+
+/// 已累积的内容由各驱动持有，连续同类增量只在需要发布时生成完整快照。
+#[derive(Debug, Default)]
+pub(super) struct DraftPacer {
+    last: Option<(bool, i64)>,
+    pub(super) deferred: bool,
+}
+
+impl DraftPacer {
+    pub(super) fn ready(&mut self, thinking: bool, first: bool, now_ms: i64) -> bool {
+        if now_ms != i64::MIN
+            && !first
+            && self.last.is_some_and(|(kind, ms)| {
+                kind == thinking && (0..40).contains(&now_ms.saturating_sub(ms))
+            })
+        {
+            self.deferred = true;
+            return false;
+        }
+        self.last = Some((thinking, now_ms));
+        true
+    }
+}
 
 /// 一个 Provider 的行协议驱动。
 pub trait Driver: Send {
     /// 供编排层向下转型（例如 CodexSession 需要读写 thread/turn 状态）。
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
+    /// 取走本次解析产生的延迟刷新请求，不复制草稿正文。
+    fn take_deferred(&mut self) -> bool {
+        false
+    }
+
+    /// 定时器持有驱动锁时读取尚未提交的完整草稿。
+    fn draft_snapshot(&mut self) -> Option<crate::frames::StreamingDraft> {
         None
     }
 
@@ -23,14 +57,35 @@ pub trait Driver: Send {
     /// Codex 用数字 JSON-RPC id，Claude 用字符串 `request_id`，所以键统一为字符串。
     /// 返回 `Some(key)` 的行会被交给正在等待该键的调用方，而不是当成事件；
     /// 默认 `None` 表示该驱动没有请求/响应语义（纯事件流）。
-    fn response_key(&mut self, _line: &str) -> Option<String> {
+    fn response_key(&mut self, line: &str) -> Option<String> {
+        self.response_id(&serde_json::from_str(line).ok()?)
+    }
+
+    /// 从已解析的 JSON 读取响应键，不重复解析大消息。
+    fn response_id(&self, _value: &Value) -> Option<String> {
         None
     }
 
     /// 翻译一行子进程输出（已去掉首尾空白）。
     ///
     /// 无法识别的行必须返回空列表而不是报错：Agent 的日志/提示行很常见。
-    fn on_line(&mut self, line: &str) -> Vec<DriverEvent>;
+    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
+        match serde_json::from_str(line) {
+            // 单行接口没有事件时钟，直接返回完整快照。
+            Ok(value) => self.on_json(value, i64::MIN),
+            Err(_) => self.on_text(line),
+        }
+    }
+
+    /// 已解析的通知或服务端请求；时间单位为毫秒。
+    fn on_json(&mut self, _value: Value, _now_ms: i64) -> Vec<DriverEvent> {
+        Vec::new()
+    }
+
+    /// 供纯文本驱动消费非 JSON 行。
+    fn on_text(&mut self, _line: &str) -> Vec<DriverEvent> {
+        Vec::new()
+    }
 
     /// 把用户提示编码成要写入 stdin 的一行。
     ///

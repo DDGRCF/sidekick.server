@@ -264,3 +264,21 @@ fn cursor_ahead_with_matching_anchor_reports_cursor_ahead() -> TResult {
     assert!(!response.has_more);
     Ok(())
 }
+
+#[test]
+fn initial_tail_bootstraps_without_anchor() -> TResult {
+    let backend = Arc::new(ChainBackend::with_chain(550, "m"));
+    let handler = Arc::new(RemoteHandler::new("test", backend));
+    let mut connection = RemoteConnection::new(handler, "phone");
+    assert!(connection.process_request(hello_frame()).is_some());
+    let page = messages_of(response_body(connection.process_request(get_messages(
+        2,
+        GetMessagesRequestCursor::BeforeSeq(0),
+        20,
+        None,
+    )))?)?;
+    assert_eq!(page.latest_seq, 550);
+    assert_eq!(page.messages.first().map(|m| m.seq), Some(531));
+    assert_eq!(page.reset_reason, ResetReason::None);
+    Ok(())
+}

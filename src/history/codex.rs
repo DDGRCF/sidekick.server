@@ -123,6 +123,13 @@ impl CodexState {
                 };
                 self.seq += 1;
                 let mut message = message;
+                if message.role == Role::User
+                    && let Some(result) =
+                        crate::inline_questions::replay(&message.parts, &self.parsed.msgs)
+                {
+                    message.role = Role::Tool;
+                    message.parts = vec![result];
+                }
                 message.seq = self.seq;
                 if self.parsed.title.is_empty() && message.role == Role::User {
                     for part in &message.parts {
@@ -226,6 +233,11 @@ pub fn parse_response_item(payload: &Value, ts: i64, model: &str) -> Option<Mess
                     }
                 }
                 _ => {}
+            }
+            if role == Role::Assistant
+                && let Some((key, input)) = crate::inline_questions::async_questions(payload)
+            {
+                parts.push(crate::inline_questions::call(&key, &input));
             }
             if parts.is_empty() {
                 return None;

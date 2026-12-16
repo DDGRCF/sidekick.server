@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+use crate::inline_questions;
 use serde_json::{Value, json};
 
 use crate::frames::{
@@ -43,10 +44,12 @@ pub struct ServerRequest {
 pub struct CodexDriver {
     thread_id: String,
     turn_id: String,
+    compacting: bool,
     model: String,
     thinking: String,
     text: String,
     status: String,
+    pacer: super::driver::DraftPacer,
     /// 服务端请求：运行时请求 id → JSON-RPC 请求。
     server_requests: HashMap<String, ServerRequest>,
     /// 工具调用 id → 是否已经产出结果。
@@ -68,10 +71,12 @@ impl CodexDriver {
         Self {
             thread_id: String::new(),
             turn_id: String::new(),
+            compacting: false,
             model: String::new(),
             thinking: String::new(),
             text: String::new(),
             status: String::new(),
+            pacer: Default::default(),
             server_requests: HashMap::new(),
             calls: HashMap::new(),
             rate_limits: None,
@@ -142,7 +147,7 @@ impl CodexDriver {
             "jsonrpc": "2.0",
             "id": id,
             "method": "thread/resume",
-            "params": {"threadId": thread_id},
+            "params": {"threadId": thread_id, "excludeTurns": true},
         })
         .to_string()
     }
@@ -164,6 +169,18 @@ impl CodexDriver {
             self.model = model.to_owned();
         }
         Some(id.to_owned())
+    }
+
+    pub(super) fn compact_line(&mut self, id: u64) -> Option<String> {
+        if !self.turn_id.is_empty() || self.thread_id.is_empty() {
+            return None;
+        }
+        self.compacting = true;
+        Some(json!({"jsonrpc":"2.0","id":id,"method":"thread/compact/start","params":{"threadId":self.thread_id}}).to_string())
+    }
+
+    pub(super) fn end_compact(&mut self) {
+        self.compacting = false;
     }
 
     /// 组装一轮用户输入的 `turn/start` 请求行。
@@ -227,6 +244,20 @@ impl CodexDriver {
         }
     }
 
+    pub(super) fn answer_line(&self, id: u64, text: &str) -> Option<String> {
+        if self.compacting || self.thread_id.is_empty() {
+            return None;
+        }
+        let mut params = json!({"threadId":self.thread_id,"input":[{"type":"text","text":text}]});
+        let method = if self.turn_id.is_empty() {
+            "turn/start"
+        } else {
+            params["expectedTurnId"] = json!(self.turn_id);
+            "turn/steer"
+        };
+        Some(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())
+    }
+
     fn current_draft(&self) -> StreamingDraft {
         StreamingDraft {
             active: true,
@@ -282,7 +313,8 @@ impl CodexDriver {
                 match item_type {
                     "agentMessage" => {
                         let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-                        if text.trim().is_empty() {
+                        let question = inline_questions::async_questions(item);
+                        if text.trim().is_empty() && question.is_none() {
                             return;
                         }
                         self.text.clear();
@@ -291,13 +323,25 @@ impl CodexDriver {
                             active: false,
                             ..self.current_draft()
                         })));
-                        events.push(DriverEvent::Message(Box::new(text_message(
-                            "",
-                            Role::Assistant,
-                            text,
-                            &self.model,
-                            0,
-                        ))));
+                        let mut message = text_message("", Role::Assistant, text, &self.model, 0);
+                        if text.trim().is_empty() {
+                            message.parts.clear();
+                        }
+                        if let Some((id, input)) = question {
+                            if self.calls.contains_key(&id) {
+                                return;
+                            }
+                            self.calls.insert(id.clone(), true);
+                            message.parts.push(inline_questions::call(&id, &input));
+                            events.push(DriverEvent::Message(Box::new(message)));
+                            events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+                                request_id: id,
+                                title: "等待你的回答".into(),
+                                ..super::response::describe(&input, true, false)
+                            })));
+                        } else {
+                            events.push(DriverEvent::Message(Box::new(message)));
+                        }
                     }
                     "reasoning" => {
                         self.thinking.clear();
@@ -358,6 +402,15 @@ impl CodexDriver {
             "item/tool/requestUserInput" => "需要你的回答",
             _ => "需要你的确认",
         };
+        if method == "item/tool/requestUserInput" {
+            events.push(DriverEvent::Message(Box::new(crate::frames::Message {
+                id: request_id.clone(),
+                role: Role::Assistant,
+                parts: vec![inline_questions::call(&request_id, params)],
+                model: self.model.clone(),
+                ..Default::default()
+            })));
+        }
         self.server_requests.insert(
             request_id.clone(),
             ServerRequest {
@@ -478,6 +531,11 @@ impl CodexSession {
     /// # Errors
     /// 会话已关闭、请求失败或超时时返回错误。
     pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
+        self.agent.submit(text, || self.send_now(text))
+    }
+
+    fn send_now(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
+        self.agent.stop_batch();
         let id = self.agent.next_request_id();
         let line = self.agent.with_driver(|driver| {
             driver
@@ -591,18 +649,7 @@ impl Driver for CodexDriver {
             _ => return None,
         };
         let result = match req.method.as_str() {
-            "item/tool/requestUserInput" => {
-                let mut answers = serde_json::Map::new();
-                if let Reply::Answers(a) = reply {
-                    for item in &a.items {
-                        answers.insert(
-                            item.question_id.clone(),
-                            json!({"answers":super::response::values(item)}),
-                        );
-                    }
-                }
-                json!({"answers":answers})
-            }
+            "item/tool/requestUserInput" => super::response::codex_answers(reply),
             "item/permissions/requestApproval" => {
                 let params: Value = serde_json::from_str(&pending.detail).ok()?;
                 let permissions = if decision == "accept" {
@@ -626,8 +673,7 @@ impl Driver for CodexDriver {
         Some(self)
     }
 
-    fn response_key(&mut self, line: &str) -> Option<String> {
-        let value: Value = serde_json::from_str(line).ok()?;
+    fn response_id(&self, value: &Value) -> Option<String> {
         if value.get("method").is_some() {
             return None;
         }
@@ -645,10 +691,15 @@ impl Driver for CodexDriver {
         None
     }
 
-    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
+    fn take_deferred(&mut self) -> bool {
+        std::mem::take(&mut self.pacer.deferred)
+    }
+
+    fn draft_snapshot(&mut self) -> Option<crate::frames::StreamingDraft> {
+        Some(self.current_draft())
+    }
+
+    fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         if let Some(method) = value.get("method").and_then(Value::as_str) {
             // 服务端请求（带 id）与通知（无 id）要分开处理。
@@ -657,8 +708,41 @@ impl Driver for CodexDriver {
                 return events;
             }
             let params = value.get("params").unwrap_or(&Value::Null);
+            if self.compacting
+                && params["threadId"]
+                    .as_str()
+                    .is_some_and(|id| id != self.thread_id)
+            {
+                return events;
+            }
             match method {
+                "thread/tokenUsage/updated" => {
+                    if let Some(thread) = params["threadId"].as_str()
+                        && !self.thread_id.is_empty()
+                        && thread != self.thread_id
+                    {
+                        return events;
+                    }
+                    let usage = &params["tokenUsage"];
+                    let last = &usage["last"];
+                    if let Some(used) = last["totalTokens"].as_u64() {
+                        let window = usage["modelContextWindow"].as_u64().unwrap_or_default();
+                        events.push(DriverEvent::Context(Box::new(
+                            crate::frames::ContextUsage {
+                                input_tokens: last["inputTokens"].as_u64().unwrap_or_default(),
+                                output_tokens: last["outputTokens"].as_u64().unwrap_or_default(),
+                                cache_read_tokens: last["cachedInputTokens"]
+                                    .as_u64()
+                                    .unwrap_or_default(),
+                                ..super::usage::context(used, window)
+                            },
+                        )));
+                    }
+                }
                 "turn/started" => {
+                    if self.compacting && !self.turn_id.is_empty() {
+                        return events;
+                    }
                     if let Some(turn_id) = params
                         .get("turn")
                         .and_then(|turn| turn.get("id"))
@@ -666,6 +750,9 @@ impl Driver for CodexDriver {
                         && !turn_id.is_empty()
                     {
                         self.turn_id = turn_id.to_owned();
+                    }
+                    if self.compacting {
+                        return events;
                     }
                     self.thinking.clear();
                     self.text.clear();
@@ -679,6 +766,18 @@ impl Driver for CodexDriver {
                     self.push_draft(&mut events);
                 }
                 "turn/completed" | "turn/failed" => {
+                    if self.compacting {
+                        if self.turn_id.is_empty()
+                            || params["turn"]["id"].as_str() != Some(self.turn_id.as_str())
+                        {
+                            return events;
+                        }
+                        self.turn_id.clear();
+                        self.compacting = false;
+                        return vec![DriverEvent::CompactFinished(
+                            method == "turn/completed" && params["turn"]["status"] == "completed",
+                        )];
+                    }
                     let failed = method == "turn/failed";
                     self.turn_id.clear();
                     self.status.clear();
@@ -705,8 +804,12 @@ impl Driver for CodexDriver {
                     if let Some(delta) = params.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
+                        let first = self.text.is_empty() || self.status != "正在生成回复…";
                         self.text.push_str(delta);
-                        self.status = "正在生成回复…".to_owned();
+                        if !self.pacer.ready(false, first, now_ms) {
+                            return Vec::new();
+                        }
+                        "正在生成回复…".clone_into(&mut self.status);
                         self.push_draft(&mut events);
                     }
                 }
@@ -714,8 +817,12 @@ impl Driver for CodexDriver {
                     if let Some(delta) = params.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
+                        let first = self.thinking.is_empty() || self.status != "思考中…";
                         self.thinking.push_str(delta);
-                        self.status = "思考中…".to_owned();
+                        if !self.pacer.ready(true, first, now_ms) {
+                            return Vec::new();
+                        }
+                        "思考中…".clone_into(&mut self.status);
                         self.push_draft(&mut events);
                     }
                 }

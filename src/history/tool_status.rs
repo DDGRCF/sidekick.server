@@ -10,7 +10,7 @@ use crate::frames::{Message, Part, Role, ToolCallStatus};
 pub fn is_question_tool_name(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "ask_question" | "ask_user_question" | "askuserquestion"
+        "ask_question" | "ask_user_question" | "askuserquestion" | "request_user_input"
     )
 }
 

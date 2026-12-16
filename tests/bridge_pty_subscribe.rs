@@ -25,6 +25,10 @@ struct Fixture {
 }
 
 fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
+    fixture_for("")
+}
+
+fn fixture_for(socket: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
     let base =
         std::env::temp_dir().join(format!("sidekick-pty-sub-{}-{unique}", std::process::id()));
@@ -34,27 +38,31 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&dir)?;
     std::fs::create_dir_all(&state_dir)?;
     let cwd = dir.to_string_lossy().into_owned();
+    let tool = if socket.is_empty() { "shell" } else { "codex" };
     let sid = sidekick_core::sid::generate_sid(
-        "codex",
+        tool,
         &cwd,
         &std::env::var("HOME").unwrap_or_default(),
         &cwd,
         Some("12345678"),
     )
     .map_err(|error| format!("sid: {error}"))?;
-    sidekick_core::state::save(
-        &state_dir,
-        &sidekick_core::state::Record {
-            key: sid.clone(),
-            tool: "codex".to_owned(),
-            cwd,
-            instance_id: "12345678".to_owned(),
-            ..Default::default()
-        },
-    )?;
+    if socket.is_empty() {
+        sidekick_core::state::save(
+            &state_dir,
+            &sidekick_core::state::Record {
+                key: sid.clone(),
+                tool: tool.to_owned(),
+                cwd,
+                instance_id: "12345678".to_owned(),
+                ..Default::default()
+            },
+        )?;
+    }
     let config = BridgeConfig {
+        tmux_socket: socket.to_owned(),
         workspaces: vec![dir.to_string_lossy().into_owned()],
-        tools: vec!["codex".to_owned()],
+        tools: vec![tool.to_owned()],
         state_dir: state_dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
@@ -178,4 +186,94 @@ fn pty_subscription_streams_output_and_closes() -> TResult {
     );
     let _ = std::fs::remove_dir_all(&fixture.base);
     Ok(())
+}
+
+#[test]
+fn mixed_subscription_attaches_existing_tmux_without_state() -> TResult {
+    use std::process::Command;
+    let socket = format!("sk-pty-check-{}", std::process::id());
+    let mut fixture = fixture_for(&socket)?;
+    let mut tmux = Command::new("tmux");
+    let status = tmux
+        .args(["-L", &socket, "new-session", "-d", "-s", &fixture.sid, "-c"])
+        .arg(fixture.base.join("ws"))
+        .args(["/bin/sh", "-c", "printf 'ATTACHED_OK'; exec cat"])
+        .status()?;
+    assert!(status.success(), "应能创建隔离 tmux");
+    struct Cleanup<'a>(&'a str);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .args(["-L", self.0, "kill-server"])
+                .status();
+        }
+    }
+    let _cleanup = Cleanup(&socket);
+    let result = (|| -> TResult {
+        fixture.conn.process_request(hello()).ok_or("Hello")?;
+        for id in [2, 5] {
+            let ack = fixture
+                .conn
+                .process_request(frame(
+                    id,
+                    FrameBody::Subscribe(SubscribeRequest {
+                        session_id: fixture.sid.clone(),
+                        streams: vec![Stream::Pty, Stream::Messages],
+                        ..Default::default()
+                    }),
+                ))
+                .ok_or("无终端订阅响应")?;
+            assert!(
+                matches!(ack.body, Some(FrameBody::Ack(_))),
+                "终端订阅失败 {:?}",
+                ack.body
+            );
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !received.windows(11).any(|s| s == b"ATTACHED_OK") {
+                received.extend(
+                    wait_output(
+                        &mut fixture.conn,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .ok_or("未挂到目标终端")?,
+                );
+            }
+            let _ = fixture.conn.next_event(Duration::from_millis(50))?;
+            let ack = fixture
+                .conn
+                .process_request(frame(
+                    id + 1,
+                    FrameBody::PtyWrite(PtyWriteRequest {
+                        session_id: fixture.sid.clone(),
+                        data: b"probe\r".to_vec(),
+                    }),
+                ))
+                .ok_or("无输入响应")?;
+            assert!(matches!(ack.body, Some(FrameBody::Ack(_))));
+            let mut response = Vec::new();
+            while !response.windows(5).any(|s| s == b"probe") {
+                response.extend(
+                    wait_output(
+                        &mut fixture.conn,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .ok_or("未收到按键回显")?,
+                );
+            }
+            fixture
+                .conn
+                .process_request(frame(
+                    id + 2,
+                    FrameBody::Unsubscribe(UnsubscribeRequest {
+                        session_id: fixture.sid.clone(),
+                    }),
+                ))
+                .ok_or("退订失败")?;
+        }
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&fixture.base);
+    result
 }

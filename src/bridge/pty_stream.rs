@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -329,7 +330,7 @@ impl PtyAttachment {
         cols: u32,
         rows: u32,
     ) -> Result<Self, PtyError> {
-        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
             .map_err(|error| PtyError::new(ErrorCode::Internal, &format!("open pty: {error}")))?;
         grantpt(&master)
             .map_err(|error| PtyError::new(ErrorCode::Internal, &format!("grant pty: {error}")))?;
@@ -338,7 +339,10 @@ impl PtyAttachment {
         let slave_path = ptsname(&master, Vec::new())
             .map_err(|error| PtyError::new(ErrorCode::Internal, &format!("pty name: {error}")))?;
         let slave_text = slave_path.to_string_lossy().to_string();
+        // Docker 中 Bridge 可能是会话首进程。打开 slave 时禁止它抢先取得
+        // 控制终端，否则随后 setsid -c 的 TIOCSCTTY 会被内核拒绝。
         let slave = std::fs::OpenOptions::new()
+            .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
             .read(true)
             .write(true)
             .open(&slave_text)
@@ -392,6 +396,35 @@ impl PtyAttachment {
         })
     }
 
+    /// 连接轮询使用。空闲时返回空缓冲区，不持有 master 锁等待下一次键盘输入。
+    ///
+    /// # Errors
+    /// 设备不可读或子进程状态异常时返回内部错误。
+    pub(crate) fn poll_chunk(&self, max: usize) -> Result<Option<Vec<u8>>, PtyError> {
+        let mut guard = lock(&self.master);
+        let Some(file) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let available = rustix::io::ioctl_fionread(&*file)
+            .map_err(|_| PtyError::new(ErrorCode::Internal, "pty poll failed"))?;
+        if available == 0 {
+            let mut child = lock(&self.child);
+            let Some(child) = child.as_mut() else {
+                return Ok(None);
+            };
+            return match child.try_wait() {
+                Ok(None) => Ok(Some(Vec::new())),
+                Ok(Some(_)) => Ok(None),
+                Err(_) => Err(PtyError::new(ErrorCode::Internal, "pty child unavailable")),
+            };
+        }
+        let mut buffer = vec![0; max.clamp(1, 64 * 1024).min(available as usize)];
+        Ok(Self::read_ready(file, &mut buffer)?.map(|read| {
+            buffer.truncate(read);
+            buffer
+        }))
+    }
+
     /// 从 master 读取一段输出；返回 `None` 表示流结束。
     ///
     /// # Errors
@@ -401,6 +434,10 @@ impl PtyAttachment {
         let Some(file) = guard.as_mut() else {
             return Ok(None);
         };
+        Self::read_ready(file, buffer)
+    }
+
+    fn read_ready(file: &mut std::fs::File, buffer: &mut [u8]) -> Result<Option<usize>, PtyError> {
         match file.read(buffer) {
             Ok(0) => Ok(None),
             Ok(read) => Ok(Some(read)),

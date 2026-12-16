@@ -7,6 +7,7 @@
 | 任务 | 命令 | 用途 |
 |---|---|---|
 | 日常 | `make check` | 静态检查全部目标，优先使用 |
+| 发布 | `make release-build` | 离线生成 target/release 下的 sidekick-bridge 和 sidekick-relay。使用 32 个代码生成单元分批优化，保持单任务及原有内存上限，不启动服务 |
 | 格式 | `make fmt` | 只检查，按差异编辑源码 |
 | 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |

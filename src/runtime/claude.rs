@@ -54,8 +54,10 @@ pub struct ClaudeDriver {
     thinking: String,
     text: String,
     status: String,
+    pacer: super::driver::DraftPacer,
     pending: std::collections::HashMap<String, PendingControl>,
     usage: ClaudeUsage,
+    context: Option<crate::frames::ContextUsage>,
     cost_usd: f64,
     has_cost: bool,
     control_seq: u64,
@@ -71,8 +73,10 @@ impl ClaudeDriver {
             thinking: String::new(),
             text: String::new(),
             status: String::new(),
+            pacer: Default::default(),
             pending: std::collections::HashMap::new(),
             usage: ClaudeUsage::default(),
+            context: None,
             cost_usd: 0.0,
             has_cost: false,
             control_seq: 0,
@@ -332,7 +336,44 @@ impl ClaudeDriver {
         self.push_draft(events);
     }
 
-    fn handle_stream_event(&mut self, event: &Value, events: &mut Vec<DriverEvent>) {
+    fn observe_context(&mut self, message: &Value, events: &mut Vec<DriverEvent>) {
+        if let Some(model) = message["model"].as_str().filter(|m| !m.is_empty())
+            && self.model != model
+        {
+            self.context = None;
+            self.model = model.to_owned();
+        }
+        let usage = &message["usage"];
+        let Some(input) = usage["input_tokens"].as_u64() else {
+            return;
+        };
+        let read = usage["cache_read_input_tokens"]
+            .as_u64()
+            .unwrap_or_default();
+        let write = usage["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or_default();
+        let used = input.saturating_add(read).saturating_add(write);
+        if used == 0 {
+            return;
+        }
+        let window = self
+            .context
+            .as_ref()
+            .map(|c| c.max_tokens)
+            .unwrap_or_default();
+        let context = crate::frames::ContextUsage {
+            input_tokens: input,
+            output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            ..super::usage::context(used, window)
+        };
+        events.push(DriverEvent::Context(Box::new(context.clone())));
+        self.context = Some(context);
+    }
+
+    fn handle_stream_event(&mut self, event: &Value, events: &mut Vec<DriverEvent>, now_ms: i64) {
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {
             return;
         };
@@ -342,15 +383,23 @@ impl ClaudeDriver {
                 match delta.get("type").and_then(Value::as_str).unwrap_or("") {
                     "text_delta" => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            let first = self.text.is_empty() || self.status != "正在生成回复…";
                             self.text.push_str(text);
-                            self.status = "正在生成回复…".to_owned();
+                            if !self.pacer.ready(false, first, now_ms) {
+                                return;
+                            }
+                            "正在生成回复…".clone_into(&mut self.status);
                             self.push_draft(events);
                         }
                     }
                     "thinking_delta" => {
                         if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                            let first = self.thinking.is_empty() || self.status != "思考中…";
                             self.thinking.push_str(text);
-                            self.status = "思考中…".to_owned();
+                            if !self.pacer.ready(true, first, now_ms) {
+                                return;
+                            }
+                            "思考中…".clone_into(&mut self.status);
                             self.push_draft(events);
                         }
                     }
@@ -358,6 +407,8 @@ impl ClaudeDriver {
                 }
             }
             "message_start" => {
+                events.push(DriverEvent::Running(true));
+                self.observe_context(&event["message"], events);
                 self.status = "思考中…".to_owned();
                 self.push_draft(events);
             }
@@ -562,8 +613,7 @@ impl Driver for ClaudeDriver {
         Some(self)
     }
 
-    fn response_key(&mut self, line: &str) -> Option<String> {
-        let value: Value = serde_json::from_str(line).ok()?;
+    fn response_id(&self, value: &Value) -> Option<String> {
         if value.get("type").and_then(Value::as_str) != Some("control_response") {
             return None;
         }
@@ -574,10 +624,15 @@ impl Driver for ClaudeDriver {
             .map(str::to_owned)
     }
 
-    fn on_line(&mut self, line: &str) -> Vec<DriverEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
+    fn take_deferred(&mut self) -> bool {
+        std::mem::take(&mut self.pacer.deferred)
+    }
+
+    fn draft_snapshot(&mut self) -> Option<crate::frames::StreamingDraft> {
+        Some(self.current_draft())
+    }
+
+    fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
         if let Some(session_id) = value
@@ -613,18 +668,12 @@ impl Driver for ClaudeDriver {
             }
             "control_request" => self.handle_control_request(&value, &mut events),
             "stream_event" => {
-                let event = value.get("event").cloned().unwrap_or(Value::Null);
-                self.handle_stream_event(&event, &mut events);
+                self.handle_stream_event(&value["event"], &mut events, now_ms);
             }
             "assistant" => {
                 let message = value.get("message").cloned().unwrap_or(Value::Null);
-                if let Some(model) = message
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|model| !model.is_empty())
-                {
-                    self.model = model.to_owned();
-                }
+                events.push(DriverEvent::Running(true));
+                self.observe_context(&message, &mut events);
                 let content = message.get("content").cloned().unwrap_or(Value::Null);
                 self.content_parts(&content, &mut events);
                 self.thinking.clear();
@@ -664,6 +713,19 @@ impl Driver for ClaudeDriver {
                 if let Some(cost) = value.get("total_cost_usd").and_then(Value::as_f64) {
                     self.cost_usd = cost;
                     self.has_cost = true;
+                }
+                if let Some(context) = &mut self.context {
+                    if let Some(window) = value["modelUsage"][&self.model]["contextWindow"]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                    {
+                        context.max_tokens = window;
+                        context.percent =
+                            super::usage::compute_context_percent(context.used_tokens, window);
+                    }
+                    context.has_cost = self.has_cost;
+                    context.cost_usd = self.cost_usd;
+                    events.push(DriverEvent::Context(Box::new(context.clone())));
                 }
                 self.status.clear();
                 events.push(DriverEvent::Draft(Box::new(StreamingDraft {

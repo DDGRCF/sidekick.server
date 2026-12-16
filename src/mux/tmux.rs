@@ -97,7 +97,7 @@ impl Tmux {
                 "-p".to_owned(),
                 "-t".to_owned(),
                 exact_target(id),
-                "#{pane_width}\t#{pane_height}\t#{session_attached}".to_owned(),
+                "#{pane_width}:#{pane_height}:#{session_attached}".to_owned(),
             ],
         )?;
         if !output.success {
@@ -214,12 +214,12 @@ impl Tmux {
                 "-p".to_owned(),
                 "-t".to_owned(),
                 pane_id.to_owned(),
-                "#{pane_width}\t#{pane_height}\t#{cursor_y}\t#{cursor_x}".to_owned(),
+                "#{pane_width}:#{pane_height}:#{cursor_y}:#{cursor_x}".to_owned(),
             ],
         )?;
         if meta.success {
             let meta_text = String::from_utf8_lossy(&meta.stdout).trim().to_owned();
-            let fields: Vec<&str> = meta_text.split('\t').collect();
+            let fields: Vec<&str> = meta_text.split(':').collect();
             if fields.len() >= 4 {
                 capture.cols = fields[0].parse().unwrap_or(0);
                 capture.rows = fields[1].parse().unwrap_or(0);
@@ -274,7 +274,7 @@ impl Backend for Tmux {
             &[
                 "list-sessions".to_owned(),
                 "-F".to_owned(),
-                "#{session_name}\t#{session_attached}\t#{session_activity}\t#{session_windows}"
+                "#{session_name}:#{session_attached}:#{session_activity}:#{session_windows}"
                     .to_owned(),
             ],
         )?;
@@ -293,7 +293,7 @@ impl Backend for Tmux {
                 "list-panes".to_owned(),
                 "-a".to_owned(),
                 "-F".to_owned(),
-                "#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}\t#{pane_dead}"
+                "#{session_name}:#{pane_id}:#{pane_pid}:#{pane_dead}:#{pane_current_path}"
                     .to_owned(),
             ],
         )?;
@@ -597,7 +597,7 @@ pub fn parse_list(sessions_out: &[u8], panes_out: Option<&[u8]>) -> Vec<Session>
             if line.is_empty() {
                 continue;
             }
-            let fields: Vec<&str> = line.split('\t').collect();
+            let fields: Vec<&str> = line.splitn(5, ':').collect();
             if fields.len() < 2 {
                 continue;
             }
@@ -617,10 +617,10 @@ pub fn parse_list(sessions_out: &[u8], panes_out: Option<&[u8]>) -> Vec<Session>
                         .and_then(|value| value.trim().parse::<i64>().ok())
                         .unwrap_or(0),
                     cwd: fields
-                        .get(3)
+                        .get(4)
                         .map(|value| value.trim().to_owned())
                         .unwrap_or_default(),
-                    dead: fields.get(4).map(|value| value.trim()) == Some("1"),
+                    dead: fields.get(3).map(|value| value.trim()) == Some("1"),
                 },
             );
         }
@@ -631,7 +631,7 @@ pub fn parse_list(sessions_out: &[u8], panes_out: Option<&[u8]>) -> Vec<Session>
         if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split('\t').collect();
+        let fields: Vec<&str> = line.split(':').collect();
         if fields.len() < 4 {
             continue;
         }
@@ -661,10 +661,10 @@ pub fn parse_list(sessions_out: &[u8], panes_out: Option<&[u8]>) -> Vec<Session>
     sessions
 }
 
-/// 解析 `display-message` 的 `宽\t高\t客户端数`。
+/// 解析 `display-message` 的 `宽:高:客户端数`。
 pub fn parse_pane_info(raw: &[u8]) -> (u32, u32, i64) {
     let text = String::from_utf8_lossy(raw).trim().to_owned();
-    let fields: Vec<&str> = text.split('\t').collect();
+    let fields: Vec<&str> = text.split(':').collect();
     let cols = fields
         .first()
         .and_then(|value| value.trim().parse::<u32>().ok())

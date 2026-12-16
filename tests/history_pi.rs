@@ -194,3 +194,61 @@ fn omp_roots_and_provider_name() -> TResult {
     assert_eq!(parsed.chain_ids, vec!["n1", "n2", "n3", "n4"]);
     Ok(())
 }
+
+#[test]
+fn tree_cache_reuses_pages_and_rebuilds_branch_after_append() -> TResult {
+    use std::io::Write;
+    use std::sync::Arc;
+    let root = temp_dir("tree-cache")?;
+    let path = root.join("cache.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            r#"{"type":"session","id":"cache","cwd":"/tmp/ws"}"#,
+            "\n",
+            r#"{"type":"message","id":"a","message":{"role":"user","content":"hello"}}"#,
+            "\n",
+            r#"{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":"old"}}"#,
+            "\n"
+        ),
+    )?;
+    let parser = TreeJsonlParser::pi();
+    let cache = TranscriptCache::new();
+    let handle = parser.find(&root, "cache", &SummaryCache::new())?;
+    let first = parser.snapshot(&handle, &cache)?;
+    assert_eq!(first.len(), 2);
+    assert!(Arc::ptr_eq(&first, &parser.snapshot(&handle, &cache)?));
+    fs::OpenOptions::new().append(true).open(&path)?.write_all(br#"{"type":"message","id":"c","parentId":"a","message":{"role":"assistant","content":"new"}}"#)?;
+    let changed = parser.snapshot(&handle, &cache)?;
+    assert_eq!(changed.len(), 2);
+    assert_eq!(changed[1].id, "c");
+    assert_eq!(first[1].id, "b");
+    fs::write(&path,br#"{"type":"message","id":"d","parentId":"d","message":{"role":"assistant","content":"loop"}}"#)?;
+    let rewritten = parser.snapshot(&handle, &cache)?;
+    assert_eq!(rewritten.len(), 1);
+    assert_eq!(rewritten[0].id, "d");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn pi_history_preserves_examples_and_marks_unexecuted_write() -> TResult {
+    let root = temp_dir("dsml")?;
+    let path = root.join("text.jsonl");
+    let raw = "DSML｜ calls>\n<｜DSML｜ invoke name\"write\">\n<｜DSML｜ parameter name\"content\" string\"true\"><svg>画</svg></｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+    let code = format!("```text\n{raw}\n```");
+    let lines = [
+        serde_json::json!({"type":"session","id":"text","cwd":"/tmp/ws"}),
+        serde_json::json!({"type":"message","id":"u","message":{"role":"user","content":raw}}),
+        serde_json::json!({"type":"message","id":"a","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":raw},{"type":"text","text":code}]}}),
+    ];
+    fs::write(&path, lines.map(|line| line.to_string()).join("\n"))?;
+    let parsed = parse_tree_file(&path)?;
+    assert_eq!(parsed.msgs.len(), 2);
+    assert!(matches!(parsed.msgs[0].parts.as_slice(),[Part::Text(t)] if t.text==raw));
+    assert!(
+        matches!(parsed.msgs[1].parts.as_slice(),[Part::Text(t),Part::Text(example)] if t.text.contains("未执行") && t.text.contains("<svg>画</svg>") && !t.text.contains("DSML") && example.text==code)
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

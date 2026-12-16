@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::frames::{HistoryEntry, Message};
 use crate::history::antigravity::AntigravityParser;
@@ -45,8 +45,10 @@ const DEFAULT_LIST_LIMIT: u32 = 50;
 /// 列表条目上限。
 const MAX_LIST_LIMIT: u32 = 200;
 
+const LIST_CACHE_KEYS: usize = 32;
+
 struct CachedList {
-    entries: Vec<HistoryEntry>,
+    entries: Arc<Vec<HistoryEntry>>,
     at_ms: i64,
 }
 
@@ -137,11 +139,11 @@ impl Registry {
         };
         let cache_key = format!("{tool}\u{0}{cwd}");
         let cached = {
-            let guard = lock(&self.list_cache);
-            guard
-                .get(&cache_key)
-                .filter(|entry| now_ms.saturating_sub(entry.at_ms) < LIST_CACHE_TTL_MS)
-                .map(|entry| entry.entries.clone())
+            let mut guard = lock(&self.list_cache);
+            guard.retain(|_, entry| {
+                (0..LIST_CACHE_TTL_MS).contains(&now_ms.saturating_sub(entry.at_ms))
+            });
+            guard.get(&cache_key).map(|entry| entry.entries.clone())
         };
         let all = match cached {
             Some(all) => all,
@@ -165,7 +167,18 @@ impl Registry {
                     }
                 }
                 all.sort_by_key(|entry| std::cmp::Reverse(entry.updated_unix_ms));
-                lock(&self.list_cache).insert(
+                let all = Arc::new(all);
+                let mut cache = lock(&self.list_cache);
+                if cache.len() >= LIST_CACHE_KEYS
+                    && !cache.contains_key(&cache_key)
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, e)| e.at_ms)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+                cache.insert(
                     cache_key,
                     CachedList {
                         entries: all.clone(),

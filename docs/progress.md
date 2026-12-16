@@ -2,7 +2,41 @@
 
 基线为 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3。分支为 experiment/rust。
 
-## 当前交接（2026-12-15）
+## 当前交接（2026-12-16）
+2026-12-17 00:18 切换结果 CUTOVER_OK。Rust Bridge ca6284cf、Relay 5778e36f，设备握手成功，原 Go Relay 已停用，旧 Bridge 已冻结并定时退出。
+2026-12-17 按用户决定取消分流，原公网地址和 8080 上游由 Rust Relay 接替，旧 Go 服务退出。迁移前保留离线备份。工作站本地 18083 隧道指向远端 8080，身份、令牌和配对独立落盘，oms-v3-refresh.timer 负责续期。以 /tmp/oms-031.9m3Rew68/cutover.log 的 CUTOVER_OK 判定实际切换成功。Codex 大历史恢复及 excludeTurns 已通过本机 649 项、Docker 640 项。
+2026-12-16 23:56 经授权并行部署。Rust 发布 Bridge 与 Relay 摘要和上一条记录一致。两个进程以及 SSH 隧道已启动，Bridge status 正常，Relay 完成设备握手，超过两个心跳未断开。旧服务保留，详见验证手册「正式环境并行部署」。
+2026-12-16 23:49 基线 3f0595b 加工作树。原 make release-build 无规则，新增受限发布入口。构建峰值 1074049024 字节。make verify 648 项和 Docker 639 项通过，无跳过。两个发布文件的隔离启动、状态与退出探针通过，见 /tmp/oms-backend.DBynXJeI。待部署文件及校验和位于 target/candidates/linux-amd64-a6c871eb-9f155799，内部版本仍为 0.0.0，以 SHA256SUMS 区分。尚未部署，等待用户明确指令。
+
+2026-12-16 22:40 更新。基线 3f0595b 加工作树，详见[回切与问答验收](verification.md#pi-回切与问答验收)。make verify 648 项、隔离 Docker 639 项通过，均无忽略。真实 Pi 离线容器完成空会话及已有历史双向切换、重复挂接和 Shell 验证。Android Lab 0.2.8 通过 33 项专项测试和签名核验。首次探针发现终端首屏早于 session_start，改成有界等待后通过。一次协议生成因内存不足在编译前停下，资源恢复后按原预算执行。检查结果与隔离探针位于 /tmp/oms-qa.HPAjvBm5。Codex 使用模拟管道，未用真实账号或手机验证。Claude、ACP 未做全链路问答联调。
+
+已获授权，仅重启公网 oms-free-bridge。运行摘要 346bda53257305d7406d1151831b11867b6c3a0247386a531a22f163440e3afd。两次检查 status 正常，Bridge 已连接，原 7 份历史文件和身份配对保留，其余 OMS 容器启动时间未变。旧实验进程已中断。下一步按验证手册在真机检查切换和原位回答。
+
+实验分支 3f0595b 加当前工作树已完成[Docker 终端挂接验收](verification.md#docker-终端挂接验收)。修复无状态文件订阅 NotFound、混合订阅拒绝、tmux 目标错误、空闲读阻塞、容器控制终端 EPERM 与 RPC 子进程未关闭。make verify 644 项、隔离 Docker 635 项通过。真实 Pi 1.10.0 使用合成历史和空会话各挂接两次成功，独立 Shell 在明确开启的隔离配置下回显通过。未测试实体手机、真实账号及多端同时挂接。2026-12-16 20:52 香港时间已按授权重启公网 oms-free-bridge 并在该容器内直接启用独立 Shell。运行中 status 返回 pi、shell，程序摘要 c2b43a2f92072ea1858f1893d4d7964437c6ed46af0b06cea4f5674b05604a86 与验证构建一致，连接正常，配对与 7 份历史保留，其他 OMS 容器及 Go Bridge 未重启。已配对设备可访问该容器用户可读的凭据。
+
+实验分支 3f0595b 加当前工作树完成[手动压缩期间发送验收](verification.md#手动压缩期间发送验收)。宿主 643 项、Docker 634 项通过。真实 Pi 进程使用离线摘要扩展，Codex 使用模拟 app-server。2026-12-16 19:47 香港时间按授权切换公网 oms-free-bridge，程序 SHA-256 为 cd7f4d92af9e62db364525ea5e69eaa7ae8d3eb65c21956b3b360659035056ea。配对校验不变，7 个历史文件均保留，控制接口和 TCP 连接正常，其他 OMS 容器未重启。公网容器仅开放 Pi。未实测手机、真实 Codex 或 OMP。
+
+已完成[历史会话恢复验收](verification.md#历史会话恢复验收)。配套 Android 0.2.6 在严格挂接返回未找到后才请求原会话恢复。已按授权更新公网 Pi Free，运行中程序摘要与测试构建一致，status 与 TCP 连接正常，身份、配对、7 份历史文件及其它 OMS 服务启动时间核验通过。
+
+完成[会话进入与消息延迟验收](verification.md#会话进入与消息延迟验收)，宿主 640 项和隔离 Docker 631 项通过。按用户授权切换公网 Pi Free，保留文件工具及配对数据。Android 实验版同步改进首屏订阅、事件断档判断和附件状态。
+
+已获授权更新公网 oms-free-bridge。运行中的 Bridge 二进制及 Pi 启动脚本与测试版本摘要一致，配对文件校验不变，原 6 个历史文件均保留，其他 OMS 容器启动时间不变。后续依用户要求开放工作区工具，详见[工作区工具验收](verification.md#pi-free-工作区工具验收)。尚未实测手机到真实模型的端到端延迟与各免费模型的工具调用能力。
+
+完成 [Pi Free 文本调用与流式停顿](verification.md#pi-free-文本调用与流式停顿)。复现旧版半截 DSML 和短句延迟后修复。在 3f0595b 加已有改动上运行 make verify、make lab-build 和受限 Docker 测试，退出码均为 0。宿主 637 项、Docker 628 项通过，均零失败、零忽略。宿主测试编译峰值 1074249728 字节。隔离 Docker 额外重复五次停顿用例，每次整项耗时约 0.09 秒，含模拟进程初始化。Pi 1.10.0 离线 get_state 成功。该轮测试先于上述公网切换，未测真实供应商与手机端时延。
+
+在上下文接线后的实验工作树完成 [Bridge 内存专项](verification.md#bridge-内存专项)。宿主 634 项、Docker 625 项通过。三轮交替测量，550 条历史重复分页十遍的中位耗时从 1.657 秒降至 0.209 秒，读取后 PSS 从 11.06 降至 8.50 MiB。仅在隔离环境运行，未部署。下一步验证真实 Agent 在慢订阅、长输出及触限时的落盘与回读时序。
+
+本轮完成原生会话上下文接线，参阅[专项验收](verification.md#上下文用量验收)。宿主 make verify 628 项、受限 Docker 619 项通过。隔离 Relay、Bridge、真实 Pi 与 V3 协议客户端联调，初始 Flint 为 0 / 262144，五个免费模型窗口与目录一致。SubQ 收到回复后和恢复后均为 413 / 4194304。已按授权更新并重启公网 Pi Free 实验 Bridge，保留配对与历史目录。未重启原有 Bridge 或 Relay。其余 Agent 仅验证协议样例及共享逻辑，真实 CLI 与 Android 手机仍待实测。该项不涉及套餐或额度刷新。
+
+公网独立 Pi Free 实验实例验证了 5 个 Command Code 免费模型（Flint、Beam、Glyph、Crux、SubQ）。每个模型均在 Docker 中实际生成回复。V3 测试客户端核对了全部切换、无效选项拒绝、SubQ 实际回包。宿主 make verify 625 项通过，Docker 616 项通过。未做真机验证。目录按需刷新，Ember 已不在本次公开列表中。详见[验证步骤](verification.md#command-code-免费模型实验)。
+
+基于 Rust 3f0595b 和 Android 7c5c9d5 两棵实验工作树，完成 C1 浏览主路径与 D2 隔离联调。两端 proto 摘要一致。Android 独立包 dev.ddgrcf.sidekick.rust，API 26+、arm64-v8a、实验签名。操作与回收见[验证手册](verification.md#docker-与手机浏览验收)。
+
+- 首轮 Docker 615 通过、1 失败。修正 tmux 3.8 分隔符后同环境 616 通过，0 忽略。宿主 make verify 通过，含 9 个 doctest 共 625 项。实验构建峰值 982167552 字节，测试编译峰值 825401344 字节。原始结果在本机临时目录 /tmp/oms-v3.MKjDEY 的 tests.log、tests2.log、verify.log、rust.log。
+- Android 离线 assembleRelease 和签名校验通过，跳过 lintVitalRelease，core:protocol:test 8 项通过。日志为同目录 android.log、protocol.log。独立测试客户端经 HTTPS 登记、WSS、Noise KK、Hello 后读取 3 段历史，550 条样例取尾部 50 条和前一页 50 条，恢复 10 条会话并发送一次得到 12 条和流式事件。随后重建实验库和工作区，确认只剩在线 Bridge 和 3 份原始样例。
+- 后续已在独立 Docker 内接入真实 Pi 和 Command Code 免费模型。Ember 免费窗口已关闭，Flint v1.1 免费版验证成功。测试容器验证 10 条恢复后增长至 12 条。实验 Bridge 实际发出中文连接测试并收到回复，停止会话后历史条数为 2、550、120、10。未验证真机滚动、耗电、推送和现场网络。B2 正式 WSS、凭据续期及 XXpsk3 仍待实现。实验环境使用独立 TLS 入口和一次性登记，不能替代生产验收。其余 C2–C4、D1 缺口按任务单继续。
+
+## 历史交接（2026-12-15）
 
 接手先看[剩余任务与接手顺序](agent-handoff.md)。交接时 HEAD 为 c784050，R3.7 仍含未跟踪源码。首项 A1 处理等长重写与重连，A2、B1、B3 可分工。尚未派发。本次仅整理文档并纠正 V3 验证口径，未运行构建与测试。
 

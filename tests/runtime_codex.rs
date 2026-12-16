@@ -34,6 +34,7 @@ fn handshake_lines_carry_expected_methods() -> TResult {
         serde_json::from_str(&CodexDriver::thread_resume_line(9, "thr-9"))?;
     assert_eq!(resume["method"], "thread/resume");
     assert_eq!(resume["params"]["threadId"], "thr-9");
+    assert_eq!(resume["params"]["excludeTurns"], true);
     Ok(())
 }
 
@@ -305,6 +306,13 @@ fn launch() -> sidekick_core::runtime::LaunchSpec {
 
 /// 起一个会话并返回（会话, 请求通道, 脚本写端）。
 fn boot(resume: &str) -> TResult2 {
+    boot_observed(resume, None)
+}
+
+fn boot_observed(
+    resume: &str,
+    observer: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+) -> TResult2 {
     let (reader, mut writer) = std::io::pipe()?;
     let (sender, receiver) = std::sync::mpsc::channel::<String>();
     let mut spec = launch();
@@ -317,6 +325,11 @@ fn boot(resume: &str) -> TResult2 {
             };
             let method = value["method"].as_str().unwrap_or("").to_owned();
             let id = value["id"].clone();
+            if let Some(tx) = &observer
+                && matches!(method.as_str(), "thread/compact/start" | "turn/start")
+            {
+                tx.send(value.clone()).map_err(|err| err.to_string())?;
+            }
             let reply = match method.as_str() {
                 "initialize" => Some(format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"
@@ -327,7 +340,7 @@ fn boot(resume: &str) -> TResult2 {
                 "thread/resume" => Some(format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"thread\":{{\"id\":\"thr-resume\"}}}}}}"
                 )),
-                "turn/start" => Some(format!(
+                "thread/compact/start" | "turn/start" => Some(format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"
                 )),
                 "turn/interrupt" => Some(format!(
@@ -449,4 +462,61 @@ impl sidekick_core::runtime::ChildProcess for ChannelChildClosed {
     fn kill(&mut self) -> Result<(), sidekick_core::runtime::RuntimeError> {
         Ok(())
     }
+}
+
+#[test]
+fn context_uses_last_request_and_skips_other_threads() {
+    let mut driver = driver();
+    let line = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-1","tokenUsage":{"modelContextWindow":10000,"total":{"totalTokens":90000},"last":{"totalTokens":2500,"inputTokens":2300,"cachedInputTokens":2000,"outputTokens":200}}}}"#;
+    assert!(driver.on_line(&line.replace("thr-1", "thr-2")).is_empty());
+    assert!(
+        matches!(driver.on_line(line).as_slice(),[DriverEvent::Context(u)] if u.used_tokens==2500 && u.percent==25 && u.cache_read_tokens==2000)
+    );
+}
+
+#[test]
+fn compact_command_waits_for_native_completion() -> TResult {
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (session, _responder) = boot_observed("", Some(tx))?;
+    session.send_prompt("/compact")?;
+    let agent = session.agent();
+    assert!(agent.session().is_compact_active(), "必须触发原生压缩");
+    let start = rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(start["method"], "thread/compact/start");
+    assert_eq!(start["params"]["threadId"], "thr-new");
+    let notify = |method: &str, thread: &str, turn: &str| {
+        let value = serde_json::json!({"method":method,"params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}});
+        let events = agent.with_driver(|d| d.on_json(value, 0));
+        agent.apply(events, 0);
+    };
+    session.send_prompt("one")?;
+    notify("turn/started", "thr-new", "c");
+    notify("thread/compacted", "thr-new", "c");
+    notify("turn/completed", "other", "c");
+    notify("turn/completed", "thr-new", "stale");
+    session.send_prompt("two")?;
+    assert!(rx.try_recv().is_err(), "压缩途中不能发送 turn/start");
+    notify("turn/completed", "thr-new", "c");
+    let request = rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(request["method"], "turn/start");
+    assert_eq!(request["params"]["threadId"], "thr-new");
+    assert_eq!(
+        request["params"]["input"],
+        serde_json::json!([{"type":"text","text":"one"},{"type":"text","text":"two"}])
+    );
+    let sub = agent.session().subscribe_window(0, 100, false);
+    let mut users = 0;
+    while users < 2 {
+        use sidekick_core::session::{Event, SubscriptionRecv};
+        let SubscriptionRecv::Event(ev) = sub.recv_timeout(Duration::from_secs(2)) else {
+            return Err("未提交待发消息".into());
+        };
+        if matches!(ev,Event::Message(m) if m.role==Role::User) {
+            users += 1;
+        }
+    }
+    assert_eq!(agent.session().messages(0, 0).len(), 3);
+    session.close("done");
+    Ok(())
 }

@@ -338,7 +338,11 @@ pub fn context_usage(db_path: &Path, conv_id: &str) -> Option<(String, String, C
         let output = number("output");
         let reasoning = number("reasoning");
         if total == 0 {
-            total = input + output + reasoning + cache_read + cache_write;
+            total = input
+                .saturating_add(output)
+                .saturating_add(reasoning)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write);
         }
         if total == 0 {
             continue;

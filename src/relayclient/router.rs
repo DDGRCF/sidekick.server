@@ -38,11 +38,7 @@ impl Router {
     }
 
     fn remove(&mut self, id: &str) {
-        if let Some(conn) = self.active.remove(id)
-            && let Some(dispatcher) = self.handler.dispatcher()
-        {
-            dispatcher.cancel_instance(conn.instance());
-        }
+        self.active.remove(id);
         self.manager.drop_peer(id);
     }
 
@@ -62,6 +58,13 @@ impl Router {
             Some(PACKET_KK) => {
                 if self.active.len() >= 8 && !self.active.contains_key(&id) {
                     return Ok(());
+                }
+                // 首次登记可在连接建立后完成。只接受本地固定文件中的密钥。
+                if let Some(path) = self.peers.path() {
+                    let Ok(current) = PeerStore::load(Some(path)) else {
+                        return Ok(());
+                    };
+                    self.peers = current;
                 }
                 let outcome = self.manager.handle_kk(&id, packet, &self.peers);
                 if outcome.event == SessionEvent::Connected {
@@ -99,14 +102,27 @@ impl Router {
                 }
             }
         }
-        let mut sent = false;
+        let mut backlog = false;
         for (id, conn) in &mut self.active {
-            if let Some(frame) = conn.next_event(Duration::ZERO).map_err(|_| invalid())? {
-                send(&self.manager, ws, id, frame)?;
-                sent = true;
+            let mut bytes = 0;
+            for index in 1..=12 {
+                let Some(frame) = conn.next_event(Duration::ZERO).map_err(|_| invalid())? else {
+                    break;
+                };
+                bytes += send(&self.manager, ws, id, frame)?;
+                if bytes >= 256 * 1024 || index == 12 {
+                    backlog = true;
+                    break;
+                }
             }
         }
-        Ok(sent)
+        Ok(backlog)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.handler
+            .dispatcher()
+            .is_some_and(|dispatcher| dispatcher.in_flight() > 0)
     }
 
     pub(super) fn subscribed(&self) -> bool {
@@ -116,14 +132,21 @@ impl Router {
     }
 }
 
-fn send(manager: &SessionManager, ws: &mut WsStream, id: &str, mut frame: Frame) -> io::Result<()> {
+fn send(
+    manager: &SessionManager,
+    ws: &mut WsStream,
+    id: &str,
+    mut frame: Frame,
+) -> io::Result<usize> {
     let prefix = uuid_to_bytes(id).ok_or_else(invalid)?;
     let raw = marshal_frame_wire(&mut frame).map_err(|_| invalid())?;
+    let mut written = 0;
     for packet in manager.encrypt_frame(id, &raw).map_err(|_| invalid())? {
         let mut bytes = Vec::with_capacity(16 + packet.len());
         bytes.extend_from_slice(&prefix);
         bytes.extend(packet);
+        written += bytes.len();
         ws.write_message(Opcode::Binary, &bytes)?;
     }
-    Ok(())
+    Ok(written)
 }
