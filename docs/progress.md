@@ -1020,3 +1020,11 @@
 - 证据：`make verify` 退出 0；新增 2 项测试（空 id/未知会话、帧路由）。
 - 未测/差异：写锁等待、attach 计数、观察者/所有者、审计未做；tmux 端到端需真实 tmux。
 - 接力：所有者模型、B2 WSS/TLS、D2 验收。
+
+## 2026-12-15 · 缺陷修复（SwitchToTerminal / Pi 发现）
+
+- 身份：起点提交 d59864c。修改文件：`src/bridge/service.rs`、`src/runtime/pi.rs`、`tests/bridge_switch_terminal.rs`、`docs/{design-v3,progress}.md`、`CHANGELOG.md`。
+- 修复：① `live` 判断取反 → 先查 `list_sessions` 命中即返回；② 新随机 instance 的 sid（不去重旧 sid）；③ `wait_writer_lock_released`；④ 工作区错误透传；⑤ Pi 发现共享 deadline（<10 s），`update_config` 当前时间。
+- 证据：`make verify` 退出 0；`bridge_switch_terminal` 新增真实 tmux 测试（已有终端会话直接返回）。
+- 未测/差异：热切换的 stop→tmux 路径需要真实 agent；写锁等待未做专项用例。
+- 接力：B2 WSS/TLS（需依赖审查）、C1 Android、D2 验收。

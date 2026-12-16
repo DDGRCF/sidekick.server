@@ -4,6 +4,9 @@
 
 ### V3 实验分支
 
+- 修复：`SwitchToTerminal` 的缺陷。① 已存在的活终端会话因 `live` 判定取反而误报 `NotFound`，改为先查会话列表命中即返回；② 切换时生成新随机 instance 的 sid，不再复用 RPC 的 sid；③ 停 RPC 后等待写锁释放（250 ms 宽限 + 最多 1.5 s 轮询）；④ 工作区错误透传原信息。
+- 修复：Pi 发现的三条 RPC 共享同一截止时间（不再各自 10 s 放成最长 30 s），`update_config` 时间戳写当前时间而非 0。
+
 - 新增 [Agent 接手任务单](docs/agent-handoff.md)，明确任务依赖、共享文件和验收条件，修正验证手册中旧协议的比较方式。
 
 - C3：切换到终端。`SwitchToTerminal` 经 `LocalBackend` 到 `BridgeService`：已是终端会话直接返回；live 会话运行中返回 `UNAVAILABLE`，否则校验工具/工作区后停止 RPC 进程并用交互式命令（codex resume、claude --resume、pi --session、omp --resume 按工具）在 tmux 重建。判据见 [设计文档](docs/design-v3.md#c3-切换到终端第五部分)。

@@ -1444,18 +1444,16 @@ impl LocalBackend for BridgeService {
         }
         let (cols, rows) =
             crate::bridge::pty_stream::clamp_pty_dimensions(request.cols, request.rows);
-        // 已经是终端会话：直接返回现状，不重启。
-        if let Ok(sessions) = self.list_sessions()
-            && let Some(session) = sessions
-                .into_iter()
-                .find(|session| session.id == sid && !session.live)
-        {
-            return Ok(crate::frames::SwitchToTerminalResponse {
-                session: Some(Box::new(session)),
-            });
-        }
         let agent = { lock(&self.agents).get(sid).cloned() };
         let Some(agent) = agent else {
+            // 非 headless 会话：已存在的终端会话直接返回现状，不重启。
+            if let Ok(sessions) = self.list_sessions()
+                && let Some(session) = sessions.into_iter().find(|session| session.id == sid)
+            {
+                return Ok(crate::frames::SwitchToTerminalResponse {
+                    session: Some(Box::new(session)),
+                });
+            }
             return Err(LocalError::not_found("session not found"));
         };
         let session = agent.agent().session();
@@ -1471,19 +1469,24 @@ impl LocalBackend for BridgeService {
         let home = crate::home_from_env();
         let workspace = self
             .resolve_workspace(&session.cwd(), &home)
-            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+            .map_err(|error| LocalError::forbidden(error.to_string()))?;
         let conversation = session.conversation_id();
-        // 热切换是进程接力：先停掉 RPC 进程，再用交互式命令重建终端会话。
+        // 热切换是进程接力：先停掉 RPC 进程，等写锁释放，再用新实例启动终端会话。
         session.close("switched to terminal", Self::now_ms());
         lock(&self.agents).remove(sid);
+        wait_writer_lock_released(&self.state_dir, &tool, &conversation);
+        let cwd = workspace.to_string_lossy().into_owned();
+        let instance = random_instance_hex();
+        let new_sid = crate::sid::generate_sid(&tool, &cwd, &home, &cwd, Some(&instance))
+            .map_err(|_| LocalError::invalid("could not create session id"))?;
         let (program, args) = terminal_command(&tool, &conversation);
         let mut cmd = vec![program];
         cmd.extend(args);
         let started = self
             .mux
             .start(&crate::mux::StartSpec {
-                sid: sid.to_owned(),
-                cwd: workspace.to_string_lossy().into_owned(),
+                sid: new_sid.clone(),
+                cwd: cwd.clone(),
                 cmd,
                 env: crate::bridge::pty_stream::pty_attach_env(&[])
                     .into_iter()
@@ -1494,12 +1497,21 @@ impl LocalBackend for BridgeService {
                 rows,
             })
             .map_err(Self::map_mux_error)?;
-        let _ = started;
-        let session = self
-            .list_sessions()?
-            .into_iter()
-            .find(|session| session.id == sid)
-            .ok_or_else(|| LocalError::internal("started terminal session not found"))?;
+        let session = crate::frames::Session {
+            id: new_sid,
+            tool: started.tool,
+            cwd: if started.cwd.is_empty() {
+                cwd
+            } else {
+                started.cwd
+            },
+            instance_id: started.instance_id,
+            backend: started.backend,
+            live: !started.dead,
+            attached_locally: started.attached_locally,
+            last_activity_unix_ms: started.last_activity_unix_ms,
+            ..Default::default()
+        };
         Ok(crate::frames::SwitchToTerminalResponse {
             session: Some(Box::new(session)),
         })
@@ -1591,6 +1603,39 @@ fn live_session(
         .filter(|a| !a.is_closed())
         .map(|a| a.session())
         .find(|s| s.tool() == tool && s.conversation_id() == conv)
+}
+
+fn random_instance_hex() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x =
+        nanos ^ ((u64::from(std::process::id())) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    format!("{:08x}", x as u32)
+}
+
+fn wait_writer_lock_released(state_dir: &std::path::Path, tool: &str, conversation: &str) {
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if tool.trim().is_empty() || conversation.trim().is_empty() || state_dir.as_os_str().is_empty()
+    {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        if crate::writerlock::status(state_dir, tool, conversation)
+            != crate::writerlock::LockStatus::Active
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
 }
 
 fn terminal_command(tool: &str, conversation: &str) -> (String, Vec<String>) {

@@ -374,6 +374,9 @@ fn call_rpc(
     command: &str,
     timeout: std::time::Duration,
 ) -> Option<Value> {
+    if timeout.is_zero() {
+        return None;
+    }
     let id = agent.next_request_id();
     let line = json!({ "type": command, "id": id }).to_string();
     let response = agent.rpc_request(&line, id, timeout).ok()?;
@@ -395,13 +398,15 @@ fn model_slug(provider: &str, id: &str) -> String {
 /// 查询思考级别、可用模型与当前状态，并写回会话配置。
 fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
     let agent = &session.agent;
+    let deadline = std::time::Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
     let mut levels: Vec<String> = Vec::new();
     let mut models: Vec<crate::frames::ModelOption> = Vec::new();
     let mut current_model = String::new();
     let mut current_thinking = String::new();
     let mut conversation = String::new();
 
-    if let Some(data) = call_rpc(agent, "get_available_thinking_levels", timeout)
+    if let Some(data) = call_rpc(agent, "get_available_thinking_levels", remaining())
         && let Some(items) = data.get("levels").and_then(Value::as_array)
     {
         levels = items
@@ -410,7 +415,7 @@ fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
             .map(str::to_owned)
             .collect();
     }
-    if let Some(items) = call_rpc(agent, "get_available_models", timeout)
+    if let Some(items) = call_rpc(agent, "get_available_models", remaining())
         .as_ref()
         .and_then(|data| data.get("models"))
         .and_then(Value::as_array)
@@ -449,7 +454,7 @@ fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
             });
         }
     }
-    if let Some(data) = call_rpc(agent, "get_state", timeout) {
+    if let Some(data) = call_rpc(agent, "get_state", remaining()) {
         conversation = data
             .get("sessionId")
             .and_then(Value::as_str)
@@ -488,7 +493,11 @@ fn refresh_discovery(session: &PiSession, timeout: std::time::Duration) {
     if !current_thinking.is_empty() {
         config.thinking_level = current_thinking;
     }
-    agent.session().update_config(config, 0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0);
+    agent.session().update_config(config, now_ms);
 }
 
 /// 解析 Pi 消息的 content blocks（字符串或 `[{type,text,thinking,id,name,arguments}]`）。

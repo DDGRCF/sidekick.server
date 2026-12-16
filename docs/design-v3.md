@@ -268,5 +268,5 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 
 - **契约**：`LocalBackend::switch_to_terminal`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `SwitchToTerminalResp`。
 - **已是终端会话**：若 `list_sessions` 里存在同 id 的非 live 会话，直接返回现状，不重启。
-- **热切换**：live Agent 正在运行 → `UNAVAILABLE`（切换会杀进程，不能静默丢弃本轮）；否则校验工具与工作区，停止 RPC 进程并从登记中移除，再用交互式命令（codex `resume`、claude `--resume`、pi `--session`、omp `--resume`）在 tmux 里重建会话并返回。
+- **热切换**：live Agent 正在运行 → `UNAVAILABLE`（切换会杀进程，不能静默丢弃本轮）；否则校验工具与工作区（错误原样透传），停止 RPC 进程、等待写锁释放（250 ms 宽限 + 最多 1.5 s 轮询 `writerlock::status`）、生成新随机 instance 的 sid，再用交互式命令（codex `resume`、claude `--resume`、pi `--session`、omp `--resume`）在 tmux 里重建会话并直接返回启动结果（不二次查询列表）。
 - **未完成**：`waitWriterLockReleased` 的 etc/锁等待、`PtyAttachCounts` 本地 attach 计数、远端观察者与写入所有者模型、审计动作；tmux 端到端需要真实 tmux。
