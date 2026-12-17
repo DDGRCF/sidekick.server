@@ -25,6 +25,7 @@ pub struct PiDriver {
     pacer: super::driver::DraftPacer,
     model: String,
     context_window: u64,
+    reported_model: String,
     batch_echo: Vec<String>,
 }
 
@@ -110,6 +111,32 @@ impl PiDriver {
         self.batch_echo = inputs.to_vec();
     }
 
+    fn observe_model(&mut self, message: &Value) -> Option<DriverEvent> {
+        if message["role"] != "assistant" {
+            return None;
+        }
+        let id = message["model"].as_str().filter(|id| !id.is_empty())?;
+        self.model = id.to_owned();
+        let provider = message["provider"].as_str().unwrap_or_default();
+        if provider.is_empty()
+            && self
+                .reported_model
+                .split_once('/')
+                .is_some_and(|(_, name)| name == id)
+        {
+            return None;
+        }
+        let model = model_slug(provider, id);
+        if model == self.reported_model {
+            return None;
+        }
+        if !self.reported_model.is_empty() {
+            self.context_window = 0;
+        }
+        self.reported_model = model;
+        Some(DriverEvent::model(&self.reported_model))
+    }
+
     fn on_end(&mut self, line: &Value) -> Vec<DriverEvent> {
         let Some(message) = line.get("message") else {
             return Vec::new();
@@ -145,13 +172,6 @@ impl PiDriver {
             }
             Some("assistant") => {}
             _ => return Vec::new(),
-        }
-        if let Some(model) = message
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|model| !model.is_empty())
-        {
-            self.model = model.to_owned();
         }
         if let Some(error) = message
             .get("errorMessage")
@@ -288,20 +308,12 @@ impl Driver for PiDriver {
                     DriverEvent::Draft(self.draft(true)),
                 ]
             }
-            "message_start" => {
-                if let Some(model) = value
-                    .pointer("/message/model")
-                    .and_then(Value::as_str)
-                    .filter(|model| !model.is_empty())
-                {
-                    self.model = model.to_owned();
-                }
-                Vec::new()
-            }
+            "message_start" => self.observe_model(&value["message"]).into_iter().collect(),
             "message_update" => self.on_update(&value, now_ms),
             "message_end" => {
-                let mut events = self.on_end(&value);
                 let message = &value["message"];
+                let mut events: Vec<_> = self.observe_model(message).into_iter().collect();
+                events.extend(self.on_end(&value));
                 let usage = &message["usage"];
                 if message["role"] == "assistant"
                     && message.get("errorMessage").is_none()
@@ -485,6 +497,10 @@ fn read_context(
             .and_then(|any| any.downcast_mut::<PiDriver>())
         {
             pi.context_window = window;
+            if let Some(id) = state["model"]["id"].as_str() {
+                pi.reported_model =
+                    model_slug(state["model"]["provider"].as_str().unwrap_or_default(), id);
+            }
         }
     });
     let used = usage["tokens"]

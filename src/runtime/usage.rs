@@ -393,11 +393,10 @@ pub fn parse_antigravity_usage_json(
                 (choose_non_empty(&window_text, &bucket_name), 0, 2)
             };
 
-            let remaining = bucket
-                .get("remaining_fraction")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
+            let Some(remaining) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            let remaining = remaining.clamp(0.0, 1.0);
             let used_percent = clamp_percent(round_to_percent((1.0 - remaining) * 100.0));
             let resets_at = bucket
                 .get("reset_time")
@@ -760,7 +759,7 @@ pub fn read_antigravity_transcript_snapshot_from_path(path: &Path) -> Transcript
             .get("cache_read_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let used = input_tokens + cache_read_tokens;
+        let used = input_tokens.saturating_add(cache_read_tokens);
         if used > 0 {
             let model_ref = choose_non_empty(&model, &latest_raw_model);
             let max_window = infer_antigravity_context_window(&model_ref);

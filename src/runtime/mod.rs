@@ -152,6 +152,10 @@ pub enum DriverEvent {
     Draft(Box<StreamingDraft>),
     /// 单次上下文观测，不影响运行状态。
     Context(Box<crate::frames::ContextUsage>),
+    /// 已确认的模型与选项，独立于工具运行状态。
+    Options(Box<SessionConfig>),
+    /// Agy 本轮没有发送 usage_update，释放驱动锁后读取有界的转录尾部。
+    ReadAgyUsage,
     /// 当前工具的账户额度观测。
     Quota(Box<crate::frames::QuotaInfo>),
     /// 驱动只报告当前模型和运行状态。
@@ -191,6 +195,15 @@ pub struct AgentSession {
     next_id: std::sync::atomic::AtomicU64,
     /// 最近一次 Agent 声明的斜杠命令目录（整体替换语义）。
     commands: Mutex<Vec<crate::frames::SlashCommand>>,
+}
+
+impl DriverEvent {
+    fn model(model: &str) -> Self {
+        Self::Options(Box::new(SessionConfig {
+            model: model.to_owned(),
+            ..Default::default()
+        }))
+    }
 }
 
 impl AgentSession {
@@ -340,6 +353,16 @@ impl AgentSession {
                 }
                 DriverEvent::Quota(quota) => {
                     self.inner.set_quota(*quota);
+                }
+                DriverEvent::Options(options) => self.inner.apply_options(*options),
+                DriverEvent::ReadAgyUsage => {
+                    let snapshot = usage::read_antigravity_transcript_snapshot(
+                        &quota_providers::default_home(),
+                        &self.inner.conversation_id(),
+                    );
+                    if let Some(usage) = snapshot.usage {
+                        self.inner.update_context(Box::new(usage), false);
+                    }
                 }
                 DriverEvent::Context(usage) => self.inner.update_context(usage, false),
                 DriverEvent::Config(config) => {

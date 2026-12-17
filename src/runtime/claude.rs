@@ -360,6 +360,7 @@ impl ClaudeDriver {
         {
             self.context = None;
             self.model = model.to_owned();
+            events.push(DriverEvent::model(model));
         }
         let usage = &message["usage"];
         let Some(input) = usage["input_tokens"].as_u64() else {
@@ -693,6 +694,7 @@ impl Driver for ClaudeDriver {
                         .filter(|model| !model.is_empty())
                 {
                     self.model = model.to_owned();
+                    events.push(DriverEvent::model(model));
                 }
                 if !self.session_id.is_empty() {
                     events.push(DriverEvent::Updated(Box::new(crate::frames::Session {

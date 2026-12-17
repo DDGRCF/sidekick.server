@@ -2,6 +2,15 @@
 
 当前分支为 `rust`，迁移前 Go 对照基线为 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3。
 
+## 2026-12-17　ACP 会话模型、上下文和共享额度
+
+- 基线 c64c280。Agy 1.5.32 空会话握手返回八个模型，当前模型和推理档位分别位于 configOptions，旧驱动仅读顶层 model，且忽略 config_option_update。没有 sessionId 的 load 回包也会携带配置。
+- Agy、OpenCode、Grok、Devin 在新建、恢复、配置通知时只合并模型目录与当前选项，避免改变运行状态和额度。优先使用 configOptions，只有 models 的驱动使用其目录。切换须经 Agent 确认，依赖会话 RPC 截止时间，断开即取消。
+- Agy 优先使用 usage_update。缺少单轮用量通知时，异步输入完成后在驱动锁外读本会话最多 256 KiB 转录尾部。已上报窗口优先，窗口未知时仅显示已用量。没有真实用量时不生成占用百分比。
+- 额度请求复用工具缓存，Agy 启动即预热，60 秒缓存、失败退避 15 秒、CLI 最长 25 秒和 1 MiB 输出限制。查询完成后按工具分发给当时存活的会话。Pi 无统一账户额度接口，不能从上下文用量反推剩余额度。
+- Grok 处理独立模型目录通知。Claude 初始化或模型变化时更新配置，Pi/OMP 从助手消息补齐模型，保留已知的提供商前缀。
+- make verify 通过 666 项，包含 9 项文档测试。make lab-build、make docker-test（657 项）、make release-build、deploy/test-release.sh 通过。日志在 /tmp/oms-polish.7Tdjw5Cj/{final,docker}.log。Agy、OpenCode、Devin、Grok 使用空会话检查字段，另核对 Agy usage 输出结构，未用生产对话或手机端实测。
+
 ## 2026-12-17　已退出 Agent 的会话归属
 
 基线 9522777。模拟 Pi 关闭后重新获取 RPC 句柄，修复前仍能获取。新操作检查进程与会话的关闭标志，列表扫描时回收已退出的原生实例。既有订阅继续持有独立句柄接收关闭事件，保留对话历史。未增加轮询、线程或协议字段。

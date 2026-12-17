@@ -88,6 +88,11 @@ fn pi_events_update_session_state() -> TResult {
         "文本增量应进入草稿"
     );
 
+    assert_eq!(
+        session.agent().session().config().model,
+        "gpt-5",
+        "首段草稿到达时已知模型"
+    );
     // message_end → 提交助手消息。
     writeln!(
         writer,

@@ -11,6 +11,8 @@
 //!
 //! 不同工具的命令行与个别通知前缀不同，由 [`AcpSpec`] 参数化；协议翻译只写一份。
 
+mod options;
+
 use serde_json::{Value, json};
 
 use crate::frames::{
@@ -100,6 +102,9 @@ pub struct AcpDriver {
     active_prompt: Option<ActivePrompt>,
     session_id: String,
     model: String,
+    model_option: String,
+    thinking_option: String,
+    usage_seen: bool,
     thinking: String,
     text: String,
     status: String,
@@ -171,6 +176,9 @@ impl AcpDriver {
             active_prompt: None,
             session_id: String::new(),
             model: String::new(),
+            model_option: String::new(),
+            thinking_option: String::new(),
+            usage_seen: false,
             thinking: String::new(),
             text: String::new(),
             status: String::new(),
@@ -273,23 +281,23 @@ impl AcpDriver {
     /// 从 `session/new|load` 的响应里取会话 id 与模型。
     pub fn apply_session_response(&mut self, value: &Value) -> Option<String> {
         let result = value.get("result")?;
-        let session_id = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .or_else(|| result.get("session_id").and_then(Value::as_str))?;
-        self.session_id = session_id.to_owned();
-        if let Some(model) = result
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|model| !model.is_empty())
-        {
-            self.model = model.to_owned();
-        }
-        Some(session_id.to_owned())
+        self.options(result);
+        self.bind_result(result)
+    }
+
+    fn bind_result(&mut self, result: &Value) -> Option<String> {
+        let id = result["sessionId"]
+            .as_str()
+            .or_else(|| result["session_id"].as_str())
+            .unwrap_or(&self.session_id)
+            .to_owned();
+        self.session_id.clone_from(&id);
+        (!id.is_empty()).then_some(id)
     }
 
     /// 组装 `session/prompt` 请求。
     pub fn prompt_line(&mut self, id: &str, text: &str) -> String {
+        self.usage_seen = false;
         self.thinking.clear();
         self.text.clear();
         self.status.clear();
@@ -365,7 +373,12 @@ impl AcpDriver {
             .and_then(Value::as_str)
             .unwrap_or("");
         // session/load 会回放已从 Provider 装入的正文与工具，不能再次提交。
-        if self.loading_history && kind != "usage_update" {
+        if self.loading_history
+            && !matches!(
+                kind,
+                "usage_update" | "config_option_update" | "available_commands_update"
+            )
+        {
             return;
         }
         match kind {
@@ -484,17 +497,28 @@ impl AcpDriver {
                     })));
                 }
             }
+            "config_option_update" => {
+                events.push(DriverEvent::Options(Box::new(self.options(update))));
+            }
             "usage_update" => {
                 if let Some(used) = update["used"].as_u64() {
                     // OpenCode 恢复末尾可能补发空占位，不能冲掉回放中的有效用量。
                     if used == 0
                         && self.loading_history
-                        && self.spec.tool == "opencode"
                         && self.usage.is_some_and(|(previous, _)| previous > 0)
                     {
                         return;
                     }
-                    let size = update["size"].as_u64().unwrap_or_default();
+                    self.usage_seen = true;
+                    let size = update["size"]
+                        .as_u64()
+                        .filter(|s| *s > 0)
+                        .unwrap_or_else(|| self.usage.map_or(0, |(_, max)| max));
+                    let size = if size == 0 && self.spec == AcpSpec::ANTIGRAVITY {
+                        super::usage::infer_antigravity_context_window(&self.model)
+                    } else {
+                        size
+                    };
                     self.usage = Some((used, size));
                     events.push(DriverEvent::Context(Box::new(super::usage::context(
                         used, size,
@@ -509,7 +533,6 @@ impl AcpDriver {
                     ));
                 }
             }
-            "config_option_update" => {}
             _ => {}
         }
     }
@@ -677,26 +700,13 @@ impl AcpSession {
                 acp.tool, response["error"]
             )));
         }
-        let applied = agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<AcpDriver>())
-                .and_then(|driver| {
-                    driver.loading_history = false;
-                    driver.apply_session_response(&response)
-                })
-        });
-        let bound = applied.or_else(|| {
-            if resume.is_empty() || response.get("result").is_none() {
-                return None;
-            }
-            agent.with_driver(|driver| {
-                driver
-                    .as_any_mut()?
-                    .downcast_mut::<AcpDriver>()
-                    .map(|driver| driver.set_session_id(&resume))
-            })?;
-            Some(resume.clone())
+        let bound = agent.with_driver(|driver| {
+            let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
+            driver.loading_history = false;
+            let result = response.get("result")?;
+            let id = driver.bind_result(result)?;
+            agent.session().apply_options(driver.options(result));
+            Some(id)
         });
         let Some(bound) =
             bound.filter(|id| !id.trim().is_empty() && (resume.is_empty() || *id == resume))
@@ -910,6 +920,12 @@ impl Driver for AcpDriver {
                         0,
                     ))));
                 }
+                if value.get("error").is_none()
+                    && !self.usage_seen
+                    && self.spec == AcpSpec::ANTIGRAVITY
+                {
+                    events.push(DriverEvent::ReadAgyUsage);
+                }
                 self.active_prompt = None;
                 self.status.clear();
                 events.push(DriverEvent::Draft(Box::new(StreamingDraft {
@@ -927,7 +943,12 @@ impl Driver for AcpDriver {
             {
                 return events;
             }
-            self.accept_input(&mut events);
+            if !matches!(
+                value["params"]["update"]["sessionUpdate"].as_str(),
+                Some("config_option_update" | "available_commands_update" | "usage_update")
+            ) {
+                self.accept_input(&mut events);
+            }
         }
         if value.get("id").is_some() {
             if method == "session/request_permission" {
@@ -940,7 +961,16 @@ impl Driver for AcpDriver {
                 let params = value.get("params").unwrap_or(&Value::Null);
                 self.handle_session_update(params, &mut events, now_ms);
             }
-            "_x.ai/models/update" => {}
+            "_x.ai/models/update" if self.spec == AcpSpec::GROK => {
+                let params = &value["params"];
+                if params["sessionId"]
+                    .as_str()
+                    .is_none_or(|sid| self.session_id.is_empty() || sid == self.session_id)
+                {
+                    let cfg = self.options(&json!({"models":params}));
+                    events.push(DriverEvent::Options(Box::new(cfg)));
+                }
+            }
             _ => {}
         }
         events

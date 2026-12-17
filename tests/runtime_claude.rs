@@ -363,3 +363,23 @@ fn context_counts_cached_input_once_and_ignores_turn_total() {
     let events=driver.on_line(r#"{"type":"result","usage":{"input_tokens":9999},"modelUsage":{"a":{"contextWindow":2000}}}"#);
     assert!(events.iter().any(|event|matches!(event,DriverEvent::Context(u) if u.percent==25 && u.used_tokens==500 && u.output_tokens==50)));
 }
+
+#[test]
+fn claude_reports_model_before_the_turn_finishes() -> TResult {
+    let mut driver = ClaudeDriver::new(RuntimeMode::ApprovalRequired);
+    for (line, model) in [
+        (r#"{"type":"system","subtype":"init","model":"one"}"#, "one"),
+        (
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"model":"two"}}}"#,
+            "two",
+        ),
+    ] {
+        assert!(
+            driver
+                .on_line(line)
+                .iter()
+                .any(|event| matches!(event,DriverEvent::Options(cfg) if cfg.model==model))
+        );
+    }
+    Ok(())
+}

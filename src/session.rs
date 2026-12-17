@@ -961,10 +961,12 @@ impl SingleSession {
             return;
         }
         if seed && let Some(current) = inner.config.context_usage.as_ref() {
-            if inner.tool != "opencode" || current.used_tokens != 0 || usage.used_tokens == 0 {
+            if current.used_tokens != 0 || usage.used_tokens == 0 {
                 return;
             }
-            usage.max_tokens = current.max_tokens;
+            if current.max_tokens > 0 {
+                usage.max_tokens = current.max_tokens;
+            }
             usage.percent =
                 crate::runtime::usage::compute_context_percent(usage.used_tokens, usage.max_tokens);
         }
@@ -979,6 +981,38 @@ impl SingleSession {
         inner.config.context_usage = Some(usage);
         let snapshot = inner.config.clone();
         emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+    }
+
+    // 只合并协议实际提供的字段，不能用配置回包覆盖并发的额度、上下文或运行态。
+    pub(crate) fn apply_options(&self, options: SessionConfig) {
+        let mut inner = lock(&self.inner);
+        if inner.closed {
+            return;
+        }
+        let cfg = &mut inner.config;
+        let before = cfg.clone();
+        if !options.model.is_empty() && cfg.model != options.model {
+            if !cfg.model.is_empty() {
+                cfg.context_usage = None;
+            }
+            cfg.model = options.model;
+        }
+        if !options.thinking_level.is_empty() {
+            cfg.thinking_level = options.thinking_level;
+        }
+        if !options.available_models.is_empty() {
+            cfg.available_models = options.available_models;
+        }
+        if !options.available_thinking_levels.is_empty() {
+            cfg.available_thinking_levels = options.available_thinking_levels;
+        }
+        for model in &mut cfg.available_models {
+            model.current = model.id == cfg.model;
+        }
+        if *cfg != before {
+            let snapshot = cfg.clone();
+            emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+        }
     }
 
     // 目录迟到时不能回写旧的运行状态、模型和上下文。

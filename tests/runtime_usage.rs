@@ -155,6 +155,15 @@ fn latest_rollout_prefers_newest_file_with_limits() -> TResult {
 
 #[test]
 fn antigravity_usage_groups() -> TResult {
+    assert!(
+        parse_antigravity_usage_json(
+            br#"{"command":{"data":{"groups":[{"buckets":[{"window":"weekly"}]}]}}}"#,
+            "",
+            1
+        )
+        .is_none(),
+        "缺失额度不能显示为耗尽"
+    );
     let payload = br#"{"status":"ok","command":{"name":"usage","data":{"groups":[
         {"name":"gemini","buckets":[
             {"id":"weekly-1","name":"Weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-21T00:00:00Z"},

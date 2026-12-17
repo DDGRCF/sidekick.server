@@ -272,9 +272,13 @@ fn boot_acp(resume: &str) -> Result<AcpBoot, Box<dyn std::error::Error>> {
                 "session/new" => Some(format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-new\",\"model\":\"gpt-5\"}}}}"
                 )),
-                "session/load" => Some(format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-resumed\"}}}}"
-                )),
+                "session/load" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
+                    "models":{"currentModelId":"gemini-high"},
+                    "configOptions":[
+                        {"id":"model","category":"model","currentValue":"gemini","options":[{"value":"one","name":"One"},{"value":"gemini","name":"Gemini"}]},
+                        {"id":"thought_level","currentValue":"high","options":[{"value":"high"},{"value":"low"}]}
+                    ]
+                }}).to_string()),
                 "session/prompt" => Some(format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"end_turn\"}}}}"
                 )),
@@ -303,6 +307,7 @@ fn boot_acp(resume: &str) -> Result<AcpBoot, Box<dyn std::error::Error>> {
 fn acp_session_orchestrates_session_new_and_prompt() -> TResult {
     let (session, responder) = boot_acp("")?;
     assert_eq!(session.session_id(), "ses-new");
+    assert_eq!(session.agent().session().config().model, "gpt-5");
     session.send_prompt("do it")?;
     // 本轮结束后必须落「未在运行」。
     assert!(!session.agent().session().config().is_running);
@@ -315,6 +320,12 @@ fn acp_session_orchestrates_session_new_and_prompt() -> TResult {
 fn acp_session_resume_uses_session_load() -> TResult {
     let (session, responder) = boot_acp("ses-resumed")?;
     assert_eq!(session.session_id(), "ses-resumed");
+    let config = session.agent().session().config();
+    assert_eq!(config.model, "gemini");
+    assert_eq!(config.thinking_level, "high");
+    assert_eq!(config.available_thinking_levels, ["high", "low"]);
+    assert_eq!(config.available_models.len(), 2);
+    assert!(config.available_models[1].current);
     let usage = session
         .agent()
         .session()
@@ -497,5 +508,57 @@ fn acp_available_commands_update_populates_catalog() -> TResult {
     assert_eq!(commands[0].description, "压缩上下文");
     session.close("done");
     drop(responder);
+    Ok(())
+}
+
+#[test]
+fn acp_config_options_and_updates_report_the_actual_model() -> TResult {
+    for spec in [
+        AcpSpec::ANTIGRAVITY,
+        AcpSpec::OPENCODE,
+        AcpSpec::GROK,
+        AcpSpec::DEVIN,
+    ] {
+        let mut driver = AcpDriver::new(spec);
+        driver.apply_session_response(&serde_json::json!({"result":{
+            "sessionId":"s","models":{"currentModelId":"gemini-high"},
+            "configOptions":[{"category":"model","id":"model","currentValue":"gemini","options":[{"name":"Gemini","value":"gemini"}]}]
+        }}));
+        assert_eq!(driver.model(), "gemini", "{}", spec.tool);
+        driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"next"}]}}}"#);
+        assert_eq!(driver.model(), "next");
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_context_keeps_the_reported_window_when_only_usage_changes() -> TResult {
+    let mut driver = AcpDriver::new(AcpSpec::ANTIGRAVITY);
+    driver.apply_session_response(
+        &serde_json::json!({"result":{"sessionId":"s","models":{"currentModelId":"gemini-high"}}}),
+    );
+    assert_eq!(driver.model(), "gemini-high");
+    for (update, expected) in [
+        (serde_json::json!({"used":100}), (100, 1_000_000)),
+        (serde_json::json!({"used":200,"size":50000}), (200, 50000)),
+        (serde_json::json!({"used":300}), (300, 50000)),
+    ] {
+        let mut data = update;
+        data["sessionUpdate"] = "usage_update".into();
+        driver.on_line(
+            &serde_json::json!({"method":"session/update","params":{"update":data}}).to_string(),
+        );
+        assert_eq!(driver.usage(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn grok_model_notification_refreshes_the_catalog() -> TResult {
+    let mut driver = AcpDriver::new(AcpSpec::GROK);
+    let events=driver.on_line(r#"{"method":"_x.ai/models/update","params":{"currentModelId":"one","availableModels":[{"modelId":"one","name":"One"}]}}"#);
+    assert!(
+        matches!(events.as_slice(),[DriverEvent::Options(cfg)] if cfg.model=="one" && cfg.available_models.len()==1)
+    );
     Ok(())
 }

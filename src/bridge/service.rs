@@ -120,7 +120,7 @@ pub struct BridgeService {
     quotas: crate::runtime::quota_providers::ProviderQuotas,
     mux: Tmux,
     state_dir: PathBuf,
-    agents: Mutex<HashMap<String, ManagedAgent>>,
+    agents: Arc<Mutex<HashMap<String, ManagedAgent>>>,
     starting: Starting,
     agent_defaults: Mutex<crate::bridge::agent_defaults::AgentDefaultStore>,
     media: crate::bridge::media::MediaStore,
@@ -159,7 +159,7 @@ impl BridgeService {
             config,
             history: Registry::new(tool_configs),
             quotas: crate::runtime::quota_providers::ProviderQuotas::new(Arc::new(Self::now_ms)),
-            agents: Mutex::new(HashMap::new()),
+            agents: Arc::default(),
             starting: Mutex::new(HashMap::new()),
             media,
             workspaces: Mutex::new(workspace_list),
@@ -457,7 +457,11 @@ impl BridgeService {
             codex.ensure_catalog();
         }
         let session = Self::runtime_session(&managed);
+        let runtime = managed.agent();
         lock(&self.agents).insert(sid, managed);
+        if tool == "antigravity" {
+            self.refresh_quota(&runtime);
+        }
         Ok(session)
     }
 
@@ -914,6 +918,13 @@ impl LocalBackend for BridgeService {
         {
             return pi
                 .configure(model.trim(), thinking.trim(), runtime_mode)
+                .map_err(Self::map_runtime_error);
+        }
+        if let ManagedAgent::Acp(acp) = &agent
+            && (!model.trim().is_empty() || !thinking.trim().is_empty())
+        {
+            return acp
+                .select(model.trim(), thinking.trim(), runtime_mode, Self::now_ms())
                 .map_err(Self::map_runtime_error);
         }
         let session = agent.agent().session();

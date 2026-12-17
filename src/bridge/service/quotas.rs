@@ -28,19 +28,37 @@ impl BridgeService {
 
     pub(super) fn refresh_quota(&self, agent: &Arc<AgentSession>) {
         let session = agent.session();
-        let tool = session.tool();
+        let tool = crate::runtime::local_thinking::canonical_tool(&session.tool());
         let Some((ttl, retry)) = providers::cache_policy(&tool) else {
             return;
         };
         let cache = self.quotas.channel(&tool);
         let weak = Arc::downgrade(agent);
+        let registry = Arc::downgrade(&self.agents);
         let cached = cache.get(ttl, retry.max(15_000), true, move || {
             let agent = weak.upgrade()?;
             if agent.is_closed() {
                 return None;
             }
             let quota = fetch(&tool, &agent, Self::now_ms())?;
-            agent.session().set_quota(quota.clone());
+            // 同一工具只发起一次查询。返回时再取订阅者，覆盖查询期间新加入的会话。
+            let agents: Vec<_> = registry
+                .upgrade()
+                .map(|all| {
+                    lock(&all)
+                        .values()
+                        .map(super::ManagedAgent::agent)
+                        .collect()
+                })
+                .unwrap_or_default();
+            distribute(
+                &tool,
+                &quota,
+                agents
+                    .iter()
+                    .filter(|peer| !peer.is_closed())
+                    .map(|peer| peer.session()),
+            );
             Some(quota)
         });
         if let Some(quota) = cached {
@@ -64,5 +82,48 @@ fn fetch(tool: &str, agent: &AgentSession, now: i64) -> Option<QuotaInfo> {
             },
             now,
         ),
+    }
+}
+
+fn distribute(
+    tool: &str,
+    quota: &QuotaInfo,
+    sessions: impl IntoIterator<Item = Arc<crate::session::SingleSession>>,
+) {
+    for session in sessions {
+        if crate::runtime::local_thinking::canonical_tool(&session.tool()) == tool {
+            session.set_quota(quota.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, QuotaInfo, distribute};
+    use crate::session::{SessionSpec, SingleSession};
+
+    #[test]
+    fn quota_reaches_each_session_of_the_same_tool_only() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let sessions = ["agy", "antigravity", "codex"].map(|tool| {
+            Arc::new(SingleSession::new(
+                SessionSpec {
+                    tool: tool.into(),
+                    ..Default::default()
+                },
+                1,
+            ))
+        });
+        let quota = QuotaInfo {
+            updated_unix_ms: 12,
+            summary: "available".into(),
+            ..Default::default()
+        };
+        distribute("antigravity", &quota, sessions.clone());
+        for session in &sessions[..2] {
+            assert_eq!(session.config().quota.as_deref(), Some(&quota));
+        }
+        assert!(sessions[2].config().quota.is_none());
+        Ok(())
     }
 }
