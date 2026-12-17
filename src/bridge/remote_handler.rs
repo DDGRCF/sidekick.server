@@ -48,7 +48,7 @@ impl RemoteHandler {
 
     /// 返回共享的慢请求分发器，首次调用时创建固定 worker 池。
     ///
-    /// 分发器与 handler 同生命周期；Relay 重连会新建 handler 与分发器。
+    /// 分发器与 handler 同生命周期；Relay 重连复用同一池，连接实例键隔离迟到的回包。
     pub fn ensure_dispatcher(self: &Arc<Self>) -> Arc<Dispatcher> {
         self.dispatcher
             .get_or_init(|| Dispatcher::start(Arc::clone(self)))

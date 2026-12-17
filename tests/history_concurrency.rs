@@ -17,8 +17,6 @@ struct CountingState {
 }
 
 impl IncrementalState for CountingState {
-    fn prepare_append(&mut self) {}
-
     fn consume(&mut self, line: &str) -> Result<(), HistoryError> {
         if !line.trim().is_empty() {
             self.lines += 1;

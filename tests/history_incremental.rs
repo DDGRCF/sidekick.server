@@ -188,3 +188,23 @@ fn state_machine_consumes_returns_errors_from_consumer() -> TResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn full_parse_accepts_unterminated_final_record_but_incremental_waits() -> TResult {
+    let dir = temp_dir("tail")?;
+    let path = dir.join("tail.jsonl");
+    fs::write(&path, user_line("2026-11-23T10:00:01Z", "tail"))?;
+    assert_eq!(
+        sidekick_core::history::codex::parse_codex_file(&path)?
+            .msgs
+            .len(),
+        1
+    );
+    assert!(
+        TranscriptCache::new()
+            .messages("codex", &path, codex_state)?
+            .is_empty()
+    );
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

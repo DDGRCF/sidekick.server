@@ -9,9 +9,10 @@
 //! 数据库一律以只读方式打开并设置 3 秒 busy timeout：Bridge 绝不能写入用户库。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, params};
+use super::sqlite::open_ro;
+use futures_executor::block_on;
+use futures_util::TryStreamExt;
 use serde_json::Value;
 
 use crate::frames::{
@@ -24,26 +25,12 @@ use crate::history::{
     json_string, last_preview, parse_timestamp, truncate_output,
 };
 
-/// 只读打开时的 busy timeout（与基线一致）。
-const BUSY_TIMEOUT_MS: u64 = 3_000;
 /// 主链回溯深度上限（同时用于截断损坏库里的环）。
 const MAX_CHAIN_DEPTH: i64 = 100_000;
 
 /// Devin 解析器。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DevinParser;
-
-fn open_ro(path: &Path) -> Result<Connection, HistoryError> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(|err| HistoryError::Storage(format!("open {}: {err}", path.display())))?;
-    connection
-        .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-        .map_err(|err| HistoryError::Storage(format!("busy timeout: {err}")))?;
-    Ok(connection)
-}
 
 /// 主链上的一行 `message_nodes`（顺序由 SQL 的 depth 决定，不保留 node_id）。
 #[derive(Clone, Debug)]
@@ -148,7 +135,7 @@ fn extract_devin_thinking(value: Option<&Value>) -> Option<String> {
 
 /// 读取会话主链消息（按旧到新）。
 fn load_chain(
-    connection: &Connection,
+    connection: &mut sqlx::SqliteConnection,
     conv_id: &str,
     model: &str,
     main_chain_id: i64,
@@ -156,9 +143,8 @@ fn load_chain(
     if main_chain_id == 0 {
         return Ok(Vec::new());
     }
-    let mut statement = connection
-        .prepare(
-            "WITH RECURSIVE chain(depth, node_id, parent_node_id, chat_message, created_at) AS (
+    let mut rows = sqlx::query_as::<_, (i64, String, i64)>(
+        "WITH RECURSIVE chain(depth, node_id, parent_node_id, chat_message, created_at) AS (
                  SELECT 1, node_id, parent_node_id, chat_message, created_at
                  FROM message_nodes
                  WHERE session_id = ?1 AND node_id = ?2
@@ -169,33 +155,19 @@ fn load_chain(
                  WHERE c.depth < ?3
              )
              SELECT node_id, chat_message, created_at FROM chain ORDER BY depth DESC",
-        )
-        .map_err(|err| HistoryError::Storage(format!("prepare chain: {err}")))?;
-    let mut rows = statement
-        .query(params![conv_id, main_chain_id, MAX_CHAIN_DEPTH])
-        .map_err(|err| HistoryError::Storage(format!("query chain: {err}")))?;
-    let mut nodes: Vec<DevinNode> = Vec::new();
-    loop {
-        let row = rows
-            .next()
-            .map_err(|err| HistoryError::Storage(format!("read chain: {err}")))?;
-        let Some(row) = row else {
-            break;
-        };
-        let node = DevinNode {
-            raw_message: row
-                .get::<_, String>(1)
-                .map_err(|err| HistoryError::Storage(format!("chat_message: {err}")))?,
-            created: row
-                .get::<_, i64>(2)
-                .map_err(|err| HistoryError::Storage(format!("created_at: {err}")))?,
-        };
-        nodes.push(node);
-    }
-    let mut messages: Vec<Message> = Vec::with_capacity(nodes.len());
+    )
+    .bind(conv_id)
+    .bind(main_chain_id)
+    .bind(MAX_CHAIN_DEPTH)
+    .fetch(connection);
+    let mut messages = Vec::new();
     let mut seq = 0u64;
-    for node in &nodes {
-        let Some(mut message) = parse_devin_message(node, model) else {
+    while let Some((_, raw_message, created)) = block_on(rows.try_next())? {
+        let node = DevinNode {
+            raw_message,
+            created,
+        };
+        let Some(mut message) = parse_devin_message(&node, model) else {
             continue;
         };
         seq += 1;
@@ -208,28 +180,14 @@ fn load_chain(
 
 /// 读取会话的元数据（model、main_chain_id）。
 fn session_meta(
-    connection: &Connection,
+    connection: &mut sqlx::SqliteConnection,
     conv_id: &str,
 ) -> Result<Option<(String, Option<i64>)>, HistoryError> {
-    let mut statement = connection
-        .prepare("SELECT model, main_chain_id FROM sessions WHERE id = ?1")
-        .map_err(|err| HistoryError::Storage(format!("prepare session: {err}")))?;
-    let mut rows = statement
-        .query(params![conv_id])
-        .map_err(|err| HistoryError::Storage(format!("query session: {err}")))?;
-    let row = rows
-        .next()
-        .map_err(|err| HistoryError::Storage(format!("read session: {err}")))?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let model: String = row
-        .get(0)
-        .map_err(|err| HistoryError::Storage(format!("model: {err}")))?;
-    let main_chain: Option<i64> = row
-        .get(1)
-        .map_err(|err| HistoryError::Storage(format!("main_chain_id: {err}")))?;
-    Ok(Some((model, main_chain)))
+    Ok(block_on(
+        sqlx::query_as("SELECT model, main_chain_id FROM sessions WHERE id = ?1")
+            .bind(conv_id)
+            .fetch_optional(connection),
+    )?)
 }
 
 fn db_signature(path: &Path) -> (i64, i64) {
@@ -268,49 +226,19 @@ impl Parser for DevinParser {
             return Ok(Vec::new());
         }
         let (size, nanos) = db_signature(root);
-        let connection = open_ro(root)?;
-        let mut statement = connection
-            .prepare(
+        let mut connection = open_ro(root)?;
+        let rows = block_on(
+            sqlx::query_as::<_, (String, String, String, i64, i64, String, i64)>(
                 "SELECT s.id, s.working_directory, s.model, s.created_at, s.last_activity_at,
                         COALESCE(s.title, ''), COALESCE(s.main_chain_id, 0)
                  FROM sessions s
                  WHERE COALESCE(s.hidden, 0) = 0
                  ORDER BY s.last_activity_at DESC",
             )
-            .map_err(|err| HistoryError::Storage(format!("prepare sessions: {err}")))?;
-        let mut rows = statement
-            .query([])
-            .map_err(|err| HistoryError::Storage(format!("query sessions: {err}")))?;
-        let mut entries = Vec::new();
-        loop {
-            let row = rows
-                .next()
-                .map_err(|err| HistoryError::Storage(format!("read sessions: {err}")))?;
-            let Some(row) = row else {
-                break;
-            };
-            let id: String = row
-                .get(0)
-                .map_err(|err| HistoryError::Storage(format!("id: {err}")))?;
-            let cwd: String = row
-                .get(1)
-                .map_err(|err| HistoryError::Storage(format!("cwd: {err}")))?;
-            let model: String = row
-                .get(2)
-                .map_err(|err| HistoryError::Storage(format!("model: {err}")))?;
-            let created: i64 = row
-                .get(3)
-                .map_err(|err| HistoryError::Storage(format!("created: {err}")))?;
-            let updated: i64 = row
-                .get(4)
-                .map_err(|err| HistoryError::Storage(format!("updated: {err}")))?;
-            let title: String = row
-                .get(5)
-                .map_err(|err| HistoryError::Storage(format!("title: {err}")))?;
-            let main_chain: i64 = row
-                .get(6)
-                .map_err(|err| HistoryError::Storage(format!("main chain: {err}")))?;
-
+            .fetch_all(&mut connection),
+        )?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for (id, cwd, model, created, updated, title, main_chain) in rows {
             let key = format!("devin\u{0}{}\u{0}{id}", root.display());
             if let Some(cached) = cache.get(&key, size, nanos)
                 && let Some(entry) = cached.entry
@@ -318,7 +246,7 @@ impl Parser for DevinParser {
                 entries.push(entry);
                 continue;
             }
-            let messages = load_chain(&connection, &id, &model, main_chain)?;
+            let messages = load_chain(&mut connection, &id, &model, main_chain)?;
             let entry = HistoryEntry {
                 conversation: Some(Box::new(Conversation {
                     id: id.clone(),
@@ -349,22 +277,13 @@ impl Parser for DevinParser {
         if !root.exists() {
             return Err(HistoryError::NotFound);
         }
-        let connection = open_ro(root)?;
-        let mut statement = connection
-            .prepare("SELECT working_directory FROM sessions WHERE id = ?1")
-            .map_err(|err| HistoryError::Storage(format!("prepare find: {err}")))?;
-        let mut rows = statement
-            .query(params![conv_id])
-            .map_err(|err| HistoryError::Storage(format!("query find: {err}")))?;
-        let row = rows
-            .next()
-            .map_err(|err| HistoryError::Storage(format!("read find: {err}")))?;
-        let Some(row) = row else {
-            return Err(HistoryError::NotFound);
-        };
-        let cwd: String = row
-            .get(0)
-            .map_err(|err| HistoryError::Storage(format!("find cwd: {err}")))?;
+        let mut connection = open_ro(root)?;
+        let cwd = block_on(
+            sqlx::query_scalar("SELECT working_directory FROM sessions WHERE id = ?1")
+                .bind(conv_id)
+                .fetch_optional(&mut connection),
+        )?
+        .ok_or(HistoryError::NotFound)?;
         Ok(Handle {
             provider: "devin".to_owned(),
             conversation_id: conv_id.to_owned(),
@@ -403,12 +322,12 @@ impl Parser for DevinParser {
 /// # Errors
 /// 数据库不可读或会话不存在时返回错误。
 pub fn load_handle_messages(handle: &Handle) -> Result<Vec<Message>, HistoryError> {
-    let connection = open_ro(&handle.path)?;
-    let Some((model, main_chain)) = session_meta(&connection, &handle.conversation_id)? else {
+    let mut connection = open_ro(&handle.path)?;
+    let Some((model, main_chain)) = session_meta(&mut connection, &handle.conversation_id)? else {
         return Err(HistoryError::NotFound);
     };
     load_chain(
-        &connection,
+        &mut connection,
         &handle.conversation_id,
         &model,
         main_chain.unwrap_or(0),

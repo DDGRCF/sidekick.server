@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rusqlite::Connection;
+#[path = "support/sqlite.rs"]
+mod sqlite;
 use sidekick_core::frames::{Part, Role, ToolCallStatus};
 use sidekick_core::history::devin::DevinParser;
 use sidekick_core::history::incremental::TranscriptCache;
@@ -25,8 +26,8 @@ fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 /// 按基线 `createTestDevinDB` 建一个可写测试库（只用于测试夹具）。
 fn create_db(path: &Path) -> TResult {
-    let connection = Connection::open(path)?;
-    connection.execute_batch(
+    sqlite::apply(
+        path,
         r#"
         PRAGMA journal_mode=WAL;
         CREATE TABLE sessions (
@@ -140,12 +141,11 @@ fn devin_summary_cache_reuses_entry_until_db_changes() -> TResult {
     assert_eq!(second[0].preview, first[0].preview);
 
     // 库内改写标题并推进时间后，缓存必须失效。
-    let connection = Connection::open(&db)?;
-    connection.execute(
+    sqlite::apply(
+        &db,
         "UPDATE sessions SET title = 'Renamed', last_activity_at = last_activity_at + 60 WHERE id = 'devin-conv-1'",
-        [],
     )?;
-    drop(connection);
+
     std::thread::sleep(std::time::Duration::from_millis(20));
     let third = parser.list(&db, &cache)?;
     assert_eq!(third[0].title, "Renamed");

@@ -97,15 +97,16 @@ struct State {
     closed: bool,
 }
 
-/// 慢请求分发器：每 Relay 连接一个，固定 worker 池共享。
+/// 慢请求分发器：按 Handler 共享固定 worker 池。
 pub struct Dispatcher {
-    handler: Arc<RemoteHandler>,
+    handler: std::sync::Weak<RemoteHandler>,
+    pub(crate) ready: Arc<tokio::sync::Notify>,
     state: Arc<(Mutex<State>, Condvar)>,
     timeout_override: Option<std::time::Duration>,
 }
 
 impl Dispatcher {
-    /// 启动 worker 池。分发器与 `handler` 同生命周期（重连会新建一个）。
+    /// 启动 worker 池。分发器与 `handler` 同生命周期（重连时复用）。
     pub fn start(handler: Arc<RemoteHandler>) -> Arc<Self> {
         Self::start_with_timeout(handler, None)
     }
@@ -126,13 +127,17 @@ impl Dispatcher {
             }),
             Condvar::new(),
         ));
+        let handler = Arc::downgrade(&handler);
+        let ready = Arc::new(tokio::sync::Notify::new());
         for _ in 0..WORKER_COUNT {
-            let handler = Arc::clone(&handler);
+            let handler = handler.clone();
+            let ready = ready.clone();
             let state = Arc::clone(&state);
-            std::thread::spawn(move || worker_loop(handler, state));
+            std::thread::spawn(move || worker_loop(handler, state, ready));
         }
         Arc::new(Self {
             handler,
+            ready,
             state,
             timeout_override,
         })
@@ -140,7 +145,7 @@ impl Dispatcher {
 
     /// 提交一个慢请求；队列满或分发器已关闭时返回错误（由调用方转成错误帧）。
     pub fn submit(&self, instance: &str, request: Frame) -> Result<(), LocalError> {
-        let bytes = request.encode().len();
+        let bytes = request.encoded_len();
         let body = request
             .body
             .as_ref()
@@ -222,10 +227,16 @@ impl Dispatcher {
         lock(&self.state.0).pending.len()
     }
 
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        lock(&self.state.0).pending.values().copied().min()
+    }
+
     fn timeout_frame(&self, reply_to: u64) -> Frame {
         super::error_frame(
             reply_to,
-            self.handler.next_event_id(),
+            self.handler
+                .upgrade()
+                .map_or(0, |owner| owner.next_event_id()),
             &ServiceError {
                 code: ErrorCode::TimedOut,
                 message: "request timed out".to_owned(),
@@ -234,7 +245,18 @@ impl Dispatcher {
     }
 }
 
-fn worker_loop(handler: Arc<RemoteHandler>, state: Arc<(Mutex<State>, Condvar)>) {
+impl Drop for Dispatcher {
+    fn drop(&mut self) {
+        lock(&self.state.0).closed = true;
+        self.state.1.notify_all();
+    }
+}
+
+fn worker_loop(
+    handler: std::sync::Weak<RemoteHandler>,
+    state: Arc<(Mutex<State>, Condvar)>,
+    ready: Arc<tokio::sync::Notify>,
+) {
     loop {
         let job = {
             let mut guard = lock(&state.0);
@@ -266,7 +288,10 @@ fn worker_loop(handler: Arc<RemoteHandler>, state: Arc<(Mutex<State>, Condvar)>)
         let response = if Instant::now() >= job.deadline {
             None
         } else {
-            handler.process(&job.instance, job.request)
+            let Some(owner) = handler.upgrade() else {
+                return;
+            };
+            owner.process(&job.instance, job.request)
         };
         let mut guard = lock(&state.0);
         guard.busy.remove(&job.session);
@@ -279,8 +304,9 @@ fn worker_loop(handler: Arc<RemoteHandler>, state: Arc<(Mutex<State>, Condvar)>)
             && !finished
             && let Some(frame) = response
         {
-            guard.results.push_back((job.instance.clone(), frame));
-            state.1.notify_all();
+            guard.results.push_back((job.instance, frame));
+            drop(guard);
+            ready.notify_one();
         }
     }
 }

@@ -5,7 +5,14 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use sidekick_core::net::http::{HttpRequest, HttpResponse, read_request, write_response};
-use sidekick_core::net::ws::{Opcode, WsFrame, WsStream, accept_key, decode_frame, encode_frame};
+#[path = "support/ws.rs"]
+mod ws;
+use ws::{Opcode, WsFrame, accept_key, decode_frame, encode_frame};
+
+use tokio_tungstenite::tungstenite::{
+    Message, WebSocket,
+    protocol::{CloseFrame, Role, frame::coding::CloseCode},
+};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -183,16 +190,26 @@ fn ws_stream_echo_and_close() -> TResult {
     let address = listener.local_addr()?;
     let server = std::thread::spawn(move || -> Result<Vec<(Opcode, Vec<u8>)>, String> {
         let (stream, _) = listener.accept().map_err(|error| error.to_string())?;
-        let mut ws = WsStream::new(stream);
+        let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
         let mut seen = Vec::new();
-        let (opcode, payload) = ws.read_message().map_err(|error| error.to_string())?;
-        seen.push((opcode, payload));
-        ws.write_message(Opcode::Text, b"echo")
-            .map_err(|error| error.to_string())?;
-        // ping 由内部自动回 pong，然后继续读文本。
-        let (opcode, payload) = ws.read_message().map_err(|error| error.to_string())?;
-        seen.push((opcode, payload));
-        ws.close(1000, "bye").map_err(|error| error.to_string())?;
+        while seen.len() < 2 {
+            match ws.read().map_err(|e| e.to_string())? {
+                Message::Text(text) => {
+                    seen.push((Opcode::Text, text.as_bytes().to_vec()));
+                    if seen.len() == 1 {
+                        ws.send(Message::Text("echo".into()))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Message::Ping(_) => {}
+                _ => return Err("unexpected message".into()),
+            }
+        }
+        ws.close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "bye".into(),
+        }))
+        .map_err(|e| e.to_string())?;
         Ok(seen)
     });
 
@@ -275,9 +292,12 @@ fn ws_stream_handles_client_close() -> TResult {
     let address = listener.local_addr()?;
     let server = std::thread::spawn(move || -> Result<(Opcode, usize), String> {
         let (stream, _) = listener.accept().map_err(|error| error.to_string())?;
-        let mut ws = WsStream::new(stream);
-        let (opcode, payload) = ws.read_message().map_err(|error| error.to_string())?;
-        Ok((opcode, payload.len()))
+        let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
+        let Message::Close(Some(close)) = ws.read().map_err(|e| e.to_string())? else {
+            return Err("missing close".into());
+        };
+        assert_eq!(close.code, CloseCode::Normal);
+        Ok((Opcode::Close, 2 + close.reason.len()))
     });
     let mut client = TcpStream::connect(address)?;
     let close = encode_frame(
@@ -301,8 +321,8 @@ fn ws_stream_handles_client_close() -> TResult {
     let address = listener.local_addr()?;
     let server = std::thread::spawn(move || -> Result<(), String> {
         let (stream, _) = listener.accept().map_err(|error| error.to_string())?;
-        let mut ws = WsStream::new(stream);
-        ws.read_message().map_err(|error| error.to_string())?;
+        let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
+        ws.read().map_err(|error| error.to_string())?;
         Ok(())
     });
     let client = TcpStream::connect(address)?;

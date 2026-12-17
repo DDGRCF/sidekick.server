@@ -1,0 +1,181 @@
+//! 远端启动、会话恢复与实时历史查询。
+use super::{
+    Backend, BridgeService, LaunchSpec, LocalError, Session, SessionBackend, binary_for_tool,
+    live_session, lock, runtime_instance,
+};
+
+pub(super) fn start_remote(
+    service: &BridgeService,
+    request: &crate::frames::StartSessionRequest,
+) -> Result<Session, LocalError> {
+    use crate::frames::StartSessionRequestTarget as Target;
+    let target = request
+        .target
+        .as_ref()
+        .ok_or_else(|| LocalError::invalid("target required"))?;
+    let tool = &request.tool;
+    let resume = &request.resume_conversation_id;
+    if !service.config.validate_tool(tool) {
+        return Err(LocalError::forbidden("tool is not enabled"));
+    }
+    let home = crate::home_from_env();
+    let cwd = service
+        .resolve_workspace(&request.cwd, &home)
+        .map_err(|_| LocalError::forbidden("workspace unavailable"))?
+        .to_string_lossy()
+        .into_owned();
+    match target {
+        Target::Native(source) if !source.source_terminal_id.is_empty() => {
+            if tool != "pi" || !resume.is_empty() {
+                return Err(LocalError::invalid("无效的终端切换请求"));
+            }
+            service.take_over_pi(&source.source_terminal_id, &cwd)
+        }
+        Target::Native(_) => service.start_session(tool, &cwd, resume, ""),
+        Target::AttachExisting(_) => {
+            if resume.trim().is_empty() {
+                return Err(LocalError::invalid("conversation required"));
+            }
+            let mut matches = service.raw_sessions()?.into_iter().filter(|session| {
+                session.live
+                    && session.tool == *tool
+                    && session.cwd == cwd
+                    && session
+                        .conversation
+                        .as_ref()
+                        .is_some_and(|c| c.id == *resume)
+            });
+            let owner = matches
+                .next()
+                .ok_or_else(|| LocalError::not_found("no live owner"))?;
+            if matches.next().is_some() {
+                return Err(LocalError::unavailable("multiple live owners"));
+            }
+            Ok(owner)
+        }
+        Target::Pty(size) => {
+            if !(1..=1000).contains(&size.cols) || !(1..=1000).contains(&size.rows) {
+                return Err(LocalError::invalid("terminal dimensions must be 1..1000"));
+            }
+            if !resume.is_empty() {
+                return Err(LocalError::unsupported("PTY resume unavailable"));
+            }
+            let program = match tool.as_str() {
+                "shell" => "/bin/sh".into(),
+                "codex" | "claude" | "opencode" | "pi" | "omp" | "grok" | "devin"
+                | "antigravity" => binary_for_tool(tool),
+                _ => return Err(LocalError::unsupported("unsupported terminal tool")),
+            };
+            let sid = crate::sid::generate_sid(tool, &cwd, &home, &cwd, None)
+                .map_err(|_| LocalError::invalid("invalid session identity"))?;
+            let _guard = service.reserve_start(&sid, tool, "", false)?;
+            let mux = service
+                .mux
+                .start(&crate::mux::StartSpec {
+                    sid,
+                    cwd,
+                    cmd: vec![program],
+                    cols: size.cols,
+                    rows: size.rows,
+                    ..Default::default()
+                })
+                .map_err(BridgeService::map_mux_error)?;
+            Ok(Session {
+                id: mux.id,
+                tool: mux.tool,
+                cwd: mux.cwd,
+                backend: mux.backend,
+                live: !mux.dead,
+                instance_id: mux.instance_id,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+pub(super) fn start_session(
+    service: &BridgeService,
+    tool: &str,
+    cwd: &str,
+    resume: &str,
+    instance: &str,
+) -> Result<Session, LocalError> {
+    if !service.validate_tool(tool) {
+        return Err(LocalError::forbidden("tool is not enabled"));
+    }
+    let home = crate::home_from_env();
+    let workspace = service
+        .resolve_workspace(cwd, &home)
+        .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+    let cwd = workspace.to_string_lossy().into_owned();
+    let tool = crate::runtime::local_thinking::canonical_tool(tool);
+    let instance = runtime_instance(instance, resume);
+    let sid = crate::sid::generate_sid(
+        &tool,
+        &cwd,
+        &home,
+        &cwd,
+        (!instance.is_empty()).then_some(instance.as_str()),
+    )
+    .map_err(|_| LocalError::invalid("could not create session id"))?;
+    let _start_guard = service.reserve_start(&sid, &tool, resume, true)?;
+    let mode = crate::runtime::local_mode::resolve_local_default_runtime_mode(
+        &tool,
+        &workspace,
+        &service.config.default_runtime_mode,
+        &service.config.tool_runtime_modes,
+        &home,
+    );
+
+    let (initial_messages, initial_usage) =
+        service.resume_messages(&tool, resume, &workspace, &home)?;
+    let launch = LaunchSpec {
+        sid: sid.clone(),
+        tool: tool.clone(),
+        cwd: cwd.clone(),
+        instance_id: instance,
+        resume_conversation: resume.to_owned(),
+        initial_messages,
+        now_ms: BridgeService::now_ms(),
+    };
+    service.launch_reserved(launch, mode, initial_usage)
+}
+
+pub(super) fn get_messages_page_anchored(
+    service: &BridgeService,
+    tool: &str,
+    conv: &str,
+    after: u64,
+    before: u64,
+    limit: u32,
+    anchor: Option<&crate::history::MessageAnchor>,
+) -> Result<crate::history::AnchoredPage, LocalError> {
+    if !service.config.validate_tool(tool) {
+        return Err(LocalError::forbidden("tool is not enabled"));
+    }
+    if conv.trim().is_empty() {
+        return Err(LocalError::invalid("missing conversation id"));
+    }
+    let tool = crate::runtime::local_thinking::canonical_tool(tool);
+    let session = live_session(&lock(&service.agents), &tool, conv);
+    if let Some(session) = session.filter(|s| !s.history_only()) {
+        let (messages, has_more, latest_seq, rewritten) =
+            session.messages_page_anchored(after, before, limit, anchor);
+        return Ok(crate::history::AnchoredPage {
+            messages,
+            has_more,
+            latest_seq,
+            rewritten,
+        });
+    }
+    let page = service
+        .history
+        .get_messages_page_anchored(&tool, conv, after, before, limit, anchor)
+        .map_err(BridgeService::map_history_error)?;
+    Ok(crate::history::AnchoredPage {
+        messages: page.messages,
+        has_more: page.has_more,
+        latest_seq: page.latest_seq,
+        rewritten: page.rewritten,
+    })
+}

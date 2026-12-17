@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use sidekick_core::frames::*;
 use sidekick_core::local_rpc::{
-    ControlRequest, ControlResponse, LocalBackend, LocalError, RpcSessionHandle, SessionRpcHandle,
-    SocketServer, call_socket, message_anchor, parse_keys, tool_output,
+    AgentBackend, ControlRequest, ControlResponse, HistoryBackend, LocalBackend, LocalError,
+    RpcSessionHandle, SessionBackend, SessionRpcHandle, SocketServer, TerminalBackend,
+    WorkspaceBackend, call_socket, message_anchor, parse_keys, tool_output,
 };
 use sidekick_core::session::{SessionSpec, SingleSession};
 
@@ -82,7 +83,7 @@ impl FakeBackend {
     }
 }
 
-impl LocalBackend for FakeBackend {
+impl SessionBackend for FakeBackend {
     fn status_fields(&self) -> Vec<(String, serde_json::Value)> {
         vec![
             ("workspaces".to_owned(), serde_json::json!(["/tmp/ws"])),
@@ -91,36 +92,6 @@ impl LocalBackend for FakeBackend {
     }
     fn list_sessions(&self) -> Result<Vec<Session>, LocalError> {
         Ok(vec![self.session.proto_session()])
-    }
-    fn list_history(
-        &self,
-        tool: &str,
-        _cwd: &str,
-        limit: u32,
-    ) -> Result<Vec<HistoryEntry>, LocalError> {
-        let mut out: Vec<HistoryEntry> = self
-            .history
-            .iter()
-            .filter(|e| tool.is_empty() || e.tool == tool)
-            .cloned()
-            .collect();
-        if limit > 0 {
-            out.truncate(limit as usize);
-        }
-        Ok(out)
-    }
-    fn get_messages(
-        &self,
-        _tool: &str,
-        conv: &str,
-        after: u64,
-        limit: u32,
-    ) -> Result<(Vec<Message>, bool), LocalError> {
-        if conv != "conv-1" {
-            return Err(LocalError::not_found("conversation not found"));
-        }
-        let (msgs, more, _) = self.session.messages_page(after, 0, limit);
-        Ok((msgs, more))
     }
     fn rpc_session(&self, id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         if id == "pi abc" {
@@ -167,6 +138,41 @@ impl LocalBackend for FakeBackend {
         }
     }
 }
+impl HistoryBackend for FakeBackend {
+    fn list_history(
+        &self,
+        tool: &str,
+        _cwd: &str,
+        limit: u32,
+    ) -> Result<Vec<HistoryEntry>, LocalError> {
+        let mut out: Vec<HistoryEntry> = self
+            .history
+            .iter()
+            .filter(|e| tool.is_empty() || e.tool == tool)
+            .cloned()
+            .collect();
+        if limit > 0 {
+            out.truncate(limit as usize);
+        }
+        Ok(out)
+    }
+    fn get_messages(
+        &self,
+        _tool: &str,
+        conv: &str,
+        after: u64,
+        limit: u32,
+    ) -> Result<(Vec<Message>, bool), LocalError> {
+        if conv != "conv-1" {
+            return Err(LocalError::not_found("conversation not found"));
+        }
+        let (msgs, more, _) = self.session.messages_page(after, 0, limit);
+        Ok((msgs, more))
+    }
+}
+impl AgentBackend for FakeBackend {}
+impl TerminalBackend for FakeBackend {}
+impl WorkspaceBackend for FakeBackend {}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sk-p2-test-{}-{tag}", std::process::id()));

@@ -1,4 +1,5 @@
 //! 每条 Relay 连接独占一组已认证的手机会话。密文一旦写失败，调用方必须丢弃连接。
+use super::transport::{Wire, write};
 use super::{
     client::{ControlText, SessionEvent, SessionManager, TransportOutcome},
     compress::{marshal_frame_wire, unmarshal_frame_wire},
@@ -6,7 +7,6 @@ use super::{
 use crate::{
     bridge::remote_handler::{RemoteConnection, RemoteHandler},
     frames::Frame,
-    net::ws::{Opcode, WsStream},
     noise::{
         peers::PeerStore,
         session::{PACKET_KK, PACKET_TRANSPORT},
@@ -14,6 +14,7 @@ use crate::{
     relayhub::{uuid_from_bytes, uuid_to_bytes},
 };
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
+use tokio_tungstenite::tungstenite::Message;
 
 pub(super) struct Router {
     manager: SessionManager,
@@ -28,7 +29,6 @@ fn invalid() -> io::Error {
 
 impl Router {
     pub(super) fn new(key: [u8; 32], peers: PeerStore, handler: Arc<RemoteHandler>) -> Self {
-        handler.ensure_dispatcher();
         Self {
             manager: SessionManager::new(key),
             peers,
@@ -50,7 +50,7 @@ impl Router {
         Ok(())
     }
 
-    pub(super) fn binary(&mut self, ws: &mut WsStream, bytes: &[u8]) -> io::Result<()> {
+    pub(super) async fn binary(&mut self, ws: &mut Wire, bytes: &[u8]) -> io::Result<()> {
         let prefix = bytes.get(..16).ok_or_else(invalid)?;
         let id = uuid_from_bytes(prefix.try_into().map_err(|_| invalid())?);
         let packet = &bytes[16..];
@@ -69,7 +69,7 @@ impl Router {
                 let outcome = self.manager.handle_kk(&id, packet, &self.peers);
                 if outcome.event == SessionEvent::Connected {
                     let reply = outcome.reply.ok_or_else(invalid)?;
-                    ws.write_message(Opcode::Binary, &[prefix, &reply].concat())?;
+                    write(ws, Message::Binary([prefix, &reply].concat().into())).await?;
                     self.active
                         .insert(id.clone(), RemoteConnection::new(self.handler.clone(), id));
                 }
@@ -82,7 +82,7 @@ impl Router {
                     };
                     let conn = self.active.get_mut(&id).ok_or_else(invalid)?;
                     if let Some(reply) = conn.process_request(frame) {
-                        send(&self.manager, ws, &id, reply)?;
+                        send(&self.manager, ws, &id, reply).await?;
                     }
                 }
                 TransportOutcome::Desync(_) => self.remove(&id),
@@ -93,7 +93,7 @@ impl Router {
         Ok(())
     }
 
-    pub(super) fn flush_events(&mut self, ws: &mut WsStream) -> io::Result<bool> {
+    pub(super) async fn flush_events(&mut self, ws: &mut Wire) -> io::Result<bool> {
         if let Some(dispatcher) = self.handler.dispatcher() {
             let now = std::time::Instant::now();
             for conn in self.active.values_mut() {
@@ -109,7 +109,7 @@ impl Router {
                 let Some(frame) = conn.next_event(Duration::ZERO).map_err(|_| invalid())? else {
                     break;
                 };
-                bytes += send(&self.manager, ws, id, frame)?;
+                bytes += send(&self.manager, ws, id, frame).await?;
                 if bytes >= 256 * 1024 || index == 12 {
                     backlog = true;
                     break;
@@ -119,22 +119,14 @@ impl Router {
         Ok(backlog)
     }
 
-    pub(super) fn pending(&self) -> bool {
-        self.handler
-            .dispatcher()
-            .is_some_and(|dispatcher| dispatcher.in_flight() > 0)
-    }
-
-    pub(super) fn subscribed(&self) -> bool {
-        self.active
-            .values()
-            .any(RemoteConnection::has_subscriptions)
+    pub(super) fn samples_terminal(&self) -> bool {
+        self.active.values().any(RemoteConnection::samples_terminal)
     }
 }
 
-fn send(
+async fn send(
     manager: &SessionManager,
-    ws: &mut WsStream,
+    ws: &mut Wire,
     id: &str,
     mut frame: Frame,
 ) -> io::Result<usize> {
@@ -146,7 +138,7 @@ fn send(
         bytes.extend_from_slice(&prefix);
         bytes.extend(packet);
         written += bytes.len();
-        ws.write_message(Opcode::Binary, &bytes)?;
+        write(ws, Message::Binary(bytes.into())).await?;
     }
     Ok(written)
 }

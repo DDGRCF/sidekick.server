@@ -754,6 +754,7 @@ fn all_57_frame_bodies_roundtrip_and_field_numbers() -> TResult {
         assert_eq!(body.field_number(), *number, "字段号不符: {original:?}");
         numbers.push(*number);
         let encoded = original.encode();
+        assert_eq!(original.encoded_len(), encoded.len());
         let decoded = Frame::decode(&encoded)?;
         assert_eq!(&decoded, original, "往返不一致 bytes={encoded:02x?}");
         assert_eq!(decoded.encode(), encoded, "编码不确定 bytes={encoded:02x?}");

@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rusqlite::Connection;
+#[path = "support/sqlite.rs"]
+mod sqlite;
 use sidekick_core::frames::{Part, Role, ToolCallStatus};
 use sidekick_core::history::incremental::TranscriptCache;
 use sidekick_core::history::opencode::{OpenCodeParser, context_usage};
@@ -25,8 +26,8 @@ fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 /// 按基线 `createTestOpencodeDB` 建测试库。
 fn create_db(db_path: &Path) -> TResult {
-    let connection = Connection::open(db_path)?;
-    connection.execute_batch(
+    sqlite::apply(
+        db_path,
         r#"
         CREATE TABLE session (
             id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, parent_id TEXT, title TEXT,
@@ -133,12 +134,11 @@ fn opencode_usage_reads_latest_non_empty_tokens() -> TResult {
     let db = dir.join("opencode.db");
     create_db(&db)?;
     // 追加一条更新的 assistant 行但 token 全为 0：应被跳过。
-    let connection = Connection::open(&db)?;
-    connection.execute(
+    sqlite::apply(
+        &db,
         "INSERT INTO message VALUES ('msg_a2', 'ses_real', 1004, 1004, '{\"role\":\"assistant\",\"model\":{\"providerID\":\"opencode\",\"modelID\":\"free\"},\"time\":{\"created\":1004},\"tokens\":{\"total\":0}}')",
-        [],
     )?;
-    drop(connection);
+
     let usage = context_usage(&db, "ses_real");
     let Some((provider, model, usage)) = usage else {
         return Err("应读到用量".into());

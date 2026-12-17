@@ -10,10 +10,12 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use sidekick_core::auth::handlers::AuthServer;
 use sidekick_core::config::{RelayConfig, default_relay_config};
-use sidekick_core::net::ws::{Opcode, WsFrame, accept_key, decode_frame, encode_frame};
+#[path = "support/ws.rs"]
+mod ws;
 use sidekick_core::relay::server::RelayState;
 use sidekick_core::relayhub::uuid_from_bytes;
 use sidekick_core::store::{Device, Store};
+use ws::{Opcode, WsFrame, accept_key, decode_frame, encode_frame};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 

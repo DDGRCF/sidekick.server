@@ -2,7 +2,7 @@
 
 先标记每一项为通过、失败、阻塞或未测。每个结论要有命令、输入规模、断言、原始结果位置和可复现的提交。V0 与 V1 的隔离验证已可运行，包含状态恢复、配置、日志与跨进程写锁。其余按阶段验收。
 
-## 输入顺序及维护回归## Codex 模型目录
+## Codex 模型目录
 
 - 以临时空 HOME、CODEX_HOME 和空工作目录启动 codex app-server，执行 initialize、initialized，再发送 model/list，limit 为 2，includeHidden 为 false。观察到两项和非空下一页游标。未发送对话。脚本和输出位于本机 /tmp/oms-link.Uc7xAUOu 下的 probe 和 probe.log。
 - make verify 和 OMS_TEST_IMAGE=oms-rust-tests:local make docker-test 覆盖两页目录、隐藏项、重复项、游标环，以及新轮次携带模型和强度、追加输入不携带模型。分别用 make lab-build 和 make release-build 生成容器输入。OMS_TEST_IMAGE=oms-rust-tests:local deploy/test-release.sh 检查二进制启动。同目录保留 verify.log、docker-test.log 和 docker-release.log。未在真实账号验证模型可用权限及手机操作。
@@ -237,3 +237,52 @@ Rust Relay 用独立账号和服务 oms-v3-relay，仅监听服务器回环 1808
 ## 2026-12-17 全量替换
 
 本次以全量替换取代上述并行部署。恢复超过 8 MiB 的 Codex 合成历史，校验不提高全局准入上限，thread/resume 只返回元数据。测试结果见 /tmp/oms-031.9m3Rew68 下的 rust.log、docker.log 和 smoke.log。切换前停止旧 Relay 写入，SQLite backup 之后比较完整性和用户、设备、令牌、审计行数，沿用原签名密钥，旧数据库只作离线回退。切换后核对工作站状态、设备登记时间和服务状态。回退时应先停止新写入并迁回最新授权状态，避免重放旧刷新令牌。手机端真实恢复未自动验证。
+
+## 2026-12-17 网络与 SQLx
+
+从主仓库执行 `./scripts/update server --build-only`。基线为服务端 da7f404。在旧代码上仅加入新测试中的 idle_handshakes_share_workers_and_shutdown_promptly 和 ordered_relay_roundtrips 两个函数，用受限 make 的 test 目标构建同一回环负载，保留旧测试可执行文件。新版路径见 target/docker-tests.jsonl 的 relay_backpressure 项。均使用合成用户、设备、身份和密文。没有接入生产数据库或远端服务。
+
+- 测试程序在隔离 Docker 内限 1 CPU、384 MiB，旧版和新版交替运行五轮。每轮连接两个设备并完成 L1，按 512 B、65536 B 各往返 200 次，每次核对 UUID、序号与载荷。取五轮统计量的中位数，测试程序为调试构建。数据包括模拟客户端掩码处理和回环开销。实际加密握手另由 bridge_and_relay_deliver_encrypted_worker_result_without_another_request 验证。
+- 发布二进制使用相同 CPU 和内存上限，先调用一次 Bridge status 和 Relay HTTP，再测 64 个只连接不发头的 TCP 客户端。PSS 从容器内 smaps_rollup 读取。Bridge 无 Agent 和远程设备。线程包含信号和 SQLx 工作线程，计数口径与测试程序不同。内存为单次采样。
+
+| 指标 | da7f404 | Tokio + SQLx |
+|---|---:|---:|
+| 两设备连接和上线通知 | 47.423 ms | 23.151 ms |
+| 512 B 往返 P50 / P95 | 135 / 459 µs | 56 / 189 µs |
+| 64 KiB 往返 P50 / P95 | 2087 / 2634 µs | 721 / 998 µs |
+| Relay 空载 / 加 64 连接线程 | 2 / 66 | 4 / 4 |
+| Relay 空载 / 加 64 连接 PSS | 3846 / 4794 KiB | 4751 / 5413 KiB |
+| Bridge 空载 PSS | 3809 KiB | 3953 KiB |
+
+本机临时目录 /tmp/oms-BNOI4d 下 roundtrips、rt、stats.py、measure、memory 为采样命令与结果。新增连接分摊的内存从 948 KiB 降至 662 KiB，两个负载下的 Relay 总内存均增加。上述数据不能外推到公网或带真实 Agent 的端到端延迟。
+
+存储回归包含同一授权码两连接竞争、关闭重开后仍不可重用、恢复码冲突和刷新令牌冲突回滚、重放后吊销全族、WAL 写入可见性和历史库写入拒绝。验证未变更两份已发布迁移脚本和 App 协议。临时日志 sqlfull 记录全部门禁。
+
+## 2026-12-17　重进会话与服务端拆分
+
+用主仓库的 `./scripts/update android --release --offline --build-only` 与 `./scripts/update server --build-only` 依次验证。禁止用生产会话模拟漏帧。
+
+| 回归 | 预期 |
+|---|---|
+| runtime_codex 的 completed_turn_commits、late_and_foreign | 缺少 item 终态时成功轮次只提交一次，外部线程、旧轮次和中断不产生虚假回答 |
+| DatabaseTest 的 reopeningWithStaleTailKeepsCommittedAnswer | 同链空页、短页、误裁剪保护；正常刷新保留早期分页，异链重写可替换 |
+| runtime_stdio 的 stalled_stdin | 子进程不读时限时失败，不在半行后继续拼接 |
+| body_budget_reserved_before_buffering | 请求体预算耗尽后拒绝带正文的新请求，空握手不占用正文预算 |
+| revoke_invalidates_pending_registrations | 设备撤销前申请的票据失效，其他设备和新代次不受影响 |
+| shipped_migrations_match_frozen_schema | 生产内嵌的初始迁移与冻结样本一致 |
+
+Android 344 项测试通过，签名包为 0.3.11（22）。Rust 本机 682 项（含 9 项 doctest），隔离容器 673 项。上述为合成测试，不代表已经在用户手机上复现同一个丢失事件。未重跑网络性能基准。
+
+## 控制接口重构后对照
+
+2026-12-17 在主仓库运行三次 `scripts/measure-services <基线目录> <候选目录>` 对应的容器流程。每个目录含两个可信的发布二进制。基线 Bridge 296d9d40、Relay 39b47a68，候选 Bridge 63d78fda、Relay df196dac。每轮新建断网只读容器，临时 HOME，1 CPU，内存 384 MiB。先运行基线再运行候选。原始输出在 /tmp/oms-session-jqjxsNEo/memory。
+
+| 三次中位数 | 基线 | 候选 |
+|---|---:|---:|
+| 两进程启动至本地状态与 HTTP 404 响应均成功 | 54 ms | 55 ms |
+| 空闲 Bridge PSS | 3887 KiB | 4052 KiB |
+| 空闲 Relay PSS | 5084 KiB | 4716 KiB |
+| Relay 保持 64 个未发送请求的 TCP 连接时 PSS | 5736 KiB | 5409 KiB |
+| Bridge 与 Relay 线程数 | 2 和 4 | 2 和 4 |
+
+就绪检查以 40 ms 间隔轮询，1 ms 差异不足以推断加速或退化。Relay 样本占用较低，Bridge 略高。冷启动、真实对话、手机耗电及高并发吞吐量均需另测。

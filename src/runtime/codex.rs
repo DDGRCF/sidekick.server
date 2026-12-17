@@ -11,6 +11,9 @@
 //! [`crate::runtime::AgentSession::rpc_request`] 完成，进程生命周期也归它。
 
 mod catalog;
+mod items;
+mod session;
+pub use session::CodexSession;
 use std::collections::HashMap;
 
 use crate::inline_questions;
@@ -49,6 +52,8 @@ pub struct CodexDriver {
     model: String,
     thinking: String,
     text: String,
+    text_item: String,
+    recovered_item: String,
     status: String,
     pacer: super::driver::DraftPacer,
     /// 服务端请求：运行时请求 id → JSON-RPC 请求。
@@ -86,6 +91,8 @@ impl CodexDriver {
             model: String::new(),
             thinking: String::new(),
             text: String::new(),
+            text_item: String::new(),
+            recovered_item: String::new(),
             status: String::new(),
             pacer: Default::default(),
             server_requests: HashMap::new(),
@@ -213,6 +220,7 @@ impl CodexDriver {
         // 新一轮：清空上一轮的流式缓冲。
         self.thinking.clear();
         self.text.clear();
+        self.text_item.clear();
         self.status = String::new();
         line
     }
@@ -330,410 +338,7 @@ impl CodexDriver {
     fn push_draft(&self, events: &mut Vec<DriverEvent>) {
         events.push(DriverEvent::Draft(Box::new(self.current_draft())));
     }
-
-    /// 处理 `item/*` 通知：工具调用、正文增量与完成。
-    fn handle_item(&mut self, method: &str, params: &Value, events: &mut Vec<DriverEvent>) {
-        let item = params.get("item").unwrap_or(&Value::Null);
-        match method {
-            "item/started" => {
-                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                if matches!(item_type, "agentMessage" | "reasoning" | "userMessage" | "") {
-                    return;
-                }
-                let call_id = item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{ITEM_ID_PREFIX}-{}", self.calls.len() + 1));
-                let (name, input) = normalize_started_tool(item);
-                if name.is_empty() {
-                    return;
-                }
-                self.calls.insert(call_id.clone(), false);
-                self.status = "运行工具…".to_owned();
-                events.push(DriverEvent::Message(Box::new(crate::frames::Message {
-                    id: call_id.clone(),
-                    role: Role::Assistant,
-                    parts: vec![Part::ToolCall(ToolCallPart {
-                        call_id,
-                        name,
-                        input_json: input,
-                        status: ToolCallStatus::Running,
-                    })],
-                    model: self.model.clone(),
-                    ..Default::default()
-                })));
-                self.push_draft(events);
-            }
-            "item/completed" => {
-                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                match item_type {
-                    "agentMessage" => {
-                        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-                        let question = inline_questions::async_questions(item);
-                        if text.trim().is_empty() && question.is_none() {
-                            return;
-                        }
-                        self.text.clear();
-                        self.status.clear();
-                        events.push(DriverEvent::Draft(Box::new(StreamingDraft {
-                            active: false,
-                            ..self.current_draft()
-                        })));
-                        let mut message = text_message("", Role::Assistant, text, &self.model, 0);
-                        if text.trim().is_empty() {
-                            message.parts.clear();
-                        }
-                        if let Some((id, input)) = question {
-                            if self.calls.contains_key(&id) {
-                                return;
-                            }
-                            self.calls.insert(id.clone(), true);
-                            message.parts.push(inline_questions::call(&id, &input));
-                            events.push(DriverEvent::Message(Box::new(message)));
-                            events.push(DriverEvent::Request(Box::new(RuntimeRequest {
-                                request_id: id,
-                                title: "等待你的回答".into(),
-                                ..super::response::describe(&input, true, false)
-                            })));
-                        } else {
-                            events.push(DriverEvent::Message(Box::new(message)));
-                        }
-                    }
-                    "reasoning" => {
-                        self.thinking.clear();
-                        self.push_draft(events);
-                    }
-                    _ => {
-                        let call_id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let output = item
-                            .get("aggregatedOutput")
-                            .and_then(Value::as_str)
-                            .or_else(|| item.get("output").and_then(Value::as_str))
-                            .unwrap_or("");
-                        let is_error = item
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .map(|status| {
-                                matches!(status, "failed" | "declined" | "cancelled" | "canceled")
-                            })
-                            .unwrap_or(false)
-                            || item["exitCode"].as_i64().is_some_and(|code| code != 0)
-                            || item.get("error").is_some_and(|error| !error.is_null());
-                        if call_id.is_empty()
-                            || self.calls.get(&call_id) == Some(&true)
-                            || (output.is_empty()
-                                && !is_error
-                                && !self.calls.contains_key(&call_id))
-                        {
-                            return;
-                        }
-                        self.calls.insert(call_id.clone(), true);
-                        events.push(DriverEvent::Message(Box::new(crate::frames::Message {
-                            id: format!("{call_id}-result"),
-                            role: Role::Tool,
-                            parts: vec![Part::ToolResult(ToolResultPart {
-                                call_id,
-                                output: output.to_owned(),
-                                is_error,
-                                truncated: false,
-                            })],
-                            model: self.model.clone(),
-                            ..Default::default()
-                        })));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// 处理服务端发起的请求（审批、提问），翻译成运行时请求事件。
-    fn handle_server_request(&mut self, value: &Value, events: &mut Vec<DriverEvent>) {
-        let Some(method) = value.get("method").and_then(Value::as_str) else {
-            return;
-        };
-        let rpc_id = value.get("id").cloned().unwrap_or(Value::Null);
-        let request_id = self.next_request_id(&rpc_id);
-        let params = value.get("params").unwrap_or(&Value::Null);
-        let title = match method {
-            "item/commandExecution/requestApproval" => "是否执行该命令？",
-            "item/fileChange/requestApproval" => "是否写入文件？",
-            "item/permissions/requestApproval" => "是否授予权限？",
-            "item/tool/requestUserInput" => "需要你的回答",
-            _ => "需要你的确认",
-        };
-        if method == "item/tool/requestUserInput" {
-            events.push(DriverEvent::Message(Box::new(crate::frames::Message {
-                id: request_id.clone(),
-                role: Role::Assistant,
-                parts: vec![inline_questions::call(&request_id, params)],
-                model: self.model.clone(),
-                ..Default::default()
-            })));
-        }
-        self.server_requests.insert(
-            request_id.clone(),
-            ServerRequest {
-                rpc_id,
-                method: method.to_owned(),
-                request_id: request_id.clone(),
-            },
-        );
-        events.push(DriverEvent::Request(Box::new(RuntimeRequest {
-            request_id,
-            title: title.to_owned(),
-            detail: params.to_string(),
-            resolved: false,
-            ..super::response::describe(params, method == "item/tool/requestUserInput", false)
-        })));
-        self.status = title.to_owned();
-        self.push_draft(events);
-    }
 }
-
-/// Codex app-server 会话编排：用 JSON-RPC 请求把握手与轮次串起来。
-///
-/// 与基线的 `startCodexRPC` 对应：`initialize` → `initialized` →
-/// `thread/start`（新会话）或 `thread/resume`（恢复）。恢复失败时**不新建会话**，
-/// 直接关闭并返回错误。
-pub struct CodexSession {
-    catalog_attempt: std::sync::Mutex<Option<std::time::Instant>>,
-    agent: std::sync::Arc<crate::runtime::AgentSession>,
-    timeout: std::time::Duration,
-}
-
-impl CodexSession {
-    /// 启动并完成握手。
-    ///
-    /// # Errors
-    /// 握手请求失败、恢复的会话不存在（响应缺 thread id）、或进程提前退出时返回错误。
-    pub fn start(
-        spec: crate::runtime::LaunchSpec,
-        child: Box<dyn crate::runtime::ChildProcess>,
-        stdout: Box<dyn std::io::BufRead + Send>,
-        mode: RuntimeMode,
-        timeout: std::time::Duration,
-    ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
-        let resume = spec.resume_conversation.clone();
-        let cwd = spec.cwd.clone();
-        let driver = CodexDriver::new(mode);
-        let agent = crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout);
-
-        let initialize_id = agent.next_request_id();
-        if let Err(err) = agent.rpc_request(
-            &CodexDriver::initialize_line(initialize_id),
-            initialize_id,
-            timeout,
-        ) {
-            agent.close("codex initialize failed");
-            return Err(err);
-        }
-        let _ = agent.write_raw(&CodexDriver::initialized_line());
-
-        let thread_id = agent.next_request_id();
-        let line = if resume.is_empty() {
-            CodexDriver::thread_start_line(thread_id, &cwd)
-        } else {
-            CodexDriver::thread_resume_line(thread_id, &resume)
-        };
-        let response = match agent.rpc_request(&line, thread_id, timeout) {
-            Ok(response) => response,
-            Err(err) => {
-                agent.close("codex thread request failed");
-                return Err(err);
-            }
-        };
-        if response.get("error").is_some() {
-            agent.close("codex thread request rejected");
-            return Err(crate::runtime::RuntimeError::Unsupported(format!(
-                "codex thread: {}",
-                response["error"]
-            )));
-        }
-        let applied = agent.with_driver(|driver| {
-            let driver = driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<CodexDriver>());
-            match driver {
-                Some(driver) => driver.apply_thread_response(&response),
-                None => None,
-            }
-        });
-        let Some(bound) =
-            applied.filter(|id| !id.trim().is_empty() && (resume.is_empty() || *id == resume))
-        else {
-            agent.close("codex thread response missing id");
-            return Err(crate::runtime::RuntimeError::Unsupported(
-                "codex thread response missing thread id".to_owned(),
-            ));
-        };
-        agent.session().set_conversation_id(&bound, 0);
-        if let Some(model) = response["result"]["model"].as_str() {
-            agent.session().update_activity(false, model, 0);
-        }
-        if let Some(level) = response["result"]["reasoningEffort"].as_str() {
-            agent
-                .session()
-                .configure("", level, RuntimeMode::Unspecified, 0);
-        }
-        Ok(std::sync::Arc::new(Self {
-            agent,
-            timeout,
-            catalog_attempt: std::sync::Mutex::new(None),
-        }))
-    }
-
-    /// 受管的会话状态机。
-    pub fn agent(&self) -> std::sync::Arc<crate::runtime::AgentSession> {
-        std::sync::Arc::clone(&self.agent)
-    }
-
-    /// 当前 thread id。
-    pub fn thread_id(&self) -> String {
-        self.agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<CodexDriver>())
-                .map(|driver| driver.thread_id().to_owned())
-                .unwrap_or_default()
-        })
-    }
-
-    /// 发送一轮用户输入（`turn/start`）。
-    ///
-    /// # Errors
-    /// 会话已关闭、请求失败或超时时返回错误。
-    pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
-        self.agent.submit(text, || self.send_now(text))
-    }
-
-    fn send_now(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
-        self.agent.stop_batch();
-        let id = self.agent.next_request_id();
-        let line = self
-            .agent
-            .with_driver(|driver| {
-                driver
-                    .as_any_mut()?
-                    .downcast_mut::<CodexDriver>()
-                    .map(|d| d.submit_line(id, text))
-            })
-            .ok_or_else(|| {
-                crate::runtime::RuntimeError::Unsupported("codex driver unavailable".into())
-            })?;
-        let response = self
-            .agent
-            .rpc_request(&line, id, self.timeout)
-            .inspect_err(|_| {
-                self.agent.with_driver(|driver| {
-                    if let Some(d) = driver
-                        .as_any_mut()
-                        .and_then(|d| d.downcast_mut::<CodexDriver>())
-                    {
-                        d.discard_prompt(id);
-                    }
-                });
-            })?;
-        if !response["error"].is_null() || response.get("result").is_none() {
-            self.agent.with_driver(|driver| {
-                if let Some(d) = driver
-                    .as_any_mut()
-                    .and_then(|d| d.downcast_mut::<CodexDriver>())
-                {
-                    d.discard_prompt(id);
-                }
-            });
-            return Err(crate::runtime::RuntimeError::Unsupported(format!(
-                "codex turn/start: {}",
-                response["error"]
-            )));
-        }
-        Ok(())
-    }
-
-    /// 中断当前轮次。
-    ///
-    /// # Errors
-    /// 没有进行中的轮次或写入失败时返回错误。
-    pub fn interrupt(&self) -> Result<(), crate::runtime::RuntimeError> {
-        let id = self.agent.next_request_id();
-        let line = self.agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<CodexDriver>())
-                .and_then(|driver| driver.interrupt_line(id))
-        });
-        let Some(line) = line else {
-            return Err(crate::runtime::RuntimeError::Unsupported(
-                "interrupt: 没有进行中的轮次".to_owned(),
-            ));
-        };
-        self.agent.rpc_request(&line, id, self.timeout)?;
-        Ok(())
-    }
-
-    /// 回复服务端请求（审批/提问）。
-    ///
-    /// # Errors
-    /// 请求不存在或写入失败时返回错误。
-    pub fn respond(
-        &self,
-        request_id: &str,
-        decision: &str,
-    ) -> Result<(), crate::runtime::RuntimeError> {
-        self.agent.respond_decision(request_id, decision)
-    }
-
-    /// 关闭会话与子进程。
-    pub fn close(&self, reason: &str) {
-        self.agent.close(reason);
-    }
-}
-
-/// 把 `item/started` 的条目归一到工具名与参数 JSON。
-fn normalize_started_tool(item: &Value) -> (String, String) {
-    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let input = |value: Value| value.to_string();
-    match item_type {
-        "commandExecution" => (
-            "shell".to_owned(),
-            input(json!({
-                "command": item.get("command").cloned().unwrap_or(Value::Null),
-                "cwd": item.get("cwd").cloned().unwrap_or(Value::Null),
-            })),
-        ),
-        "fileChange" => (
-            "apply_patch".to_owned(),
-            input(item.get("changes").cloned().unwrap_or(Value::Null)),
-        ),
-        "mcpToolCall" => {
-            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
-            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
-            let name = if server.is_empty() {
-                tool.to_owned()
-            } else {
-                format!("{server}/{tool}")
-            };
-            (
-                name,
-                input(item.get("arguments").cloned().unwrap_or(Value::Null)),
-            )
-        }
-        "webSearch" => (
-            "web_search".to_owned(),
-            input(json!({"query": item.get("query").cloned().unwrap_or(Value::Null)})),
-        ),
-        "plan" => ("plan".to_owned(), "{}".to_owned()),
-        other => (other.to_owned(), "{}".to_owned()),
-    }
-}
-
 impl Driver for CodexDriver {
     fn encode_response(
         &self,
@@ -826,21 +431,22 @@ impl Driver for CodexDriver {
                 return events;
             }
             let params = value.get("params").unwrap_or(&Value::Null);
-            if self.compacting
+            if !self.thread_id.is_empty()
                 && params["threadId"]
                     .as_str()
                     .is_some_and(|id| id != self.thread_id)
             {
                 return events;
             }
+            if !self.turn_id.is_empty()
+                && params["turnId"]
+                    .as_str()
+                    .is_some_and(|id| id != self.turn_id)
+            {
+                return events;
+            }
             match method {
                 "thread/tokenUsage/updated" => {
-                    if let Some(thread) = params["threadId"].as_str()
-                        && !self.thread_id.is_empty()
-                        && thread != self.thread_id
-                    {
-                        return events;
-                    }
                     let usage = &params["tokenUsage"];
                     let last = &usage["last"];
                     if let Some(used) = last["totalTokens"].as_u64().or_else(|| {
@@ -862,12 +468,6 @@ impl Driver for CodexDriver {
                     }
                 }
                 "turn/started" => {
-                    if params["threadId"]
-                        .as_str()
-                        .is_some_and(|id| !self.thread_id.is_empty() && id != self.thread_id)
-                    {
-                        return events;
-                    }
                     if self
                         .pending_prompt
                         .as_ref()
@@ -891,6 +491,7 @@ impl Driver for CodexDriver {
                     }
                     self.thinking.clear();
                     self.text.clear();
+                    self.text_item.clear();
                     self.status = "思考中…".to_owned();
                     events.push(DriverEvent::Config(Box::new(
                         crate::frames::SessionConfig {
@@ -901,6 +502,13 @@ impl Driver for CodexDriver {
                     self.push_draft(&mut events);
                 }
                 "turn/completed" | "turn/failed" => {
+                    if !self.turn_id.is_empty()
+                        && params["turn"]["id"]
+                            .as_str()
+                            .is_some_and(|id| id != self.turn_id)
+                    {
+                        return events;
+                    }
                     if self.compacting {
                         if self.turn_id.is_empty()
                             || params["turn"]["id"].as_str() != Some(self.turn_id.as_str())
@@ -913,7 +521,21 @@ impl Driver for CodexDriver {
                             method == "turn/completed" && params["turn"]["status"] == "completed",
                         )];
                     }
+                    // 完整 item 平时已消费缓冲。仅成功终态允许将残余正文补交一次。
+                    let status = params["turn"]["status"].as_str();
                     let failed = method == "turn/failed";
+                    if !failed && status == Some("completed") && !self.text.trim().is_empty() {
+                        self.recovered_item.clone_from(&self.text_item);
+                        events.push(DriverEvent::Message(Box::new(text_message(
+                            &self.text_item,
+                            Role::Assistant,
+                            &self.text,
+                            &self.model,
+                            now_ms,
+                        ))));
+                    }
+                    self.text.clear();
+                    self.text_item.clear();
                     self.calls.clear();
                     self.turn_id.clear();
                     self.status.clear();
@@ -940,6 +562,16 @@ impl Driver for CodexDriver {
                     if let Some(delta) = params.get("delta").and_then(Value::as_str)
                         && !delta.is_empty()
                     {
+                        if !self.recovered_item.is_empty()
+                            && params["itemId"] == self.recovered_item
+                        {
+                            return events;
+                        }
+                        if let Some(item) = params["itemId"].as_str()
+                            && self.text_item != item
+                        {
+                            self.text_item = item.to_owned();
+                        }
                         let first = self.text.is_empty() || self.status != "正在生成回复…";
                         self.text.push_str(delta);
                         if !self.pacer.ready(false, first, now_ms) {
@@ -969,9 +601,6 @@ impl Driver for CodexDriver {
                 }
                 "item/started" | "item/completed" => {
                     if params["item"]["type"] == "userMessage"
-                        && params["threadId"]
-                            .as_str()
-                            .is_none_or(|id| id == self.thread_id)
                         && self.pending_prompt.as_ref().is_some_and(|pending| {
                             params["item"]["content"][0]["text"]
                                 .as_str()

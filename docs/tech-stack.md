@@ -12,7 +12,7 @@
 | P3 历史 | std::io::BufRead、serde_json、SQLite | 读行设字节上限，分页与索引分离。同步磁盘操作通过限并发的阻塞任务执行，超时后仍计入并发配额直到实际退出 |
 | P4 进程 | tokio::process 和有界管道 | 先启用 process，明确子进程所有者、标准流上限、取消和退出回收，使用本地模拟 Agent |
 | P5 终端与命令 | rustix 1.1.6 安全接口、clap 4.6.10 | 先验证 PTY 和 tmux 生命周期。缺少安全接口时记录阻塞。CLI 参数和退出码与基线对照 |
-| P6 网络与管理端 | [Axum](https://docs.rs/axum/latest/axum/) 0.8.9、Tower、tokio-tungstenite 0.30.0、rustls 0.23.49、Askama 0.16.1 | 服务端使用 Axum WebSocket，客户端单独验证重连。限制帧、请求体、连接队列和超时。管理页面由 Rust 渲染，保留自动转义 |
+| P6 网络与管理端 | [Axum](https://docs.rs/axum/latest/axum/) 0.8.9、Tower、tokio-tungstenite 0.29.0、rustls 0.23.49、Askama 0.16.1 | 服务端使用 Axum WebSocket，客户端单独验证重连。限制帧、请求体、连接队列和超时。管理页面由 Rust 渲染，保留自动转义 |
 | P6 端到端加密 | [snow](https://docs.rs/snow/latest/snow/) 0.10.3 | XXpsk3 和 KK 均通过 Go 互操作向量后才能集成。Relay 只转发密文。令牌和双因素另审成熟实现 |
 | P7 决策 | 受限 make 与隔离对比测试 | 同机同负载独立记录构建峰值、运行常驻内存、首屏与尾延迟，按验证手册决定是否替换 |
 
@@ -22,7 +22,7 @@
 - TLS 必须单独审查 [CryptoProvider](https://docs.rs/rustls/latest/rustls/crypto/index.html) 及其传递依赖。禁止默认带入未经批准的 C、汇编或外部构建工具。验证证书链、主机名和失败路径，禁止降级明文。TLS 和 Noise 分别验收。
 - 工作区禁止 unsafe，覆盖测试、生成代码及构建工具。第三方库的内部实现单独审查，安全 API 不能证明整棵依赖树无 unsafe。
 
-## P3 SQLite 依赖审查记录（经负责人批准使用原生 SQLite）
+## P3 SQLite 早期依赖审查记录（驱动已由 SQLx 替换）
 
 P3 的 Devin / Antigravity / OpenCode Provider 需要读 SQLite。基线规则是「SQLite 优先验证纯 Rust 驱动，未经明确批准禁止链接系统 SQLite 或打包 C 源码」。本轮已就该冲突向负责人提出选项（原生 `rusqlite`、纯 Rust `turso_core 0.9.0-pre.9`、或跳过三个 Provider），**负责人明确批准使用 `rusqlite` + `bundled`**，因此本轮引入原生 SQLite 打包源码，作为「经批准的例外」记录在此。
 
@@ -74,3 +74,40 @@ P3 的 Devin / Antigravity / OpenCode Provider 需要读 SQLite。基线规则�
 - unsafe 边界：`signal-hook` 内部有 `libc` FFI 与 unsafe（信号注册不可避免），业务层只调用安全的 `Signals::new`/`forever`；工作区仍 `forbid(unsafe_code)`。不宣称依赖树零 unsafe。
 - 拒绝方案：直接用 `libc::signal` 需要 `unsafe` 与被禁 FFI；`rustix` 只提供 `Signal` 类型与 `kill`，不提供安全 handler 注册。缓存已在 `~/.cargo/registry`，`cargo add --offline` 命中，`make tree` 复核无过程宏与构建脚本。
 - 限制：信号线程只在收到第一个信号时触发退出；仍在处理的子进程按各自超时结束（`wait_idle(5s)` 后进程退出，退出码 0）。
+
+## 2026-12-17 异步网络依赖审查
+
+Linux x86_64 用受限 make 定向离线更新 sidekick-core，锁新增 41 项，其中 40 项出现在本机构建树。直接依赖精确固定、关闭默认功能。Relay 选择 Axum 0.8.9 的 http1 和 ws，Hyper 1.13.1 的 server 和 http1，hyper-util 0.1.22 的 service 和 tokio。手动驱动 Hyper 连接以限制 HTTP 握手时间和连接总量。Bridge 直接复用 Axum 所用的 tokio-tungstenite 0.29.0，开启 handshake，futures-util 0.3.34 使用 std 和 sink。Tokio 1.54.2 使用 rt、net、sync、time、macros。两个进程分别运行单线程网络循环。此轮没有加入 TLS、ORM 或系统原生库。
+
+| 新增依赖 | 用途和边界 |
+|---|---|
+| tokio、mio、socket2、slab、atomic-waker、pin-project-lite、sync_wrapper | 任务、定时器、套接字和唤醒。内部含原始指针、系统调用、固定地址投影和线程安全保证。业务只使用安全接口。 |
+| futures-core、futures-task、futures-sink、futures-util | 流和写入适配，涉及唤醒器与 Pin 投影。 |
+| axum、axum-core、tower、tower-layer、tower-service、matchit、mime、percent-encoding | 路由、中间件、请求提取和 URL。matchit 包含路由节点引用转换，百分号编码含 UTF-8 转换。 |
+| hyper、hyper-util、http、http-body、http-body-util、httparse、httpdate、bytes | HTTP/1、升级与缓冲管理，含未初始化缓冲区、引用计数和字节解析。httparse 的构建脚本探测 rustc 与 SIMD。 |
+| tokio-tungstenite、tungstenite、data-encoding、log | WebSocket 分片、掩码、握手、文本校验及日志接口。涉及 UTF-8 和切片转换，不开启帧内容日志。 |
+| rand、rand_chacha、rand_core、ppv-lite86、zerocopy | WebSocket 握手与客户端掩码随机数，含 SIMD 和底层布局转换。zerocopy 构建脚本读取编译器版本。Noise 密钥生成路径不变。 |
+| syn 3、tokio-macros、thiserror、thiserror-impl | 新增两组过程宏和语法树处理，thiserror 构建脚本探测编译器并写入 OUT_DIR。syn 含内部指针操作。 |
+| zerocopy-derive | 锁内可选派生宏，本机功能树未激活，未编译。启用前需重新审查。 |
+
+除 matchit 为 MIT AND BSD-3-Clause、sync_wrapper 为 Apache-2.0 外，本机新增构建项均提供 MIT 许可选项。检查范围为清单、特性、构建脚本和源码中的 unsafe 边界，无新增 C 构建。工作区继续禁止 unsafe，第三方内部实现仍包含 unsafe。新增宏与泛型会增加冷构建开销，继续使用单任务限额。
+
+## 2026-12-17 SQLx 0.9.0
+
+两端使用 SQLx 0.9.0 的 sqlite-bundled，复用已批准的 libsqlite3-sys 0.35.0 和内置 SQLite。移除 rusqlite、fallible-iterator、fallible-streaming-iterator。保留原来的两个迁移文件和 schema_migrations 表，避免引入第二套迁移记录。禁用 SQLx 默认特性，未启用查询宏、在线编译期数据库、扩展加载、MySQL、PostgreSQL、TLS。SQLx 的 SQLite 连接自带工作线程，认证和历史查询在已有阻塞工作池通过 futures-executor 0.3.34 驱动，不创建嵌套 Tokio 运行时。Relay 复用单连接，事务与普通查询共享入口。历史读取按需短连接。SQL 仅用静态字符串及绑定参数，缓存语句，不缓存授权结论。
+
+定向更新锁文件后，新增或更新 61 项，Linux 功能树激活 55 项。审查包括许可证、构建脚本、过程宏、内部 unsafe 用途和目标特性。构建成本主要来自 SQLite、URL 和字符规范化数据。新增 Rust 依赖没有增加第二份 SQLite 或其他原生库。
+
+| 功能 | 依赖及风险边界 |
+|---|---|
+| SQL 与解析 | sqlx、sqlx-core、sqlx-sqlite、atoi、crc、crc-catalog、either。SQLite 驱动内部经 FFI 操作连接、预编译语句和行，应用仅使用安全接口。 |
+| 异步工作线程与通道 | futures-channel、futures-executor、futures-intrusive、futures-io、crossbeam-queue、crossbeam-utils、event-listener、flume、lock_api、parking、parking_lot、parking_lot_core、scopeguard、spin。内部包含线程同步、固定指针和唤醒逻辑。crossbeam-utils、parking_lot_core 有目标配置构建脚本。 |
+| 语句缓存与日志 | allocator-api2、hashbrown、hashlink、foldhash、tracing、tracing-attributes、tracing-core。内部有哈希表分配、裸指针和全局分发。不开启 SQL 值日志。 |
+| URL 与字符数据 | url、form_urlencoded、idna、idna_adapter、icu_collections、icu_locale_core、icu_normalizer、icu_normalizer_data、icu_properties、icu_properties_data、icu_provider、litemap、potential_utf、stable_deref_trait、tinystr、utf8_iter、utf_types、writeable、yoke、zerofrom、zerotrie、zerovec。内部涉及 UTF 解码、数据布局与借用转换。两个 ICU 数据包有构建脚本。历史文件路径直接传 filename。 |
+| 编译期 | displaydoc、tracing-attributes、yoke-derive、zerofrom-derive、zerovec-derive 为过程宏，synstructure 负责语法树辅助，部分派生处理底层生命周期和布局。锁内 dotenvy、heck、hex、redox_syscall、sqlx-macros、sqlx-macros-core 未出现在本机构建树。 |
+
+ICU、litemap、potential_utf、tinystr、writeable、yoke、zerofrom、zerotrie、zerovec 及对应派生包为 Unicode-3.0，foldhash 为 Zlib，其余新增激活项可使用 MIT。该审查限定在选定平台和特性，未对第三方所有实现作逐行审计。
+
+### 2026-12-17 管道与控制连接
+
+rustix 1.1.6 启用 event，复用现有 Linux 后端的 PollFd、Timespec 和 poll。用途是等待非阻塞管道可写及探测本地 watch 断开。沿用已有 rustix 许可与底层系统调用边界，调用方只借用受所有权保护的文件描述符，不引入手写 unsafe、过程宏或额外构建脚本。标准输入整行最多等待 5 秒，写失败关闭协议管道并回收子进程。普通 Unix 控制连接读空闲 30 秒、单次阻塞写 10 秒。长订阅继续按事件输出，不额外启动断开监听线程。

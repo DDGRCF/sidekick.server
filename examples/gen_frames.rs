@@ -6,6 +6,7 @@
 //! 字段号、类型与枚举值全部来自 proto 源文件，禁止手工修改
 //! `src/frames.rs` 的生成区。
 
+#![forbid(unsafe_code)]
 use std::fs;
 use std::path::PathBuf;
 
@@ -131,7 +132,49 @@ fn wrong_wire_type(field: u32, expected: u32, value: FieldValue<'_>) -> CodecErr
     }
 }
 
-fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+// 同一份字段逻辑负责计数和编码。计数器不构造载荷，写入时直接在父缓冲区回填长度。
+trait WireOutput: Sized {
+    fn push(&mut self, byte:u8);
+    fn extend_from_slice(&mut self, data:&[u8]);
+    fn nested(&mut self, field:u32, emit:impl FnOnce(&mut Self));
+}
+
+impl WireOutput for usize {
+    fn push(&mut self,_:u8){*self+=1;}
+    fn extend_from_slice(&mut self,data:&[u8]){*self+=data.len();}
+    fn nested(&mut self,field:u32,emit:impl FnOnce(&mut Self)){
+        encode_tag(self,field,2);
+        let mut size=0;
+        emit(&mut size);
+        encode_varint(self,size as u64);
+        *self+=size;
+    }
+}
+
+impl WireOutput for Vec<u8>{
+    fn push(&mut self,byte:u8){Vec::push(self,byte);}
+    fn extend_from_slice(&mut self,data:&[u8]){Vec::extend_from_slice(self,data);}
+    fn nested(&mut self,field:u32,emit:impl FnOnce(&mut Self)){
+        encode_tag(self,field,2);
+        let prefix=self.len();
+        self.push(0);
+        emit(self);
+        let end=self.len();
+        let mut size=end-prefix-1;
+        let extra=(usize::BITS-size.leading_zeros()).saturating_sub(1) as usize / 7;
+        if extra>0{
+            self.resize(end+extra,0);
+            self.copy_within(prefix+1..end,prefix+1+extra);
+        }
+        for byte in &mut self[prefix..prefix+extra]{
+            *byte=(size as u8 & 0x7f)|0x80;
+            size>>=7;
+        }
+        self[prefix+extra]=size as u8;
+    }
+}
+
+fn encode_varint(out: &mut impl WireOutput, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -167,11 +210,11 @@ fn read_varint(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), CodecError>
 /// protobuf 允许的最大字段号（2^29-1），超出说明 tag 已被截断，必须拒绝。
 const MAX_FIELD_NUMBER: u32 = 536_870_911;
 
-fn encode_tag(out: &mut Vec<u8>, field_number: u32, wire_type: u32) {
+fn encode_tag(out: &mut impl WireOutput, field_number: u32, wire_type: u32) {
     encode_varint(out, (u64::from(field_number) << 3) | u64::from(wire_type));
 }
 
-fn put_len_field(out: &mut Vec<u8>, field_number: u32, bytes: &[u8]) {
+fn put_len_field(out: &mut impl WireOutput, field_number: u32, bytes: &[u8]) {
     encode_tag(out, field_number, 2);
     encode_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
@@ -583,14 +626,14 @@ impl Gen {
         let n = f.num;
         if f.kind == Kind::Map {
             self.w(format!("{indent}for (key, value) in &self.{name} {{"));
-            self.w(format!("{indent}    let mut entry: Vec<u8> = Vec::new();"));
+            self.w(format!("{indent}    out.nested({n},|entry| {{"));
             self.w(format!(
-                "{indent}    if !key.is_empty() {{ put_len_field(&mut entry, 1, key.as_bytes()); }}"
+                "{indent}    if !key.is_empty() {{ put_len_field(entry, 1, key.as_bytes()); }}"
             ));
             self.w(format!(
-                "{indent}    put_len_field(&mut entry, 2, &value.encode());"
+                "{indent}    entry.nested(2, |child|value.encode_to(child));"
             ));
-            self.w(format!("{indent}    put_len_field(out, {n}, &entry);"));
+            self.w(format!("{indent}    }});"));
             self.w(format!("{indent}}}"));
             return;
         }
@@ -605,15 +648,15 @@ impl Gen {
                 ));
             } else if self.is_msg(t) {
                 self.w(format!(
-                    "{indent}for item in &self.{name} {{ put_len_field(out, {n}, &item.encode()); }}"
+                    "{indent}for item in &self.{name} {{ out.nested({n},|child|item.encode_to(child)); }}"
                 ));
             } else if t == "double" {
                 self.w(format!(
-                    "{indent}if !self.{name}.is_empty() {{ let mut payload: Vec<u8> = Vec::new(); for item in &self.{name} {{ payload.extend_from_slice(&item.to_bits().to_le_bytes()); }} put_len_field(out, {n}, &payload); }}"
+                    "{indent}if !self.{name}.is_empty() {{ out.nested({n}, |payload| {{ for item in &self.{name} {{ payload.extend_from_slice(&item.to_bits().to_le_bytes()); }} }}); }}"
                 ));
             } else {
                 self.w(format!(
-                    "{indent}if !self.{name}.is_empty() {{ let mut payload: Vec<u8> = Vec::new();"
+                    "{indent}if !self.{name}.is_empty() {{ out.nested({n}, |payload| {{"
                 ));
                 self.w(format!("{indent}    for item in &self.{name} {{"));
                 let expr = if t == "int32" {
@@ -627,11 +670,9 @@ impl Gen {
                 } else {
                     "*item".to_string()
                 };
-                self.w(format!(
-                    "{indent}        encode_varint(&mut payload, {expr});"
-                ));
+                self.w(format!("{indent}        encode_varint(payload, {expr});"));
                 self.w(format!("{indent}    }}"));
-                self.w(format!("{indent}    put_len_field(out, {n}, &payload);"));
+                self.w(format!("{indent}    }});"));
                 self.w(format!("{indent}}}"));
             }
             return;
@@ -650,7 +691,7 @@ impl Gen {
             ));
         } else if self.is_msg(t) {
             self.w(format!(
-                "{indent}if let Some(item) = &self.{name} {{ put_len_field(out, {n}, &item.encode()); }}"
+                "{indent}if let Some(item) = &self.{name} {{ out.nested({n},|child|item.encode_to(child)); }}"
             ));
         } else {
             let cond = if t == "bool" {
@@ -691,7 +732,7 @@ impl Gen {
             ));
         } else if self.is_msg(t) {
             self.w(format!(
-                "{indent}{enum_name}::{variant}(value) => put_len_field(out, {n}, &value.encode()),"
+                "{indent}{enum_name}::{variant}(value) => out.nested({n},|child|value.encode_to(child)),"
             ));
         } else {
             self.w(format!(
@@ -982,8 +1023,9 @@ impl Gen {
             self.w("        out");
             self.w("    }");
             self.w("");
-            self.w("    /// 把编码追加到 `out`。");
-            self.w("    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {");
+            self.w("    /// 返回 protobuf 字节数，不分配载荷缓冲区。");
+            self.w("    pub fn encoded_len(&self) -> usize { let mut size=0; self.encode_to(&mut size); size }");
+            self.w("    fn encode_to(&self, out: &mut impl WireOutput) {");
             self.w("        match self {");
             self.w("            Self::Empty => {}");
             for f in &oo.fields {
@@ -1074,8 +1116,9 @@ impl Gen {
         self.w("        out");
         self.w("    }");
         self.w("");
-        self.w("    /// 把编码追加到 `out`。");
-        self.w("    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {");
+        self.w("    /// 返回 protobuf 字节数，不分配载荷缓冲区。");
+        self.w("    pub fn encoded_len(&self) -> usize { let mut size=0; self.encode_to(&mut size); size }");
+        self.w("    fn encode_to(&self, out: &mut impl WireOutput) {");
         if m.fields.is_empty() && m.oneofs.is_empty() {
             self.w("        let _ = out;");
         }

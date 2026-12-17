@@ -1,7 +1,7 @@
 //! 维护已配对工作站上的原生 Agent。请求不能选择可执行文件、包名或下载地址。
 use super::{BridgeService, LocalError, lock};
 use crate::frames::{AgentAction, AgentMaintenanceRequest, AgentMaintenanceResponse};
-use crate::runtime::http::{CurlTransport, HttpRequest, HttpTransport};
+use crate::net::outbound::{CurlTransport, HttpRequest, HttpTransport};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;

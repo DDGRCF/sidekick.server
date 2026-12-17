@@ -438,29 +438,8 @@ fn session_resume_uses_thread_resume() -> TResult {
 }
 
 #[test]
-fn session_fails_when_handshake_rejected() -> TResult {
+fn session_fails_when_child_closed() -> TResult {
     let (reader, _writer) = std::io::pipe()?;
-    let (sender, receiver) = std::sync::mpsc::channel::<String>();
-    // 拒绝 initialize：返回 error 响应。
-    std::thread::spawn(move || {
-        use std::io::Write;
-        let mut writer = _writer;
-        if let Ok(line) = receiver.recv()
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
-        {
-            let id = value["id"].clone();
-            let _ = writer.write_all(
-                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"message\":\"nope\"}}}}\n")
-                    .as_bytes(),
-            );
-            let _ = writer.flush();
-        }
-        // 保持写端存活，避免读线程提前 EOF。
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    });
-    // rpc_request 只关心是否拿到响应；错误响应同样算响应，因此这里改成
-    // 「拿不到响应」的场景：进程直接退出。
-    drop(sender);
     let result = sidekick_core::runtime::codex::CodexSession::start(
         launch(),
         Box::new(ChannelChildClosed),
@@ -613,5 +592,95 @@ fn cold_account_read_uses_thread_and_fills_missing_plan() -> TResult {
     assert_eq!(info.windows[0].used_percent, 18);
     assert_eq!(info.updated_unix_ms, 123);
     session.close("done");
+    Ok(())
+}
+
+#[test]
+fn completed_turn_commits_orphan_deltas_once() -> TResult {
+    let mut driver = driver();
+    driver.on_line(r#"{"method":"turn/started","params":{"turn":{"id":"t"}}}"#);
+    driver.on_line(
+        r#"{"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"已回答"}}"#,
+    );
+    let done = r#"{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}"#;
+    let events = driver.on_line(done);
+    assert!(events.iter().any(|event| matches!(event, DriverEvent::Message(m) if matches!(m.parts.as_slice(),[Part::Text(text)] if text.text=="已回答"))));
+    assert!(
+        !driver
+            .on_line(done)
+            .iter()
+            .any(|event| matches!(event, DriverEvent::Message(_)))
+    );
+    Ok(())
+}
+
+#[test]
+fn late_and_foreign_items_never_duplicate_or_replace_the_answer() -> TResult {
+    let mut driver = driver();
+    driver.on_line(r#"{"method":"turn/started","params":{"turn":{"id":"t"}}}"#);
+    driver
+        .on_line(r#"{"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"final"}}"#);
+    for event in [
+        r#"{"method":"turn/completed","params":{"turn":{"id":"other","status":"completed"}}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"other","delta":"foreign"}}"#,
+    ] {
+        assert!(driver.on_line(event).is_empty());
+    }
+    let events = driver.on_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}"#,
+    );
+    assert!(events.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(m.parts.as_slice(),[Part::Text(t)] if t.text=="final"))));
+    assert!(driver.on_line(r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":"final"}}}"#).is_empty());
+    driver.on_line(r#"{"method":"turn/started","params":{"turn":{"id":"next"}}}"#);
+    driver.on_line(
+        r#"{"method":"item/agentMessage/delta","params":{"itemId":"n","delta":"partial"}}"#,
+    );
+    let interrupted = driver.on_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"next","status":"interrupted"}}}"#,
+    );
+    assert!(
+        !interrupted
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Message(_)))
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_initialize_stops_before_thread_creation() -> TResult {
+    use sidekick_core::runtime::{ChildProcess, RuntimeError, codex::CodexSession};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Reject(std::io::PipeWriter, Arc<AtomicUsize>);
+    impl ChildProcess for Reject {
+        fn write_line(&mut self, line: &str) -> Result<(), RuntimeError> {
+            use std::io::Write;
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let request: serde_json::Value =
+                serde_json::from_str(line).map_err(|_| RuntimeError::Closed)?;
+            let response = serde_json::json!({"id":request["id"],"error":{"message":"rejected"}});
+            writeln!(self.0, "{response}").map_err(|_| RuntimeError::Closed)
+        }
+        fn kill(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    let (reader, writer) = std::io::pipe()?;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let result = CodexSession::start(
+        launch(),
+        Box::new(Reject(writer, sent.clone())),
+        Box::new(std::io::BufReader::new(reader)),
+        RuntimeMode::ApprovalRequired,
+        std::time::Duration::from_secs(2),
+    );
+    assert!(matches!(result, Err(RuntimeError::Unsupported(_))));
+    assert_eq!(
+        sent.load(Ordering::Relaxed),
+        1,
+        "初始化被拒绝后禁止发起新线程"
+    );
     Ok(())
 }

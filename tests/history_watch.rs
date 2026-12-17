@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use rusqlite::Connection;
+#[path = "support/sqlite.rs"]
+mod sqlite;
 use sidekick_core::frames::Message;
 use sidekick_core::history::codex::CodexParser;
 use sidekick_core::history::devin::DevinParser;
@@ -118,8 +119,8 @@ fn codex_watch_emits_append_then_reset_on_truncate() -> TResult {
 fn devin_watch_emits_new_chain_nodes() -> TResult {
     let dir = temp_dir("devin")?;
     let db = dir.join("sessions.db");
-    let connection = Connection::open(&db)?;
-    connection.execute_batch(
+    sqlite::apply(
+        &db,
         r#"
         CREATE TABLE sessions (
             id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, backend_type TEXT NOT NULL,
@@ -134,7 +135,6 @@ fn devin_watch_emits_new_chain_nodes() -> TResult {
             VALUES ('devin-1', 1, NULL, '{"message_id":"d1","role":"user","content":"hello"}', 1001);
         "#,
     )?;
-    drop(connection);
 
     let parser = DevinParser;
     let handle = Handle {
@@ -152,15 +152,15 @@ fn devin_watch_emits_new_chain_nodes() -> TResult {
     })?;
 
     // 追加子节点并把 main_chain_id 推进到 2。
-    let connection = Connection::open(&db)?;
-    connection.execute_batch(
+    sqlite::apply(
+        &db,
         r#"
         INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at)
             VALUES ('devin-1', 2, 1, '{"message_id":"d2","role":"assistant","content":"hi"}', 1002);
         UPDATE sessions SET main_chain_id = 2, last_activity_at = 3000 WHERE id = 'devin-1';
         "#,
     )?;
-    drop(connection);
+
     let events = wait_until(&watch, |events| {
         events
             .iter()

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use sidekick_core::bridge::service::BridgeService;
 use sidekick_core::config::BridgeConfig;
 use sidekick_core::frames::{ErrorCode, GetMediaRequest, MediaKind, UploadMediaRequest};
-use sidekick_core::local_rpc::LocalBackend;
+use sidekick_core::local_rpc::WorkspaceBackend;
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 

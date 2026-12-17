@@ -112,3 +112,23 @@ fn stderr_lines_are_collected() -> TResult {
 fn proc_exists(pid: i32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
+
+#[test]
+fn stalled_stdin_has_a_deadline_and_cannot_reuse_partial_lines() -> TResult {
+    let mut child = StdChild::spawn("sleep", &["12".into()], "/tmp", &env())?;
+    let start = Instant::now();
+    let result = child.write_line(&"x".repeat(4 << 20));
+    assert!(
+        start.elapsed() < Duration::from_secs(9),
+        "写满管道必须在子进程自然退出前失败"
+    );
+    assert!(
+        matches!(result, Err(sidekick_core::runtime::RuntimeError::Io(e)) if e.kind()==std::io::ErrorKind::TimedOut)
+    );
+    assert!(matches!(
+        child.write_line("more"),
+        Err(sidekick_core::runtime::RuntimeError::Closed)
+    ));
+    child.kill()?;
+    Ok(())
+}

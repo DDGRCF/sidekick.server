@@ -670,7 +670,9 @@ fn grok_mtime_ms(path: &Path) -> i64 {
 }
 
 impl IncrementalState for GrokState {
-    fn prepare_append(&mut self) {}
+    fn message_buffer(&mut self) -> Option<&mut Vec<Message>> {
+        Some(&mut self.msgs)
+    }
 
     fn consume(&mut self, line: &str) -> Result<(), HistoryError> {
         GrokState::consume(self, line);

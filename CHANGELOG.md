@@ -3,9 +3,15 @@
 ## [Unreleased]
 
 ### Features
+- 控制面按五类能力拆分，Relay 的 SQLx 查询统一在单连接入口执行，连接等待上限为 5 秒。
+- Relay 存储及 OpenCode、Devin、Agy 历史读取统一使用 SQLx 0.9，保留 SQLite 文件格式，OpenCode 的消息和部件在同一读事务内获取。
+- Rust Relay 和 Bridge 使用 Tokio、Axum 与 Tungstenite 异步通信，聊天和慢请求按事件唤醒，限制转发积压并减少历史正文和编码缓冲区复制。
 - 可查询受支持的全局 npm Agent 版本、安装已确认的稳定版本并原地重启空闲会话。
 
 ### Bug Fixes
+- Codex 和 ACP 初始化或鉴权失败即关闭子进程，握手所有请求共享等待预算。
+- Codex 成功结束时补交遗漏的流式正文，Android 重进会话时保护已提交回复及已加载分页。
+- Rust 服务端分离会话、控制接口、认证和存储职责，为写入、HTTP 缓冲与吊销期间的握手增加保护。
 - Codex 历史和摘要按提问编号还原异步答复，过滤接收回执和重复答复，避免在聊天气泡中展示内部 JSON。
 - Rust Bridge 修复 Agy 等 ACP 会话的模型目录与配置同步，补齐 Agy 轮末上下文和 Claude、Pi、OMP 的实时模型，额度刷新结果同步到同一工具的活动会话。
 - Codex 中断回归测试按实际启动通知等待目标轮次并核对中断编号，避免确认回包先到时误判。

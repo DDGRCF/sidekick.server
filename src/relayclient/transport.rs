@@ -2,16 +2,27 @@
 use super::{client::Backoff, router::Router};
 use crate::{
     bridge::{creds, remote_handler::RemoteHandler},
-    net::ws::{Opcode, WsStream, accept_key},
     noise::peers::PeerStore,
     relayhub::{L1Handshake, L1HandshakeAck, uuid_to_bytes},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::TcpStream,
+    sync::oneshot,
+    time::{sleep_until, timeout},
+};
+use tokio_tungstenite::{
+    WebSocketStream, client_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+pub(super) type Wire = WebSocketStream<TcpStream>;
+const LIMIT: Duration = Duration::from_secs(5);
+
 use std::{
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpStream},
+    io,
+    net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, mpsc::Receiver},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -91,153 +102,140 @@ impl RelayClient {
         Ok(token)
     }
 
-    /// 连接断开时退避重连。发送停止信号或释放发送端均可结束循环。
-    pub fn run(self, stop: Receiver<()>) {
+    /// 驱动出站连接。停止或释放发送端会取消当前握手、收发或退避。
+    ///
+    /// # Errors
+    /// 运行时创建失败时返回系统错误。网络断开会在内部退避重连。
+    pub fn run(self, stop: oneshot::Receiver<()>) -> io::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            tokio::select! {_=stop=>{},_=self.reconnect()=>{}}
+        });
+        Ok(())
+    }
+
+    async fn reconnect(&self) {
         let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(15));
-        while matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+        loop {
             let started = Instant::now();
-            match self.connected(&stop) {
-                Ok(()) => break,
-                Err(e) => eprintln!("relay disconnected ({:?})", e.kind()),
+            if let Err(error) = self.connected().await {
+                eprintln!("relay disconnected ({:?})", error.kind());
             }
             let mut jitter = [128];
             let _ = getrandom::fill(&mut jitter);
             let delay =
                 backoff.next_delay(started.elapsed(), 0.8 + 0.4 * f64::from(jitter[0]) / 255.0);
-            if !matches!(
-                stop.recv_timeout(delay),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                break;
-            }
+            tokio::time::sleep(delay).await;
         }
     }
 
-    fn connected(&self, stop: &Receiver<()>) -> io::Result<()> {
-        let peers = self.peers()?;
-        let mut ws = upgrade(self.addr, &self.token()?)?;
+    async fn login(&self) -> io::Result<Wire> {
+        let mut request = format!("ws://{}/ws/device", self.addr)
+            .into_client_request()
+            .map_err(|_| invalid())?;
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.token()?)
+                .parse()
+                .map_err(|_| invalid())?,
+        );
+        let stream = TcpStream::connect(self.addr).await?;
+        stream.set_nodelay(true)?;
+        let config = WebSocketConfig::default()
+            .read_buffer_size(crate::net::READ_BUFFER)
+            .write_buffer_size(0)
+            .max_frame_size(Some(crate::net::MESSAGE_LIMIT))
+            .max_message_size(Some(crate::net::MESSAGE_LIMIT));
+        let (mut ws, _) = client_async_with_config(request, stream, Some(config))
+            .await
+            .map_err(wire_error)?;
         let login = L1Handshake {
             device_id: self.device_id.clone(),
             kind: "bridge".into(),
             protocol_version: 1,
         };
-        ws.write_message(Opcode::Text, &serde_json::to_vec(&login)?)?;
-        let (kind, body) = ws.read_message()?;
-        if kind != Opcode::Text || !serde_json::from_slice::<L1HandshakeAck>(&body)?.ok {
+        write(
+            &mut ws,
+            Message::Text(serde_json::to_string(&login)?.into()),
+        )
+        .await?;
+        let Message::Text(body) = read(&mut ws).await? else {
+            return Err(invalid());
+        };
+        if !serde_json::from_slice::<L1HandshakeAck>(body.as_bytes())?.ok {
             return Err(invalid());
         }
+        Ok(ws)
+    }
+
+    async fn connected(&self) -> io::Result<()> {
+        let peers = self.peers()?;
+        let mut ws = timeout(LIMIT, self.login())
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let dispatcher = self.handler.ensure_dispatcher();
         let mut router = Router::new(self.key, peers, self.handler.clone());
-        let mut heartbeat = Instant::now();
-        let mut received = heartbeat;
-        let mut timeout = 0;
-        while matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-            if received.elapsed() > Duration::from_secs(55) {
+        let mut heartbeat = Instant::now() + Duration::from_secs(20);
+        let mut idle = Instant::now() + Duration::from_secs(55);
+        loop {
+            let backlog = router.flush_events(&mut ws).await?;
+            let now = Instant::now();
+            if now >= idle {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            if heartbeat.elapsed() >= Duration::from_secs(20) {
-                ws.write_message(Opcode::Text, br#"{"ping":true}"#)?;
-                heartbeat = Instant::now();
+            if now >= heartbeat {
+                write(&mut ws, Message::Text(r#"{"ping":true}"#.into())).await?;
+                heartbeat = Instant::now() + Duration::from_secs(20);
             }
-            let backlog = router.flush_events(&mut ws)?;
-            let wait = read_wait_ms(backlog, router.pending(), router.subscribed());
-            if wait != timeout {
-                ws.stream_mut()
-                    .set_read_timeout(Some(Duration::from_millis(wait)))?;
-                timeout = wait;
+            let mut next = heartbeat.min(idle);
+            if let Some(deadline) = dispatcher.deadline() {
+                next = next.min(deadline)
             }
-            match ws.read_message() {
-                Ok((kind, bytes)) => {
-                    received = Instant::now();
-                    match kind {
-                        Opcode::Binary => router.binary(&mut ws, &bytes)?,
-                        Opcode::Text => router.control(&bytes)?,
-                        Opcode::Close => return Err(io::ErrorKind::ConnectionAborted.into()),
-                        _ => return Err(invalid()),
+            if router.samples_terminal() {
+                next = next.min(now + Duration::from_millis(40))
+            }
+            // 有积压时让出执行权，允许读侧接收控制帧，不为每批插入固定睡眠。
+            tokio::select! {
+                _=dispatcher.ready.notified()=>{},
+                _=tokio::task::yield_now(),if backlog=>{},
+                _=sleep_until(next.into())=>{},
+                message=read(&mut ws)=>{
+                    idle=Instant::now()+Duration::from_secs(55);
+                    match message?{
+                        Message::Binary(bytes)=>router.binary(&mut ws,&bytes).await?,
+                        Message::Text(text)=>router.control(text.as_bytes())?,
+                        Message::Close(_)=>return Err(io::ErrorKind::ConnectionAborted.into()),
+                        Message::Ping(_)|Message::Pong(_)=>{},
+                        Message::Frame(_)=>return Err(invalid()),
                     }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) => {}
-                Err(e) => return Err(e),
             }
         }
-        let _ = ws.close(1000, "stopping");
-        Ok(())
     }
 }
 
-fn upgrade(addr: SocketAddr, token: &str) -> io::Result<WsStream> {
-    let limit = Duration::from_secs(5);
-    let mut stream = TcpStream::connect_timeout(&addr, limit)?;
-    stream.set_write_timeout(Some(limit))?;
-    stream.set_read_timeout(Some(limit))?;
-    stream.set_nodelay(true)?;
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|_| invalid())?;
-    let key = STANDARD.encode(nonce);
-    write!(
-        stream,
-        "GET /ws/device HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nAuthorization: Bearer {token}\r\n\r\n"
-    )?;
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 2048];
-    let started = Instant::now();
-    let end = loop {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 || started.elapsed() > limit {
-            return Err(invalid());
+fn wire_error(error: tokio_tungstenite::tungstenite::Error) -> io::Error {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Io(e) => e,
+        tokio_tungstenite::tungstenite::Error::ConnectionClosed => {
+            io::ErrorKind::ConnectionAborted.into()
         }
-        bytes.extend_from_slice(&chunk[..n]);
-        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        if bytes.len() > 16384 {
-            return Err(invalid());
-        }
-    };
-    let mut lines = std::str::from_utf8(&bytes[..end])
-        .map_err(|_| invalid())?
-        .lines();
-    let status = lines.next().ok_or_else(invalid)?;
-    if !status.starts_with("HTTP/1.1 101 ") {
-        return Err(invalid());
-    }
-    let header = |name: &str| {
-        lines
-            .clone()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.trim())
-            .unwrap_or_default()
-    };
-    if header("Sec-WebSocket-Accept") != accept_key(&key)
-        || !header("Upgrade").eq_ignore_ascii_case("websocket")
-        || !header("Connection").eq_ignore_ascii_case("upgrade")
-    {
-        return Err(invalid());
-    }
-    Ok(WsStream::client(stream, bytes.split_off(end)))
-}
-
-// 慢请求在工作线程上完成，不能等新入站帧或空闲超时才回送。
-fn read_wait_ms(backlog: bool, pending: bool, subscribed: bool) -> u64 {
-    if backlog {
-        1
-    } else if pending {
-        8
-    } else if subscribed {
-        40
-    } else {
-        500
+        _ => invalid(),
     }
 }
 
-#[test]
-fn pending_history_never_uses_idle_wait() {
-    assert_eq!(read_wait_ms(false, true, false), 8);
-    assert_eq!(read_wait_ms(false, true, true), 8);
-    assert_eq!(read_wait_ms(true, false, true), 1);
-    assert_eq!(read_wait_ms(false, false, false), 500);
+async fn read(ws: &mut Wire) -> io::Result<Message> {
+    ws.next()
+        .await
+        .ok_or(io::ErrorKind::UnexpectedEof)?
+        .map_err(wire_error)
+}
+
+pub(super) async fn write(ws: &mut Wire, message: Message) -> io::Result<()> {
+    timeout(LIMIT, ws.send(message))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+        .map_err(wire_error)
 }

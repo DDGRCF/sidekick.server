@@ -1,0 +1,423 @@
+//! PTY 资源和终端模式切换。
+use super::{
+    Arc, Backend, BridgeService, HashMap, LocalError, ManagedAgent, Mutex, SessionBackend,
+    TerminalBackend, binary_for_tool, executable_available, live_session, lock,
+    random_instance_hex, state,
+};
+
+pub(super) fn pty_write(service: &BridgeService, id: &str, data: &[u8]) -> Result<(), LocalError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let pty = { lock(&service.ptys).get(id).cloned() };
+    if let Some(pty) = pty {
+        return pty
+            .write(data)
+            .map_err(|error| LocalError::new(error.code, error.message));
+    }
+    // 复用器会话只能粘贴文本；控制字节需要真实 PTY（尚未接入）。
+    if data
+        .iter()
+        .any(|byte| *byte < 0x20 && *byte != b'\t' && *byte != b'\n')
+    {
+        return Err(LocalError::unsupported(
+            "raw pty control bytes require a native pty session",
+        ));
+    }
+    let text = String::from_utf8_lossy(data);
+    service
+        .mux
+        .input(id, &text, false, false)
+        .map_err(BridgeService::map_mux_error)
+}
+
+pub(super) fn pty_resize(
+    service: &BridgeService,
+    id: &str,
+    cols: u32,
+    rows: u32,
+    _force: bool,
+) -> Result<(), LocalError> {
+    let pty = { lock(&service.ptys).get(id).cloned() };
+    if let Some(pty) = pty {
+        let (current_cols, current_rows, _) = pty.meta();
+        let decision = crate::bridge::pty_stream::resolve_resize(
+            cols,
+            rows,
+            current_cols,
+            current_rows,
+            0,
+            0,
+            _force,
+        );
+        return pty
+            .resize(decision)
+            .map(|_| ())
+            .map_err(|error| LocalError::new(error.code, error.message));
+    }
+    let (cols, rows) = crate::bridge::pty_stream::clamp_pty_dimensions(cols, rows);
+    service
+        .mux
+        .resize_window(id, cols, rows)
+        .map_err(BridgeService::map_mux_error)
+}
+
+pub(super) fn open_pty(service: &BridgeService, id: &str) -> Result<(), LocalError> {
+    if lock(&service.ptys).contains_key(id) {
+        return Ok(());
+    }
+    let target = service
+        .mux
+        .list()
+        .map_err(BridgeService::map_mux_error)?
+        .into_iter()
+        .find(|s| s.id == id && !s.dead);
+    let (cwd, command, env) = if let Some(target) = target {
+        if !service.config.validate_tool(&target.tool) {
+            return Err(LocalError::forbidden("terminal tool is not enabled"));
+        }
+        // setsid 清空环境，容器里的 tmux 依赖独立的 PATH 与动态库目录。
+        let env = [
+            "PATH",
+            "HOME",
+            "LD_LIBRARY_PATH",
+            "TMUX_TMPDIR",
+            "TERMINFO",
+            "TERMINFO_DIRS",
+        ]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+        .collect::<Vec<_>>();
+        (target.cwd, service.mux.attach_args(id), env)
+    } else {
+        if service.live_agent(id).is_some() {
+            return Err(LocalError::unavailable("请先将对话切换到终端"));
+        }
+        // 失效的 Agent 记录不应打开一个与原会话无关的 shell。
+        let record = state::read(&service.state_dir, id)
+            .filter(|r| r.tool == "shell" && service.config.validate_tool(&r.tool))
+            .ok_or_else(|| LocalError::not_found("terminal session not found"))?;
+        let shell = crate::bridge::pty_stream::resolve_default_shell(
+            std::env::var("SHELL").ok().as_deref(),
+            |p| std::path::Path::new(p).exists(),
+        );
+        (record.cwd, vec![shell], Vec::new())
+    };
+    let workspace = service
+        .resolve_workspace(&cwd, &crate::home_from_env())
+        .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| LocalError::internal("terminal command missing"))?;
+    let pty = crate::bridge::pty_stream::PtyAttachment::open(
+        program,
+        args,
+        &workspace,
+        &crate::bridge::pty_stream::pty_attach_env(&env),
+        120,
+        40,
+    )
+    .map_err(|error| LocalError::new(error.code, error.message))?;
+    lock(&service.ptys)
+        .entry(id.to_owned())
+        .or_insert_with(|| Arc::new(pty));
+    Ok(())
+}
+
+pub(super) fn read_pty(
+    service: &BridgeService,
+    id: &str,
+    max: usize,
+) -> Result<Option<(Vec<u8>, u32, u32)>, LocalError> {
+    let pty = { lock(&service.ptys).get(id).cloned() };
+    let Some(pty) = pty else {
+        return Ok(None);
+    };
+    match pty.poll_chunk(max) {
+        Ok(Some(buffer)) if buffer.is_empty() => Ok(None),
+        Ok(Some(buffer)) => {
+            let (cols, rows, _) = pty.meta();
+            Ok(Some((buffer, cols, rows)))
+        }
+        Ok(None) => {
+            service.close_pty(id);
+            Err(LocalError::unavailable("terminal closed"))
+        }
+        Err(error) => {
+            lock(&service.ptys).remove(id);
+            pty.close();
+            Err(LocalError::new(error.code, error.message))
+        }
+    }
+}
+
+pub(super) fn handover_session(
+    service: &BridgeService,
+    request: &crate::frames::HandoverSessionRequest,
+) -> Result<crate::frames::HandoverSessionResponse, LocalError> {
+    const MAX_NOTE_BYTES: usize = 32 * 1024;
+    let source_sid = request.source_session_id.trim();
+    if source_sid.is_empty() {
+        return Err(LocalError::invalid("source_session_id is required"));
+    }
+    if request.target_tool.trim().is_empty() && request.target_session_id.trim().is_empty() {
+        return Err(LocalError::invalid(
+            "target_tool or target_session_id is required",
+        ));
+    }
+    let note = request.handover_note.trim();
+    if note.len() > MAX_NOTE_BYTES {
+        return Err(LocalError::invalid("handover note too large"));
+    }
+    if !request.target_session_id.trim().is_empty()
+        && request.target_session_id.trim() == source_sid
+    {
+        return Err(LocalError::invalid(
+            "target session must differ from source",
+        ));
+    }
+
+    let (source_tool, source_conv, source_cwd) =
+        resolve_handover_source(&service.agents, &service.state_dir, source_sid)?;
+    let home = crate::home_from_env();
+    let workspace = service
+        .resolve_workspace(&source_cwd, &home)
+        .map_err(|_| LocalError::forbidden("source workspace is not allowlisted"))?;
+
+    // 目标：指向现有会话时必须存在；否则按 target_tool 启动新会话。
+    let target = if !request.target_session_id.trim().is_empty() {
+        let target_id = request.target_session_id.trim();
+        let agent = service.live_agent(target_id);
+        match agent {
+            Some(agent) => agent.agent().session().proto_session(),
+            None => return Err(LocalError::not_found("target session not found")),
+        }
+    } else {
+        service.start_session(
+            request.target_tool.trim(),
+            &workspace.to_string_lossy(),
+            "",
+            "",
+        )?
+    };
+
+    let mut prompt = note.to_owned();
+    if request.include_context {
+        let context = {
+            let agents = lock(&service.agents);
+            live_session(&agents, &source_tool, &source_conv)
+                .map(|session| {
+                    crate::bridge::handover::collect_context_from_messages(
+                        &session.messages(0, 200),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        if !context.trim().is_empty() {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&context);
+        }
+    }
+    if prompt.is_empty() {
+        return Err(LocalError::invalid("handover note or context is required"));
+    }
+    service.input(&target.id, &prompt, true)?;
+    Ok(crate::frames::HandoverSessionResponse {
+        target_session: Some(Box::new(target)),
+        handed_over_prompt: prompt,
+    })
+}
+
+pub(super) fn switch_to_terminal(
+    service: &BridgeService,
+    request: &crate::frames::SwitchToTerminalRequest,
+) -> Result<crate::frames::SwitchToTerminalResponse, LocalError> {
+    let sid = request.session_id.trim();
+    if sid.is_empty() {
+        return Err(LocalError::invalid("session_id is required"));
+    }
+    let (cols, rows) = crate::bridge::pty_stream::clamp_pty_dimensions(request.cols, request.rows);
+    let agent = service.live_agent(sid);
+    let Some(agent) = agent else {
+        // 非 headless 会话：已存在的终端会话直接返回现状，不重启。
+        if let Ok(sessions) = service.list_sessions()
+            && let Some(session) = sessions.into_iter().find(|session| session.id == sid)
+        {
+            return Ok(crate::frames::SwitchToTerminalResponse {
+                session: Some(Box::new(session)),
+            });
+        }
+        return Err(LocalError::not_found("session not found"));
+    };
+    let session = agent.agent().session();
+    if session.config().is_running {
+        return Err(LocalError::unavailable(
+            "会话正在运行，等本轮结束后再切换终端（切换会重启 agent 进程）",
+        ));
+    }
+    let tool = session.tool();
+    if !service.config.validate_tool(&tool) {
+        return Err(LocalError::forbidden("tool is not allowlisted"));
+    }
+    let home = crate::home_from_env();
+    let workspace = service
+        .resolve_workspace(&session.cwd(), &home)
+        .map_err(|error| LocalError::forbidden(error.to_string()))?;
+    if !executable_available(service.mux.binary_path())
+        || !executable_available("setsid")
+        || !executable_available(&binary_for_tool(&tool))
+    {
+        return Err(LocalError::unavailable("终端启动程序不可用"));
+    }
+    service.mux.list().map_err(BridgeService::map_mux_error)?;
+    let mut conversation = session.conversation_id();
+    // Pi 在第一轮完成前可能只有内存中的会话号，不能用它恢复不存在的文件。
+    if tool == "pi"
+        && session.latest_seq() == 0
+        && service.history.find(&tool, &conversation).is_err()
+    {
+        conversation.clear();
+    }
+    let original = session.proto_session();
+    let instance = random_instance_hex();
+    let new_sid = crate::sid::generate_sid(
+        &tool,
+        &session.cwd(),
+        &home,
+        &session.cwd(),
+        Some(&instance),
+    )
+    .map_err(|_| LocalError::invalid("could not create session id"))?;
+    let (program, args) = terminal_command(&tool, &conversation);
+    let mut cmd = vec![program];
+    cmd.extend(args);
+    let mut env = crate::bridge::pty_stream::pty_attach_env(&[])
+        .into_iter()
+        .map(|(k, v)| (k, Some(v)))
+        .collect();
+    if tool == "pi" {
+        service.prepare_pi_terminal(&instance, &mut cmd, &mut env)?;
+    }
+    // 热切换是进程接力：先停掉 RPC 进程，等写锁释放，再用新实例启动终端会话。
+    {
+        let mut agents = lock(&service.agents);
+        if !agents
+            .get(sid)
+            .is_some_and(|a| Arc::ptr_eq(&a.agent(), &agent.agent()))
+            || session.config().is_running
+        {
+            return Err(LocalError::unavailable("会话状态已变化，请重试"));
+        }
+        agents.remove(sid);
+    }
+    agent.close("switched to terminal");
+    wait_writer_lock_released(&service.state_dir, &tool, &conversation);
+    let cwd = workspace.to_string_lossy().into_owned();
+    let started = service
+        .mux
+        .start(&crate::mux::StartSpec {
+            sid: new_sid.clone(),
+            cwd: cwd.clone(),
+            cmd,
+            env,
+            mux_focus: false,
+            cols,
+            rows,
+        })
+        .map_err(BridgeService::map_mux_error)?;
+    {
+        state::save(
+            &service.state_dir,
+            &state::Record {
+                key: new_sid.clone(),
+                tool: tool.clone(),
+                cwd: cwd.clone(),
+                instance_id: instance,
+                title: original.title.clone(),
+                conversation: (!conversation.is_empty()).then(|| state::Conversation {
+                    id: conversation.clone(),
+                    provider: tool.clone(),
+                    resumable: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .map_err(|_| LocalError::internal("终端已启动，会话标识保存失败"))?;
+    }
+    let session = crate::frames::Session {
+        title: original.title,
+        conversation: original
+            .conversation
+            .filter(|c| !conversation.is_empty() && c.id == conversation),
+        id: new_sid,
+        tool: started.tool,
+        cwd: if started.cwd.is_empty() {
+            cwd
+        } else {
+            started.cwd
+        },
+        instance_id: started.instance_id,
+        backend: started.backend,
+        live: !started.dead,
+        attached_locally: started.attached_locally,
+        last_activity_unix_ms: started.last_activity_unix_ms,
+        ..Default::default()
+    };
+    Ok(crate::frames::SwitchToTerminalResponse {
+        session: Some(Box::new(session)),
+    })
+}
+
+fn resolve_handover_source(
+    agents: &Mutex<HashMap<String, ManagedAgent>>,
+    state_dir: &std::path::Path,
+    source_sid: &str,
+) -> Result<(String, String, String), LocalError> {
+    let agent = { lock(agents).get(source_sid).cloned() };
+    if let Some(agent) = agent {
+        let session = agent.agent().session();
+        return Ok((session.tool(), session.conversation_id(), session.cwd()));
+    }
+    let record = crate::state::list(state_dir)
+        .ok()
+        .and_then(|records| records.into_iter().find(|record| record.key == source_sid))
+        .ok_or_else(|| LocalError::not_found("source session workspace not found"))?;
+    Ok((record.tool, String::new(), record.cwd))
+}
+
+fn wait_writer_lock_released(state_dir: &std::path::Path, tool: &str, conversation: &str) {
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    if tool.trim().is_empty() || conversation.trim().is_empty() || state_dir.as_os_str().is_empty()
+    {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        if crate::writerlock::status(state_dir, tool, conversation)
+            != crate::writerlock::LockStatus::Active
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
+fn terminal_command(tool: &str, conversation: &str) -> (String, Vec<String>) {
+    let resume_args = |flag: &str| {
+        if conversation.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![flag.to_owned(), conversation.trim().to_owned()]
+        }
+    };
+    match tool {
+        "codex" => ("codex".to_owned(), resume_args("resume")),
+        "claude" => ("claude".to_owned(), resume_args("--resume")),
+        "pi" => ("pi".to_owned(), resume_args("--session")),
+        "omp" => ("omp".to_owned(), resume_args("--resume")),
+        other => (other.to_owned(), Vec::new()),
+    }
+}

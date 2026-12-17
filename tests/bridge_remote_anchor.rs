@@ -11,7 +11,9 @@ use sidekick_core::frames::{
     MessageAnchor, Part, ProtocolVersion, ResetReason, Role, TextPart,
 };
 use sidekick_core::history::{AnchoredPage, anchor_matches, paginate, tail_window};
-use sidekick_core::local_rpc::{LocalBackend, LocalError};
+use sidekick_core::local_rpc::{
+    AgentBackend, HistoryBackend, LocalError, SessionBackend, TerminalBackend, WorkspaceBackend,
+};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -55,7 +57,8 @@ impl ChainBackend {
     }
 }
 
-impl LocalBackend for ChainBackend {
+impl SessionBackend for ChainBackend {}
+impl HistoryBackend for ChainBackend {
     fn get_messages_page_anchored(
         &self,
         _tool: &str,
@@ -91,6 +94,9 @@ impl LocalBackend for ChainBackend {
         })
     }
 }
+impl AgentBackend for ChainBackend {}
+impl TerminalBackend for ChainBackend {}
+impl WorkspaceBackend for ChainBackend {}
 
 fn frame(id: u64, body: FrameBody) -> Frame {
     Frame {

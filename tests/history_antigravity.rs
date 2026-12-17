@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rusqlite::Connection;
+#[path = "support/sqlite.rs"]
+mod sqlite;
 use sidekick_core::frames::{Part, Role, ToolCallStatus};
 use sidekick_core::history::antigravity::{AntigravityParser, parse_antigravity_time};
 use sidekick_core::history::incremental::TranscriptCache;
@@ -39,8 +40,8 @@ fn write_transcript(root: &Path, conv_id: &str, lines: &[&str]) -> TResult {
 
 /// 按基线 `createTestAntigravityRoot` 建 summaries.db。
 fn create_summaries_db(root: &Path) -> TResult {
-    let connection = Connection::open(root.join("conversation_summaries.db"))?;
-    connection.execute_batch(
+    sqlite::apply(
+        root.join("conversation_summaries.db"),
         r#"
         PRAGMA journal_mode=WAL;
         CREATE TABLE conversation_summaries (

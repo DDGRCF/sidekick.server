@@ -8,7 +8,7 @@ use sidekick_core::config::BridgeConfig;
 use sidekick_core::frames::{
     BtwQueryRequest, ErrorCode, GetSessionConfigRequest, ListCommandsRequest,
 };
-use sidekick_core::local_rpc::LocalBackend;
+use sidekick_core::local_rpc::AgentBackend;
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 

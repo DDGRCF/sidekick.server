@@ -31,8 +31,6 @@ const SUMMARY_TAIL_BYTES: i64 = 96 * 1024;
 const LIST_MAX_SCAN_FILES: usize = 250;
 const HEADER_BYTES: i64 = 32 * 1024;
 const HEADER_LINES: usize = 10;
-/// 单行上限（基线 scanner 缓冲 16 MiB）。
-const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Codex rollout 解析器。
 #[derive(Clone, Copy, Debug, Default)]
@@ -150,14 +148,11 @@ impl CodexState {
 /// # Errors
 /// 文件读取失败时返回 `Io` 错误。
 pub fn parse_codex_file(path: &Path) -> Result<CodexParsed, HistoryError> {
-    let text = read_text_bounded(path)?;
-    let mut state = CodexState::default();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        state.consume(line)?;
+    if std::fs::metadata(path)?.len() > 4_u64 << 30 {
+        return Err(HistoryError::Parse("transcript too large".into()));
     }
+    let mut state = CodexState::default();
+    super::incremental::read_lines(path, 0, true, |line| state.consume(line))?;
     let mut parsed = state.parsed;
     if parsed.updated_ms == 0
         && let Ok(meta) = std::fs::metadata(path)
@@ -168,18 +163,6 @@ pub fn parse_codex_file(path: &Path) -> Result<CodexParsed, HistoryError> {
     }
     reconcile_tool_call_statuses(&mut parsed.msgs);
     Ok(parsed)
-}
-
-fn read_text_bounded(path: &Path) -> Result<String, HistoryError> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() > MAX_LINE_BYTES * 256 {
-        // 防御性上限：单文件超过 4 GiB 不再整份读入（列表走头/尾摘要）。
-        return Err(HistoryError::Parse(format!(
-            "transcript too large to parse at once: {}",
-            path.display()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 解析一条 `response_item`（对照 `parseCodexResponseItem`）。
@@ -627,7 +610,9 @@ fn make_handle(conv_id: &str, meta: &FileMeta, cwd: String) -> Handle {
 }
 
 impl IncrementalState for CodexState {
-    fn prepare_append(&mut self) {}
+    fn message_buffer(&mut self) -> Option<&mut Vec<Message>> {
+        Some(&mut self.parsed.msgs)
+    }
 
     fn consume(&mut self, line: &str) -> Result<(), HistoryError> {
         CodexState::consume(self, line)

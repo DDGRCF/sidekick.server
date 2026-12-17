@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::runtime::http::{HttpRequest, HttpTransport};
+use crate::net::outbound::{HttpRequest, HttpTransport};
 
 /// 认证请求超时。
 pub const HTTP_TIMEOUT_SECS: u64 = 15;

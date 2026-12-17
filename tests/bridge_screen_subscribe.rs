@@ -10,7 +10,9 @@ use sidekick_core::frames::{
     Frame, FrameBody, Hello, ProtocolVersion, Screen, SessionEventKind, Stream, SubscribeRequest,
     UnsubscribeRequest,
 };
-use sidekick_core::local_rpc::{LocalBackend, LocalError};
+use sidekick_core::local_rpc::{
+    AgentBackend, HistoryBackend, LocalError, SessionBackend, TerminalBackend, WorkspaceBackend,
+};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -34,7 +36,10 @@ impl ScreenBackend {
     }
 }
 
-impl LocalBackend for ScreenBackend {
+impl SessionBackend for ScreenBackend {}
+impl HistoryBackend for ScreenBackend {}
+impl AgentBackend for ScreenBackend {}
+impl TerminalBackend for ScreenBackend {
     fn capture_screen(&self, _id: &str, _lines: i64) -> Result<Screen, LocalError> {
         if let Ok(mut count) = self.captures.lock() {
             *count += 1;
@@ -54,6 +59,7 @@ impl LocalBackend for ScreenBackend {
         })
     }
 }
+impl WorkspaceBackend for ScreenBackend {}
 
 fn frame(id: u64, body: FrameBody) -> Frame {
     Frame {

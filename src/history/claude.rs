@@ -596,7 +596,9 @@ impl Parser for ClaudeParser {
 }
 
 impl IncrementalState for ClaudeState {
-    fn prepare_append(&mut self) {}
+    fn message_buffer(&mut self) -> Option<&mut Vec<Message>> {
+        Some(&mut self.parsed.msgs)
+    }
 
     fn consume(&mut self, line: &str) -> Result<(), HistoryError> {
         ClaudeState::consume(self, line);

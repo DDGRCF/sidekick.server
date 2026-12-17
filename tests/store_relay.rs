@@ -404,3 +404,125 @@ fn audit_events_paginate() -> TResult {
     assert_eq!(store.list_audit_events(10_000, -5)?.len(), 5);
     Ok(())
 }
+
+#[test]
+fn failed_transactions_restore_recovery_codes_and_refresh_tokens() -> TResult {
+    let (store, _) = store()?;
+    user(&store, "u1", 23)?;
+    store.enable_user_totp("u1", &["old".to_owned()])?;
+    let duplicates = ["duplicate".to_owned(), "duplicate".to_owned()];
+    assert!(matches!(
+        store.enable_user_totp("u1", &duplicates),
+        Err(StoreError::Sql(_))
+    ));
+    assert_eq!(store.list_unused_recovery_hashes("u1")?, ["old"]);
+    store.create_refresh_token("id", "u1", "family", "hash", "", 2_000_000)?;
+    assert!(matches!(
+        store.rotate_refresh_token("hash", "id", "hash2", 2_000_000),
+        Err(StoreError::Sql(_))
+    ));
+    assert_eq!(
+        store
+            .rotate_refresh_token("hash", "new-id", "hash2", 2_000_000)?
+            .2,
+        "family"
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_connections_consume_a_code_once_and_reopen() -> TResult {
+    let dir = std::env::temp_dir().join(format!("relay-sqlx-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("relay.db");
+    let open = || Store::open(&path, Arc::new(|| 100));
+    let first = open()?;
+    first.migrate()?;
+    user(&first, "u1", 1)?;
+    first.create_auth_code("only-once", "u1", 200)?;
+    let second = open()?;
+    second.migrate()?;
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let run = |store: Store| {
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            store.consume_auth_code("only-once")
+        })
+    };
+    let workers = [run(first), run(second)];
+    let mut successes = 0;
+    for worker in workers {
+        match worker.join().map_err(|_| "worker failed")? {
+            Ok(id) => {
+                assert_eq!(id, "u1");
+                successes += 1;
+            }
+            Err(StoreError::Used) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert_eq!(successes, 1);
+    let reopened = open()?;
+    reopened.migrate()?;
+    assert_eq!(
+        reopened.consume_auth_code("only-once"),
+        Err(StoreError::Used)
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn shipped_migrations_match_frozen_schema() -> TResult {
+    use sidekick_core::store::MIGRATIONS;
+    assert_eq!(
+        MIGRATIONS[0],
+        (
+            "0001_init.sql",
+            include_str!("../fixtures/migrations/0001_init.sql")
+        )
+    );
+    assert_eq!(
+        MIGRATIONS[1],
+        (
+            "0002_device_push.sql",
+            include_str!("../fixtures/migrations/0002_device_push.sql")
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_connection_returns_after_failed_claims() -> TResult {
+    let (store, _) = store()?;
+    store.create_oauth_state("race", "callback", 2_000_000)?;
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| -> TResult {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    store.consume_oauth_state("race")
+                })
+            })
+            .collect();
+        let mut accepted = 0;
+        for worker in workers {
+            match worker.join().map_err(|_| "竞争线程异常退出")? {
+                Ok(callback) => {
+                    assert_eq!(callback, "callback");
+                    accepted += 1;
+                }
+                Err(StoreError::Used) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        assert_eq!(accepted, 1, "同一授权只能成功消费一次");
+        Ok(())
+    })?;
+    store.create_oauth_state("next", "callback", 2_000_000)?;
+    assert_eq!(store.consume_oauth_state("next")?, "callback");
+    Ok(())
+}

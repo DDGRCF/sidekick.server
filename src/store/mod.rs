@@ -7,9 +7,17 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Row, params};
+use futures_executor::block_on;
+use sqlx::{
+    Connection, Row, SqliteConnection,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow},
+};
 
-mod queries;
+mod audit;
+mod devices;
+mod grants;
+mod refresh;
+mod users;
 
 /// 注入式时钟（Unix 毫秒）。
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -43,30 +51,21 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-impl From<rusqlite::Error> for StoreError {
-    fn from(error: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for StoreError {
+    fn from(error: sqlx::Error) -> Self {
         Self::Sql(error.to_string())
     }
-}
-
-fn sql<T>(value: rusqlite::Result<T>) -> Result<T, StoreError> {
-    value.map_err(StoreError::from)
-}
-
-/// 只关心「写入成功」的辅助（`execute` 的受影响行数被丢弃）。
-fn exec<T>(value: rusqlite::Result<T>) -> Result<(), StoreError> {
-    value.map(|_| ()).map_err(StoreError::from)
 }
 
 /// 迁移脚本（与基线逐字节一致，随二进制内嵌）。
 pub const MIGRATIONS: [(&str, &str); 2] = [
     (
         "0001_init.sql",
-        include_str!("../../fixtures/migrations/0001_init.sql"),
+        include_str!("../../migrations/0001_init.sql"),
     ),
     (
         "0002_device_push.sql",
-        include_str!("../../fixtures/migrations/0002_device_push.sql"),
+        include_str!("../../migrations/0002_device_push.sql"),
     ),
 ];
 
@@ -201,29 +200,70 @@ pub struct DeviceCode {
 
 /// SQLite 存储。
 pub struct Store {
-    conn: Mutex<rusqlite::Connection>,
+    conn: Mutex<Option<SqliteConnection>>,
+    available: std::sync::Condvar,
     clock: Clock,
 }
 
+// 仅在有界阻塞池中等待唯一连接，SQLx 执行期间不持有互斥锁。
+// 归还由 Drop 负责，事务回滚先于下一位调用者的查询进入 SQLite 工作队列。
+struct Lease<'a> {
+    store: &'a Store,
+    conn: Option<SqliteConnection>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        *lock(&self.store.conn) = self.conn.take();
+        self.store.available.notify_one();
+    }
+}
+
 impl Store {
+    fn run<T>(
+        &self,
+        operation: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let conn = {
+            let (mut slot, _) = self
+                .available
+                .wait_timeout_while(
+                    lock(&self.conn),
+                    std::time::Duration::from_secs(5),
+                    |slot| slot.is_none(),
+                )
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.take()
+                .ok_or_else(|| StoreError::Sql("SQLite connection busy".into()))?
+        };
+        let mut lease = Lease {
+            store: self,
+            conn: Some(conn),
+        };
+        let connection = lease
+            .conn
+            .as_mut()
+            .ok_or_else(|| StoreError::Sql("missing SQLite connection".into()))?;
+        block_on(operation(connection))
+    }
+
     /// 打开（或创建）数据库。
     ///
     /// # Errors
     /// 无法打开或初始化 PRAGMA 时返回错误。
     pub fn open(path: &Path, clock: Clock) -> Result<Self, StoreError> {
-        let conn = if path.as_os_str() == ":memory:" {
-            rusqlite::Connection::open_in_memory()
-        } else {
-            rusqlite::Connection::open(path)
-        }
-        .map_err(StoreError::from)?;
-        // WAL + busy_timeout + 外键（与基线 PRAGMA 一致）。
-        conn.busy_timeout(std::time::Duration::from_millis(5000))
-            .map_err(StoreError::from)?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "foreign_keys", "ON");
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .statement_cache_capacity(48)
+            .journal_mode(SqliteJournalMode::Wal);
+        // 同步认证服务运行在有界阻塞池，单连接只创建一个 SQLx SQLite 工作线程。
+        let conn = block_on(SqliteConnection::connect_with(&options))?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
+            available: std::sync::Condvar::new(),
             clock,
         })
     }
@@ -233,39 +273,26 @@ impl Store {
     /// # Errors
     /// 任意迁移失败时返回错误（该迁移回滚）。
     pub fn migrate(&self) -> Result<(), StoreError> {
-        let conn = lock(&self.conn);
-        sql(conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version TEXT PRIMARY KEY,
-                applied_at INTEGER NOT NULL
-            );",
-        ))?;
+        self.run(async |conn| {
+        sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)").execute(&mut *conn).await?;
         for (name, body) in MIGRATIONS {
-            let applied: i64 = sql(conn.query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
-                params![name],
-                |row| row.get(0),
-            ))?;
-            if applied > 0 {
-                continue;
+            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+            let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = ?1")
+                    .bind(name)
+                    .fetch_one(&mut *tx).await?;
+            if applied == 0 {
+                sqlx::raw_sql(body).execute(&mut *tx).await?;
+                sqlx::query(
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, ?2)",
+                    )
+                    .bind(name)
+                    .bind(self.now())
+                    .execute(&mut *tx).await?;
             }
-            let now = (self.clock)();
-            sql(conn.execute_batch("BEGIN IMMEDIATE"))?;
-            if let Err(error) = conn.execute_batch(body) {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(StoreError::from(error));
-            }
-            let recorded = conn.execute(
-                "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, ?2)",
-                params![name, now],
-            );
-            if let Err(error) = recorded {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(StoreError::from(error));
-            }
-            sql(conn.execute_batch("COMMIT"))?;
+            tx.commit().await?;
         }
         Ok(())
+        })
     }
 
     /// 当前时间（注入时钟，Unix 毫秒）。
@@ -286,10 +313,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
-fn nullable_text(row: &Row<'_>, index: usize) -> rusqlite::Result<String> {
-    Ok(row.get::<_, Option<String>>(index)?.unwrap_or_default())
+fn nullable_text(row: &SqliteRow, index: usize) -> sqlx::Result<String> {
+    Ok(row.try_get::<Option<String>, _>(index)?.unwrap_or_default())
 }
 
-fn nullable_int(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<i64>> {
-    row.get::<_, Option<i64>>(index)
+fn nullable_int(row: &SqliteRow, index: usize) -> sqlx::Result<Option<i64>> {
+    row.try_get::<Option<i64>, _>(index)
 }

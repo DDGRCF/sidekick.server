@@ -658,26 +658,23 @@ impl AcpSession {
         driver.loading_history = !resume.is_empty();
         driver.set_session_id(&resume);
         let agent = crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout);
+        let handshake = crate::runtime::handshake::Handshake::new(&agent, timeout);
         let initialize_id = agent.next_request_id();
-        if let Err(err) = agent.rpc_request(
+        handshake.request(
+            "acp initialize",
             &AcpDriver::initialize_line(&initialize_id.to_string()),
             initialize_id,
-            timeout,
-        ) {
-            agent.close("acp initialize failed");
-            return Err(err);
-        }
+        )?;
         if acp.authenticate {
             let id = agent.next_request_id();
-            if let Err(err) =
-                agent.rpc_request(&AcpDriver::authenticate_line(&id.to_string()), id, timeout)
-            {
-                agent.close("acp authenticate failed");
-                return Err(err);
-            }
+            handshake.request(
+                "acp authenticate",
+                &AcpDriver::authenticate_line(&id.to_string()),
+                id,
+            )?;
         }
         if acp.send_initialized {
-            let _ = agent.write_raw(&AcpDriver::initialized_line());
+            handshake.notify(&AcpDriver::initialized_line())?;
         }
 
         let id = agent.next_request_id();
@@ -686,20 +683,7 @@ impl AcpSession {
         } else {
             AcpDriver::session_load_line(&id.to_string(), &resume, &cwd)
         };
-        let response = match agent.rpc_request(&line, id, timeout) {
-            Ok(response) => response,
-            Err(err) => {
-                agent.close("acp session request failed");
-                return Err(err);
-            }
-        };
-        if response.get("error").is_some() {
-            agent.close("acp session request rejected");
-            return Err(crate::runtime::RuntimeError::Unsupported(format!(
-                "{} session: {}",
-                acp.tool, response["error"]
-            )));
-        }
+        let response = handshake.request("acp session", &line, id)?;
         let bound = agent.with_driver(|driver| {
             let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
             driver.loading_history = false;

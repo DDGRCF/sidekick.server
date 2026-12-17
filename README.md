@@ -16,7 +16,7 @@ ctl 支持 sessions、start、capture、input、keys、stop、status、messages�
 
 ## 技术栈
 
-固定 Rust 1.100.1 和 Edition 2024。已按阶段引入 `sha2`（SID 生成）、`serde_json`（状态 JSON 与事件尾读）、`toml`（配置）与`rustix`（文件锁和进程探测），后续按阶段验证 Tokio、Prost、Axum、rustls 和 snow。SQLite 与 TLS 后端须单独审查。详见[技术栈与依赖准入](docs/tech-stack.md)。
+固定 Rust 1.100.1 和 Edition 2024。Relay 使用 Tokio、Axum 与 Hyper，Bridge 通过 tokio-tungstenite 连接 Relay。两端共用 V3 编解码和 SQLx 0.9.0 的 SQLite 驱动，端到端加密使用 snow。第三方历史库只读，Relay 独占自己的写连接。详见[技术栈与依赖准入](docs/tech-stack.md)。
 
 ## 目录结构
 
@@ -35,14 +35,15 @@ ctl 支持 sessions、start、capture、input、keys、stop、status、messages�
 | `src/writerlock.rs` | 跨进程单写者锁（flock） |
 | `src/frames.rs` | V3 帧类型与 protobuf wire 编解码（**生成文件**，生成区禁止手改） |
 | `src/frames/validation.rs` | 手写版本与消息身份校验 |
-| `src/bridge/remote_handler/` | 每条连接的状态、订阅、取消及轮询 |
+| `src/bridge/remote_handler/` | 连接状态、订阅、通知唤醒、慢请求队列与取消 |
 | `src/runtime/response.rs` | 运行时问题、选项和答复校验 |
 | `src/relayclient/transport.rs`、`router.rs` | 出站连接、心跳和设备密文分流 |
-| `src/session.rs` | 单会话事件状态机：序号分工、草稿合并、待决请求、订阅队列 |
+| `src/session.rs` | 单会话状态与锁、事件广播和订阅快照 |
 | `src/local_rpc.rs` | 本地 Unix socket 控制面（status/list/history/messages/rpc_*） |
 | `src/history/mod.rs` | 历史层契约：`Parser`、`SummaryCache`、`Registry` 之外的纯函数（预览、时间戳、分页、注入信封清洗） |
 | `src/history/registry.rs` | 跨 Provider 聚合、TTL 缓存、游标分页、定位与分页读取 |
 | `src/history/<tool>.rs` | 单个 Provider 的解析（`codex`/`claude`/`pi`+`omp`/`grok`/`devin`/`antigravity`/`opencode`） |
+| `src/history/sqlite.rs` | SQLx 只读打开、忙等待和流式行缓冲限制 |
 | `src/history/incremental.rs` | 解析结果 LRU 缓存与增量行读取 |
 | `src/history/watch.rs` | 消息轮询订阅（Reset/增量/错误语义） |
 | `src/history/jsonl.rs`、`media.rs`、`tool_status.rs` | 共用工具：JSONL 枚举与有界读取、内联图片、工具调用状态配对 |
@@ -51,19 +52,19 @@ ctl 支持 sessions、start、capture、input、keys、stop、status、messages�
 | `src/runtime/standard.rs` | 标准库子进程实现（stdin 写、stdout/stderr 收集） |
 | `src/runtime/codex.rs`、`claude.rs`、`acp.rs` | 各协议驱动（ACP 覆盖 opencode/antigravity/devin/grok） |
 | `src/runtime/local_thinking.rs`、`local_mode.rs`、`agent_default.rs` | 本地配置读取：思考级别/默认模型、运行时模式映射、手机默认偏好计划 |
-| `src/runtime/commands.rs`、`quota*.rs`、`usage.rs`、`compact.rs`、`btw.rs`、`http.rs`、`timefmt.rs` | 命令表、额度 Provider 与缓存、用量/上下文、压缩状态机、`/btw` 旁路、curl 传输、时间格式 |
+| `src/runtime/commands.rs`、`quota*.rs`、`usage.rs`、`btw.rs`、`http.rs`、`timefmt.rs` | 命令表、额度 Provider 与缓存、用量/上下文、`/btw` 旁路、百分比换算、时间格式 |
 | `src/bridge/*.rs` | 桥接层纯逻辑：弹窗识别、散文尾部、草稿、偏好存储、串线日志、帧分派、媒体与分块上传、工作区浏览/管理/上下文/索引、PTY、凭据、交接、操作去重、ctl socket、配置桥、旁白/推送差分、会话扫描、`service_*`/`remote_*` 流程、二维码、`lease`/`rpc_socket` 辅助 |
 | `src/mux/` | 终端复用器抽象（tmux/zellij 后端） |
 | `src/agentstream/` | Agent 结构化事件翻译与五个适配器状态机 |
 | `src/auth/` | Relay 认证：JWT、令牌桶、路由表、TOTP/恢复码、HTTP 处理实体、GitHub OAuth、管理员接口 |
 | `src/noise/` | Noise 会话（XXpsk3/KK）、分块与对端公钥存储 |
 | `src/store/` | Relay SQLite 存储（迁移与全部查询） |
-| `src/relayhub/`、`src/relay/` | Relay 设备路由中心与服务骨架（HTTP + `/ws/device` 升级） |
+| `src/relayhub/`、`src/relay/` | 设备路由中心、HTTP 接入与设备连接生命周期（server.rs、device.rs） |
 | `src/relayclient/` | Bridge 出站连接状态机（线缆压缩、会话管理、退避） |
 | `src/push/` | 离线推送（端点 SSRF 校验、限流、ntfy 文案） |
-| `src/net/` | 最小 HTTP/1.1 与 RFC 6455 WebSocket（无第三方网络栈） |
+| `src/net/` | 认证请求和响应类型、出站 HTTP 传输、实验工具 HTTP 辅助函数、两端 WebSocket 上限 |
 | `src/cli/` | 两个二进制的参数解析 |
-| `tests/` | 与 `src` 一一对应的集成测试；`tests/common/` 放共享夹具 |
+| `tests/` | 与 `src` 一一对应的集成测试；`tests/support/` 放数据库和 WebSocket 夹具 |
 | `fixtures/` | 与 Go 基线逐字节一致的样本（`history/`、`sid/`、`state/`、`noise/`、`bridge/`） |
 | `docs/` | [agent-handoff.md](docs/agent-handoff.md) 剩余任务与分工、`design-v3.md` 协议决策、`migration.md` 阶段、`progress.md` 交接、`verification.md` 验收手册、`frames.md` 帧覆盖、`go-tests.md` 用例映射、`tech-stack.md` 依赖审查、`build.md` 构建与工具链 |
 | `examples/gen_frames.rs` | 帧编解码生成器（纯 Rust，`make gen-frames`；生成 `src/frames.rs`，两次生成必须稳定） |
@@ -110,3 +111,20 @@ git ls-tree -r --name-only "$BASE" -- internal/runtime
 ```
 
 基线仅用于查阅和独立对照。Rust 构建、测试、运行不能依赖 Go。实验结果只对测过的工作负载有效。
+
+### 服务端模块边界
+
+保持单 crate、两个二进制。公开 API 由模块入口导出，子模块只共享必要的父级可见项。生成的帧代码保持独立。
+
+| 目录 | 约束 |
+|---|---|
+| `src/session/` | 消息、压缩、预览、对端序号与草稿状态。由 runtime 驱动，不调用 runtime |
+| `src/local_rpc/` | 后端契约、JSON 编解码和 watch 分离，普通请求与长订阅分别控制超时 |
+| `src/bridge/service/` | 生命周期、工作区、终端、Agent 启动分开，由 BridgeService 实现五组能力 |
+| `src/auth/handlers/` | 设备、MFA、OAuth、管理端按用例分组，处理器不管理网络连接 |
+| `src/store/` | 按用户、授权、设备、审计等事务边界组织 SQLx 查询。生产迁移只读根目录 migrations，fixtures 仅供测试 |
+| `src/relay/` | 请求体预算先于缓冲，设备注册和吊销共享 Hub 锁，锁内不进行 I/O |
+
+### 能力与驱动依赖
+
+`src/local_rpc/backend.rs` 按会话、历史、配置、终端和工作区能力定义接口，入口组合这些能力。服务和模拟实现各自声明所支持的行为。`src/runtime/codex/` 分离子进程编排和事件处理，`src/runtime/usage/` 隔离各 Agent 用量解析。Relay 和会话层禁止反向依赖 Agent 驱动。Relay 账户库的 SQLx 查询通过 Store::run 借用唯一连接。等待连接上限为 5 秒，SQL 执行期间不持有互斥锁。Codex 与 ACP 的启动请求共享剩余等待时间，拒绝、超时或写入失败都会关闭子进程。

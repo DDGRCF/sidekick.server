@@ -11,7 +11,9 @@ use sidekick_core::frames::{
     MessageAnchor, Part, ProtocolVersion, Role, TextPart,
 };
 use sidekick_core::history::AnchoredPage;
-use sidekick_core::local_rpc::{LocalBackend, LocalError};
+use sidekick_core::local_rpc::{
+    AgentBackend, HistoryBackend, LocalError, SessionBackend, TerminalBackend, WorkspaceBackend,
+};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -36,7 +38,8 @@ impl BlockingBackend {
     }
 }
 
-impl LocalBackend for BlockingBackend {
+impl SessionBackend for BlockingBackend {}
+impl HistoryBackend for BlockingBackend {
     fn get_messages_page_anchored(
         &self,
         _tool: &str,
@@ -73,6 +76,9 @@ impl LocalBackend for BlockingBackend {
         })
     }
 }
+impl AgentBackend for BlockingBackend {}
+impl TerminalBackend for BlockingBackend {}
+impl WorkspaceBackend for BlockingBackend {}
 
 fn frame(id: u64, body: FrameBody) -> Frame {
     Frame {
@@ -270,7 +276,8 @@ impl ConcurrencyBackend {
     }
 }
 
-impl LocalBackend for ConcurrencyBackend {
+impl SessionBackend for ConcurrencyBackend {}
+impl HistoryBackend for ConcurrencyBackend {
     fn get_messages_page_anchored(
         &self,
         _tool: &str,
@@ -305,6 +312,9 @@ impl LocalBackend for ConcurrencyBackend {
         })
     }
 }
+impl AgentBackend for ConcurrencyBackend {}
+impl TerminalBackend for ConcurrencyBackend {}
+impl WorkspaceBackend for ConcurrencyBackend {}
 
 fn drain_until(conn: &mut RemoteConnection, dispatcher: &Dispatcher, total: usize) -> usize {
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -405,4 +415,15 @@ fn queued_history_does_not_starve_other_conversations() -> TResult {
         "独立会话不应等待前一会话解锁"
     );
     Ok(())
+}
+
+#[test]
+fn dispatcher_does_not_pin_handler_or_backend() {
+    let backend = Arc::new(BlockingBackend::new());
+    let handler = Arc::new(RemoteHandler::new("test", backend.clone()));
+    let weak = Arc::downgrade(&handler);
+    handler.ensure_dispatcher();
+    drop(handler);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&backend), 1);
 }

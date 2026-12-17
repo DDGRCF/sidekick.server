@@ -9,7 +9,7 @@ use sidekick_core::frames::{
     BrowseHostDirsRequest, ErrorCode, GetWorkspaceContextRequest, ListDirRequest, ListFilesRequest,
     OpenInNvimRequest, ReadFileRequest,
 };
-use sidekick_core::local_rpc::LocalBackend;
+use sidekick_core::local_rpc::WorkspaceBackend;
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 

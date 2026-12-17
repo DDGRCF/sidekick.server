@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use sidekick_core::bridge::service::BridgeService;
 use sidekick_core::config::BridgeConfig;
 use sidekick_core::frames::{ErrorCode, SwitchToTerminalRequest};
-use sidekick_core::local_rpc::LocalBackend;
+use sidekick_core::local_rpc::{SessionBackend, TerminalBackend};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 

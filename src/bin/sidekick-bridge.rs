@@ -89,13 +89,14 @@ fn serve_bridge(args: &[String]) -> Result<(), Box<dyn Error>> {
     install_stop_signals(Arc::clone(&server_slot));
     if let Some(relay) = relay {
         let (start, ready) = std::sync::mpsc::sync_channel(1);
-        let (stop, shutdown) = std::sync::mpsc::channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
         let worker = std::thread::Builder::new()
             .name("relay".into())
             .spawn(move || {
                 if ready.recv().is_ok() {
-                    relay.run(shutdown);
+                    return relay.run(shutdown);
                 }
+                Ok(())
             })?;
         let result = server.serve_when_ready(move || {
             let _ = start.send(());
@@ -103,7 +104,7 @@ fn serve_bridge(args: &[String]) -> Result<(), Box<dyn Error>> {
         drop(stop);
         worker
             .join()
-            .map_err(|_| std::io::Error::other("relay worker failed"))?;
+            .map_err(|_| std::io::Error::other("relay worker failed"))??;
         result?;
     } else {
         server.listen_and_serve()?;

@@ -89,6 +89,10 @@ pub enum MessageKind {
 pub trait PeerTransport: Send + Sync {
     /// 投递一条消息；返回 `false` 表示消费者已满/已断开。
     fn send(&self, kind: MessageKind, data: &[u8]) -> bool;
+    /// 转交已改写前缀的密文，实际传输层可直接持有缓冲区。
+    fn forward(&self, data: Vec<u8>) -> bool {
+        self.send(MessageKind::Binary, &data)
+    }
     /// 以给定关闭码断开连接。
     fn close(&self, code: u16, reason: &str);
 }
@@ -107,25 +111,16 @@ pub struct PeerEntry {
     pub transport: std::sync::Arc<dyn PeerTransport>,
 }
 
-/// 路由计划：锁内只计算目标与载荷，发送由调用方在锁外完成。
-pub enum RoutePlan {
-    /// 转发给在线目标。
-    Forward {
-        /// 目标连接。
-        target: std::sync::Arc<PeerEntry>,
-        /// 已改写来源前缀的帧。
-        frame: Vec<u8>,
-    },
-    /// 目标离线：给发送方一条文本提示。
-    Offline {
-        /// `peer_offline` 文本载荷（由调用方发给 `sender`）。
-        notice: Vec<u8>,
-    },
+/// 在线路由只取目标引用。未知目标由调用方释放锁后校验。
+pub(crate) enum RoutePlan {
+    Forward(std::sync::Arc<PeerEntry>),
+    Lookup(String),
 }
 
 /// 设备 id → 在线连接。
 #[derive(Default)]
 pub struct Hub {
+    handshakes: BTreeMap<String, std::sync::Arc<()>>,
     peers: BTreeMap<String, std::sync::Arc<PeerEntry>>,
 }
 
@@ -164,8 +159,28 @@ impl Hub {
         }
     }
 
+    // 同一设备的并发握手共享一次身份检查代次。吊销后旧代次永远不能注册。
+    pub(crate) fn start_handshake(&mut self, id: &str) -> std::sync::Arc<()> {
+        self.handshakes.entry(id.to_owned()).or_default().clone()
+    }
+
+    pub(crate) fn current_handshake(&self, id: &str, ticket: &std::sync::Arc<()>) -> bool {
+        self.handshakes
+            .get(id)
+            .is_some_and(|live| std::sync::Arc::ptr_eq(live, ticket))
+    }
+
+    pub(crate) fn finish_handshake(&mut self, id: &str, ticket: std::sync::Arc<()>) {
+        // 票据在锁内释放，最后一个握手总能回收表项。
+        if std::sync::Arc::strong_count(&ticket) == 2 && self.current_handshake(id, &ticket) {
+            self.handshakes.remove(id);
+        }
+        drop(ticket);
+    }
+
     /// 吊销设备：断开连接并移除登记。
     pub fn revoke_device(&mut self, device_id: &str) -> Option<std::sync::Arc<PeerEntry>> {
+        self.handshakes.remove(device_id);
         let removed = self.peers.remove(device_id);
         if let Some(entry) = &removed {
             entry.transport.close(CLOSE_REVOKED, "device revoked");
@@ -240,15 +255,10 @@ impl Hub {
         (bytes, targets)
     }
 
-    /// 锁内计算路由结果；发送由调用方在锁外完成。
-    ///
-    /// # Errors
-    /// 帧太短、目标越权（跨用户/同类设备）时返回带关闭码的错误。
-    pub fn plan_route(
+    pub(crate) fn plan_route(
         &self,
         sender: &PeerEntry,
         data: &[u8],
-        lookup_device: impl Fn(&str) -> Option<crate::store::Device>,
     ) -> Result<RoutePlan, RouteError> {
         if data.len() < 17 {
             return Err(RouteError::new(
@@ -266,16 +276,18 @@ impl Hub {
                     "unauthorized target device",
                 ));
             }
-            let mut forwarded = data.to_vec();
-            forwarded[..16].copy_from_slice(&sender.device_uuid);
-            return Ok(RoutePlan::Forward {
-                target: std::sync::Arc::clone(target),
-                frame: forwarded,
-            });
+            return Ok(RoutePlan::Forward(target.clone()));
         }
+        Ok(RoutePlan::Lookup(target_id))
+    }
 
+    pub(crate) fn offline_notice(
+        sender: &PeerEntry,
+        target_id: &str,
+        device: Option<crate::store::Device>,
+    ) -> Result<Vec<u8>, RouteError> {
         let unauthorized = || RouteError::new(CLOSE_FORBIDDEN_ROUTE, "unauthorized target device");
-        let Some(device) = lookup_device(&target_id) else {
+        let Some(device) = device else {
             return Err(unauthorized());
         };
         if device.revoked_at.is_some()
@@ -286,10 +298,10 @@ impl Hub {
         }
         let notice = serde_json::json!({ "error": "peer_offline", "to_device_id": target_id });
         let bytes = serde_json::to_vec(&notice).unwrap_or_default();
-        Ok(RoutePlan::Offline { notice: bytes })
+        Ok(bytes)
     }
 
-    /// 同步执行路由（测试与单线程调用方用）；服务端应使用 [`Hub::plan_route`]，
+    /// 同步执行路由（测试与单线程调用方用）；服务端只在锁内查找目标，
     /// 在锁外发送，避免慢设备阻塞其他连接。
     ///
     /// # Errors
@@ -300,15 +312,18 @@ impl Hub {
         data: &[u8],
         lookup_device: impl Fn(&str) -> Option<crate::store::Device>,
     ) -> Result<(), RouteError> {
-        match self.plan_route(sender, data, lookup_device)? {
-            RoutePlan::Forward { target, frame } => {
+        match self.plan_route(sender, data)? {
+            RoutePlan::Forward(target) => {
+                let mut frame = data.to_vec();
+                frame[..16].copy_from_slice(&sender.device_uuid);
                 if !target.transport.send(MessageKind::Binary, &frame) {
                     // 消费者落后：Noise 是有序 AEAD 流，丢一帧就永久失步，只能断开。
                     target.transport.close(CLOSE_BACKPRESSURE, "slow consumer");
                 }
                 Ok(())
             }
-            RoutePlan::Offline { notice } => {
+            RoutePlan::Lookup(id) => {
+                let notice = Self::offline_notice(sender, &id, lookup_device(&id))?;
                 sender.transport.send(MessageKind::Text, &notice);
                 Ok(())
             }
@@ -364,15 +379,16 @@ pub enum ControlAction {
 
 /// 16 字节 UUID → 带连字符的小写字符串（RFC 4122 文本形式）。
 pub fn uuid_from_bytes(bytes: &[u8; 16]) -> String {
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(36);
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push(DIGITS[usize::from(byte >> 4)] as char);
+        id.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    id
 }
 
 /// 带连字符的 UUID → 16 字节。
@@ -387,4 +403,20 @@ pub fn uuid_to_bytes(text: &str) -> Option<[u8; 16]> {
         out[index] = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(out)
+}
+
+#[test]
+fn revoke_invalidates_pending_registrations() {
+    let mut hub = Hub::new();
+    let old = hub.start_handshake("a");
+    let other = hub.start_handshake("b");
+    hub.revoke_device("a");
+    let new = hub.start_handshake("a");
+    assert!(!hub.current_handshake("a", &old));
+    assert!(hub.current_handshake("b", &other));
+    hub.finish_handshake("a", old);
+    assert!(hub.current_handshake("a", &new));
+    hub.finish_handshake("a", new);
+    hub.finish_handshake("b", other);
+    assert!(hub.handshakes.is_empty());
 }

@@ -1,5 +1,5 @@
 //! Pi 终端到 RPC 的单次交接。按 tmux 实例和进程核对状态，拒绝复用过期历史。
-use super::{BridgeService, LocalBackend, LocalError, Session, random_instance_hex};
+use super::{BridgeService, LocalError, Session, SessionBackend, random_instance_hex};
 use crate::mux::Backend;
 use std::path::PathBuf;
 

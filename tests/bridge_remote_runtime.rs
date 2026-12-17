@@ -12,7 +12,9 @@ use sidekick_core::frames::{
     ListCommandsResponse, ListSessionsRequest, ProtocolVersion, QuotaInfo, RuntimeMode,
     SessionConfig, SetAgentDefaultRequest, SetSessionConfigRequest, SlashCommand,
 };
-use sidekick_core::local_rpc::{LocalBackend, LocalError};
+use sidekick_core::local_rpc::{
+    AgentBackend, HistoryBackend, LocalError, SessionBackend, TerminalBackend, WorkspaceBackend,
+};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -29,7 +31,13 @@ impl RuntimeBackend {
     }
 }
 
-impl LocalBackend for RuntimeBackend {
+impl SessionBackend for RuntimeBackend {
+    fn list_sessions(&self) -> Result<Vec<sidekick_core::frames::Session>, LocalError> {
+        Ok(Vec::new())
+    }
+}
+impl HistoryBackend for RuntimeBackend {}
+impl AgentBackend for RuntimeBackend {
     fn session_config(&self, id: &str) -> Result<SessionConfig, LocalError> {
         self.record(&format!("session_config:{id}"));
         if id != "s1" {
@@ -42,7 +50,6 @@ impl LocalBackend for RuntimeBackend {
             ..Default::default()
         })
     }
-
     fn set_session_config(
         &self,
         id: &str,
@@ -62,7 +69,6 @@ impl LocalBackend for RuntimeBackend {
             ..Default::default()
         })
     }
-
     fn list_commands(
         &self,
         request: &ListCommandsRequest,
@@ -74,7 +80,6 @@ impl LocalBackend for RuntimeBackend {
             ..Default::default()
         }])
     }
-
     fn btw_query(&self, request: &BtwQueryRequest) -> Result<BtwQueryResponse, LocalError> {
         self.record(&format!("btw_query:{}", request.question));
         if request.question.trim().is_empty() {
@@ -86,12 +91,10 @@ impl LocalBackend for RuntimeBackend {
             tool: "codex".to_owned(),
         })
     }
-
     fn compact_session(&self, id: &str, instructions: &str) -> Result<(bool, String), LocalError> {
         self.record(&format!("compact:{id}:{instructions}"));
         Ok((true, "压缩已开始".to_owned()))
     }
-
     fn agent_default(&self, tool: &str) -> Result<AgentDefaultResponse, LocalError> {
         self.record(&format!("agent_default:{tool}"));
         Ok(AgentDefaultResponse {
@@ -102,7 +105,6 @@ impl LocalBackend for RuntimeBackend {
             })),
         })
     }
-
     fn set_agent_default(
         &self,
         tool: &str,
@@ -118,12 +120,16 @@ impl LocalBackend for RuntimeBackend {
             })),
         })
     }
-
     fn clear_agent_default(&self, tool: &str) -> Result<(), LocalError> {
         self.record(&format!("clear_agent_default:{tool}"));
         Ok(())
     }
-
+    fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
+        self.record("tool_quotas");
+        vec![("codex".to_owned(), QuotaInfo::default())]
+    }
+}
+impl TerminalBackend for RuntimeBackend {
     fn pty_write(&self, id: &str, data: &[u8]) -> Result<(), LocalError> {
         self.record(&format!("pty_write:{id}:{}", data.len()));
         if data
@@ -136,12 +142,25 @@ impl LocalBackend for RuntimeBackend {
         }
         Ok(())
     }
-
     fn pty_resize(&self, id: &str, cols: u32, rows: u32, force: bool) -> Result<(), LocalError> {
         self.record(&format!("pty_resize:{id}:{cols}:{rows}:{force}"));
         Ok(())
     }
-
+    fn switch_to_terminal(
+        &self,
+        request: &sidekick_core::frames::SwitchToTerminalRequest,
+    ) -> Result<sidekick_core::frames::SwitchToTerminalResponse, LocalError> {
+        self.record(&format!("switch_terminal:{}", request.session_id));
+        Ok(sidekick_core::frames::SwitchToTerminalResponse {
+            session: Some(Box::new(sidekick_core::frames::Session {
+                id: request.session_id.clone(),
+                live: true,
+                ..Default::default()
+            })),
+        })
+    }
+}
+impl WorkspaceBackend for RuntimeBackend {
     fn list_dir(
         &self,
         request: &sidekick_core::frames::ListDirRequest,
@@ -159,7 +178,6 @@ impl LocalBackend for RuntimeBackend {
             truncated: false,
         })
     }
-
     fn read_file(
         &self,
         request: &sidekick_core::frames::ReadFileRequest,
@@ -174,7 +192,6 @@ impl LocalBackend for RuntimeBackend {
             ..Default::default()
         })
     }
-
     fn list_files(
         &self,
         request: &sidekick_core::frames::ListFilesRequest,
@@ -190,7 +207,6 @@ impl LocalBackend for RuntimeBackend {
             truncated: false,
         })
     }
-
     fn get_workspace_context(
         &self,
         request: &sidekick_core::frames::GetWorkspaceContextRequest,
@@ -202,7 +218,6 @@ impl LocalBackend for RuntimeBackend {
             ..Default::default()
         })
     }
-
     fn browse_host_dirs(
         &self,
         request: &sidekick_core::frames::BrowseHostDirsRequest,
@@ -224,7 +239,6 @@ impl LocalBackend for RuntimeBackend {
             ..Default::default()
         })
     }
-
     fn open_in_nvim(
         &self,
         request: &sidekick_core::frames::OpenInNvimRequest,
@@ -236,29 +250,6 @@ impl LocalBackend for RuntimeBackend {
             resume_command: "codex resume conv-1".to_owned(),
             message: String::new(),
         })
-    }
-
-    fn switch_to_terminal(
-        &self,
-        request: &sidekick_core::frames::SwitchToTerminalRequest,
-    ) -> Result<sidekick_core::frames::SwitchToTerminalResponse, LocalError> {
-        self.record(&format!("switch_terminal:{}", request.session_id));
-        Ok(sidekick_core::frames::SwitchToTerminalResponse {
-            session: Some(Box::new(sidekick_core::frames::Session {
-                id: request.session_id.clone(),
-                live: true,
-                ..Default::default()
-            })),
-        })
-    }
-
-    fn tool_quotas(&self) -> Vec<(String, QuotaInfo)> {
-        self.record("tool_quotas");
-        vec![("codex".to_owned(), QuotaInfo::default())]
-    }
-
-    fn list_sessions(&self) -> Result<Vec<sidekick_core::frames::Session>, LocalError> {
-        Ok(Vec::new())
     }
 }
 

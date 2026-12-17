@@ -68,7 +68,7 @@ impl BridgeService {
 }
 
 fn fetch(tool: &str, agent: &AgentSession, now: i64) -> Option<QuotaInfo> {
-    let http = crate::runtime::http::CurlTransport::default();
+    let http = crate::net::outbound::CurlTransport::default();
     match tool {
         "codex" => crate::runtime::codex::read_account_quota(agent, now),
         "claude" => crate::runtime::quota_claude::observe(&http, &providers::default_home(), now),

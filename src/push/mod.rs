@@ -45,8 +45,8 @@ pub struct Notification {
 
 impl PushRequest {
     /// 转为通用 HTTP 传输请求（8 秒超时、响应体上限 4 KiB）。
-    pub fn to_http_request(&self) -> crate::runtime::http::HttpRequest {
-        crate::runtime::http::HttpRequest {
+    pub fn to_http_request(&self) -> crate::net::outbound::HttpRequest {
+        crate::net::outbound::HttpRequest {
             method: self.method.clone(),
             url: self.url.clone(),
             headers: self.headers.clone(),
@@ -63,7 +63,7 @@ impl PushRequest {
 /// 传输失败或响应状态码非 2xx 时返回错误描述。
 pub fn deliver<F>(transport: &F, request: &PushRequest) -> Result<(), String>
 where
-    F: Fn(&crate::runtime::http::HttpRequest) -> Result<crate::runtime::http::HttpResponse, String>,
+    F: Fn(&crate::net::outbound::HttpRequest) -> Result<crate::net::outbound::HttpResponse, String>,
 {
     let response = transport(&request.to_http_request())?;
     if !(200..300).contains(&response.status) {

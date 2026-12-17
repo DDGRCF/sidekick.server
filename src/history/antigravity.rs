@@ -8,9 +8,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, params};
+use super::sqlite::open_ro;
+use futures_executor::block_on;
+use futures_util::TryStreamExt;
 use serde_json::Value;
 
 use crate::frames::{
@@ -23,24 +24,9 @@ use crate::history::{
     json_string, last_preview, parse_timestamp, preview, truncate_output,
 };
 
-/// 只读打开时的 busy timeout（与基线一致）。
-const BUSY_TIMEOUT_MS: u64 = 3_000;
-
 /// Antigravity CLI 解析器。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AntigravityParser;
-
-fn open_ro(path: &Path) -> Result<Connection, HistoryError> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(|err| HistoryError::Storage(format!("open {}: {err}", path.display())))?;
-    connection
-        .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-        .map_err(|err| HistoryError::Storage(format!("busy timeout: {err}")))?;
-    Ok(connection)
-}
 
 /// 会话 id 必须是单层目录名。
 fn safe_conv_id(conv_id: &str) -> bool {
@@ -448,8 +434,6 @@ impl AntigravityState {
 }
 
 impl IncrementalState for AntigravityState {
-    fn prepare_append(&mut self) {}
-
     fn consume(&mut self, line: &str) -> Result<(), HistoryError> {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             return Ok(());
@@ -491,10 +475,9 @@ fn query_summaries(root: &Path) -> Result<Option<Vec<SummaryRow>>, HistoryError>
     if !db_path.exists() {
         return Ok(None);
     }
-    let connection = open_ro(&db_path)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT conversation_id,
+    let mut connection = open_ro(&db_path)?;
+    let mut rows = sqlx::query_as::<_, (String, String, String, i64, String, String, String)>(
+        "SELECT conversation_id,
                     COALESCE(title, ''),
                     COALESCE(preview, ''),
                     COALESCE(step_count, 0),
@@ -503,40 +486,12 @@ fn query_summaries(root: &Path) -> Result<Option<Vec<SummaryRow>>, HistoryError>
                     COALESCE(parent_conversation_id, '')
              FROM conversation_summaries
              ORDER BY last_modified_time DESC",
-        )
-        .map_err(|err| HistoryError::Storage(format!("prepare summaries: {err}")))?;
-    let mut rows = statement
-        .query([])
-        .map_err(|err| HistoryError::Storage(format!("query summaries: {err}")))?;
+    )
+    .fetch(&mut connection);
     let mut out = Vec::new();
-    loop {
-        let row = rows
-            .next()
-            .map_err(|err| HistoryError::Storage(format!("read summaries: {err}")))?;
-        let Some(row) = row else {
-            break;
-        };
-        let id: String = row
-            .get(0)
-            .map_err(|err| HistoryError::Storage(format!("id: {err}")))?;
-        let title: String = row
-            .get(1)
-            .map_err(|err| HistoryError::Storage(format!("title: {err}")))?;
-        let preview_text: String = row
-            .get(2)
-            .map_err(|err| HistoryError::Storage(format!("preview: {err}")))?;
-        let step_count: i64 = row
-            .get(3)
-            .map_err(|err| HistoryError::Storage(format!("step_count: {err}")))?;
-        let modified: String = row
-            .get(4)
-            .map_err(|err| HistoryError::Storage(format!("last_modified_time: {err}")))?;
-        let uris: String = row
-            .get(5)
-            .map_err(|err| HistoryError::Storage(format!("workspace_uris: {err}")))?;
-        let parent_id: String = row
-            .get(6)
-            .map_err(|err| HistoryError::Storage(format!("parent: {err}")))?;
+    while let Some((id, title, preview_text, step_count, modified, uris, parent_id)) =
+        block_on(rows.try_next())?
+    {
         out.push(SummaryRow {
             id,
             title,
@@ -555,24 +510,19 @@ fn query_workspace_uri(root: &Path, conv_id: &str) -> String {
     if !db_path.exists() {
         return String::new();
     }
-    let Ok(connection) = open_ro(&db_path) else {
+    let Ok(mut connection) = open_ro(&db_path) else {
         return String::new();
     };
-    let mut statement = match connection.prepare(
-        "SELECT COALESCE(workspace_uris, '') FROM conversation_summaries
+    let Ok(Some(uris)) = block_on(
+        sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(workspace_uris, '') FROM conversation_summaries
          WHERE conversation_id = ?1 LIMIT 1",
-    ) {
-        Ok(statement) => statement,
-        Err(_) => return String::new(),
-    };
-    let mut rows = match statement.query(params![conv_id]) {
-        Ok(rows) => rows,
-        Err(_) => return String::new(),
-    };
-    let Ok(Some(row)) = rows.next() else {
+        )
+        .bind(conv_id)
+        .fetch_optional(&mut connection),
+    ) else {
         return String::new();
     };
-    let uris: String = row.get(0).unwrap_or_default();
     parse_workspace_uri(&uris)
 }
 

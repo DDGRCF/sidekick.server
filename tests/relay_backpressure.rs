@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::SigningKey;
 use sidekick_core::auth::handlers::AuthServer;
 use sidekick_core::config::{RelayConfig, default_relay_config};
-use sidekick_core::net::ws::{Opcode, WsFrame, accept_key, decode_frame, encode_frame};
+#[path = "support/ws.rs"]
+mod ws;
 use sidekick_core::relay::server::{RelayLimits, RelayState};
 use sidekick_core::relayhub::uuid_from_bytes;
 use sidekick_core::store::{Device, Store};
+use ws::{Opcode, WsFrame, accept_key, decode_frame, encode_frame};
 
 type TResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -293,5 +295,173 @@ fn shutdown_stops_accepting_and_frees_port() -> TResult {
     let rebound = TcpListener::bind(addr);
     assert!(rebound.is_ok(), "关闭后应能重新绑定同一端口: {rebound:?}");
     drop(rebound);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_handshakes_share_workers_and_shutdown_promptly() -> TResult {
+    let relay = start_relay(RelayLimits::default())?;
+    let threads = || std::fs::read_dir("/proc/self/task").map(|entries| entries.count());
+    let before = threads()?;
+    let sockets = (0..64)
+        .map(|_| TcpStream::connect(relay.addr))
+        .collect::<Result<Vec<_>, _>>()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while relay.state.connection_count() < sockets.len() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(relay.state.connection_count(), sockets.len());
+    let after = threads()?;
+    eprintln!("idle={} threads={before}->{after}", sockets.len());
+    assert!(after <= before + 8, "空闲握手不应各占一个线程");
+    let start = Instant::now();
+    relay.state.shutdown();
+    relay
+        .listener_thread
+        .join()
+        .map_err(|_| "serve 线程 panic")??;
+    assert_eq!(relay.state.connection_count(), 0);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(sockets);
+    Ok(())
+}
+
+#[test]
+fn ordered_relay_roundtrips() -> TResult {
+    let relay = start_relay(RelayLimits::default())?;
+    let start = Instant::now();
+    let mut bridge = WsClient::connect(relay.addr, &relay.bridge_token)?;
+    handshake(&mut bridge, &BRIDGE_UUID, "bridge")?;
+    let mut phone = WsClient::connect(relay.addr, &relay.phone_token)?;
+    handshake(&mut phone, &PHONE_UUID, "phone")?;
+    assert_eq!(
+        bridge.read_frame()?.ok_or("missing status")?.opcode,
+        Opcode::Text
+    );
+    eprintln!("connect_us={}", start.elapsed().as_micros());
+    for size in [512, 65536] {
+        let mut payload = vec![0; size];
+        payload[..16].copy_from_slice(&PHONE_UUID);
+        let mut samples = Vec::new();
+        for seq in 0u32..200 {
+            payload[16..20].copy_from_slice(&seq.to_be_bytes());
+            let start = Instant::now();
+            bridge.send(Opcode::Binary, &payload)?;
+            let frame = phone.read_frame()?.ok_or("lost request")?;
+            assert_eq!(&frame.payload[..16], &BRIDGE_UUID);
+            phone.send(Opcode::Binary, &frame.payload)?;
+            assert_eq!(bridge.read_frame()?.ok_or("lost reply")?.payload, payload);
+            samples.push(start.elapsed().as_micros());
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "bytes={size} p50_us={} p95_us={}",
+            samples[99], samples[189]
+        );
+    }
+    relay.state.shutdown();
+    relay.listener_thread.join().map_err(|_| "serve failed")??;
+    Ok(())
+}
+
+#[test]
+fn bridge_and_relay_deliver_encrypted_worker_result_without_another_request() -> TResult {
+    use sidekick_core::{
+        bridge::{creds, remote_handler::RemoteHandler},
+        frames::{Frame, FrameBody, Hello, ProtocolVersion},
+        local_rpc::{
+            AgentBackend, HistoryBackend, SessionBackend, TerminalBackend, WorkspaceBackend,
+        },
+        noise::{peers::PeerStore, session::Session},
+        relayclient::{compress::unmarshal_frame_wire, transport::RelayClient},
+    };
+    struct Backend;
+    impl SessionBackend for Backend {}
+    impl HistoryBackend for Backend {}
+    impl AgentBackend for Backend {}
+    impl TerminalBackend for Backend {}
+    impl WorkspaceBackend for Backend {}
+
+    let relay = start_relay(RelayLimits::default())?;
+    let mut phone = WsClient::connect(relay.addr, &relay.phone_token)?;
+    handshake(&mut phone, &PHONE_UUID, "phone")?;
+    let dir = std::env::temp_dir().join(format!(
+        "relay-kk-{}-{}",
+        std::process::id(),
+        relay.addr.port()
+    ));
+    std::fs::create_dir(&dir)?;
+    let url = format!("ws://{}", relay.addr);
+    let bridge_key = creds::load_or_create_identity(&dir.join("identity.key"))?;
+    let phone_key = creds::load_or_create_identity(&dir.join("test-phone.key"))?;
+    creds::save_device(
+        &dir,
+        &creds::DeviceRecord {
+            device_id: uuid_from_bytes(&BRIDGE_UUID),
+            device_name: "lab".into(),
+            relay_url: url.clone(),
+            pubkey: bridge_key.pubkey_base64(),
+        },
+    )?;
+    creds::save_credentials(
+        &dir,
+        &creds::Credentials {
+            access_token: relay.bridge_token.clone(),
+            ..Default::default()
+        },
+    )?;
+    PeerStore::load(Some(&dir.join("peers.json")))?
+        .pin(&uuid_from_bytes(&PHONE_UUID), &phone_key.public_bytes())?;
+    let handler = Arc::new(RemoteHandler::new("test", Arc::new(Backend)));
+    let bridge = RelayClient::load(dir.clone(), &url, handler)?;
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    let worker = std::thread::spawn(move || bridge.run(rx));
+    let status = phone.read_frame()?.ok_or("missing online event")?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&status.payload)?["online"],
+        true
+    );
+    let session = Session::new_kk(true, &phone_key.private_bytes(), &bridge_key.public_bytes())?;
+    let (hello, _) = session.write_handshake(&[])?;
+    phone.send(Opcode::Binary, &[BRIDGE_UUID.as_slice(), &hello].concat())?;
+    let ack = phone.read_frame()?.ok_or("missing KK")?;
+    assert_eq!(&ack.payload[..16], &BRIDGE_UUID);
+    assert!(session.read_handshake(&ack.payload[16..])?.1);
+    let bodies = [
+        FrameBody::Hello(Hello {
+            agent: "test".into(),
+            capabilities: vec!["chat_identity_v2".into()],
+            ..Default::default()
+        }),
+        FrameBody::ListSessions(sidekick_core::frames::ListSessionsRequest { quotas_only: true }),
+    ];
+    for (index, body) in bodies.into_iter().enumerate() {
+        let id = index as u64 + 1;
+        let request = Frame {
+            version: ProtocolVersion::V3,
+            id,
+            reply_to: 0,
+            body: Some(body),
+        };
+        for packet in session.encrypt_frame(&request.encode())? {
+            phone.send(Opcode::Binary, &[BRIDGE_UUID.as_slice(), &packet].concat())?;
+        }
+        let response = phone.read_frame()?.ok_or("missing reply")?;
+        let raw = session
+            .decrypt_chunk(&response.payload[16..])?
+            .ok_or("partial reply")?;
+        let frame = unmarshal_frame_wire(&raw)?;
+        assert_eq!(frame.reply_to, id);
+        assert!(matches!(
+            (id, frame.body),
+            (1, Some(FrameBody::Hello(_))) | (2, Some(FrameBody::Sessions(_)))
+        ));
+    }
+    drop(stop);
+    worker.join().map_err(|_| "bridge failed")??;
+    relay.state.shutdown();
+    relay.listener_thread.join().map_err(|_| "relay failed")??;
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

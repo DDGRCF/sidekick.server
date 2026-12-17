@@ -20,6 +20,7 @@ pub mod jsonl;
 pub mod media;
 pub mod opencode;
 pub mod registry;
+mod sqlite;
 pub mod tool_status;
 pub mod tree;
 pub mod watch;

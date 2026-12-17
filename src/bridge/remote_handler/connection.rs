@@ -122,6 +122,11 @@ impl RemoteConnection {
                     .find(|s| s.session_id == subscribe.session_id);
                 match self.handler.subscribe(&self.peer_id, subscribe, existing) {
                     Ok(subscription) => {
+                        if let Some(dispatcher) = self.handler.dispatcher() {
+                            subscription
+                                .subscription
+                                .wake_relay(dispatcher.ready.clone());
+                        }
                         self.subscriptions
                             .retain(|s| s.session_id != subscribe.session_id);
                         self.subscriptions.push_back(subscription);
@@ -144,13 +149,12 @@ impl RemoteConnection {
                 if crate::bridge::remote_handler::dispatch::is_slow(body)
                     && let Some(dispatcher) = self.handler.dispatcher()
                 {
-                    return match dispatcher.submit(&self.peer_id, request.clone()) {
+                    let reply_to = request.id;
+                    return match dispatcher.submit(&self.peer_id, request) {
                         Ok(()) => None,
-                        Err(error) => Some(self.handler.error(
-                            request.id,
-                            error.code(),
-                            error.message(),
-                        )),
+                        Err(error) => {
+                            Some(self.handler.error(reply_to, error.code(), error.message()))
+                        }
                     };
                 }
                 self.handler.process(&self.peer_id, request)
@@ -168,8 +172,8 @@ impl RemoteConnection {
         self.outbox.push_back(frame);
     }
 
-    pub(crate) fn has_subscriptions(&self) -> bool {
-        !self.subscriptions.is_empty() || !self.screens.is_empty() || !self.ptys.is_empty()
+    pub(crate) fn samples_terminal(&self) -> bool {
+        !self.screens.is_empty() || !self.ptys.is_empty()
     }
 
     /// 轮询 PTY 订阅：读到数据即发 `PtyOutput`，读失败丢弃该订阅。

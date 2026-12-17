@@ -148,7 +148,12 @@ impl ChildProcess for StdChild {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(RuntimeError::Closed);
         };
-        write_line(stdin, line)
+        // 半行写入失败后不可重用协议管道。关闭进程组，唤醒 stdout 读线程。
+        if let Err(error) = write_with_deadline(stdin, line, Duration::from_secs(5)) {
+            let _ = self.kill();
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     fn kill(&mut self) -> Result<(), RuntimeError> {
@@ -223,5 +228,45 @@ pub fn write_line<W: Write>(writer: &mut W, line: &str) -> Result<(), RuntimeErr
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()?;
+    Ok(())
+}
+
+/// 非阻塞管道在写满时等候可写，整行共用一个截止时间。
+fn write_with_deadline(
+    stdin: &mut ChildStdin,
+    line: &str,
+    budget: Duration,
+) -> std::io::Result<()> {
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    };
+    use std::io::ErrorKind;
+    let flags = fcntl_getfl(&*stdin)?;
+    if !flags.contains(OFlags::NONBLOCK) {
+        fcntl_setfl(&*stdin, flags | OFlags::NONBLOCK)?;
+    }
+    let deadline = Instant::now() + budget;
+    for mut remaining in [line.as_bytes(), b"\n"] {
+        while !remaining.is_empty() {
+            let wait = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(ErrorKind::TimedOut)?;
+            match stdin.write(remaining) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => remaining = &remaining[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let time = Timespec::try_from(wait).map_err(|_| ErrorKind::InvalidInput)?;
+                    match poll(&mut [PollFd::new(&*stdin, PollFlags::OUT)], Some(&time)) {
+                        Ok(0) => return Err(ErrorKind::TimedOut.into()),
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     Ok(())
 }

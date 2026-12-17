@@ -97,8 +97,8 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 
 复现：`Router::binary` 在 Relay 读循环里直接调用 `RemoteConnection::process_request` → `BridgeService`，磁盘解析、启动握手的同步子进程（最多 30 s）会占住整条 WS 读循环，同一连接上的心跳与其他设备的事件一起停摆。
 
-- **不在读循环里做慢操作**：`RemoteConnection::process_request` 只做帧校验、请求号递增与快帧（Hello/Ack/Presence/Unsubscribe/Keys/PtyWrite/RespondRuntimeRequest 等）。慢帧（`GetMessages`、`ListHistory`、`GetMedia`、文件/工作区读取、`StartSession`、`HandoverSession`、`CompactSession`、`BtwQuery`、`ListCommands`）进入每连接的 dispatch 队列，`process_request` 立即返回 `None`。
-- **单一写者**：只有读循环线程写 `WsStream`。worker 不持 WS，结果通过 `(连接实例键, request_id)` 结果表回到读循环，由读循环转成响应帧发送。连接实例键沿用 `peer_id#N`，旧实例的结果在键不匹配时丢弃，不会送入新连接。
+- **不在读循环里做慢操作**：`RemoteConnection::process_request` 只做帧校验、请求号递增与快帧（Hello/Ack/Presence/Unsubscribe/Keys/PtyWrite 等）。慢帧（`RespondRuntimeRequest`、`GetMessages`、`ListHistory`、`GetMedia`、文件/工作区读取、`StartSession`、`HandoverSession`、`CompactSession`、`BtwQuery`、`ListCommands`）进入每连接的 dispatch 队列，`process_request` 立即返回 `None`。
+- Bridge 的 Tokio 任务独占 WebSocket。慢任务通过连接实例和请求编号归还结果，用 Notify 唤醒同一个写者。实例编号在重连后更新，旧结果不得进入新连接。
 - **有界队列与截止时间**：队列按条数与字节数双重上限（16 条 / 1 MiB，超出返回 `UNAVAILABLE`「request queue full」）；每个慢请求按 `frame_timeout` 取截止时间（120 s / 30 s），到点由读循环回 `Error(TimedOut)`，worker 完成后若已过期或已取消则丢弃结果。
 - **取消与生命周期**：断开连接把该实例未完成的请求标记取消（worker 开始前与完成回送时各检查一次）；已启动的可恢复会话仍归 `BridgeService` 所有，不随连接丢失而杀进程。同会话写操作保持有序：同一连接的慢请求串行（按入队顺序），跨会话并行。
 - **心跳**：读循环保持 20 s 主动 ping、55 s 无入站判定超时；慢请求不再影响心跳与其他设备的事件投递。
@@ -129,11 +129,11 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 
 复现：`Hub::broadcast_status` 与 `route_binary` 在 `Mutex<Hub>` 内直接调用 `transport.send`，慢设备的写阻塞会占住锁，其他设备的路由与广播一起停摆；服务端没有主动心跳、没有写队列上限，进程也没有退出路径。
 
-- **锁内只取句柄**：`Hub::status_broadcast` 返回 `(载荷, 目标列表)`，`Hub::plan_route` 返回 `Forward{目标,帧}`/`Offline{提示}`；发送全部在读循环的锁外完成，慢设备不影响其他连接。`route_binary` 保留为单线程便捷入口，测试直接覆盖 4429 路径。
-- **有界写队列**：每连接一个写线程与 `SyncSender` 队列（默认 256 条），`send` 不阻塞；队列满（`try_send` Full）或连接已关闭时按 `CLOSE_BACKPRESSURE=4429` 标记关闭，写失败按 `1001`。写线程在退出前尽力发出关闭帧（`write_timeout` 默认 5 s）。
-- **服务端心跳**：20 s 主动 `ping`，55 s 无入站关闭为 `1001 idle timeout`；读循环按 200 ms 轮询，兼顾心跳精度与退出延迟。参数由 `RelayLimits` 注入（测试用小值）。
-- **退出**：`RelayState::shutdown` 置位后 `serve` 停止接入（nonblocking accept + 20 ms 轮询），连接线程在一个读轮询周期内以 `1001 server shutting down` 关闭，`wait_idle(5 s)` 等待线程退出，端口立即可复用。
-- **验收**：`tests/relay_backpressure.rs` 覆盖「对端断开后正常设备不阻塞且收到 `peer_offline`」「替换连接后旧连接退出不误删新连接」「shutdown 后连接线程清零且端口可重绑」；慢消费者 4429 由 `tests/relayhub_routing.rs` 的记录型传输覆盖。
+- Hub 在锁内只查目标并校验权限。在线设备的帧在锁外重写前 16 字节，转移缓冲区所有权。未命中时在阻塞池查询 SQLite，验证同用户、异类设备且未吊销后才返回离线通知。
+- 每个连接使用 Tokio 有界队列，默认 256 条，排队和写入合计最多 4 MiB 载荷。超限标记 4429 并唤醒写者，关闭通知不占数据队列。写超时默认 5 秒，失败后释放连接。禁止跳过有序密文继续转发。
+- 心跳和空闲由独立时限驱动。每 20 秒主动发送心跳，55 秒未收到入站消息则以 1001 关闭。HTTP 阶段最多 30 秒，L1 最多 60 秒。每帧与重组后的消息均限 128 KiB，读缓冲初始 8 KiB。
+- HTTP 接入、升级与设备任务共用同一个连接许可，总数上限 1024。阻塞任务最多 16 个在途、4 个并行。连接退出释放许可，服务停止接入后最多等待 5 秒，随后运行时最多等阻塞任务 1 秒。
+- **验收**：`tests/relay_backpressure.rs` 覆盖「对端断开后正常设备不阻塞且收到 `peer_offline`」「替换连接后旧连接退出不误删新连接」「shutdown 后连接数清零且端口可重绑」；慢消费者 4429 由 `tests/relayhub_routing.rs` 的记录型传输覆盖。
 - **未测**：真实慢读客户端（TCP 接收缓冲耗尽）未做端到端压力验证；WSS/TLS 与多用户并发未覆盖。
 
 ## C2 远端运行时接线
@@ -208,7 +208,7 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 
 复现：`sidekick-relay` 进程没有信号处理，SIGTERM 直接终止进程，既不停止接入也不等待连接收尾；bridge 的 ctl stop 有路径，但外部信号无效。
 
-- **relay**：SIGINT/SIGTERM 经 `signal-hook` 转到 `RelayState::shutdown()`；`serve` 停止 nonblocking accept、连接在 200 ms 读轮询内以 `1001 server shutting down` 关闭，`wait_idle(5 s)` 后进程正常退出（退出码 0）。
+- Relay 收到 SIGINT 或 SIGTERM 后通过 watch 广播停止，所有处于 HTTP、L1 和已登记状态的连接都能收到。已升级连接尽力发送 1001。详见 B3。
 - **bridge**：信号转到 `SocketServer::close()`，主线程的本地 socket 服务返回后 drop stop 通道，relay worker 退出；与 `ctl stop` 走同一收尾路径。
 - **依赖**：新增 `signal-hook =0.3.18`（仅二进制用，库层不依赖），审查记录见 [依赖准入](tech-stack.md#d1-signal-hook-依赖审查2026-12-15)。
 - **验收**：`tests/relay_signal.rs` 启动真实 relay 进程、等端口可用后 `kill -TERM`，断言 10 s 内以 0 退出。
@@ -317,7 +317,7 @@ Bridge 按活跃会话已用消息、订阅队列和在途恢复预留量做启�
 
 ### 会话进入与消息延迟
 
-旧实现无订阅时等待网络输入最多 500 毫秒，异步完成的历史页也会等待。按在途请求、事件积压、订阅、空闲区分等待时间。单次每个对端最多发出 12 帧或累计达到 256 KiB 密文后让出，保留单写者和轮转。工作线程在队列锁内领取第一个可运行的任务并占用顺序键，同键请求不能堵住其它会话。连接析构回收排队字节、待发结果和未完成额度，已执行的任务仅在原请求仍有效时允许回送。
+旧实现无订阅时等待网络输入最多 500 毫秒，异步完成的历史页也会等待。当前通过通知唤醒并按最早请求截止时间检查超时，只有终端与屏幕订阅保留 40 毫秒采样。单次每个对端最多发出 12 帧或累计达到 256 KiB 密文后让出，保留单写者和轮转。工作线程在队列锁内领取第一个可运行的任务并占用顺序键，同键请求不能堵住其它会话。连接析构回收排队字节、待发结果和未完成额度，已执行的任务仅在原请求仍有效时允许回送。
 
 Android 前台订阅和首屏历史并行，历史晚到时沿用 Room 的锚点检查及仅补空缺策略。首个正文和思考片段立即显示，后续增量沿用时间窗口。
 
@@ -383,3 +383,24 @@ V3 90/91 为 AgentMaintenanceRequest 和 AgentMaintenanceResponse。由已配对
 ### Codex 模型目录和轮次配置
 
 b46652a 的驱动没有 model/list，配置仅写会话快照。隔离空目录下对已安装的 Codex app-server 请求两条目录，返回两项并带有 nextCursor。由 CodexSession 在后台按会话分页获取可见模型，单次最多八页、共八秒、512 项。只发布完整目录，失败后允许限频重试，关闭时停止。不扫描账户文件，不合并不同账号的结果。切换时验证目录，更新模型对应的推理选项。显式选择随下一次 turn/start 发送，包括压缩后的输入和新轮次问答。已有轮次的 turn/steer 不携带配置。
+
+## 2026-12-17 异步传输改造
+
+以 da7f404 的 V3、L1、Noise 和设备权限为不变边界。先用 64 个停在 HTTP 头阶段的连接验证线程数，再用配对模拟设备双向往返 512 B 和 64 KiB，逐条核对来源、顺序与载荷。旧版增加 64 个线程。以下设计替代 B3 的读写线程和出站超时轮询。
+
+1. Relay 在 Tokio 上运行 Hyper HTTP/1、Axum 路由和 WebSocket 升级。限制接入数、HTTP 生命周期和请求大小。认证及 SQLite 在受限阻塞池执行。退出广播须覆盖半开连接、L1 和已登记设备。
+2. 每台设备独占有序写队列，条数及字节双限，写超时或溢出关闭，销毁时按登记实例注销。在线路由复用收到的 Bytes，离线查库不持 Hub 锁。先写 L1 确认再上线。
+3. Bridge 单一 Tokio 任务通过 tokio-tungstenite 收发，停止信号取消握手、传输和退避。回包与订阅通过 Notify 唤醒；仅 PTY 和屏幕需要定期采样。保留会话顺序、慢任务截止时间和有界分发。
+4. 对比同一组回环负载，检查依赖边界，执行受限验证和隔离 Docker 测试。未获授权不部署。
+
+## SQLx 迁移
+
+Relay 与三个历史库改用 SQLx 0.9 的 bundled SQLite 驱动。Relay 保留单个持久连接、WAL、外键、5 秒忙等待以及原来的迁移编号。迁移在 BEGIN IMMEDIATE 后检查版本；认证相关多条写入使用 SQLx 事务，异常退出自动回滚，刷新令牌重放需要提交全族吊销再返回错误。外部参数全部绑定，数据库查询在现有受限工作池执行，网络任务不等待同步锁。Bridge 只读打开第三方库，禁止创建缺失文件或修改日志模式，忙等待 3 秒。测试使用合成数据，覆盖并发、回滚、缺失库、只读与 WAL，最后用 Docker 启动发布程序。
+
+## 重连与职责边界（2026-12-17）
+
+- 依赖方向为 Bridge 服务 → 进程驱动 → 会话。会话独占消息和订阅状态，压缩状态、上下文计算不依赖进程驱动。订阅在会话锁内完成快照和登记，保持原序号与事件顺序。
+- Codex 的 item/completed 优先提交正式正文。仅当本轮成功完成且仍有未消费正文时补交一次，不把失败、打断、思考文本或其他线程的事件转成回答。迟到的同一条目通过 ID 排重。
+- 手机的历史更新在 Room 事务内检查请求时的尾部。新推送抢先写入时仅补缺口。重置页为空或与现有记录重叠且同链但落后时保留缓存并重试。同链刷新保留更早分页，身份不同的重写仍可切换。压缩清理仅可移除末尾单个未完成的系统占位。真正回退到同链短前缀与主机临时落后无法仅凭序号区分，当前优先保护本地已提交回答。
+- Relay 的 HTTP 请求体先领取字节配额，再读取，任务取消后仍在运行的阻塞工作持有对应配额。设备从 L1 查询前到发布在线状态共用一张握手票据。吊销在同一个 Hub 临界区内使旧票据失效，跨网络和 SQL 操作不持有 Hub 锁。
+- 生产 SQL 只由 migrations/ 提供。已发布的两份初始脚本与 fixtures/migrations/ 冻结样本逐字节对照，新增变更追加迁移。认证、推送共用 net/outbound 的出站接口，不依赖 Agent 进程模块。

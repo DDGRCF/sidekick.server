@@ -8,10 +8,12 @@
 //! 拆成独立的 `ROLE_TOOL` 消息，好让共享的配对逻辑结算调用状态。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, params};
+use super::sqlite::open_ro;
+use futures_executor::block_on;
+use futures_util::TryStreamExt;
 use serde_json::Value;
+use sqlx::Connection;
 
 use crate::frames::{
     ContextUsage, Conversation, HistoryEntry, Message, Part, Role, TextPart, ThinkingPart,
@@ -27,24 +29,10 @@ use crate::history::{
 const BTW_TITLE: &str = "sidekick btw";
 /// 列表最多返回的会话数（与基线一致）。
 const LIST_MAX: i64 = 300;
-/// 只读打开时的 busy timeout。
-const BUSY_TIMEOUT_MS: u64 = 3_000;
 
 /// OpenCode 解析器。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenCodeParser;
-
-fn open_ro(path: &Path) -> Result<Connection, HistoryError> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(|err| HistoryError::Storage(format!("open {}: {err}", path.display())))?;
-    connection
-        .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-        .map_err(|err| HistoryError::Storage(format!("busy timeout: {err}")))?;
-    Ok(connection)
-}
 
 fn is_btw_title(title: &str) -> bool {
     title.trim().eq_ignore_ascii_case(BTW_TITLE)
@@ -143,71 +131,35 @@ pub fn load_messages(db_path: &Path, conv_id: &str) -> Result<Vec<Message>, Hist
     if !db_path.exists() {
         return Err(HistoryError::NotFound);
     }
-    let connection = open_ro(db_path)?;
-    let mut message_statement = connection
-        .prepare(
+    let mut connection = open_ro(db_path)?;
+    // 从同一 SQLite 快照读取元数据和部件，避免并发追加产生半条消息。
+    let mut tx = block_on(connection.begin())?;
+    let messages_raw: Vec<(String, i64, String)> = block_on(
+        sqlx::query_as(
             "SELECT id, time_created, data FROM message
              WHERE session_id = ?1 ORDER BY time_created, id",
         )
-        .map_err(|err| HistoryError::Storage(format!("prepare messages: {err}")))?;
-    let mut rows = message_statement
-        .query(params![conv_id])
-        .map_err(|err| HistoryError::Storage(format!("query messages: {err}")))?;
-    let mut messages_raw: Vec<(String, i64, String)> = Vec::new();
-    loop {
-        let row = rows
-            .next()
-            .map_err(|err| HistoryError::Storage(format!("read messages: {err}")))?;
-        let Some(row) = row else {
-            break;
-        };
-        messages_raw.push((
-            row.get(0)
-                .map_err(|err| HistoryError::Storage(format!("message id: {err}")))?,
-            row.get(1)
-                .map_err(|err| HistoryError::Storage(format!("time_created: {err}")))?,
-            row.get(2)
-                .map_err(|err| HistoryError::Storage(format!("message data: {err}")))?,
-        ));
-    }
-    drop(rows);
-    drop(message_statement);
-
-    let mut part_statement = connection
-        .prepare(
+        .bind(conv_id)
+        .fetch_all(&mut *tx),
+    )?;
+    let mut parts_by_message = std::collections::HashMap::<String, Vec<String>>::new();
+    {
+        let mut rows = sqlx::query_as::<_, (String, String)>(
             "SELECT message_id, data FROM part
              WHERE session_id = ?1 ORDER BY time_created, id",
         )
-        .map_err(|err| HistoryError::Storage(format!("prepare parts: {err}")))?;
-    let mut part_rows = part_statement
-        .query(params![conv_id])
-        .map_err(|err| HistoryError::Storage(format!("query parts: {err}")))?;
-    let mut parts_by_message: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    loop {
-        let row = part_rows
-            .next()
-            .map_err(|err| HistoryError::Storage(format!("read parts: {err}")))?;
-        let Some(row) = row else {
-            break;
-        };
-        let message_id: String = row
-            .get(0)
-            .map_err(|err| HistoryError::Storage(format!("part message_id: {err}")))?;
-        let data: String = row
-            .get(1)
-            .map_err(|err| HistoryError::Storage(format!("part data: {err}")))?;
-        parts_by_message.entry(message_id).or_default().push(data);
+        .bind(conv_id)
+        .fetch(&mut *tx);
+        while let Some((id, data)) = block_on(rows.try_next())? {
+            parts_by_message.entry(id).or_default().push(data);
+        }
     }
-    drop(part_rows);
-    drop(part_statement);
-
+    block_on(tx.commit())?;
     let mut out: Vec<Message> = Vec::new();
     let mut seq = 0u64;
     for (message_id, created, raw) in messages_raw {
-        let empty: Vec<String> = Vec::new();
-        let part_data = parts_by_message.get(&message_id).unwrap_or(&empty);
-        for message in convert_message(&message_id, created, &raw, part_data) {
+        let part_data = parts_by_message.remove(&message_id).unwrap_or_default();
+        for message in convert_message(&message_id, created, &raw, &part_data) {
             seq += 1;
             let mut message = message;
             message.seq = seq;
@@ -297,28 +249,21 @@ pub fn context_usage(db_path: &Path, conv_id: &str) -> Option<(String, String, C
     if !db_path.exists() || conv_id.is_empty() {
         return None;
     }
-    let connection = open_ro(db_path).ok()?;
-    let mut statement = connection
-        .prepare(
-            // 基线只读顶层 providerID/modelID；实际库里这两项在 model 对象内，
-            // 因此这里同时回退到 model.providerID / model.modelID。
-            "SELECT COALESCE(json_extract(data,'$.providerID'), json_extract(data,'$.model.providerID'), ''),
+    let mut connection = open_ro(db_path).ok()?;
+    let query="SELECT COALESCE(json_extract(data,'$.providerID'), json_extract(data,'$.model.providerID'), ''),
                     COALESCE(json_extract(data,'$.modelID'), json_extract(data,'$.model.modelID'), ''),
                     json_extract(data,'$.tokens')
              FROM message
              WHERE session_id = ?1 AND json_extract(data,'$.role') = 'assistant'
-             ORDER BY time_created DESC, id DESC LIMIT 8",
-        )
-        .ok()?;
-    let mut rows = statement.query(params![conv_id]).ok()?;
-    loop {
-        let row = match rows.next() {
-            Ok(Some(row)) => row,
-            _ => break,
-        };
-        let provider: String = row.get(0).unwrap_or_default();
-        let model: String = row.get(1).unwrap_or_default();
-        let raw: String = row.get(2).unwrap_or_default();
+             ORDER BY time_created DESC, id DESC LIMIT 8";
+    let rows = block_on(
+        sqlx::query_as::<_, (String, String, Option<String>)>(query)
+            .bind(conv_id)
+            .fetch_all(&mut connection),
+    )
+    .ok()?;
+    for (provider, model, raw) in rows {
+        let Some(raw) = raw else { continue };
         let Ok(tokens) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -405,9 +350,9 @@ impl Parser for OpenCodeParser {
         if !root.exists() {
             return Ok(Vec::new());
         }
-        let connection = open_ro(root)?;
-        let mut statement = connection
-            .prepare(
+        let mut connection = open_ro(root)?;
+        let rows = block_on(
+            sqlx::query_as::<_, (String, String, String, i64, i64)>(
                 "SELECT id, COALESCE(directory, ''), COALESCE(title, ''),
                         time_created, time_updated
                  FROM session
@@ -415,33 +360,11 @@ impl Parser for OpenCodeParser {
                  ORDER BY time_updated DESC
                  LIMIT ?1",
             )
-            .map_err(|err| HistoryError::Storage(format!("prepare sessions: {err}")))?;
-        let mut rows = statement
-            .query(params![LIST_MAX])
-            .map_err(|err| HistoryError::Storage(format!("query sessions: {err}")))?;
-        let mut entries = Vec::new();
-        loop {
-            let row = rows
-                .next()
-                .map_err(|err| HistoryError::Storage(format!("read sessions: {err}")))?;
-            let Some(row) = row else {
-                break;
-            };
-            let id: String = row
-                .get(0)
-                .map_err(|err| HistoryError::Storage(format!("id: {err}")))?;
-            let cwd: String = row
-                .get(1)
-                .map_err(|err| HistoryError::Storage(format!("cwd: {err}")))?;
-            let title: String = row
-                .get(2)
-                .map_err(|err| HistoryError::Storage(format!("title: {err}")))?;
-            let created: i64 = row
-                .get(3)
-                .map_err(|err| HistoryError::Storage(format!("created: {err}")))?;
-            let updated: i64 = row
-                .get(4)
-                .map_err(|err| HistoryError::Storage(format!("updated: {err}")))?;
+            .bind(LIST_MAX)
+            .fetch_all(&mut connection),
+        )?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for (id, cwd, title, created, updated) in rows {
             if is_btw_title(&title) {
                 continue;
             }
@@ -475,27 +398,15 @@ impl Parser for OpenCodeParser {
         if !root.exists() {
             return Err(HistoryError::NotFound);
         }
-        let connection = open_ro(root)?;
-        let mut statement = connection
-            .prepare(
+        let mut connection = open_ro(root)?;
+        let (cwd, title) = block_on(
+            sqlx::query_as::<_, (String, String)>(
                 "SELECT COALESCE(directory, ''), COALESCE(title, '') FROM session WHERE id = ?1",
             )
-            .map_err(|err| HistoryError::Storage(format!("prepare find: {err}")))?;
-        let mut rows = statement
-            .query(params![conv_id])
-            .map_err(|err| HistoryError::Storage(format!("query find: {err}")))?;
-        let row = rows
-            .next()
-            .map_err(|err| HistoryError::Storage(format!("read find: {err}")))?;
-        let Some(row) = row else {
-            return Err(HistoryError::NotFound);
-        };
-        let cwd: String = row
-            .get(0)
-            .map_err(|err| HistoryError::Storage(format!("find cwd: {err}")))?;
-        let title: String = row
-            .get(1)
-            .map_err(|err| HistoryError::Storage(format!("find title: {err}")))?;
+            .bind(conv_id)
+            .fetch_optional(&mut connection),
+        )?
+        .ok_or(HistoryError::NotFound)?;
         if is_btw_title(&title) {
             return Err(HistoryError::NotFound);
         }

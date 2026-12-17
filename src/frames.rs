@@ -120,7 +120,57 @@ fn wrong_wire_type(field: u32, expected: u32, value: FieldValue<'_>) -> CodecErr
     }
 }
 
-fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+// 同一份字段逻辑负责计数和编码。计数器不构造载荷，写入时直接在父缓冲区回填长度。
+trait WireOutput: Sized {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, data: &[u8]);
+    fn nested(&mut self, field: u32, emit: impl FnOnce(&mut Self));
+}
+
+impl WireOutput for usize {
+    fn push(&mut self, _: u8) {
+        *self += 1;
+    }
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        *self += data.len();
+    }
+    fn nested(&mut self, field: u32, emit: impl FnOnce(&mut Self)) {
+        encode_tag(self, field, 2);
+        let mut size = 0;
+        emit(&mut size);
+        encode_varint(self, size as u64);
+        *self += size;
+    }
+}
+
+impl WireOutput for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        Vec::extend_from_slice(self, data);
+    }
+    fn nested(&mut self, field: u32, emit: impl FnOnce(&mut Self)) {
+        encode_tag(self, field, 2);
+        let prefix = self.len();
+        self.push(0);
+        emit(self);
+        let end = self.len();
+        let mut size = end - prefix - 1;
+        let extra = (usize::BITS - size.leading_zeros()).saturating_sub(1) as usize / 7;
+        if extra > 0 {
+            self.resize(end + extra, 0);
+            self.copy_within(prefix + 1..end, prefix + 1 + extra);
+        }
+        for byte in &mut self[prefix..prefix + extra] {
+            *byte = (size as u8 & 0x7f) | 0x80;
+            size >>= 7;
+        }
+        self[prefix + extra] = size as u8;
+    }
+}
+
+fn encode_varint(out: &mut impl WireOutput, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -156,11 +206,11 @@ fn read_varint(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), CodecError>
 /// protobuf 允许的最大字段号（2^29-1），超出说明 tag 已被截断，必须拒绝。
 const MAX_FIELD_NUMBER: u32 = 536_870_911;
 
-fn encode_tag(out: &mut Vec<u8>, field_number: u32, wire_type: u32) {
+fn encode_tag(out: &mut impl WireOutput, field_number: u32, wire_type: u32) {
     encode_varint(out, (u64::from(field_number) << 3) | u64::from(wire_type));
 }
 
-fn put_len_field(out: &mut Vec<u8>, field_number: u32, bytes: &[u8]) {
+fn put_len_field(out: &mut impl WireOutput, field_number: u32, bytes: &[u8]) {
     encode_tag(out, field_number, 2);
     encode_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
@@ -1103,8 +1153,13 @@ impl Frame {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.version.value() != 0 {
             encode_tag(out, 1, 0);
             encode_varint(out, (self.version.value() as i64) as u64);
@@ -1119,65 +1174,95 @@ impl Frame {
         }
         if let Some(kind) = &self.body {
             match kind {
-                FrameBody::Hello(value) => put_len_field(out, 10, &value.encode()),
-                FrameBody::Error(value) => put_len_field(out, 11, &value.encode()),
-                FrameBody::Ack(value) => put_len_field(out, 12, &value.encode()),
-                FrameBody::ListSessions(value) => put_len_field(out, 20, &value.encode()),
-                FrameBody::Sessions(value) => put_len_field(out, 21, &value.encode()),
-                FrameBody::ListHistory(value) => put_len_field(out, 22, &value.encode()),
-                FrameBody::History(value) => put_len_field(out, 23, &value.encode()),
-                FrameBody::GetMessages(value) => put_len_field(out, 24, &value.encode()),
-                FrameBody::Messages(value) => put_len_field(out, 25, &value.encode()),
-                FrameBody::Subscribe(value) => put_len_field(out, 30, &value.encode()),
-                FrameBody::Unsubscribe(value) => put_len_field(out, 31, &value.encode()),
-                FrameBody::Event(value) => put_len_field(out, 32, &value.encode()),
-                FrameBody::Input(value) => put_len_field(out, 40, &value.encode()),
-                FrameBody::Keys(value) => put_len_field(out, 41, &value.encode()),
-                FrameBody::StartSession(value) => put_len_field(out, 42, &value.encode()),
-                FrameBody::SessionStarted(value) => put_len_field(out, 43, &value.encode()),
-                FrameBody::StopSession(value) => put_len_field(out, 44, &value.encode()),
-                FrameBody::Presence(value) => put_len_field(out, 50, &value.encode()),
-                FrameBody::GetMedia(value) => put_len_field(out, 51, &value.encode()),
-                FrameBody::Media(value) => put_len_field(out, 52, &value.encode()),
-                FrameBody::ListFiles(value) => put_len_field(out, 53, &value.encode()),
-                FrameBody::Files(value) => put_len_field(out, 54, &value.encode()),
-                FrameBody::ListCommands(value) => put_len_field(out, 55, &value.encode()),
-                FrameBody::Commands(value) => put_len_field(out, 56, &value.encode()),
-                FrameBody::UploadMedia(value) => put_len_field(out, 57, &value.encode()),
-                FrameBody::UploadMediaResp(value) => put_len_field(out, 58, &value.encode()),
-                FrameBody::HandoverSession(value) => put_len_field(out, 59, &value.encode()),
-                FrameBody::HandoverSessionResp(value) => put_len_field(out, 60, &value.encode()),
-                FrameBody::GetSessionConfig(value) => put_len_field(out, 61, &value.encode()),
-                FrameBody::SessionConfig(value) => put_len_field(out, 62, &value.encode()),
-                FrameBody::SetSessionConfig(value) => put_len_field(out, 63, &value.encode()),
-                FrameBody::RespondRuntimeRequest(value) => put_len_field(out, 64, &value.encode()),
-                FrameBody::InterruptTurn(value) => put_len_field(out, 65, &value.encode()),
-                FrameBody::GetWorkspaceContext(value) => put_len_field(out, 66, &value.encode()),
-                FrameBody::WorkspaceContext(value) => put_len_field(out, 67, &value.encode()),
-                FrameBody::OpenInNvim(value) => put_len_field(out, 68, &value.encode()),
-                FrameBody::OpenInNvimResp(value) => put_len_field(out, 69, &value.encode()),
-                FrameBody::ListDir(value) => put_len_field(out, 70, &value.encode()),
-                FrameBody::ListDirResp(value) => put_len_field(out, 71, &value.encode()),
-                FrameBody::ReadFile(value) => put_len_field(out, 72, &value.encode()),
-                FrameBody::ReadFileResp(value) => put_len_field(out, 73, &value.encode()),
-                FrameBody::BtwQuery(value) => put_len_field(out, 74, &value.encode()),
-                FrameBody::BtwQueryResp(value) => put_len_field(out, 75, &value.encode()),
-                FrameBody::CompactSession(value) => put_len_field(out, 76, &value.encode()),
-                FrameBody::CompactSessionResp(value) => put_len_field(out, 77, &value.encode()),
-                FrameBody::BrowseHostDirs(value) => put_len_field(out, 78, &value.encode()),
-                FrameBody::BrowseHostDirsResp(value) => put_len_field(out, 79, &value.encode()),
-                FrameBody::AddWorkspace(value) => put_len_field(out, 80, &value.encode()),
-                FrameBody::AddWorkspaceResp(value) => put_len_field(out, 81, &value.encode()),
-                FrameBody::PtyWrite(value) => put_len_field(out, 82, &value.encode()),
-                FrameBody::PtyResize(value) => put_len_field(out, 83, &value.encode()),
-                FrameBody::SwitchToTerminal(value) => put_len_field(out, 84, &value.encode()),
-                FrameBody::SwitchToTerminalResp(value) => put_len_field(out, 85, &value.encode()),
-                FrameBody::GetAgentDefault(value) => put_len_field(out, 86, &value.encode()),
-                FrameBody::AgentDefaultResp(value) => put_len_field(out, 87, &value.encode()),
-                FrameBody::SetAgentDefault(value) => put_len_field(out, 88, &value.encode()),
-                FrameBody::ClearAgentDefault(value) => put_len_field(out, 89, &value.encode()),
-                FrameBody::AgentMaintenance(value) => put_len_field(out, 90, &value.encode()),
-                FrameBody::AgentMaintenanceResp(value) => put_len_field(out, 91, &value.encode()),
+                FrameBody::Hello(value) => out.nested(10, |child| value.encode_to(child)),
+                FrameBody::Error(value) => out.nested(11, |child| value.encode_to(child)),
+                FrameBody::Ack(value) => out.nested(12, |child| value.encode_to(child)),
+                FrameBody::ListSessions(value) => out.nested(20, |child| value.encode_to(child)),
+                FrameBody::Sessions(value) => out.nested(21, |child| value.encode_to(child)),
+                FrameBody::ListHistory(value) => out.nested(22, |child| value.encode_to(child)),
+                FrameBody::History(value) => out.nested(23, |child| value.encode_to(child)),
+                FrameBody::GetMessages(value) => out.nested(24, |child| value.encode_to(child)),
+                FrameBody::Messages(value) => out.nested(25, |child| value.encode_to(child)),
+                FrameBody::Subscribe(value) => out.nested(30, |child| value.encode_to(child)),
+                FrameBody::Unsubscribe(value) => out.nested(31, |child| value.encode_to(child)),
+                FrameBody::Event(value) => out.nested(32, |child| value.encode_to(child)),
+                FrameBody::Input(value) => out.nested(40, |child| value.encode_to(child)),
+                FrameBody::Keys(value) => out.nested(41, |child| value.encode_to(child)),
+                FrameBody::StartSession(value) => out.nested(42, |child| value.encode_to(child)),
+                FrameBody::SessionStarted(value) => out.nested(43, |child| value.encode_to(child)),
+                FrameBody::StopSession(value) => out.nested(44, |child| value.encode_to(child)),
+                FrameBody::Presence(value) => out.nested(50, |child| value.encode_to(child)),
+                FrameBody::GetMedia(value) => out.nested(51, |child| value.encode_to(child)),
+                FrameBody::Media(value) => out.nested(52, |child| value.encode_to(child)),
+                FrameBody::ListFiles(value) => out.nested(53, |child| value.encode_to(child)),
+                FrameBody::Files(value) => out.nested(54, |child| value.encode_to(child)),
+                FrameBody::ListCommands(value) => out.nested(55, |child| value.encode_to(child)),
+                FrameBody::Commands(value) => out.nested(56, |child| value.encode_to(child)),
+                FrameBody::UploadMedia(value) => out.nested(57, |child| value.encode_to(child)),
+                FrameBody::UploadMediaResp(value) => out.nested(58, |child| value.encode_to(child)),
+                FrameBody::HandoverSession(value) => out.nested(59, |child| value.encode_to(child)),
+                FrameBody::HandoverSessionResp(value) => {
+                    out.nested(60, |child| value.encode_to(child))
+                }
+                FrameBody::GetSessionConfig(value) => {
+                    out.nested(61, |child| value.encode_to(child))
+                }
+                FrameBody::SessionConfig(value) => out.nested(62, |child| value.encode_to(child)),
+                FrameBody::SetSessionConfig(value) => {
+                    out.nested(63, |child| value.encode_to(child))
+                }
+                FrameBody::RespondRuntimeRequest(value) => {
+                    out.nested(64, |child| value.encode_to(child))
+                }
+                FrameBody::InterruptTurn(value) => out.nested(65, |child| value.encode_to(child)),
+                FrameBody::GetWorkspaceContext(value) => {
+                    out.nested(66, |child| value.encode_to(child))
+                }
+                FrameBody::WorkspaceContext(value) => {
+                    out.nested(67, |child| value.encode_to(child))
+                }
+                FrameBody::OpenInNvim(value) => out.nested(68, |child| value.encode_to(child)),
+                FrameBody::OpenInNvimResp(value) => out.nested(69, |child| value.encode_to(child)),
+                FrameBody::ListDir(value) => out.nested(70, |child| value.encode_to(child)),
+                FrameBody::ListDirResp(value) => out.nested(71, |child| value.encode_to(child)),
+                FrameBody::ReadFile(value) => out.nested(72, |child| value.encode_to(child)),
+                FrameBody::ReadFileResp(value) => out.nested(73, |child| value.encode_to(child)),
+                FrameBody::BtwQuery(value) => out.nested(74, |child| value.encode_to(child)),
+                FrameBody::BtwQueryResp(value) => out.nested(75, |child| value.encode_to(child)),
+                FrameBody::CompactSession(value) => out.nested(76, |child| value.encode_to(child)),
+                FrameBody::CompactSessionResp(value) => {
+                    out.nested(77, |child| value.encode_to(child))
+                }
+                FrameBody::BrowseHostDirs(value) => out.nested(78, |child| value.encode_to(child)),
+                FrameBody::BrowseHostDirsResp(value) => {
+                    out.nested(79, |child| value.encode_to(child))
+                }
+                FrameBody::AddWorkspace(value) => out.nested(80, |child| value.encode_to(child)),
+                FrameBody::AddWorkspaceResp(value) => {
+                    out.nested(81, |child| value.encode_to(child))
+                }
+                FrameBody::PtyWrite(value) => out.nested(82, |child| value.encode_to(child)),
+                FrameBody::PtyResize(value) => out.nested(83, |child| value.encode_to(child)),
+                FrameBody::SwitchToTerminal(value) => {
+                    out.nested(84, |child| value.encode_to(child))
+                }
+                FrameBody::SwitchToTerminalResp(value) => {
+                    out.nested(85, |child| value.encode_to(child))
+                }
+                FrameBody::GetAgentDefault(value) => out.nested(86, |child| value.encode_to(child)),
+                FrameBody::AgentDefaultResp(value) => {
+                    out.nested(87, |child| value.encode_to(child))
+                }
+                FrameBody::SetAgentDefault(value) => out.nested(88, |child| value.encode_to(child)),
+                FrameBody::ClearAgentDefault(value) => {
+                    out.nested(89, |child| value.encode_to(child))
+                }
+                FrameBody::AgentMaintenance(value) => {
+                    out.nested(90, |child| value.encode_to(child))
+                }
+                FrameBody::AgentMaintenanceResp(value) => {
+                    out.nested(91, |child| value.encode_to(child))
+                }
             }
         }
     }
@@ -1642,8 +1727,13 @@ impl Hello {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.agent.is_empty() {
             put_len_field(out, 1, self.agent.as_bytes());
         }
@@ -1651,10 +1741,10 @@ impl Hello {
             put_len_field(out, 2, item.as_bytes());
         }
         for item in &self.tools {
-            put_len_field(out, 3, &item.encode());
+            out.nested(3, |child| item.encode_to(child));
         }
         for item in &self.workspaces {
-            put_len_field(out, 4, &item.encode());
+            out.nested(4, |child| item.encode_to(child));
         }
     }
 
@@ -1711,8 +1801,13 @@ impl ToolInfo {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.name.is_empty() {
             put_len_field(out, 1, self.name.as_bytes());
         }
@@ -1725,7 +1820,7 @@ impl ToolInfo {
             encode_varint(out, u64::from(self.structured_history));
         }
         if let Some(item) = &self.quota {
-            put_len_field(out, 4, &item.encode());
+            out.nested(4, |child| item.encode_to(child));
         }
     }
 
@@ -1778,8 +1873,13 @@ impl Workspace {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.cwd.is_empty() {
             put_len_field(out, 1, self.cwd.as_bytes());
         }
@@ -1829,8 +1929,13 @@ impl Error {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.code.value() != 0 {
             encode_tag(out, 1, 0);
             encode_varint(out, (self.code.value() as i64) as u64);
@@ -1876,8 +1981,13 @@ impl Ack {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         let _ = out;
     }
 
@@ -1910,8 +2020,13 @@ impl Conversation {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.id.is_empty() {
             put_len_field(out, 1, self.id.as_bytes());
         }
@@ -1993,8 +2108,13 @@ impl Session {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.id.is_empty() {
             put_len_field(out, 1, self.id.as_bytes());
         }
@@ -2011,7 +2131,7 @@ impl Session {
             put_len_field(out, 5, self.title.as_bytes());
         }
         if let Some(item) = &self.conversation {
-            put_len_field(out, 6, &item.encode());
+            out.nested(6, |child| item.encode_to(child));
         }
         if self.backend.value() != 0 {
             encode_tag(out, 7, 0);
@@ -2136,8 +2256,13 @@ impl ListSessionsRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.quotas_only {
             encode_tag(out, 1, 0);
             encode_varint(out, u64::from(self.quotas_only));
@@ -2180,18 +2305,23 @@ impl ListSessionsResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         for item in &self.sessions {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
         for (key, value) in &self.tool_quotas {
-            let mut entry: Vec<u8> = Vec::new();
-            if !key.is_empty() {
-                put_len_field(&mut entry, 1, key.as_bytes());
-            }
-            put_len_field(&mut entry, 2, &value.encode());
-            put_len_field(out, 2, &entry);
+            out.nested(2, |entry| {
+                if !key.is_empty() {
+                    put_len_field(entry, 1, key.as_bytes());
+                }
+                entry.nested(2, |child| value.encode_to(child));
+            });
         }
     }
 
@@ -2253,10 +2383,15 @@ impl HistoryEntry {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if let Some(item) = &self.conversation {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
         if !self.tool.is_empty() {
             put_len_field(out, 2, self.tool.as_bytes());
@@ -2362,8 +2497,13 @@ impl ListHistoryRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.tool.is_empty() {
             put_len_field(out, 1, self.tool.as_bytes());
         }
@@ -2428,10 +2568,15 @@ impl ListHistoryResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         for item in &self.entries {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
         if !self.next_page_token.is_empty() {
             put_len_field(out, 2, self.next_page_token.as_bytes());
@@ -2477,8 +2622,13 @@ impl TextPart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.text.is_empty() {
             put_len_field(out, 1, self.text.as_bytes());
         }
@@ -2518,8 +2668,13 @@ impl ThinkingPart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.text.is_empty() {
             put_len_field(out, 1, self.text.as_bytes());
         }
@@ -2565,8 +2720,13 @@ impl ToolCallPart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.call_id.is_empty() {
             put_len_field(out, 1, self.call_id.as_bytes());
         }
@@ -2635,8 +2795,13 @@ impl ToolResultPart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.call_id.is_empty() {
             put_len_field(out, 1, self.call_id.as_bytes());
         }
@@ -2720,8 +2885,13 @@ impl MediaPart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.media_id.is_empty() {
             put_len_field(out, 1, self.media_id.as_bytes());
         }
@@ -2843,8 +3013,13 @@ impl SystemEventPart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.kind.is_empty() {
             put_len_field(out, 1, self.kind.as_bytes());
         }
@@ -2920,16 +3095,21 @@ impl Part {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         match self {
             Self::Empty => {}
-            Part::Text(value) => put_len_field(out, 1, &value.encode()),
-            Part::Thinking(value) => put_len_field(out, 2, &value.encode()),
-            Part::ToolCall(value) => put_len_field(out, 3, &value.encode()),
-            Part::ToolResult(value) => put_len_field(out, 4, &value.encode()),
-            Part::Media(value) => put_len_field(out, 5, &value.encode()),
-            Part::SystemEvent(value) => put_len_field(out, 6, &value.encode()),
+            Part::Text(value) => out.nested(1, |child| value.encode_to(child)),
+            Part::Thinking(value) => out.nested(2, |child| value.encode_to(child)),
+            Part::ToolCall(value) => out.nested(3, |child| value.encode_to(child)),
+            Part::ToolResult(value) => out.nested(4, |child| value.encode_to(child)),
+            Part::Media(value) => out.nested(5, |child| value.encode_to(child)),
+            Part::SystemEvent(value) => out.nested(6, |child| value.encode_to(child)),
         }
     }
 
@@ -3000,8 +3180,13 @@ impl GetMediaRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.media_id.is_empty() {
             put_len_field(out, 1, self.media_id.as_bytes());
         }
@@ -3070,8 +3255,13 @@ impl GetMediaResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.media_id.is_empty() {
             put_len_field(out, 1, self.media_id.as_bytes());
         }
@@ -3175,8 +3365,13 @@ impl UploadMediaRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.upload_id.is_empty() {
             put_len_field(out, 1, self.upload_id.as_bytes());
         }
@@ -3292,8 +3487,13 @@ impl UploadMediaResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.upload_id.is_empty() {
             put_len_field(out, 1, self.upload_id.as_bytes());
         }
@@ -3374,8 +3574,13 @@ impl HandoverSessionRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.source_session_id.is_empty() {
             put_len_field(out, 1, self.source_session_id.as_bytes());
         }
@@ -3454,10 +3659,15 @@ impl HandoverSessionResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if let Some(item) = &self.target_session {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
         if !self.handed_over_prompt.is_empty() {
             put_len_field(out, 2, self.handed_over_prompt.as_bytes());
@@ -3517,8 +3727,13 @@ impl Message {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.seq != 0 {
             encode_tag(out, 1, 0);
             encode_varint(out, self.seq);
@@ -3531,7 +3746,7 @@ impl Message {
             encode_varint(out, (self.role.value() as i64) as u64);
         }
         for item in &self.parts {
-            put_len_field(out, 4, &item.encode());
+            out.nested(4, |child| item.encode_to(child));
         }
         if self.created_unix_ms != 0 {
             encode_tag(out, 5, 0);
@@ -3606,8 +3821,13 @@ impl MessageAnchor {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.seq != 0 {
             encode_tag(out, 1, 0);
             encode_varint(out, self.seq);
@@ -3673,8 +3893,13 @@ impl GetMessagesRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.tool.is_empty() {
             put_len_field(out, 1, self.tool.as_bytes());
         }
@@ -3686,7 +3911,7 @@ impl GetMessagesRequest {
             encode_varint(out, u64::from(self.limit));
         }
         if let Some(item) = &self.anchor {
-            put_len_field(out, 6, &item.encode());
+            out.nested(6, |child| item.encode_to(child));
         }
         if let Some(kind) = &self.cursor {
             match kind {
@@ -3772,10 +3997,15 @@ impl GetMessagesResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         for item in &self.messages {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
         if self.has_more {
             encode_tag(out, 2, 0);
@@ -3846,17 +4076,22 @@ impl SubscribeRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
         if !self.streams.is_empty() {
-            let mut payload: Vec<u8> = Vec::new();
-            for item in &self.streams {
-                encode_varint(&mut payload, (item.value() as i64) as u64);
-            }
-            put_len_field(out, 2, &payload);
+            out.nested(2, |payload| {
+                for item in &self.streams {
+                    encode_varint(payload, (item.value() as i64) as u64);
+                }
+            });
         }
         if self.after_seq != 0 {
             encode_tag(out, 3, 0);
@@ -3923,8 +4158,13 @@ impl UnsubscribeRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -3974,8 +4214,13 @@ impl Screen {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.revision != 0 {
             encode_tag(out, 1, 0);
             encode_varint(out, self.revision);
@@ -4056,8 +4301,13 @@ impl SessionClosed {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.reason.is_empty() {
             put_len_field(out, 1, self.reason.as_bytes());
         }
@@ -4109,8 +4359,13 @@ impl StreamingDraft {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.active {
             encode_tag(out, 1, 0);
             encode_varint(out, u64::from(self.active));
@@ -4201,8 +4456,13 @@ impl InteractiveDialogOption {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.label.is_empty() {
             put_len_field(out, 1, self.label.as_bytes());
         }
@@ -4282,8 +4542,13 @@ impl InteractiveDialog {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.open {
             encode_tag(out, 1, 0);
             encode_varint(out, u64::from(self.open));
@@ -4301,7 +4566,7 @@ impl InteractiveDialog {
             put_len_field(out, 5, self.query.as_bytes());
         }
         for item in &self.options {
-            put_len_field(out, 6, &item.encode());
+            out.nested(6, |child| item.encode_to(child));
         }
         if self.selected_index != 0 {
             encode_tag(out, 7, 0);
@@ -4414,8 +4679,13 @@ impl SessionEvent {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -4425,19 +4695,25 @@ impl SessionEvent {
         }
         if let Some(kind) = &self.kind {
             match kind {
-                SessionEventKind::Message(value) => put_len_field(out, 10, &value.encode()),
-                SessionEventKind::Screen(value) => put_len_field(out, 11, &value.encode()),
-                SessionEventKind::Updated(value) => put_len_field(out, 12, &value.encode()),
-                SessionEventKind::Closed(value) => put_len_field(out, 13, &value.encode()),
+                SessionEventKind::Message(value) => out.nested(10, |child| value.encode_to(child)),
+                SessionEventKind::Screen(value) => out.nested(11, |child| value.encode_to(child)),
+                SessionEventKind::Updated(value) => out.nested(12, |child| value.encode_to(child)),
+                SessionEventKind::Closed(value) => out.nested(13, |child| value.encode_to(child)),
                 SessionEventKind::Reset(value) => {
                     encode_tag(out, 14, 0);
                     encode_varint(out, u64::from(*value));
                 }
-                SessionEventKind::Draft(value) => put_len_field(out, 15, &value.encode()),
-                SessionEventKind::Dialog(value) => put_len_field(out, 16, &value.encode()),
-                SessionEventKind::ConfigUpdated(value) => put_len_field(out, 17, &value.encode()),
-                SessionEventKind::RuntimeRequest(value) => put_len_field(out, 18, &value.encode()),
-                SessionEventKind::PtyOutput(value) => put_len_field(out, 19, &value.encode()),
+                SessionEventKind::Draft(value) => out.nested(15, |child| value.encode_to(child)),
+                SessionEventKind::Dialog(value) => out.nested(16, |child| value.encode_to(child)),
+                SessionEventKind::ConfigUpdated(value) => {
+                    out.nested(17, |child| value.encode_to(child))
+                }
+                SessionEventKind::RuntimeRequest(value) => {
+                    out.nested(18, |child| value.encode_to(child))
+                }
+                SessionEventKind::PtyOutput(value) => {
+                    out.nested(19, |child| value.encode_to(child))
+                }
             }
         }
     }
@@ -4547,8 +4823,13 @@ impl InputRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -4606,17 +4887,22 @@ impl KeysRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
         if !self.keys.is_empty() {
-            let mut payload: Vec<u8> = Vec::new();
-            for item in &self.keys {
-                encode_varint(&mut payload, (item.value() as i64) as u64);
-            }
-            put_len_field(out, 2, &payload);
+            out.nested(2, |payload| {
+                for item in &self.keys {
+                    encode_varint(payload, (item.value() as i64) as u64);
+                }
+            });
         }
     }
 
@@ -4684,8 +4970,13 @@ impl StartSessionRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.tool.is_empty() {
             put_len_field(out, 1, self.tool.as_bytes());
         }
@@ -4697,11 +4988,15 @@ impl StartSessionRequest {
         }
         if let Some(kind) = &self.target {
             match kind {
-                StartSessionRequestTarget::Native(value) => put_len_field(out, 8, &value.encode()),
-                StartSessionRequestTarget::AttachExisting(value) => {
-                    put_len_field(out, 9, &value.encode())
+                StartSessionRequestTarget::Native(value) => {
+                    out.nested(8, |child| value.encode_to(child))
                 }
-                StartSessionRequestTarget::Pty(value) => put_len_field(out, 10, &value.encode()),
+                StartSessionRequestTarget::AttachExisting(value) => {
+                    out.nested(9, |child| value.encode_to(child))
+                }
+                StartSessionRequestTarget::Pty(value) => {
+                    out.nested(10, |child| value.encode_to(child))
+                }
             }
         }
     }
@@ -4774,8 +5069,13 @@ impl NativeStart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.source_terminal_id.is_empty() {
             put_len_field(out, 1, self.source_terminal_id.as_bytes());
         }
@@ -4812,8 +5112,13 @@ impl AttachExisting {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         let _ = out;
     }
 
@@ -4844,8 +5149,13 @@ impl PtyStart {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.cols != 0 {
             encode_tag(out, 1, 0);
             encode_varint(out, u64::from(self.cols));
@@ -4895,10 +5205,15 @@ impl StartSessionResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if let Some(item) = &self.session {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
     }
 
@@ -4936,8 +5251,13 @@ impl StopSessionRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -4981,8 +5301,13 @@ impl Presence {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -5045,8 +5370,13 @@ impl ListFilesRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -5113,8 +5443,13 @@ impl FileEntry {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.rel_path.is_empty() {
             put_len_field(out, 1, self.rel_path.as_bytes());
         }
@@ -5175,13 +5510,18 @@ impl ListFilesResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.root_cwd.is_empty() {
             put_len_field(out, 1, self.root_cwd.as_bytes());
         }
         for item in &self.files {
-            put_len_field(out, 2, &item.encode());
+            out.nested(2, |child| item.encode_to(child));
         }
         if self.truncated {
             encode_tag(out, 3, 0);
@@ -5238,8 +5578,13 @@ impl SlashCommand {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.name.is_empty() {
             put_len_field(out, 1, self.name.as_bytes());
         }
@@ -5308,8 +5653,13 @@ impl ListCommandsRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -5364,10 +5714,15 @@ impl ListCommandsResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         for item in &self.commands {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
     }
 
@@ -5415,8 +5770,13 @@ impl ModelOption {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.id.is_empty() {
             put_len_field(out, 1, self.id.as_bytes());
         }
@@ -5510,8 +5870,13 @@ impl ContextUsage {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.used_tokens != 0 {
             encode_tag(out, 1, 0);
             encode_varint(out, self.used_tokens);
@@ -5623,8 +5988,13 @@ impl QuotaWindow {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.label.is_empty() {
             put_len_field(out, 1, self.label.as_bytes());
         }
@@ -5695,13 +6065,18 @@ impl QuotaInfo {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.plan.is_empty() {
             put_len_field(out, 1, self.plan.as_bytes());
         }
         for item in &self.windows {
-            put_len_field(out, 2, &item.encode());
+            out.nested(2, |child| item.encode_to(child));
         }
         if !self.summary.is_empty() {
             put_len_field(out, 3, self.summary.as_bytes());
@@ -5785,8 +6160,13 @@ impl SessionConfig {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -5801,17 +6181,17 @@ impl SessionConfig {
             encode_varint(out, (self.runtime_mode.value() as i64) as u64);
         }
         for item in &self.available_models {
-            put_len_field(out, 5, &item.encode());
+            out.nested(5, |child| item.encode_to(child));
         }
         for item in &self.available_thinking_levels {
             put_len_field(out, 6, item.as_bytes());
         }
         if !self.supported_runtime_modes.is_empty() {
-            let mut payload: Vec<u8> = Vec::new();
-            for item in &self.supported_runtime_modes {
-                encode_varint(&mut payload, (item.value() as i64) as u64);
-            }
-            put_len_field(out, 7, &payload);
+            out.nested(7, |payload| {
+                for item in &self.supported_runtime_modes {
+                    encode_varint(payload, (item.value() as i64) as u64);
+                }
+            });
         }
         if self.supports_mid_turn_config {
             encode_tag(out, 8, 0);
@@ -5830,10 +6210,10 @@ impl SessionConfig {
             encode_varint(out, u64::from(self.is_running));
         }
         if let Some(item) = &self.context_usage {
-            put_len_field(out, 12, &item.encode());
+            out.nested(12, |child| item.encode_to(child));
         }
         if let Some(item) = &self.quota {
-            put_len_field(out, 13, &item.encode());
+            out.nested(13, |child| item.encode_to(child));
         }
         if self.turn_started_unix_ms != 0 {
             encode_tag(out, 14, 0);
@@ -5947,8 +6327,13 @@ impl GetSessionConfigRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -5994,8 +6379,13 @@ impl SetSessionConfigRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -6064,8 +6454,13 @@ impl AgentDefault {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.tool.is_empty() {
             put_len_field(out, 1, self.tool.as_bytes());
         }
@@ -6120,10 +6515,15 @@ impl AgentDefaultResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if let Some(item) = &self.default {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
     }
 
@@ -6163,8 +6563,13 @@ impl GetAgentDefaultRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.tool.is_empty() {
             put_len_field(out, 1, self.tool.as_bytes());
         }
@@ -6208,8 +6613,13 @@ impl SetAgentDefaultRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.tool.is_empty() {
             put_len_field(out, 1, self.tool.as_bytes());
         }
@@ -6264,8 +6674,13 @@ impl ClearAgentDefaultRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.tool.is_empty() {
             put_len_field(out, 1, self.tool.as_bytes());
         }
@@ -6311,8 +6726,13 @@ impl RuntimeRequestOption {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.id.is_empty() {
             put_len_field(out, 1, self.id.as_bytes());
         }
@@ -6384,8 +6804,13 @@ impl RuntimeQuestion {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.id.is_empty() {
             put_len_field(out, 1, self.id.as_bytes());
         }
@@ -6396,7 +6821,7 @@ impl RuntimeQuestion {
             put_len_field(out, 3, self.question.as_bytes());
         }
         for item in &self.options {
-            put_len_field(out, 4, &item.encode());
+            out.nested(4, |child| item.encode_to(child));
         }
         if self.multi_select {
             encode_tag(out, 5, 0);
@@ -6481,8 +6906,13 @@ impl RuntimeRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.request_id.is_empty() {
             put_len_field(out, 1, self.request_id.as_bytes());
         }
@@ -6504,10 +6934,10 @@ impl RuntimeRequest {
             put_len_field(out, 6, self.tool_name.as_bytes());
         }
         for item in &self.approval_options {
-            put_len_field(out, 7, &item.encode());
+            out.nested(7, |child| item.encode_to(child));
         }
         for item in &self.questions {
-            put_len_field(out, 8, &item.encode());
+            out.nested(8, |child| item.encode_to(child));
         }
         if self.dismissible {
             encode_tag(out, 9, 0);
@@ -6590,8 +7020,13 @@ impl RuntimeAnswer {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.question_id.is_empty() {
             put_len_field(out, 1, self.question_id.as_bytes());
         }
@@ -6661,8 +7096,13 @@ impl RespondRuntimeRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -6672,13 +7112,13 @@ impl RespondRuntimeRequest {
         if let Some(kind) = &self.response {
             match kind {
                 RespondRuntimeRequestResponse::Approval(value) => {
-                    put_len_field(out, 7, &value.encode())
+                    out.nested(7, |child| value.encode_to(child))
                 }
                 RespondRuntimeRequestResponse::Answers(value) => {
-                    put_len_field(out, 8, &value.encode())
+                    out.nested(8, |child| value.encode_to(child))
                 }
                 RespondRuntimeRequestResponse::Cancel(value) => {
-                    put_len_field(out, 9, &value.encode())
+                    out.nested(9, |child| value.encode_to(child))
                 }
             }
         }
@@ -6752,8 +7192,13 @@ impl RuntimeApproval {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.decision.is_empty() {
             put_len_field(out, 1, self.decision.as_bytes());
         }
@@ -6801,10 +7246,15 @@ impl RuntimeAnswers {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         for item in &self.items {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
     }
 
@@ -6839,8 +7289,13 @@ impl RuntimeCancel {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         let _ = out;
     }
 
@@ -6869,8 +7324,13 @@ impl InterruptTurnRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -6916,8 +7376,13 @@ impl ChangedFile {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.path.is_empty() {
             put_len_field(out, 1, self.path.as_bytes());
         }
@@ -6991,8 +7456,13 @@ impl DiagnosticItem {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.file.is_empty() {
             put_len_field(out, 1, self.file.as_bytes());
         }
@@ -7074,8 +7544,13 @@ impl GetWorkspaceContextRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -7149,8 +7624,13 @@ impl WorkspaceContext {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.cwd.is_empty() {
             put_len_field(out, 1, self.cwd.as_bytes());
         }
@@ -7158,7 +7638,7 @@ impl WorkspaceContext {
             put_len_field(out, 2, self.git_branch.as_bytes());
         }
         for item in &self.changed_files {
-            put_len_field(out, 3, &item.encode());
+            out.nested(3, |child| item.encode_to(child));
         }
         if !self.git_diff.is_empty() {
             put_len_field(out, 4, self.git_diff.as_bytes());
@@ -7178,7 +7658,7 @@ impl WorkspaceContext {
             encode_varint(out, u64::from(self.nvim_line));
         }
         for item in &self.diagnostics {
-            put_len_field(out, 9, &item.encode());
+            out.nested(9, |child| item.encode_to(child));
         }
         for item in &self.open_buffers {
             put_len_field(out, 10, item.as_bytes());
@@ -7264,8 +7744,13 @@ impl OpenInNvimRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -7341,8 +7826,13 @@ impl OpenInNvimResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.opened {
             encode_tag(out, 1, 0);
             encode_varint(out, u64::from(self.opened));
@@ -7409,8 +7899,13 @@ impl ListDirRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -7471,8 +7966,13 @@ impl DirEntry {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.name.is_empty() {
             put_len_field(out, 1, self.name.as_bytes());
         }
@@ -7543,8 +8043,13 @@ impl ListDirResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.root_cwd.is_empty() {
             put_len_field(out, 1, self.root_cwd.as_bytes());
         }
@@ -7552,7 +8057,7 @@ impl ListDirResponse {
             put_len_field(out, 2, self.rel_path.as_bytes());
         }
         for item in &self.entries {
-            put_len_field(out, 3, &item.encode());
+            out.nested(3, |child| item.encode_to(child));
         }
         if self.truncated {
             encode_tag(out, 4, 0);
@@ -7615,8 +8120,13 @@ impl ReadFileRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -7699,8 +8209,13 @@ impl ReadFileResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.rel_path.is_empty() {
             put_len_field(out, 1, self.rel_path.as_bytes());
         }
@@ -7790,8 +8305,13 @@ impl BtwMessage {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.role.is_empty() {
             put_len_field(out, 1, self.role.as_bytes());
         }
@@ -7853,8 +8373,13 @@ impl BtwQueryRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -7877,7 +8402,7 @@ impl BtwQueryRequest {
             put_len_field(out, 7, self.quote_excerpt.as_bytes());
         }
         for item in &self.history {
-            put_len_field(out, 8, &item.encode());
+            out.nested(8, |child| item.encode_to(child));
         }
     }
 
@@ -7948,8 +8473,13 @@ impl BtwQueryResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.answer.is_empty() {
             put_len_field(out, 1, self.answer.as_bytes());
         }
@@ -8006,8 +8536,13 @@ impl CompactSessionRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -8057,8 +8592,13 @@ impl CompactSessionResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if self.started {
             encode_tag(out, 1, 0);
             encode_varint(out, u64::from(self.started));
@@ -8109,8 +8649,13 @@ impl BrowseHostDirsRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.path.is_empty() {
             put_len_field(out, 1, self.path.as_bytes());
         }
@@ -8165,8 +8710,13 @@ impl HostDirEntry {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.name.is_empty() {
             put_len_field(out, 1, self.name.as_bytes());
         }
@@ -8238,8 +8788,13 @@ impl BrowseHostDirsResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.current_path.is_empty() {
             put_len_field(out, 1, self.current_path.as_bytes());
         }
@@ -8250,7 +8805,7 @@ impl BrowseHostDirsResponse {
             put_len_field(out, 3, self.home_path.as_bytes());
         }
         for item in &self.dirs {
-            put_len_field(out, 4, &item.encode());
+            out.nested(4, |child| item.encode_to(child));
         }
         for item in &self.workspace_paths {
             put_len_field(out, 5, item.as_bytes());
@@ -8314,8 +8869,13 @@ impl AddWorkspaceRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.parent_path.is_empty() {
             put_len_field(out, 1, self.parent_path.as_bytes());
         }
@@ -8384,13 +8944,18 @@ impl AddWorkspaceResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.path.is_empty() {
             put_len_field(out, 1, self.path.as_bytes());
         }
         for item in &self.workspaces {
-            put_len_field(out, 2, &item.encode());
+            out.nested(2, |child| item.encode_to(child));
         }
         if self.added {
             encode_tag(out, 3, 0);
@@ -8457,8 +9022,13 @@ impl PtyOutput {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.data.is_empty() {
             put_len_field(out, 1, &self.data);
         }
@@ -8533,8 +9103,13 @@ impl PtyWriteRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -8588,8 +9163,13 @@ impl PtyResizeRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -8658,8 +9238,13 @@ impl SwitchToTerminalRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -8716,10 +9301,15 @@ impl SwitchToTerminalResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if let Some(item) = &self.session {
-            put_len_field(out, 1, &item.encode());
+            out.nested(1, |child| item.encode_to(child));
         }
     }
 
@@ -8763,8 +9353,13 @@ impl AgentMaintenanceRequest {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.session_id.is_empty() {
             put_len_field(out, 1, self.session_id.as_bytes());
         }
@@ -8833,8 +9428,13 @@ impl AgentMaintenanceResponse {
         out
     }
 
-    /// 把编码追加到 `out`。
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
         if !self.installed_version.is_empty() {
             put_len_field(out, 1, self.installed_version.as_bytes());
         }
@@ -8846,7 +9446,7 @@ impl AgentMaintenanceResponse {
             encode_varint(out, u64::from(self.update_available));
         }
         if let Some(item) = &self.session {
-            put_len_field(out, 4, &item.encode());
+            out.nested(4, |child| item.encode_to(child));
         }
     }
 

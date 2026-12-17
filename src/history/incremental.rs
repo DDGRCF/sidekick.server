@@ -14,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crate::frames::Message;
+use crate::frames::{Message, Part, ToolCallStatus};
 use crate::history::HistoryError;
 
 /// 缓存条目上限（与基线 `transcriptCacheCapacity` 一致）。
@@ -28,18 +28,56 @@ pub(super) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 可增量消费的解析状态。
 pub trait IncrementalState: Send {
-    /// 追加前准备：实现者可在此决定是否需要复制已有消息。
-    fn prepare_append(&mut self);
+    /// 返回可移交给缓存的原始消息缓冲区。树形或需要重建的记录返回 None。
+    fn message_buffer(&mut self) -> Option<&mut Vec<Message>> {
+        None
+    }
     /// 消费一个完整行（已去掉首尾空白）。
     ///
     /// # Errors
     /// 行内容无法解析且不该被跳过时返回错误。
     fn consume(&mut self, line: &str) -> Result<(), HistoryError>;
-    /// 取当前消息快照。
+    /// 取独立快照，保留解析状态。可移交缓冲区的解析器由缓存直接接管正文。
     fn snapshot(&mut self) -> Vec<Message>;
 }
 
+// 调用状态由后续结果推导。追加前恢复原始值，避免重复 call_id 或跨页结果错误配对。
+type OriginalStatus = (usize, usize, ToolCallStatus);
+fn capture(state: &mut dyn IncrementalState) -> (Arc<Vec<Message>>, Vec<OriginalStatus>) {
+    let Some(buffer) = state.message_buffer() else {
+        return (Arc::new(state.snapshot()), Vec::new());
+    };
+    let mut messages = std::mem::take(buffer);
+    let mut original = Vec::new();
+    for (row, message) in messages.iter().enumerate() {
+        for (column, part) in message.parts.iter().enumerate() {
+            if let Part::ToolCall(call) = part {
+                original.push((row, column, call.status));
+            }
+        }
+    }
+    super::tool_status::reconcile_tool_call_statuses(&mut messages);
+    (Arc::new(messages), original)
+}
+
+fn restore(
+    state: &mut dyn IncrementalState,
+    messages: Arc<Vec<Message>>,
+    original: Vec<OriginalStatus>,
+) {
+    if let Some(buffer) = state.message_buffer() {
+        // 若有并发读者仍持有旧版本，只有此时需要复制。
+        *buffer = Arc::unwrap_or_clone(messages);
+        for (row, column, status) in original {
+            if let Part::ToolCall(call) = &mut buffer[row].parts[column] {
+                call.status = status;
+            }
+        }
+    }
+}
+
 struct CacheEntry {
+    original: Vec<OriginalStatus>,
     messages: Arc<Vec<Message>>,
     state: Option<Box<dyn IncrementalState>>,
     size: i64,
@@ -151,6 +189,7 @@ impl TranscriptCache {
                 key.to_owned(),
                 CacheEntry {
                     messages: Arc::clone(&messages),
+                    original: Vec::new(),
                     state: None,
                     size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
                     mod_nano: mtime_nanos(&meta),
@@ -240,16 +279,18 @@ impl TranscriptCache {
                     .state
                     .as_mut()
                     .ok_or_else(|| HistoryError::Parse("missing incremental state".into()))?;
-                state.prepare_append();
+                restore(state.as_mut(), entry.messages, entry.original);
                 let offset =
                     read_incremental_lines(path, entry.offset, |line| state.consume(line))?;
-                let messages = Arc::new(state.snapshot());
+                let (messages, original) = capture(state.as_mut());
                 let anchor = read_anchor(path, offset);
-                let cost = estimate_cost(key, &anchor, &messages);
+                let cost = estimate_cost(key, &anchor, &messages)
+                    + std::mem::size_of_val(original.as_slice()) as i64;
                 self.put(
                     key.to_owned(),
                     CacheEntry {
                         messages: messages.clone(),
+                        original,
                         state: entry.state,
                         size,
                         mod_nano,
@@ -266,13 +307,15 @@ impl TranscriptCache {
         // 3) 冷启动、截断或同长度改写：整份解析。
         let mut state = new_state();
         let offset = read_incremental_lines(path, 0, |line| state.consume(line))?;
-        let messages = Arc::new(state.snapshot());
+        let (messages, original) = capture(state.as_mut());
         let anchor = read_anchor(path, offset);
-        let cost = estimate_cost(key, &anchor, &messages);
+        let cost = estimate_cost(key, &anchor, &messages)
+            + std::mem::size_of_val(original.as_slice()) as i64;
         self.put(
             key.to_owned(),
             CacheEntry {
                 messages: messages.clone(),
+                original,
                 state: Some(state),
                 size,
                 mod_nano,
@@ -400,7 +443,7 @@ fn read_anchor(path: &Path, offset: u64) -> Vec<u8> {
 pub(crate) fn estimate_cost(key: &str, anchor: &[u8], messages: &[Message]) -> i64 {
     let mut cost = i64::try_from(key.len() + anchor.len()).unwrap_or(0);
     for message in messages {
-        cost += i64::try_from(message.encode().len()).unwrap_or(0)
+        cost += i64::try_from(message.encoded_len()).unwrap_or(0)
             + 160
             + 128 * message.parts.len() as i64;
     }
@@ -416,6 +459,16 @@ pub(crate) fn estimate_cost(key: &str, anchor: &[u8], messages: &[Message]) -> i
 pub fn read_incremental_lines(
     path: &Path,
     offset: u64,
+    consume: impl FnMut(&str) -> Result<(), HistoryError>,
+) -> Result<u64, HistoryError> {
+    read_lines(path, offset, false, consume)
+}
+
+// 增量读取只接受完整行。一次性解析也读取没有换行符的末条记录。
+pub(super) fn read_lines(
+    path: &Path,
+    offset: u64,
+    include_tail: bool,
     mut consume: impl FnMut(&str) -> Result<(), HistoryError>,
 ) -> Result<u64, HistoryError> {
     let mut file = std::fs::File::open(path)?;
@@ -435,7 +488,7 @@ pub fn read_incremental_lines(
                 "jsonl line exceeds {MAX_LINE_BYTES} bytes"
             )));
         }
-        if !complete {
+        if n == 0 || (!complete && !include_tail) {
             break;
         }
         let text = String::from_utf8_lossy(&raw);
@@ -446,4 +499,44 @@ pub fn read_incremental_lines(
         consumed += n as u64;
     }
     Ok(consumed)
+}
+
+#[test]
+fn leased_history_restores_raw_calls_without_mutating_readers() -> Result<(), HistoryError> {
+    use crate::frames::{Role, ToolCallPart, ToolResultPart};
+    let mut state = super::codex::CodexState::default();
+    state.parsed.msgs.push(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall(ToolCallPart {
+            call_id: "x".into(),
+            name: "edit".into(),
+            status: ToolCallStatus::Pending,
+            ..Default::default()
+        })],
+        ..Default::default()
+    });
+    let (first, original) = capture(&mut state);
+    assert!(state.parsed.msgs.is_empty());
+    let status = |rows: &[Message]| match &rows[0].parts[0] {
+        Part::ToolCall(call) => Some(call.status),
+        _ => None,
+    };
+    assert_eq!(status(&first), Some(ToolCallStatus::Running));
+    restore(&mut state, first.clone(), original);
+    assert_eq!(status(&state.parsed.msgs), Some(ToolCallStatus::Pending));
+    state.parsed.msgs.push(Message {
+        parts: vec![Part::ToolResult(ToolResultPart {
+            call_id: "x".into(),
+            is_error: true,
+            ..Default::default()
+        })],
+        ..Default::default()
+    });
+    let (second, original) = capture(&mut state);
+    assert_eq!(status(&second), Some(ToolCallStatus::Failed));
+    assert_eq!(status(&first), Some(ToolCallStatus::Running));
+    let allocation = second.as_ptr();
+    restore(&mut state, second, original);
+    assert_eq!(state.parsed.msgs.as_ptr(), allocation);
+    Ok(())
 }
