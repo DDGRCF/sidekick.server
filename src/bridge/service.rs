@@ -290,6 +290,24 @@ impl BridgeService {
         Ok((Arc::unwrap_or_clone(snapshot), usage))
     }
 
+    // 已有订阅持有自己的句柄，可以继续读到 Closed。新操作只绑定存活的实例。
+    fn live_agent(&self, sid: &str) -> Option<ManagedAgent> {
+        lock(&self.agents)
+            .get(sid)
+            .filter(|a| !a.agent().is_closed())
+            .cloned()
+    }
+
+    fn runtime_sessions(&self) -> Vec<Session> {
+        let mut agents = lock(&self.agents);
+        agents.retain(|_, a| !a.agent().is_closed());
+        agents
+            .values()
+            .map(Self::runtime_session)
+            .filter(|s| s.live)
+            .collect()
+    }
+
     fn raw_sessions(&self) -> Result<Vec<Session>, LocalError> {
         let mux_sessions = self.mux.list().map_err(Self::map_mux_error)?;
         let state_records = state::list(&self.state_dir)
@@ -314,10 +332,7 @@ impl BridgeService {
             remembered_conversation: &no_remembered_conversation,
             native_activity: &native_activity,
         };
-        let runtime_sessions = lock(&self.agents)
-            .values()
-            .map(Self::runtime_session)
-            .collect::<Vec<_>>();
+        let runtime_sessions = self.runtime_sessions();
         let scan = crate::bridge::session_scan::scan_sessions_raw(
             &runtime_sessions,
             &mux_sessions,
@@ -354,7 +369,7 @@ impl BridgeService {
         match error {
             RuntimeError::Unsupported(_) => LocalError::unsupported("Agent operation unsupported"),
             RuntimeError::QueueUnavailable => LocalError::unavailable("压缩待发队列已满或已停止"),
-            RuntimeError::Closed => LocalError::unavailable("Agent session is closed"),
+            RuntimeError::Closed => LocalError::not_found("runtime session not found"),
             RuntimeError::Io(_) => LocalError::unavailable("Agent process could not be started"),
             RuntimeError::TimedOut(_) => {
                 LocalError::new(ErrorCode::TimedOut, "Agent response timed out")
@@ -566,6 +581,9 @@ impl LocalBackend for BridgeService {
             return Err(LocalError::invalid("input exceeds configured byte limit"));
         }
         let runtime = { lock(&self.agents).get(id).cloned() };
+        if runtime.as_ref().is_some_and(|a| a.agent().is_closed()) {
+            return Err(LocalError::not_found("runtime session not found"));
+        }
         if let Some(agent) = runtime {
             if !submit {
                 return Err(LocalError::invalid("native input requires submit"));
@@ -599,9 +617,8 @@ impl LocalBackend for BridgeService {
     }
 
     fn interrupt_session(&self, id: &str) -> Result<(), LocalError> {
-        let agent = lock(&self.agents)
-            .get(id)
-            .cloned()
+        let agent = self
+            .live_agent(id)
             .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
         agent.interrupt().map_err(Self::map_runtime_error)
     }
@@ -619,9 +636,8 @@ impl LocalBackend for BridgeService {
             .response
             .as_ref()
             .ok_or_else(|| LocalError::invalid("response required"))?;
-        let agent = lock(&self.agents)
-            .get(&request.session_id)
-            .cloned()
+        let agent = self
+            .live_agent(&request.session_id)
             .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
         use crate::runtime::response::ResponseError;
         agent
@@ -726,7 +742,7 @@ impl LocalBackend for BridgeService {
         }
     }
     fn rpc_session(&self, id: &str) -> Option<Arc<dyn crate::local_rpc::RpcSessionHandle>> {
-        lock(&self.agents).get(id).map(|agent| {
+        self.live_agent(id).map(|agent| {
             Arc::new(crate::local_rpc::SessionRpcHandle::new(
                 agent.agent().session(),
             )) as Arc<dyn crate::local_rpc::RpcSessionHandle>
@@ -737,9 +753,8 @@ impl LocalBackend for BridgeService {
         if text.len() > self.max_input_bytes() {
             return Err(LocalError::invalid("input exceeds configured byte limit"));
         }
-        let agent = lock(&self.agents)
-            .get(id)
-            .cloned()
+        let agent = self
+            .live_agent(id)
             .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
         agent.send_prompt(text).map_err(Self::map_runtime_error)
     }
@@ -862,7 +877,7 @@ impl LocalBackend for BridgeService {
     }
 
     fn session_config(&self, id: &str) -> Result<crate::frames::SessionConfig, LocalError> {
-        let agent = { lock(&self.agents).get(id).cloned() };
+        let agent = self.live_agent(id);
         match agent {
             Some(agent) => {
                 let runtime = agent.agent();
@@ -883,7 +898,7 @@ impl LocalBackend for BridgeService {
         thinking: &str,
         runtime_mode: crate::frames::RuntimeMode,
     ) -> Result<crate::frames::SessionConfig, LocalError> {
-        let agent = { lock(&self.agents).get(id).cloned() };
+        let agent = self.live_agent(id);
         let Some(agent) = agent else {
             return Err(LocalError::not_found("session not found"));
         };
@@ -912,7 +927,7 @@ impl LocalBackend for BridgeService {
     ) -> Result<Vec<crate::frames::SlashCommand>, LocalError> {
         // 命令目录来自驱动的 available_commands_update / initialize 声明；
         // 未知会话返回空表（客户端据此不展示斜杠命令入口）。
-        let agent = { lock(&self.agents).get(&request.session_id).cloned() };
+        let agent = self.live_agent(&request.session_id);
         match agent {
             Some(agent) => Ok(agent.agent().commands_snapshot()),
             None => Ok(Vec::new()),
@@ -963,7 +978,7 @@ impl LocalBackend for BridgeService {
     }
 
     fn compact_session(&self, id: &str, instructions: &str) -> Result<(bool, String), LocalError> {
-        let agent = { lock(&self.agents).get(id).cloned() };
+        let agent = self.live_agent(id);
         let Some(agent) = agent else {
             return Err(LocalError::not_found("session not found"));
         };
@@ -1436,7 +1451,7 @@ impl LocalBackend for BridgeService {
             .collect::<Vec<_>>();
             (target.cwd, self.mux.attach_args(id), env)
         } else {
-            if lock(&self.agents).contains_key(id) {
+            if self.live_agent(id).is_some() {
                 return Err(LocalError::unavailable("请先将对话切换到终端"));
             }
             // 失效的 Agent 记录不应打开一个与原会话无关的 shell。
@@ -1536,7 +1551,7 @@ impl LocalBackend for BridgeService {
         // 目标：指向现有会话时必须存在；否则按 target_tool 启动新会话。
         let target = if !request.target_session_id.trim().is_empty() {
             let target_id = request.target_session_id.trim();
-            let agent = { lock(&self.agents).get(target_id).cloned() };
+            let agent = self.live_agent(target_id);
             match agent {
                 Some(agent) => agent.agent().session().proto_session(),
                 None => return Err(LocalError::not_found("target session not found")),
@@ -1589,7 +1604,7 @@ impl LocalBackend for BridgeService {
         }
         let (cols, rows) =
             crate::bridge::pty_stream::clamp_pty_dimensions(request.cols, request.rows);
-        let agent = { lock(&self.agents).get(sid).cloned() };
+        let agent = self.live_agent(sid);
         let Some(agent) = agent else {
             // 非 headless 会话：已存在的终端会话直接返回现状，不重启。
             if let Ok(sessions) = self.list_sessions()
@@ -1971,6 +1986,53 @@ fn executable_available(program: &str) -> bool {
 #[cfg(test)]
 mod session_start_tests {
     use super::*;
+
+    #[test]
+    fn closed_pi_is_not_a_live_target() -> Result<(), Box<dyn std::error::Error>> {
+        struct Child;
+        impl crate::runtime::ChildProcess for Child {
+            fn write_line(&mut self, _: &str) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn kill(&mut self) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("oms-closed-pi-{}", std::process::id()));
+        let service = BridgeService::new(BridgeConfig {
+            state_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        })?;
+        let sid = "pi abc 12345678";
+        let (reader, _writer) = std::io::pipe()?;
+        let pi = crate::runtime::pi::PiSession::start(
+            LaunchSpec {
+                sid: sid.into(),
+                tool: "pi".into(),
+                cwd: "/tmp/ws".into(),
+                instance_id: "12345678".into(),
+                resume_conversation: "history".into(),
+                initial_messages: vec![],
+                now_ms: 1,
+            },
+            Box::new(Child),
+            Box::new(std::io::BufReader::new(reader)),
+            Duration::ZERO,
+        );
+        lock(&service.agents).insert(sid.into(), ManagedAgent::Pi(pi.clone()));
+        assert_eq!(service.runtime_sessions().len(), 1);
+        assert!(service.rpc_session(sid).is_some());
+        pi.close("process exited");
+        assert!(service.rpc_session(sid).is_none());
+        assert_eq!(
+            service.send_prompt_to(sid, "test").err().map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        );
+        assert!(service.session_config(sid).is_err());
+        assert!(service.runtime_sessions().is_empty());
+        assert_eq!(pi.agent().session().conversation_id(), "history");
+        Ok(())
+    }
 
     #[test]
     fn history_has_a_runtime_instance_even_with_default_workspace() {
