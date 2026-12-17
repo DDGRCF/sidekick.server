@@ -326,7 +326,10 @@ fn boot_observed(
             let method = value["method"].as_str().unwrap_or("").to_owned();
             let id = value["id"].clone();
             if let Some(tx) = &observer
-                && matches!(method.as_str(), "thread/compact/start" | "turn/start")
+                && matches!(
+                    method.as_str(),
+                    "thread/compact/start" | "turn/start" | "turn/interrupt"
+                )
             {
                 tx.send(value.clone()).map_err(|err| err.to_string())?;
             }
@@ -387,7 +390,12 @@ type TResult2 = Result<
 
 #[test]
 fn session_orchestrates_handshake_and_turns() -> TResult {
-    let (session, responder) = boot("")?;
+    use sidekick_core::session::SubscriptionRecv;
+    use std::time::{Duration, Instant};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (session, responder) = boot_observed("", Some(tx))?;
+    let agent = session.agent();
+    let sub = agent.session().subscribe_window(0, 100, false);
     assert_eq!(session.thread_id(), "thr-new");
     session.send_prompt("do something")?;
     let rows = session.agent().session().messages(0, 0);
@@ -395,15 +403,26 @@ fn session_orchestrates_handshake_and_turns() -> TResult {
     assert_eq!(rows[0].role, Role::User);
     assert_eq!(rows[0].conversation_id, "thr-new");
     assert!(matches!(&rows[0].parts[0],Part::Text(t) if t.text=="do something"));
-    // turn/started 通知会把 turn id 记进驱动，interrupt 才有目标。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if session.agent().session().config().is_running {
-            break;
+    // 提示词确认即可置 running，空响应的轮次编号要等 turn/started 通知。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    assert_eq!(rx.recv_timeout(remaining())?["method"], "turn/start");
+    while !agent.with_driver(|d| {
+        d.as_any_mut()
+            .and_then(|d| d.downcast_mut::<CodexDriver>())
+            .is_some_and(|d| d.turn_id() == "turn-9")
+    }) {
+        if remaining().is_zero()
+            || !matches!(sub.recv_timeout(remaining()), SubscriptionRecv::Event(_))
+        {
+            return Err("未收到 turn-9 的启动通知".into());
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(agent.session().config().is_running);
     session.interrupt()?;
+    let interrupt = rx.recv_timeout(remaining())?;
+    assert_eq!(interrupt["method"], "turn/interrupt");
+    assert_eq!(interrupt["params"]["turnId"], "turn-9");
     session.close("done");
     drop(responder);
     Ok(())
