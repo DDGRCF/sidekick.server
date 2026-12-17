@@ -2,6 +2,12 @@
 
 当前分支为 `rust`，迁移前 Go 对照基线为 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3。
 
+## 2026-12-17　Codex 异步问答回放
+
+- 基线 b265916。旧解析器只识别带 questions 的助手消息。函数形式提问、接收回执、中间正文、两次相同答复的模拟输入被解析为五行，预期为提问、正文、答复三行。
+- 历史和摘要共用问答还原逻辑。只将已识别异步调用的 accepted 回执丢弃。完整答复按调用编号回到原问题，缺失问题时利用信封内的问题文本还原，不能恢复原题中未选择的选项。普通 JSON、混合内容与媒体保留。源文件不变，不会重新向 Agent 发送回复。
+- 回归覆盖 history_codex 的 async_answer_replay_handles_function_receipt_and_missing_call 和 codex_large_file_uses_head_tail_summary。日志目录 /tmp/oms-answer.illJ3z9F。使用模拟记录，未读取生产聊天内容。
+
 ## 2026-12-17　ACP 会话模型、上下文和共享额度
 
 - 基线 c64c280。Agy 1.5.32 空会话握手返回八个模型，当前模型和推理档位分别位于 configOptions，旧驱动仅读顶层 model，且忽略 config_option_update。没有 sessionId 的 load 回包也会携带配置。

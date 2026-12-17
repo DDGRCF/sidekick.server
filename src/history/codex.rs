@@ -121,15 +121,11 @@ impl CodexState {
                 let Some(message) = parse_response_item(payload, ts, &self.current_model) else {
                     return Ok(());
                 };
-                self.seq += 1;
                 let mut message = message;
-                if message.role == Role::User
-                    && let Some(result) =
-                        crate::inline_questions::replay(&message.parts, &self.parsed.msgs)
-                {
-                    message.role = Role::Tool;
-                    message.parts = vec![result];
+                if !crate::inline_questions::replay(&mut message, &self.parsed.msgs) {
+                    return Ok(());
                 }
+                self.seq += 1;
                 message.seq = self.seq;
                 if self.parsed.title.is_empty() && message.role == Role::User {
                     for part in &message.parts {
@@ -281,25 +277,23 @@ pub fn parse_response_item(payload: &Value, ts: i64, model: &str) -> Option<Mess
             if input.is_empty() {
                 input = json_string(payload.get("arguments"));
             }
+            let key = payload["call_id"].as_str().unwrap_or_default();
+            let name = payload["name"].as_str().unwrap_or_default();
+            let part =
+                crate::inline_questions::async_function(name, key, &input).unwrap_or_else(|| {
+                    Part::ToolCall(ToolCallPart {
+                        call_id: key.into(),
+                        name: name.into(),
+                        input_json: input,
+                        status: map_codex_tool_status(
+                            payload["status"].as_str().unwrap_or_default(),
+                        ),
+                    })
+                });
             Some(Message {
                 id,
                 role: Role::Assistant,
-                parts: vec![Part::ToolCall(ToolCallPart {
-                    call_id: payload
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    name: payload
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    input_json: input,
-                    status: map_codex_tool_status(
-                        payload.get("status").and_then(Value::as_str).unwrap_or(""),
-                    ),
-                })],
+                parts: vec![part],
                 created_unix_ms: ts,
                 model: model.to_owned(),
                 ..Default::default()
@@ -424,9 +418,12 @@ fn parse_codex_summary(
                     }
                     "response_item" => {
                         let payload = raw.get("payload").unwrap_or(&Value::Null);
-                        let Some(message) = parse_response_item(payload, ts, "") else {
+                        let Some(mut message) = parse_response_item(payload, ts, "") else {
                             continue;
                         };
+                        if !crate::inline_questions::replay(&mut message, out) {
+                            continue;
+                        }
                         if capture_title
                             && title.is_empty()
                             && message.role == Role::User

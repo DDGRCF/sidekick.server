@@ -90,6 +90,10 @@ fn codex_large_file_uses_head_tail_summary() -> TResult {
     }
     text.push_str(r#"{"timestamp":"2026-11-26T10:05:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Final tail preview"}]}}"#);
     text.push('\n');
+    let answer = serde_json::json!({"sidekick_answer_v1":"codex-async-call_123","questions":[{"id":"q1","question":"Continue?"}],"answers":{"q1":{"answers":["Yes"]}}});
+    let tail = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":answer.to_string()}});
+    text.push_str(&tail.to_string());
+    text.push('\n');
     let path = root.join("rollout-large-999.jsonl");
     write(&path, &text)?;
 
@@ -380,5 +384,43 @@ fn media_part_accepts_base64_data_uri_only_for_images() -> TResult {
         sidekick_core::history::media::build_data_media_part("data:image/png;base64,!!!", "", "")
             .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn async_answer_replay_handles_function_receipt_and_missing_call() -> TResult {
+    use serde_json::json;
+    use sidekick_core::history::codex::CodexState;
+    let answer = json!({"sidekick_answer_v1":"codex-async-call_123","questions":[{"id":"q1","question":"Continue?"}],"answers":{"q1":{"answers":["Yes"]}}});
+    let user = |v: &serde_json::Value| json!({"type":"message","role":"user","content":[{"type":"input_text","text":v.to_string()}]});
+    let line = |payload| json!({"type":"response_item","payload":payload}).to_string();
+    let mut state = CodexState::default();
+    for payload in [
+        json!({"type":"function_call","name":"request_user_input_async","call_id":"call_123","arguments":json!({"questions":[{"title":"Continue?","options":["Yes","No"]}]}).to_string()}),
+        json!({"type":"function_call_output","call_id":"call_123","output":"{\"accepted\":true}"}),
+        json!({"type":"message","role":"assistant","content":"Still working"}),
+        user(&answer),
+        user(&answer),
+    ] {
+        state.consume(&line(payload))?;
+    }
+    let msgs = &state.parsed.msgs;
+    assert_eq!(msgs.len(), 3, "接收确认和重复回放都不能变成独立答复");
+    assert!(
+        matches!(&msgs[0].parts[..],[Part::ToolCall(c)] if c.name=="request_user_input" && c.input_json.contains("No"))
+    );
+    assert!(
+        matches!(&msgs[2].parts[..],[Part::ToolResult(r)] if r.call_id=="codex-async-call_123" && r.output.contains("Yes"))
+    );
+    assert_eq!(msgs[2].seq, 3);
+    let mut partial = CodexState::default();
+    partial.consume(&line(user(&answer)))?;
+    assert!(
+        matches!(&partial.parsed.msgs[0].parts[..],[Part::ToolCall(c),Part::ToolResult(r)] if c.call_id==r.call_id)
+    );
+    assert_eq!(partial.parsed.msgs[0].role, Role::Assistant);
+    assert!(partial.parsed.title.is_empty());
+    partial.consume(&line(user(&json!({"sidekick_answer_v1":"codex-async-call_other","answers":{"q1":{"answers":["yes"]}}}))))?;
+    assert_eq!(partial.parsed.msgs[1].role, Role::User);
     Ok(())
 }
