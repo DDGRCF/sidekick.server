@@ -10,6 +10,7 @@
 //! 本模块只做翻译与状态记录：请求的发送/等待由
 //! [`crate::runtime::AgentSession::rpc_request`] 完成，进程生命周期也归它。
 
+mod catalog;
 use std::collections::HashMap;
 
 use crate::inline_questions;
@@ -59,6 +60,7 @@ pub struct CodexDriver {
     request_seq: u64,
     // input_gate 串行化普通提示。内嵌问答不进入这个槽。
     pending_prompt: Option<PendingPrompt>,
+    selection: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +93,7 @@ impl CodexDriver {
             rate_limits: None,
             request_seq: 0,
             pending_prompt: None,
+            selection: None,
         }
     }
 
@@ -196,7 +199,7 @@ impl CodexDriver {
 
     /// 组装一轮用户输入的 `turn/start` 请求行。
     pub fn turn_start_line(&mut self, id: u64, text: &str) -> String {
-        let line = json!({
+        let mut line = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "turn/start",
@@ -204,8 +207,9 @@ impl CodexDriver {
                 "threadId": self.thread_id,
                 "input": [{"type": "text", "text": text}],
             },
-        })
-        .to_string();
+        });
+        self.apply_selection(&mut line["params"]);
+        let line = line.to_string();
         // 新一轮：清空上一轮的流式缓冲。
         self.thinking.clear();
         self.text.clear();
@@ -255,12 +259,13 @@ impl CodexDriver {
         }
     }
 
-    pub(super) fn answer_line(&self, id: u64, text: &str) -> Option<String> {
+    pub(super) fn answer_line(&mut self, id: u64, text: &str) -> Option<String> {
         if self.compacting || self.thread_id.is_empty() {
             return None;
         }
         let mut params = json!({"threadId":self.thread_id,"input":[{"type":"text","text":text}]});
         let method = if self.turn_id.is_empty() {
+            self.apply_selection(&mut params);
             "turn/start"
         } else {
             params["expectedTurnId"] = json!(self.turn_id);
@@ -498,6 +503,7 @@ impl CodexDriver {
 /// `thread/start`（新会话）或 `thread/resume`（恢复）。恢复失败时**不新建会话**，
 /// 直接关闭并返回错误。
 pub struct CodexSession {
+    catalog_attempt: std::sync::Mutex<Option<std::time::Instant>>,
     agent: std::sync::Arc<crate::runtime::AgentSession>,
     timeout: std::time::Duration,
 }
@@ -571,7 +577,16 @@ impl CodexSession {
         if let Some(model) = response["result"]["model"].as_str() {
             agent.session().update_activity(false, model, 0);
         }
-        Ok(std::sync::Arc::new(Self { agent, timeout }))
+        if let Some(level) = response["result"]["reasoningEffort"].as_str() {
+            agent
+                .session()
+                .configure("", level, RuntimeMode::Unspecified, 0);
+        }
+        Ok(std::sync::Arc::new(Self {
+            agent,
+            timeout,
+            catalog_attempt: std::sync::Mutex::new(None),
+        }))
     }
 
     /// 受管的会话状态机。

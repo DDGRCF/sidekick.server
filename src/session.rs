@@ -1020,6 +1020,16 @@ impl SingleSession {
         let cfg = &mut inner.config;
         if !model.is_empty() && cfg.model != model {
             cfg.model = model.to_owned();
+            for option in &mut cfg.available_models {
+                option.current = option.id == model;
+                if option.current {
+                    cfg.available_thinking_levels
+                        .clone_from(&option.thinking_levels);
+                    if !option.thinking_levels.contains(&cfg.thinking_level) {
+                        cfg.thinking_level.clear();
+                    }
+                }
+            }
             cfg.context_usage = None;
         }
         if !thinking.is_empty() {

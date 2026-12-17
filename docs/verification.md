@@ -2,6 +2,11 @@
 
 先标记每一项为通过、失败、阻塞或未测。每个结论要有命令、输入规模、断言、原始结果位置和可复现的提交。V0 与 V1 的隔离验证已可运行，包含状态恢复、配置、日志与跨进程写锁。其余按阶段验收。
 
+## 输入顺序及维护回归## Codex 模型目录
+
+- 以临时空 HOME、CODEX_HOME 和空工作目录启动 codex app-server，执行 initialize、initialized，再发送 model/list，limit 为 2，includeHidden 为 false。观察到两项和非空下一页游标。未发送对话。脚本和输出位于本机 /tmp/oms-link.Uc7xAUOu 下的 probe 和 probe.log。
+- make verify 和 OMS_TEST_IMAGE=oms-rust-tests:local make docker-test 覆盖两页目录、隐藏项、重复项、游标环，以及新轮次携带模型和强度、追加输入不携带模型。分别用 make lab-build 和 make release-build 生成容器输入。OMS_TEST_IMAGE=oms-rust-tests:local deploy/test-release.sh 检查二进制启动。同目录保留 verify.log、docker-test.log 和 docker-release.log。未在真实账号验证模型可用权限及手机操作。
+
 ## 输入顺序及维护回归
 
 - 对当前提交依次执行 make verify、make lab-build、OMS_TEST_IMAGE=oms-rust-tests:local make docker-test、make release-build 和 OMS_TEST_IMAGE=oms-rust-tests:local deploy/test-release.sh。核对输入确认早于回复且仅一次，问答不变成常规输入，维护帧在编解码与清单中一致。原始日志在本机 /tmp/oms033.yWVJQoP4 下的 verify.log、docker-test.log 和 docker-release.log。

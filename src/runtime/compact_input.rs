@@ -187,7 +187,7 @@ impl AgentSession {
             return;
         }
         let id = self.next_request_id();
-        let line = if codex {
+        let mut line = if codex {
             let thread = self
                 .inner
                 .proto_session()
@@ -219,6 +219,7 @@ impl AgentSession {
                     .as_any_mut()
                     .and_then(|v| v.downcast_mut::<super::codex::CodexDriver>())
                 {
+                    driver.apply_selection(&mut line["params"]);
                     driver.stage_prompt(id, batch.inputs.clone(), false);
                 }
             });

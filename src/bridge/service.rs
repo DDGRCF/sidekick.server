@@ -438,6 +438,9 @@ impl BridgeService {
                 .session()
                 .update_context(Box::new(usage), true);
         }
+        if let ManagedAgent::Codex(codex) = &managed {
+            codex.ensure_catalog();
+        }
         let session = Self::runtime_session(&managed);
         lock(&self.agents).insert(sid, managed);
         Ok(session)
@@ -863,6 +866,9 @@ impl LocalBackend for BridgeService {
         match agent {
             Some(agent) => {
                 let runtime = agent.agent();
+                if let ManagedAgent::Codex(codex) = &agent {
+                    codex.ensure_catalog();
+                }
                 self.refresh_quota(&runtime);
                 Ok(runtime.session().config())
             }
@@ -881,6 +887,13 @@ impl LocalBackend for BridgeService {
         let Some(agent) = agent else {
             return Err(LocalError::not_found("session not found"));
         };
+        if let ManagedAgent::Codex(codex) = &agent
+            && (!model.trim().is_empty() || !thinking.trim().is_empty())
+        {
+            return codex
+                .select(model.trim(), thinking.trim(), runtime_mode, Self::now_ms())
+                .map_err(Self::map_runtime_error);
+        }
         if let ManagedAgent::Pi(pi) = &agent
             && (!model.trim().is_empty() || !thinking.trim().is_empty())
         {
