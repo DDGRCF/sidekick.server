@@ -192,11 +192,11 @@ impl BridgeService {
                     cwd,
                     instance_id: current.proto_session().instance_id,
                     resume_conversation: req.conversation_id.clone(),
-                    initial_messages: seed.0,
+                    initial_messages: seed.messages,
                     now_ms: Self::now_ms(),
                 };
                 runtime.close("restarting");
-                let session = self.launch_reserved(launch, mode, seed.1)?;
+                let session = self.launch_reserved(launch, mode, seed.usage, seed.rollout)?;
                 Ok(AgentMaintenanceResponse {
                     session: Some(Box::new(session)),
                     ..Default::default()

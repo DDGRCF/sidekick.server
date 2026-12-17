@@ -157,10 +157,13 @@ impl ChildProcess for StdChild {
     }
 
     fn kill(&mut self) -> Result<(), RuntimeError> {
-        self.stdin = None;
+        let first_close = self.stdin.take().is_some();
         match self.child.try_wait() {
             // 已经退出：只需回收。
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                if first_close && !status.success() {
+                    eprintln!("[agent.exit] pid={} status={status}", self.child.id());
+                }
                 let _ = self.child.wait();
                 return Ok(());
             }

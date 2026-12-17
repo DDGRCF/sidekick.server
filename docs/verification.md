@@ -212,7 +212,7 @@ Pi 1.10.0 恢复样例时需要版本 3 的 JSONL、ISO 时间、正确的父节
 - 回归用例为 tests/bridge_pty_subscribe.rs 的 mixed_subscription_attaches_existing_tmux_without_state。在独立 tmux socket 中创建没有状态文件的会话。按 Android 实际请求组合订阅 Pty 和 Messages，检查首屏目标标记、按键、退订、重新挂接。旧实现稳定返回 NotFound。
 - 隔离复现要求探针进程为容器 PID 1，禁网、只读根目录、无额外 capabilities、普通 UID。使用实验环境的 Fedora 43、tmux 3.8、terminfo、setsid、Pi 1.10.0、独立临时 HOME 和合成历史。不得使用真实配对或凭据。以 BridgeService 启动 Pi RPC，分别从历史和空会话 switch_to_terminal，检查历史关联，连续两次 open_pty、读取 Pi 首屏、调整尺寸、写入无回车的测试标记、确认回显并 close_pty。最后 stop_session 回收进程。只记录通过状态，不保存终端内容。
 - 宿主通过但容器初始失败时，检查打开 slave 的进程是否是会话首进程。未设置 O_NOCTTY 时，后续 setsid -c 可能收到 EPERM。禁止通过增加容器权限绕开。
-- 独立 Shell 需要在测试配置显式允许 shell，再从 start_remote 传 PtyStart。隔离验证后按授权为公网 Pi Free 单独启用了 shell，部署后从 status 核对工具名单。移动设备还需验证键盘、前后台切换与重连。
+- 测试时 tools 只列 codex 和 pi，用 start_remote 传 shell 和 PtyStart，在同一工作目录连续创建并挂接两个不同终端。确认未启用的 Agent 和工作区外的起始目录仍被拒绝。移动设备还需验证键盘、前后台切换与重连。
 
 ### Pi 回切与问答验收
 

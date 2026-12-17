@@ -658,17 +658,17 @@ impl AcpSession {
         driver.loading_history = !resume.is_empty();
         driver.set_session_id(&resume);
         let agent = crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout);
-        let handshake = crate::runtime::handshake::Handshake::new(&agent, timeout);
+        let handshake = crate::runtime::handshake::Handshake::new(&agent, acp.tool, timeout);
         let initialize_id = agent.next_request_id();
         handshake.request(
-            "acp initialize",
+            "初始化",
             &AcpDriver::initialize_line(&initialize_id.to_string()),
             initialize_id,
         )?;
         if acp.authenticate {
             let id = agent.next_request_id();
             handshake.request(
-                "acp authenticate",
+                "登录验证",
                 &AcpDriver::authenticate_line(&id.to_string()),
                 id,
             )?;
@@ -683,7 +683,15 @@ impl AcpSession {
         } else {
             AcpDriver::session_load_line(&id.to_string(), &resume, &cwd)
         };
-        let response = handshake.request("acp session", &line, id)?;
+        let response = handshake.request(
+            if resume.is_empty() {
+                "新建会话"
+            } else {
+                "恢复会话"
+            },
+            &line,
+            id,
+        )?;
         let bound = agent.with_driver(|driver| {
             let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
             driver.loading_history = false;
@@ -692,15 +700,7 @@ impl AcpSession {
             agent.session().apply_options(driver.options(result));
             Some(id)
         });
-        let Some(bound) =
-            bound.filter(|id| !id.trim().is_empty() && (resume.is_empty() || *id == resume))
-        else {
-            agent.close("acp session response missing id");
-            return Err(crate::runtime::RuntimeError::Unsupported(format!(
-                "{} session response missing sessionId",
-                acp.tool
-            )));
-        };
+        let bound = handshake.bind(bound, &resume)?;
         agent.session().set_conversation_id(&bound, 0);
         Ok(std::sync::Arc::new(Self { agent, timeout }))
     }

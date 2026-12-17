@@ -5,6 +5,13 @@ use super::{
     StdChild, admission_fits, live_session, lock, resume_budget, resume_fits,
 };
 
+#[derive(Default)]
+pub(super) struct ResumeSeed {
+    pub(super) messages: Vec<Message>,
+    pub(super) usage: Option<crate::frames::ContextUsage>,
+    pub(super) rollout: Option<std::path::PathBuf>,
+}
+
 impl BridgeService {
     // 固定按 agents → starting 加锁。仅保留占位跨磁盘读取与握手。
     pub(super) fn reserve_start(
@@ -68,9 +75,9 @@ impl BridgeService {
         conv: &str,
         workspace: &std::path::Path,
         home: &str,
-    ) -> Result<(Vec<Message>, Option<crate::frames::ContextUsage>), LocalError> {
+    ) -> Result<ResumeSeed, LocalError> {
         if conv.is_empty() {
-            return Ok((Vec::new(), None));
+            return Ok(ResumeSeed::default());
         }
         let (handle, _) = self
             .history
@@ -106,7 +113,23 @@ impl BridgeService {
         } else {
             crate::runtime::usage::read_transcript_snapshot(tool, &handle.path).usage
         };
-        Ok((Arc::unwrap_or_clone(snapshot), usage))
+        // 文件来自已校验编号、工具和工作区的本机历史句柄，拒绝客户端路径。
+        let rollout =
+            if tool == "codex" {
+                handle.path.canonicalize().ok().filter(|file| {
+                    file.is_file()
+                        && self.history.roots("codex").iter().any(|root| {
+                            root.canonicalize().is_ok_and(|root| file.starts_with(root))
+                        })
+                })
+            } else {
+                None
+            };
+        Ok(ResumeSeed {
+            messages: Arc::unwrap_or_clone(snapshot),
+            usage,
+            rollout,
+        })
     }
 
     // 已有订阅持有自己的句柄，可以继续读到 Closed。新操作只绑定存活的实例。
@@ -115,6 +138,7 @@ impl BridgeService {
         launch: LaunchSpec,
         mode: crate::frames::RuntimeMode,
         initial_usage: Option<crate::frames::ContextUsage>,
+        rollout: Option<std::path::PathBuf>,
     ) -> Result<Session, LocalError> {
         let sid = launch.sid.clone();
         let tool = launch.tool.clone();
@@ -128,8 +152,9 @@ impl BridgeService {
             .ok_or_else(|| LocalError::internal("Agent stdout is unavailable"))?;
         let managed = match tool.as_str() {
             "codex" => ManagedAgent::Codex(
-                CodexSession::start(
+                CodexSession::start_with_rollout(
                     launch,
+                    rollout.as_deref(),
                     Box::new(child),
                     stdout,
                     mode,
@@ -262,26 +287,18 @@ pub(super) fn launch_command(
     }
 }
 
-pub(super) fn binary_for_tool(tool: &str) -> String {
-    let canonical = crate::runtime::local_thinking::canonical_tool(tool);
-    match canonical.as_str() {
-        "antigravity" => "agy".to_owned(),
-        _ => canonical,
-    }
-}
+pub(super) use crate::bridge::workspace_context::binary_for_tool;
 
 pub(super) fn executable_available(program: &str) -> bool {
-    let candidate = if program.contains('/') {
-        std::path::PathBuf::from(program)
-    } else {
-        let Some(paths) = std::env::var_os("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&paths)
-            .map(|directory| directory.join(program))
-            .find(|path| path.is_file())
-            .unwrap_or_default()
-    };
+    if program.contains('/') {
+        return is_executable(std::path::Path::new(program));
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(program)))
+    })
+}
+
+fn is_executable(candidate: &std::path::Path) -> bool {
     if !candidate.is_file() {
         return false;
     }

@@ -32,6 +32,7 @@ mod compact_input;
 mod draft_timer;
 pub mod driver;
 mod handshake;
+pub use handshake::StartupFailure;
 pub mod http;
 pub mod local_mode;
 pub mod local_thinking;
@@ -53,6 +54,8 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// 运行时错误（边界处转成协议错误或本地 RPC 错误）。
 #[derive(Debug)]
 pub enum RuntimeError {
+    /// 原生 Agent 启动或绑定会话失败。
+    Startup(StartupFailure),
     /// 待发队列已满或正在取消。
     QueueUnavailable,
     /// 进程写入失败。
@@ -71,6 +74,7 @@ impl std::fmt::Display for RuntimeError {
             Self::QueueUnavailable => f.write_str("压缩待发队列已满或已停止"),
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Closed => write!(f, "session is closed"),
+            Self::Startup(failure) => failure.fmt(f),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::TimedOut(what) => write!(f, "timed out: {what}"),
         }

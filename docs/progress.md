@@ -2,6 +2,28 @@
 
 当前分支为 `rust`，迁移前 Go 对照基线为 a5dfe4673b1966ce2d8b747e2f1030dec99ef8a3。
 
+## 2026-12-17　工作站内置独立终端
+
+- 已复现未列 shell 时启动被拒，以及同目录重复创建时 tmux 报编号冲突。独立终端统一按 PTY 能力提供，Agent 列表隐藏 shell，保留配对和起始目录检查。所有已配对设备均有 Bridge 账号的命令执行权限。
+- bridge_switch_terminal 四项通过，包含同目录连续新建、逐个挂接、未启用 Agent 和目录越界。无需修改本机 tools 配置。
+- 候选 a9334e79 通过本机 690 项、Docker 681 项和发布版启动检查。再次检查 Agy，当前终端和 systemd 用户环境均已登录。未提交真实模型对话。
+
+## 2026-12-17　终端工具启动和登录状态
+
+- 候选 Bridge d9937779 已通过 ./scripts/update bridge --build-only，包括 689 项本机测试、680 项 Docker 测试和发布版启动检查。
+
+- 基线为本机 Bridge dee1f6ab。该版本已完成切换和进程校验。线上 Agy 新建失败的脱敏错误是需要登录（-32000）。在当前进程、登录 Shell 和 systemd 用户环境检查 agy login --status 均返回 1，认证须由账号持有人在对应工作站完成。CLI 能启动不能代表已登录。
+- 单元测试先复现 antigravity 被当作实际命令以及 tmux 窗口已退出却报告启动成功。工具程序和恢复参数由终端与编辑器共用。新建 Shell 采用工作站可执行的默认 Shell。传入 PATH、HOME 和已配置的 XDG 目录，避免 tmux 长驻进程沿用旧搜索路径。
+- /tmp/oms-terminal.vqYfr83R 中 red、red2 是原始失败记录。probe 用临时 HOME 和独立 tmux 服务器模拟旧 PATH，按新环境启动 agy，确认真实进程仍存活。未访问用户终端内容，未登录或提交对话。
+
+## 2026-12-17　Codex 历史恢复与 ACP 启动诊断
+
+- 验证通过。主仓库 ./scripts/update bridge --build-only 通过 687 项本机测试、678 项 Docker 测试及发布容器启动检查。候选 Bridge dee1f6ab 在独立 systemd 用户任务、临时 HOME 和套接字中使用真实 CLI。Agy 新建、Codex 标准历史和无索引合成历史均成功，检查了存活状态和返回编号。原始记录在 /tmp/oms-recover.tQKD64kr 的 build 和 newtest。
+
+- 基线 970a4bb。隔离 HOME、CODEX_HOME、工作目录与控制套接字，使用合成历史和 codex-cli 0.177.4。原版 Bridge 恢复标准历史成功，历史文件名未被 Codex 索引时返回 Agent operation unsupported。直接查询确认错误码 -32600，CLI 指明缺少 rollout。记录在 /tmp/oms-recover.tQKD64kr 的 oldtest、red。
+- 仅有本地历史句柄且经工具、对话编号、工作区和历史根目录核验的 Codex 恢复才声明 experimentalApi。按编号恢复优先，仅在明确找不到 rollout 时在同一进程以新请求编号传 path，沿用原 30 秒预算，核对返回编号。禁止向客户端开放路径参数。超时、其他拒绝和身份冲突不重新执行。
+- Codex、Agy、OpenCode、Devin、Grok 在握手阶段分别处理拒绝、通信关闭和编号错误。启动错误日志只写阶段、固定原因和数字码。子进程回收前若已异常退出则记录进程编号与状态。真实用户配置下 Agy 故障原因未确认。
+
 ## 2026-12-17　控制接口、握手与数据库执行边界
 
 - 基线为 da7f404 上一轮工作树构建的 Bridge 296d9d40 和 Relay 39b47a68。复现 Codex 初始化被拒绝后仍然写出三帧。新测试用管道返回明确错误，断言只发出一帧。原进程关闭用例独立保留。

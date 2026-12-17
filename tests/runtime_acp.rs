@@ -562,3 +562,50 @@ fn grok_model_notification_refreshes_the_catalog() -> TResult {
     );
     Ok(())
 }
+
+#[test]
+fn agy_new_session_rejection_preserves_stage_and_redacts_details() -> TResult {
+    use sidekick_core::runtime::{ChildProcess, RuntimeError, acp::AcpSession};
+    struct Reject(std::io::PipeWriter, bool);
+    impl ChildProcess for Reject {
+        fn write_line(&mut self, line: &str) -> Result<(), RuntimeError> {
+            use std::io::Write;
+            let req: serde_json::Value =
+                serde_json::from_str(line).map_err(|_| RuntimeError::Closed)?;
+            let reply = match req["method"].as_str() {
+                Some("initialize") => {
+                    serde_json::json!({"id":req["id"],"result":{"protocolVersion":1}})
+                }
+                Some("initialized") => {
+                    self.1 = true;
+                    return Ok(());
+                }
+                Some("session/new") if self.1 => {
+                    serde_json::json!({"id":req["id"],"error":{"code":-32000,"message":"Authentication required","data":{"path":"/private/secret"}}})
+                }
+                _ => return Err(RuntimeError::Closed),
+            };
+            writeln!(self.0, "{reply}").map_err(|_| RuntimeError::Closed)
+        }
+        fn kill(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    let (reader, writer) = std::io::pipe()?;
+    let Err(error) = AcpSession::start(
+        launch(""),
+        AcpSpec::ANTIGRAVITY,
+        Box::new(Reject(writer, false)),
+        Box::new(std::io::BufReader::new(reader)),
+        std::time::Duration::from_secs(2),
+    ) else {
+        return Err("鉴权失败不能创建会话".into());
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("新建会话") && text.contains("登录") && text.contains("-32000"),
+        "{text}"
+    );
+    assert!(!text.contains("secret"));
+    Ok(())
+}

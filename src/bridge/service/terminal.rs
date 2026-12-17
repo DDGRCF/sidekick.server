@@ -62,6 +62,11 @@ pub(super) fn pty_resize(
         .map_err(BridgeService::map_mux_error)
 }
 
+// 独立 Shell 是工作站内置终端。启动和挂接都要另行校验工作目录。
+pub(super) fn allows_terminal(service: &BridgeService, tool: &str) -> bool {
+    tool == "shell" || service.config.validate_tool(tool)
+}
+
 pub(super) fn open_pty(service: &BridgeService, id: &str) -> Result<(), LocalError> {
     if lock(&service.ptys).contains_key(id) {
         return Ok(());
@@ -73,7 +78,7 @@ pub(super) fn open_pty(service: &BridgeService, id: &str) -> Result<(), LocalErr
         .into_iter()
         .find(|s| s.id == id && !s.dead);
     let (cwd, command, env) = if let Some(target) = target {
-        if !service.config.validate_tool(&target.tool) {
+        if !allows_terminal(service, &target.tool) {
             return Err(LocalError::forbidden("terminal tool is not enabled"));
         }
         // setsid 清空环境，容器里的 tmux 依赖独立的 PATH 与动态库目录。
@@ -95,7 +100,7 @@ pub(super) fn open_pty(service: &BridgeService, id: &str) -> Result<(), LocalErr
         }
         // 失效的 Agent 记录不应打开一个与原会话无关的 shell。
         let record = state::read(&service.state_dir, id)
-            .filter(|r| r.tool == "shell" && service.config.validate_tool(&r.tool))
+            .filter(|r| r.tool == "shell")
             .ok_or_else(|| LocalError::not_found("terminal session not found"))?;
         let shell = crate::bridge::pty_stream::resolve_default_shell(
             std::env::var("SHELL").ok().as_deref(),
@@ -293,10 +298,7 @@ pub(super) fn switch_to_terminal(
     let (program, args) = terminal_command(&tool, &conversation);
     let mut cmd = vec![program];
     cmd.extend(args);
-    let mut env = crate::bridge::pty_stream::pty_attach_env(&[])
-        .into_iter()
-        .map(|(k, v)| (k, Some(v)))
-        .collect();
+    let mut env = terminal_env();
     if tool == "pi" {
         service.prepare_pi_terminal(&instance, &mut cmd, &mut env)?;
     }
@@ -406,18 +408,56 @@ fn wait_writer_lock_released(state_dir: &std::path::Path, tool: &str, conversati
 }
 
 fn terminal_command(tool: &str, conversation: &str) -> (String, Vec<String>) {
-    let resume_args = |flag: &str| {
-        if conversation.trim().is_empty() {
-            Vec::new()
-        } else {
-            vec![flag.to_owned(), conversation.trim().to_owned()]
-        }
+    let binary = binary_for_tool(tool);
+    let args = if conversation.trim().is_empty() {
+        Vec::new()
+    } else {
+        let option = crate::bridge::workspace_context::resume_option(&binary);
+        vec![option.to_owned(), conversation.to_owned()]
     };
-    match tool {
-        "codex" => ("codex".to_owned(), resume_args("resume")),
-        "claude" => ("claude".to_owned(), resume_args("--resume")),
-        "pi" => ("pi".to_owned(), resume_args("--session")),
-        "omp" => ("omp".to_owned(), resume_args("--resume")),
-        other => (other.to_owned(), Vec::new()),
+    (binary, args)
+}
+
+/// tmux 服务可早于 Bridge 启动，显式传入当前工具搜索路径，保留终端颜色和编码。
+pub(super) fn terminal_env() -> Vec<(String, Option<String>)> {
+    let base = [
+        "PATH",
+        "HOME",
+        "SHELL",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+    .collect::<Vec<_>>();
+    crate::bridge::pty_stream::pty_attach_env(&base)
+        .into_iter()
+        .map(|(key, value)| (key, Some(value)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_command;
+
+    #[test]
+    fn terminal_uses_the_cli_binary_and_original_conversation() {
+        for (tool, binary, flag) in [
+            ("antigravity", "agy", "--conversation"),
+            ("agy", "agy", "--conversation"),
+            ("opencode", "opencode", "--session"),
+            ("pi", "pi", "--session"),
+            ("codex", "codex", "resume"),
+            ("claude", "claude", "--resume"),
+            ("omp", "omp", "--resume"),
+            ("grok", "grok", "--resume"),
+            ("devin", "devin", "--resume"),
+        ] {
+            let (program, args) = terminal_command(tool, "thread-42");
+            assert_eq!(program, binary, "工具 {tool} 的执行文件错误");
+            assert_eq!(args, [flag, "thread-42"], "工具 {tool} 必须恢复原会话");
+            assert_eq!(terminal_command(tool, ""), (binary.to_owned(), Vec::new()));
+        }
     }
 }

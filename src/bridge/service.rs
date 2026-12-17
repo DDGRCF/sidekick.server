@@ -270,7 +270,11 @@ impl BridgeService {
 
     fn map_runtime_error(error: RuntimeError) -> LocalError {
         match error {
-            RuntimeError::Unsupported(_) => LocalError::unsupported("Agent operation unsupported"),
+            RuntimeError::Startup(failure) => {
+                eprintln!("[agent.start] {failure}");
+                LocalError::unavailable(failure.to_string())
+            }
+            RuntimeError::Unsupported(_) => LocalError::unsupported("当前 Agent 不支持此操作"),
             RuntimeError::QueueUnavailable => LocalError::unavailable("压缩待发队列已满或已停止"),
             RuntimeError::Closed => LocalError::not_found("runtime session not found"),
             RuntimeError::Io(_) => LocalError::unavailable("Agent process could not be started"),
@@ -294,6 +298,7 @@ impl SessionBackend for BridgeService {
             .config
             .tools
             .iter()
+            .filter(|tool| tool.as_str() != "shell")
             .map(|tool| crate::frames::ToolInfo {
                 name: tool.clone(),
                 installed: executable_available(&binary_for_tool(tool)),

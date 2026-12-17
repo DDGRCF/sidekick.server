@@ -448,8 +448,7 @@ fn session_fails_when_child_closed() -> TResult {
         std::time::Duration::from_millis(200),
     );
     match result {
-        Err(sidekick_core::runtime::RuntimeError::Closed)
-        | Err(sidekick_core::runtime::RuntimeError::Unsupported(_)) => {}
+        Err(sidekick_core::runtime::RuntimeError::Startup(_)) => {}
         Err(other) => return Err(format!("期望握手失败，实际 {other}").into()),
         Ok(_) => return Err("握手必须失败".into()),
     }
@@ -676,11 +675,55 @@ fn rejected_initialize_stops_before_thread_creation() -> TResult {
         RuntimeMode::ApprovalRequired,
         std::time::Duration::from_secs(2),
     );
-    assert!(matches!(result, Err(RuntimeError::Unsupported(_))));
+    assert!(matches!(result, Err(RuntimeError::Startup(_))));
     assert_eq!(
         sent.load(Ordering::Relaxed),
         1,
         "初始化被拒绝后禁止发起新线程"
     );
+    Ok(())
+}
+
+#[test]
+fn missing_rollout_reports_resume_without_disclosing_error_body() -> TResult {
+    use sidekick_core::runtime::{ChildProcess, RuntimeError, codex::CodexSession};
+    struct Missing(std::io::PipeWriter);
+    impl ChildProcess for Missing {
+        fn write_line(&mut self, line: &str) -> Result<(), RuntimeError> {
+            use std::io::Write;
+            let req: serde_json::Value =
+                serde_json::from_str(line).map_err(|_| RuntimeError::Closed)?;
+            let reply = match req["method"].as_str() {
+                Some("initialize") => serde_json::json!({"id":req["id"],"result":{}}),
+                Some("initialized") => return Ok(()),
+                Some("thread/resume") => {
+                    serde_json::json!({"id":req["id"],"error":{"code":-32600,"message":"no rollout found for thread id hidden-id /private/test"}})
+                }
+                _ => return Err(RuntimeError::Closed),
+            };
+            writeln!(self.0, "{reply}").map_err(|_| RuntimeError::Closed)
+        }
+        fn kill(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+    let (reader, writer) = std::io::pipe()?;
+    let mut spec = launch();
+    spec.resume_conversation = "hidden-id".to_owned();
+    let Err(error) = CodexSession::start(
+        spec,
+        Box::new(Missing(writer)),
+        Box::new(std::io::BufReader::new(reader)),
+        RuntimeMode::ApprovalRequired,
+        std::time::Duration::from_secs(2),
+    ) else {
+        return Err("恢复失败不能创建新会话".into());
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("恢复") && text.contains("未找到") && text.contains("-32600"),
+        "{text}"
+    );
+    assert!(!text.contains("hidden-id") && !text.contains("/private"));
     Ok(())
 }

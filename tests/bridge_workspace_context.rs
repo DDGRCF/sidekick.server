@@ -190,6 +190,10 @@ fn ranks_nvim_servers_by_directory() {
 #[test]
 fn resume_commands_match_baseline() {
     assert_eq!(
+        build_resume_command("opencode", "", "ses-42"),
+        r#"opencode --session "ses-42""#
+    );
+    assert_eq!(
         build_resume_command("pi", "/repo", "c1"),
         "cd \"/repo\" && pi --session \"c1\""
     );

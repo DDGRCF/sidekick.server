@@ -290,3 +290,37 @@ fn stop_and_misc_commands() -> TResult {
     assert_eq!(tmux.name(), "tmux");
     Ok(())
 }
+
+#[test]
+fn start_rejects_dead_or_missing_session() -> TResult {
+    let sid = sidekick_core::sid::generate_sid("codex", "/repo", "/root", "/", Some("abcd1234"))?;
+    for exists in [false, true] {
+        let sessions = if exists {
+            format!("{sid}:1:1000:1\n")
+        } else {
+            String::new()
+        };
+        let tmux = Tmux::new(
+            "",
+            ScriptedRunner::with(vec![
+                ok(b""),
+                ok(b""),
+                ok(b""),
+                ok(b""),
+                ok(sessions.as_bytes()),
+                ok(format!("{sid}:%1:7:1:/repo\n").as_bytes()),
+            ]),
+        );
+        let result = tmux.start(&StartSpec {
+            sid: sid.clone(),
+            cwd: "/repo".to_owned(),
+            cmd: vec!["codex".to_owned()],
+            ..Default::default()
+        });
+        assert!(
+            matches!(result, Err(MuxError::Failed(_))),
+            "已退出的工具不能报告启动成功"
+        );
+    }
+    Ok(())
+}

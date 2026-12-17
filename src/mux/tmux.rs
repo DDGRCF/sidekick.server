@@ -370,23 +370,10 @@ impl Backend for Tmux {
                 ],
             );
         }
-        for session in self.list()? {
-            if session.id == spec.sid {
-                return Ok(session);
-            }
-        }
-        let parsed = crate::sid::parse_sid(&spec.sid);
-        Ok(Session {
-            id: spec.sid.clone(),
-            tool: parsed
-                .map(|value| value.tool.to_owned())
-                .unwrap_or_default(),
-            instance_id: parsed
-                .and_then(|value| value.instance_id.map(str::to_owned))
-                .unwrap_or_default(),
-            backend: BackendKind::Tmux,
-            ..Default::default()
-        })
+        self.list()?
+            .into_iter()
+            .find(|session| session.id == spec.sid && !session.dead && !session.pane_id.is_empty())
+            .ok_or_else(|| MuxError::Failed("终端工具启动后已退出或窗口不可用".to_owned()))
     }
 
     fn capture(&self, id: &str, lines: i64) -> Result<ScreenCapture, MuxError> {

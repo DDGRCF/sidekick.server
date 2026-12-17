@@ -23,27 +23,64 @@ impl CodexSession {
         mode: RuntimeMode,
         timeout: std::time::Duration,
     ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
+        Self::start_with_rollout(spec, None, child, stdout, mode, timeout)
+    }
+
+    pub(crate) fn start_with_rollout(
+        spec: crate::runtime::LaunchSpec,
+        rollout: Option<&std::path::Path>,
+        child: Box<dyn crate::runtime::ChildProcess>,
+        stdout: Box<dyn std::io::BufRead + Send>,
+        mode: RuntimeMode,
+        timeout: std::time::Duration,
+    ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
         let resume = spec.resume_conversation.clone();
+        let path = rollout
+            .filter(|_| !resume.is_empty())
+            .and_then(std::path::Path::to_str);
         let cwd = spec.cwd.clone();
         let driver = CodexDriver::new(mode);
         let agent = crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout);
 
-        let handshake = crate::runtime::handshake::Handshake::new(&agent, timeout);
+        let handshake = crate::runtime::handshake::Handshake::new(&agent, "Codex", timeout);
         let initialize_id = agent.next_request_id();
         handshake.request(
-            "codex initialize",
-            &CodexDriver::initialize_line(initialize_id),
+            "初始化",
+            &CodexDriver::initialize_for_resume(initialize_id, path.is_some()),
             initialize_id,
         )?;
         handshake.notify(&CodexDriver::initialized_line())?;
 
         let thread_id = agent.next_request_id();
-        let line = if resume.is_empty() {
-            CodexDriver::thread_start_line(thread_id, &cwd)
+        let response = if resume.is_empty() {
+            handshake.request(
+                "新建会话",
+                &CodexDriver::thread_start_line(thread_id, &cwd),
+                thread_id,
+            )?
         } else {
-            CodexDriver::thread_resume_line(thread_id, &resume)
+            let reply = handshake.exchange(
+                "恢复会话",
+                &CodexDriver::thread_resume_line(thread_id, &resume),
+                thread_id,
+            )?;
+            // 只有明确找不到编号时才重试一次。超时、权限错误、编号不符均不得另开会话。
+            if let Some(path) = path
+                && reply["error"]["code"].as_i64() == Some(-32600)
+                && reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("no rollout found for thread id"))
+            {
+                let id = agent.next_request_id();
+                handshake.request(
+                    "按历史文件恢复会话",
+                    &CodexDriver::resume_line(id, &resume, Some(path)),
+                    id,
+                )?
+            } else {
+                handshake.accept("恢复会话", reply)?
+            }
         };
-        let response = handshake.request("codex thread", &line, thread_id)?;
         let applied = agent.with_driver(|driver| {
             let driver = driver
                 .as_any_mut()
@@ -53,14 +90,7 @@ impl CodexSession {
                 None => None,
             }
         });
-        let Some(bound) =
-            applied.filter(|id| !id.trim().is_empty() && (resume.is_empty() || *id == resume))
-        else {
-            agent.close("codex thread response missing id");
-            return Err(crate::runtime::RuntimeError::Unsupported(
-                "codex thread response missing thread id".to_owned(),
-            ));
-        };
+        let bound = handshake.bind(applied, &resume)?;
         agent.session().set_conversation_id(&bound, 0);
         if let Some(model) = response["result"]["model"].as_str() {
             agent.session().update_activity(false, model, 0);
@@ -181,5 +211,70 @@ impl CodexSession {
     /// 关闭会话与子进程。
     pub fn close(&self, reason: &str) {
         self.agent.close(reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{ChildProcess, LaunchSpec, RuntimeError};
+    use serde_json::{Value, json};
+
+    struct Unindexed(std::io::PipeWriter, usize);
+
+    impl ChildProcess for Unindexed {
+        fn write_line(&mut self, line: &str) -> Result<(), RuntimeError> {
+            use std::io::Write;
+            let req: Value = serde_json::from_str(line).map_err(|_| RuntimeError::Closed)?;
+            let id = &req["id"];
+            let args = &req["params"];
+            self.1 += 1;
+            let reply = match (self.1, req["method"].as_str()) {
+                (1, Some("initialize")) if args["capabilities"]["experimentalApi"] == true => {
+                    json!({"id":id,"result":{}})
+                }
+                (2, Some("initialized")) => return Ok(()),
+                (3, Some("thread/resume")) if args.get("path").is_none() => {
+                    json!({"id":id,"error":{"code":-32600,"message":"no rollout found for thread id test"}})
+                }
+                (4, Some("thread/resume"))
+                    if args["path"] == "/tmp/test.jsonl"
+                        && args["threadId"] == "test"
+                        && args["excludeTurns"] == true =>
+                {
+                    json!({"id":id,"result":{"thread":{"id":"test"}}})
+                }
+                _ => return Err(RuntimeError::Closed),
+            };
+            writeln!(self.0, "{reply}").map_err(|_| RuntimeError::Closed)
+        }
+        fn kill(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn missing_index_reuses_the_validated_rollout() -> Result<(), Box<dyn std::error::Error>> {
+        let (reader, writer) = std::io::pipe()?;
+        let spec = LaunchSpec {
+            sid: "sid".into(),
+            tool: "codex".into(),
+            cwd: "/tmp".into(),
+            instance_id: "instance".into(),
+            resume_conversation: "test".into(),
+            initial_messages: Vec::new(),
+            now_ms: 1,
+        };
+        let session = CodexSession::start_with_rollout(
+            spec,
+            Some(std::path::Path::new("/tmp/test.jsonl")),
+            Box::new(Unindexed(writer, 0)),
+            Box::new(std::io::BufReader::new(reader)),
+            RuntimeMode::ApprovalRequired,
+            std::time::Duration::from_secs(2),
+        )?;
+        assert_eq!(session.thread_id(), "test");
+        session.close("done");
+        Ok(())
     }
 }

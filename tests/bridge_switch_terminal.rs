@@ -162,3 +162,57 @@ fn pi_busy_and_stale_status_never_replace_the_terminal() -> TResult {
     std::fs::remove_dir_all(base)?;
     Ok(())
 }
+
+#[test]
+fn standalone_shell_is_builtin_and_creates_distinct_terminals() -> TResult {
+    use sidekick_core::frames::{PtyStart, StartSessionRequest, StartSessionRequestTarget};
+    let socket = format!("oms-shell-{}", std::process::id());
+    let (restricted, base, cwd) = service_with_socket(&socket)?;
+    let request = StartSessionRequest {
+        tool: "shell".into(),
+        cwd: cwd.clone(),
+        target: Some(StartSessionRequestTarget::Pty(PtyStart {
+            cols: 80,
+            rows: 24,
+        })),
+        ..Default::default()
+    };
+    for denied in [
+        StartSessionRequest {
+            tool: "claude".into(),
+            ..request.clone()
+        },
+        StartSessionRequest {
+            cwd: base.to_string_lossy().into_owned(),
+            ..request.clone()
+        },
+    ] {
+        let Err(error) = restricted.start_remote(&denied) else {
+            return Err("不应启动未启用的 Agent 或越界终端".into());
+        };
+        assert_eq!(error.code(), ErrorCode::Forbidden);
+    }
+    let result = (|| -> TResult {
+        let first = restricted
+            .start_remote(&request)
+            .map_err(|e| e.message().to_owned())?;
+        let second = restricted
+            .start_remote(&request)
+            .map_err(|e| e.message().to_owned())?;
+        if !first.live || !second.live || first.id == second.id {
+            return Err("独立终端必须存活且编号不同".into());
+        }
+        for terminal in [first, second] {
+            restricted
+                .open_pty(&terminal.id)
+                .map_err(|e| e.message().to_owned())?;
+            restricted.close_pty(&terminal.id);
+        }
+        Ok(())
+    })();
+    let _ = std::process::Command::new("tmux")
+        .args(["-L", &socket, "kill-server"])
+        .output();
+    std::fs::remove_dir_all(base)?;
+    result
+}

@@ -15,7 +15,11 @@ pub(super) fn start_remote(
         .ok_or_else(|| LocalError::invalid("target required"))?;
     let tool = &request.tool;
     let resume = &request.resume_conversation_id;
-    if !service.config.validate_tool(tool) {
+    let allowed = match target {
+        Target::Pty(_) => super::terminal::allows_terminal(service, tool),
+        _ => service.config.validate_tool(tool),
+    };
+    if !allowed {
         return Err(LocalError::forbidden("tool is not enabled"));
     }
     let home = crate::home_from_env();
@@ -61,12 +65,24 @@ pub(super) fn start_remote(
                 return Err(LocalError::unsupported("PTY resume unavailable"));
             }
             let program = match tool.as_str() {
-                "shell" => "/bin/sh".into(),
-                "codex" | "claude" | "opencode" | "pi" | "omp" | "grok" | "devin"
+                "shell" => crate::bridge::pty_stream::resolve_default_shell(
+                    std::env::var("SHELL").ok().as_deref(),
+                    |candidate| {
+                        std::path::Path::new(candidate).is_absolute()
+                            && super::executable_available(candidate)
+                    },
+                ),
+                "codex" | "claude" | "opencode" | "pi" | "omp" | "grok" | "devin" | "agy"
                 | "antigravity" => binary_for_tool(tool),
                 _ => return Err(LocalError::unsupported("unsupported terminal tool")),
             };
-            let sid = crate::sid::generate_sid(tool, &cwd, &home, &cwd, None)
+            if !super::executable_available(&program) {
+                return Err(LocalError::unavailable(
+                    "终端工具未安装或不在工作站 PATH 中",
+                ));
+            }
+            let instance = (tool == "shell").then(super::random_instance_hex);
+            let sid = crate::sid::generate_sid(tool, &cwd, &home, &cwd, instance.as_deref())
                 .map_err(|_| LocalError::invalid("invalid session identity"))?;
             let _guard = service.reserve_start(&sid, tool, "", false)?;
             let mux = service
@@ -75,6 +91,7 @@ pub(super) fn start_remote(
                     sid,
                     cwd,
                     cmd: vec![program],
+                    env: super::terminal::terminal_env(),
                     cols: size.cols,
                     rows: size.rows,
                     ..Default::default()
@@ -127,18 +144,17 @@ pub(super) fn start_session(
         &home,
     );
 
-    let (initial_messages, initial_usage) =
-        service.resume_messages(&tool, resume, &workspace, &home)?;
+    let seed = service.resume_messages(&tool, resume, &workspace, &home)?;
     let launch = LaunchSpec {
         sid: sid.clone(),
         tool: tool.clone(),
         cwd: cwd.clone(),
         instance_id: instance,
         resume_conversation: resume.to_owned(),
-        initial_messages,
+        initial_messages: seed.messages,
         now_ms: BridgeService::now_ms(),
     };
-    service.launch_reserved(launch, mode, initial_usage)
+    service.launch_reserved(launch, mode, seed.usage, seed.rollout)
 }
 
 pub(super) fn get_messages_page_anchored(

@@ -136,13 +136,15 @@ impl CodexDriver {
 
     /// 组装 `initialize` 请求行。
     pub fn initialize_line(id: u64) -> String {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {"clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}},
-        })
-        .to_string()
+        Self::initialize_for_resume(id, false)
+    }
+
+    fn initialize_for_resume(id: u64, path_available: bool) -> String {
+        let mut params = json!({"clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}});
+        if path_available {
+            params["capabilities"] = json!({"experimentalApi":true});
+        }
+        json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":params}).to_string()
     }
 
     /// 组装 `initialized` 通知行。
@@ -163,13 +165,15 @@ impl CodexDriver {
 
     /// 组装 `thread/resume` 请求行。
     pub fn thread_resume_line(id: u64, thread_id: &str) -> String {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "thread/resume",
-            "params": {"threadId": thread_id, "excludeTurns": true},
-        })
-        .to_string()
+        Self::resume_line(id, thread_id, None)
+    }
+
+    fn resume_line(id: u64, thread_id: &str, path: Option<&str>) -> String {
+        let mut params = json!({"threadId":thread_id,"excludeTurns":true});
+        if let Some(path) = path {
+            params["path"] = json!(path);
+        }
+        json!({"jsonrpc":"2.0","id":id,"method":"thread/resume","params":params}).to_string()
     }
 
     /// 从 `thread/start|resume` 的响应里取 thread id 与模型。

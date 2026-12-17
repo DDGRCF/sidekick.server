@@ -300,28 +300,38 @@ pub fn matching_nvim_servers(state_dir: &Path, cwd: &str) -> Vec<String> {
     match_nvim_servers(&records, cwd)
 }
 
-/// 续接命令（`cd <cwd> && <tool> --resume <id>`）。
+/// 工具标识映射为实际的命令行程序，供终端、安装检查和编辑器共用。
+pub(crate) fn binary_for_tool(tool: &str) -> String {
+    let canonical = crate::runtime::local_thinking::canonical_tool(tool);
+    match canonical.as_str() {
+        "antigravity" => "agy".to_owned(),
+        _ => canonical,
+    }
+}
+
+/// 输入实际可执行文件名，返回恢复指定会话的子命令或选项。
+pub(crate) fn resume_option(program: &str) -> &'static str {
+    match program {
+        "codex" => "resume",
+        "pi" | "opencode" => "--session",
+        "agy" => "--conversation",
+        _ => "--resume",
+    }
+}
+
+/// 组装供编辑器展示的工作目录和续接命令。
 pub fn build_resume_command(tool: &str, cwd: &str, conversation_id: &str) -> String {
     let cd_prefix = if cwd.is_empty() {
         String::new()
     } else {
         format!("cd {cwd:?} && ")
     };
-    let tool_lower = tool.trim().to_lowercase();
+    let binary = binary_for_tool(tool);
     if conversation_id.is_empty() {
-        if tool_lower == "antigravity" {
-            return format!("{cd_prefix}agy");
-        }
-        return format!("{cd_prefix}{tool_lower}");
+        return format!("{cd_prefix}{binary}");
     }
-    match tool_lower.as_str() {
-        "pi" => format!("{cd_prefix}pi --session {conversation_id:?}"),
-        "codex" => format!("{cd_prefix}codex resume {conversation_id:?}"),
-        "claude" => format!("{cd_prefix}claude --resume {conversation_id:?}"),
-        "antigravity" | "agy" => format!("{cd_prefix}agy --conversation {conversation_id:?}"),
-        "devin" => format!("{cd_prefix}devin --resume {conversation_id:?}"),
-        other => format!("{cd_prefix}{other} --resume {conversation_id:?}"),
-    }
+    let option = resume_option(&binary);
+    format!("{cd_prefix}{binary} {option} {conversation_id:?}")
 }
 
 /// 取第一个非空（去空白后）值。
