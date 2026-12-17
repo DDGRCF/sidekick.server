@@ -57,6 +57,15 @@ pub struct CodexDriver {
     /// 本轮的用量/限流信息（未消费时保留最近一次）。
     rate_limits: Option<Value>,
     request_seq: u64,
+    // input_gate 串行化普通提示。内嵌问答不进入这个槽。
+    pending_prompt: Option<PendingPrompt>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPrompt {
+    id: u64,
+    texts: Vec<String>,
+    steering: bool,
 }
 
 impl Default for CodexDriver {
@@ -81,6 +90,7 @@ impl CodexDriver {
             calls: HashMap::new(),
             rate_limits: None,
             request_seq: 0,
+            pending_prompt: None,
         }
     }
 
@@ -257,6 +267,48 @@ impl CodexDriver {
             "turn/steer"
         };
         Some(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())
+    }
+
+    fn submit_line(&mut self, id: u64, text: &str) -> String {
+        let steering = !self.turn_id.is_empty();
+        let line = if steering {
+            self.answer_line(id, text)
+                .unwrap_or_else(|| self.turn_start_line(id, text))
+        } else {
+            self.turn_start_line(id, text)
+        };
+        self.stage_prompt(id, vec![text.to_owned()], steering);
+        line
+    }
+
+    pub(super) fn stage_prompt(&mut self, id: u64, texts: Vec<String>, steering: bool) {
+        self.pending_prompt = Some(PendingPrompt {
+            id,
+            texts,
+            steering,
+        });
+    }
+
+    pub(super) fn discard_prompt(&mut self, id: u64) -> bool {
+        self.pending_prompt.take_if(|p| p.id == id).is_some()
+    }
+
+    fn confirm_prompt(&mut self, now_ms: i64, events: &mut Vec<DriverEvent>) {
+        let Some(pending) = self.pending_prompt.take() else {
+            return;
+        };
+        for text in pending.texts {
+            events.push(DriverEvent::Message(Box::new(super::text_message(
+                "",
+                Role::User,
+                &text,
+                "",
+                now_ms,
+            ))));
+        }
+        if !pending.steering {
+            events.push(DriverEvent::Running(true));
+        }
     }
 
     fn current_draft(&self) -> StreamingDraft {
@@ -549,17 +601,39 @@ impl CodexSession {
     fn send_now(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
         self.agent.stop_batch();
         let id = self.agent.next_request_id();
-        let line = self.agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<CodexDriver>())
-                .map(|driver| driver.turn_start_line(id, text))
-                .unwrap_or_else(|| {
-                    CodexDriver::new(RuntimeMode::ApprovalRequired).turn_start_line(id, text)
-                })
-        });
-        let response = self.agent.rpc_request(&line, id, self.timeout)?;
-        if response.get("error").is_some() {
+        let line = self
+            .agent
+            .with_driver(|driver| {
+                driver
+                    .as_any_mut()?
+                    .downcast_mut::<CodexDriver>()
+                    .map(|d| d.submit_line(id, text))
+            })
+            .ok_or_else(|| {
+                crate::runtime::RuntimeError::Unsupported("codex driver unavailable".into())
+            })?;
+        let response = self
+            .agent
+            .rpc_request(&line, id, self.timeout)
+            .inspect_err(|_| {
+                self.agent.with_driver(|driver| {
+                    if let Some(d) = driver
+                        .as_any_mut()
+                        .and_then(|d| d.downcast_mut::<CodexDriver>())
+                    {
+                        d.discard_prompt(id);
+                    }
+                });
+            })?;
+        if !response["error"].is_null() || response.get("result").is_none() {
+            self.agent.with_driver(|driver| {
+                if let Some(d) = driver
+                    .as_any_mut()
+                    .and_then(|d| d.downcast_mut::<CodexDriver>())
+                {
+                    d.discard_prompt(id);
+                }
+            });
             return Err(crate::runtime::RuntimeError::Unsupported(format!(
                 "codex turn/start: {}",
                 response["error"]
@@ -685,6 +759,23 @@ impl Driver for CodexDriver {
         Some(self)
     }
 
+    fn on_response(&mut self, value: &Value, now_ms: i64) -> Vec<DriverEvent> {
+        let mut events = Vec::new();
+        if self
+            .pending_prompt
+            .as_ref()
+            .is_some_and(|pending| Some(pending.id) == value["id"].as_u64())
+            && value.get("result").is_some()
+            && value["error"].is_null()
+        {
+            if let Some(turn) = value["result"]["turn"]["id"].as_str() {
+                self.turn_id = turn.to_owned();
+            }
+            self.confirm_prompt(now_ms, &mut events);
+        }
+        events
+    }
+
     fn response_id(&self, value: &Value) -> Option<String> {
         if value.get("method").is_some() {
             return None;
@@ -756,6 +847,19 @@ impl Driver for CodexDriver {
                     }
                 }
                 "turn/started" => {
+                    if params["threadId"]
+                        .as_str()
+                        .is_some_and(|id| !self.thread_id.is_empty() && id != self.thread_id)
+                    {
+                        return events;
+                    }
+                    if self
+                        .pending_prompt
+                        .as_ref()
+                        .is_some_and(|pending| !pending.steering)
+                    {
+                        self.confirm_prompt(now_ms, &mut events);
+                    }
                     if self.compacting && !self.turn_id.is_empty() {
                         return events;
                     }
@@ -849,6 +953,20 @@ impl Driver for CodexDriver {
                     }
                 }
                 "item/started" | "item/completed" => {
+                    if params["item"]["type"] == "userMessage"
+                        && params["threadId"]
+                            .as_str()
+                            .is_none_or(|id| id == self.thread_id)
+                        && self.pending_prompt.as_ref().is_some_and(|pending| {
+                            params["item"]["content"][0]["text"]
+                                .as_str()
+                                .is_some_and(|value| {
+                                    pending.texts.first().is_some_and(|text| text == value)
+                                })
+                        })
+                    {
+                        self.confirm_prompt(now_ms, &mut events);
+                    }
                     self.handle_item(method, params, &mut events);
                 }
                 "serverRequest/resolved" => {
@@ -940,4 +1058,45 @@ pub fn read_account_quota(
         }
     }
     Some(quota)
+}
+
+#[cfg(test)]
+mod accepted_prompts {
+    use super::*;
+    #[test]
+    fn acknowledgements_and_echo_commit_once_in_reader_order() {
+        for first_ack in [false, true] {
+            let mut d = CodexDriver::default();
+            d.set_thread_id("thread");
+            d.submit_line(11, "same");
+            let ack = json!({"id":11,"result":{"turn":{"id":"t"}}});
+            let mut events = d.on_response(&json!({"id":12,"result":{}}), 1);
+            if first_ack {
+                events.extend(d.on_response(&ack, 2));
+            }
+            events.extend(d.on_json(
+                json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t"}}}),
+                3,
+            ));
+            events.extend(d.on_json(json!({"method":"item/started","params":{"item":{"type":"userMessage","content":[{"text":"same"}]}}}),4));
+            events.extend(d.on_response(&ack, 5));
+            assert!(matches!(events.first(),Some(DriverEvent::Message(m)) if m.role==Role::User));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, DriverEvent::Message(_)))
+                    .count(),
+                1
+            );
+            assert!(d.submit_line(13, "same").contains("turn/steer"));
+            assert_eq!(
+                d.on_response(&json!({"id":13,"result":{"turnId":"t"}}), 6)
+                    .len(),
+                1
+            );
+            d.submit_line(14, "reject");
+            assert!(d.on_response(&json!({"id":14,"error":{}}), 7).is_empty());
+            assert!(d.discard_prompt(14));
+        }
+    }
 }

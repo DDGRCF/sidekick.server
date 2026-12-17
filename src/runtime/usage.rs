@@ -151,7 +151,7 @@ pub fn read_file_tail(path: &Path, max_tail: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn unix_ms_now() -> i64 {
+pub(super) fn unix_ms_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)

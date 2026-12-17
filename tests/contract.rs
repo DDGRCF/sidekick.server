@@ -5,7 +5,7 @@ const SCHEMA: &str = include_str!("../proto/sidekick/v1/remote.proto");
 const MATRIX: &str = include_str!("../docs/frames.md");
 
 #[test]
-fn frame_matrix_tracks_every_v2_body() -> Result<(), &'static str> {
+fn frame_matrix_tracks_every_v3_body() -> Result<(), &'static str> {
     let (_, frame) = SCHEMA.split_once("message Frame {").ok_or("缺少 Frame")?;
     let (_, body) = frame.split_once("oneof body {").ok_or("缺少 body")?;
     let (fields, _) = body.split_once('}').ok_or("body 未闭合")?;
@@ -24,6 +24,6 @@ fn frame_matrix_tracks_every_v2_body() -> Result<(), &'static str> {
         assert_eq!(MATRIX.matches(&row).count(), 1, "缺失或重复的行 {row}");
         count += 1;
     }
-    assert_eq!(count, 57, "修改 V2 范围前必须复核基线");
+    assert_eq!(count, 59, "修改 V3 范围前必须复核基线");
     Ok(())
 }

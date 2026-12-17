@@ -88,6 +88,8 @@ message Frame {
     AgentDefaultResponse agent_default_resp = 87;
     SetAgentDefaultRequest set_agent_default = 88;
     ClearAgentDefaultRequest clear_agent_default = 89;
+    AgentMaintenanceRequest agent_maintenance = 90;
+    AgentMaintenanceResponse agent_maintenance_resp = 91;
   }
 }
 
@@ -1050,4 +1052,25 @@ message SwitchToTerminalRequest {
 
 message SwitchToTerminalResponse {
   Session session = 1;
+}
+
+enum AgentAction {
+  AGENT_ACTION_UNSPECIFIED = 0;
+  AGENT_ACTION_CHECK = 1;
+  AGENT_ACTION_INSTALL = 2;
+  AGENT_ACTION_RESTART = 3;
+}
+
+message AgentMaintenanceRequest {
+  string session_id = 1;
+  string conversation_id = 2;
+  AgentAction action = 3;
+  string target_version = 4;
+}
+
+message AgentMaintenanceResponse {
+  string installed_version = 1;
+  string latest_version = 2;
+  bool update_available = 3;
+  Session session = 4;
 }

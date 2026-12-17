@@ -229,6 +229,15 @@ impl RemoteHandler {
                 let response = self.backend.respond_runtime_request(&request);
                 Some(response.map(|()| ack_frame(reply_to, self.next_event_id())))
             }
+            FrameBody::AgentMaintenance(request) => {
+                Some(self.backend.agent_maintenance(&request).map(|result| {
+                    reply_frame(
+                        reply_to,
+                        self.next_event_id(),
+                        FrameBody::AgentMaintenanceResp(result),
+                    )
+                }))
+            }
             FrameBody::GetSessionConfig(request) => Some(
                 self.backend
                     .session_config(&request.session_id)

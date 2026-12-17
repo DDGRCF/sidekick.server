@@ -62,6 +62,7 @@ pub fn frame_route_name(body: &FrameBody) -> &'static str {
         FrameBody::ListDir(_) => "list_dir",
         FrameBody::ReadFile(_) => "read_file",
         FrameBody::ListCommands(_) => "list_commands",
+        FrameBody::AgentMaintenance(_) => "agent_maintenance",
         FrameBody::GetSessionConfig(_) => "get_session_config",
         FrameBody::GetAgentDefault(_) => "get_agent_default",
         FrameBody::SetAgentDefault(_) => "set_agent_default",

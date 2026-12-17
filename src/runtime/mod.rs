@@ -269,7 +269,9 @@ impl AgentSession {
                     Ok(value) => {
                         let mut driver = lock(&agent_thread.driver);
                         if let Some(id) = driver.response_id(&value) {
+                            let accepted = driver.on_response(&value, event_ms);
                             drop(driver);
+                            agent_thread.apply(accepted, event_ms);
                             deliver_response(&agent_thread, &id, Ok(value));
                             continue;
                         }

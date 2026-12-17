@@ -2,6 +2,7 @@
 //!
 //! 这里先将既有历史注册表接到本地控制面。协议字段、socket 路径与现有命令名保持不变。
 
+mod maintenance;
 mod pi_terminal;
 mod quotas;
 use std::collections::HashMap;
@@ -361,6 +362,87 @@ impl BridgeService {
         }
     }
 
+    fn launch_reserved(
+        &self,
+        launch: LaunchSpec,
+        mode: crate::frames::RuntimeMode,
+        initial_usage: Option<crate::frames::ContextUsage>,
+    ) -> Result<Session, LocalError> {
+        let sid = launch.sid.clone();
+        let tool = launch.tool.clone();
+        let cwd = launch.cwd.clone();
+        let resume = launch.resume_conversation.clone();
+        let (program, args) = launch_command(&tool, &resume, mode)?;
+        let mut child =
+            StdChild::spawn(&program, &args, &cwd, &[]).map_err(Self::map_runtime_error)?;
+        let stdout = child
+            .take_stdout()
+            .ok_or_else(|| LocalError::internal("Agent stdout is unavailable"))?;
+        let managed = match tool.as_str() {
+            "codex" => ManagedAgent::Codex(
+                CodexSession::start(
+                    launch,
+                    Box::new(child),
+                    stdout,
+                    mode,
+                    Duration::from_secs(30),
+                )
+                .map_err(Self::map_runtime_error)?,
+            ),
+            "claude" => ManagedAgent::Claude(
+                ClaudeSession::start(
+                    launch,
+                    Box::new(child),
+                    stdout,
+                    mode,
+                    Duration::from_secs(30),
+                )
+                .map_err(Self::map_runtime_error)?,
+            ),
+            "pi" | "omp" => ManagedAgent::Pi(crate::runtime::pi::PiSession::start(
+                launch,
+                Box::new(child),
+                stdout,
+                Duration::from_secs(10),
+            )),
+            _ => {
+                let acp = AcpSpec::for_tool(&tool)
+                    .ok_or_else(|| LocalError::unsupported("native Agent driver is unavailable"))?;
+                ManagedAgent::Acp(
+                    AcpSession::start(
+                        launch,
+                        acp,
+                        Box::new(child),
+                        stdout,
+                        Duration::from_secs(30),
+                    )
+                    .map_err(Self::map_runtime_error)?,
+                )
+            }
+        };
+        // 已加载的历史 id 不能替代真实的 Pi 启动确认。身份不符时保留原终端。
+        if tool == "pi"
+            && let ManagedAgent::Pi(pi) = &managed
+            && (!pi.identity_confirmed
+                || (!resume.is_empty() && pi.agent().session().conversation_id() != resume))
+        {
+            managed.close("Pi identity unavailable");
+            return Err(LocalError::unavailable("Pi 未确认会话编号，请重试"));
+        }
+        if managed.agent().is_closed() {
+            return Err(LocalError::unavailable("Agent exited during startup"));
+        }
+        if let Some(usage) = initial_usage {
+            managed
+                .agent()
+                .session()
+                .update_context(Box::new(usage), true);
+        }
+        let session = Self::runtime_session(&managed);
+        lock(&self.agents).insert(sid, managed);
+        Ok(session)
+    }
+
     fn runtime_session(runtime: &ManagedAgent) -> Session {
         runtime.agent().session().proto_session()
     }
@@ -390,6 +472,7 @@ impl LocalBackend for BridgeService {
             "history".to_owned(),
             "rpc_runtime".to_owned(),
             "session_config".to_owned(),
+            "agent_maintenance".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
         if executable_available(self.mux.binary_path()) && executable_available("setsid") {
@@ -691,7 +774,7 @@ impl LocalBackend for BridgeService {
             &self.config.tool_runtime_modes,
             &home,
         );
-        let (program, args) = launch_command(&tool, resume, mode)?;
+
         let (initial_messages, initial_usage) =
             self.resume_messages(&tool, resume, &workspace, &home)?;
         let launch = LaunchSpec {
@@ -703,74 +786,14 @@ impl LocalBackend for BridgeService {
             initial_messages,
             now_ms: Self::now_ms(),
         };
-        let mut child =
-            StdChild::spawn(&program, &args, &cwd, &[]).map_err(Self::map_runtime_error)?;
-        let stdout = child
-            .take_stdout()
-            .ok_or_else(|| LocalError::internal("Agent stdout is unavailable"))?;
-        let managed = match tool.as_str() {
-            "codex" => ManagedAgent::Codex(
-                CodexSession::start(
-                    launch,
-                    Box::new(child),
-                    stdout,
-                    mode,
-                    Duration::from_secs(30),
-                )
-                .map_err(Self::map_runtime_error)?,
-            ),
-            "claude" => ManagedAgent::Claude(
-                ClaudeSession::start(
-                    launch,
-                    Box::new(child),
-                    stdout,
-                    mode,
-                    Duration::from_secs(30),
-                )
-                .map_err(Self::map_runtime_error)?,
-            ),
-            "pi" | "omp" => ManagedAgent::Pi(crate::runtime::pi::PiSession::start(
-                launch,
-                Box::new(child),
-                stdout,
-                Duration::from_secs(10),
-            )),
-            _ => {
-                let acp = AcpSpec::for_tool(&tool)
-                    .ok_or_else(|| LocalError::unsupported("native Agent driver is unavailable"))?;
-                ManagedAgent::Acp(
-                    AcpSession::start(
-                        launch,
-                        acp,
-                        Box::new(child),
-                        stdout,
-                        Duration::from_secs(30),
-                    )
-                    .map_err(Self::map_runtime_error)?,
-                )
-            }
-        };
-        // 已加载的历史 id 不能替代真实的 Pi 启动确认。身份不符时保留原终端。
-        if tool == "pi"
-            && let ManagedAgent::Pi(pi) = &managed
-            && (!pi.identity_confirmed
-                || (!resume.is_empty() && pi.agent().session().conversation_id() != resume))
-        {
-            managed.close("Pi identity unavailable");
-            return Err(LocalError::unavailable("Pi 未确认会话编号，请重试"));
-        }
-        if managed.agent().is_closed() {
-            return Err(LocalError::unavailable("Agent exited during startup"));
-        }
-        if let Some(usage) = initial_usage {
-            managed
-                .agent()
-                .session()
-                .update_context(Box::new(usage), true);
-        }
-        let session = Self::runtime_session(&managed);
-        lock(&self.agents).insert(sid, managed);
-        Ok(session)
+        self.launch_reserved(launch, mode, initial_usage)
+    }
+
+    fn agent_maintenance(
+        &self,
+        req: &crate::frames::AgentMaintenanceRequest,
+    ) -> Result<crate::frames::AgentMaintenanceResponse, LocalError> {
+        self.maintain(req)
     }
 
     fn get_messages(

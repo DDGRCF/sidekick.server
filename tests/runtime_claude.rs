@@ -268,13 +268,20 @@ fn claude_session_sends_prompt_and_reports_usage() -> TResult {
         Ok(())
     });
     let session = sidekick_core::runtime::claude::ClaudeSession::start(
-        launch(),
+        sidekick_core::runtime::LaunchSpec {
+            resume_conversation: "resume-c".into(),
+            ..launch()
+        },
         Box::new(ChannelChild { sender }),
         Box::new(std::io::BufReader::new(reader)),
         RuntimeMode::ApprovalRequired,
         std::time::Duration::from_secs(2),
     )?;
     session.send_prompt("hello")?;
+    let rows = session.agent().session().messages(0, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].role, Role::User);
+    assert_eq!(rows[0].conversation_id, "resume-c");
     session.interrupt()?;
     assert_eq!(session.usage().total(), 0, "还没收到 result 行");
     session.close("done");

@@ -852,6 +852,46 @@ impl RuntimeRequestKind {
     }
 }
 
+/// Proto 枚举 `AgentAction`。未知数值保留为 `Unknown`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AgentAction {
+    /// AGENT_ACTION_UNSPECIFIED = 0。
+    #[default]
+    Unspecified,
+    /// AGENT_ACTION_CHECK = 1。
+    Check,
+    /// AGENT_ACTION_INSTALL = 2。
+    Install,
+    /// AGENT_ACTION_RESTART = 3。
+    Restart,
+    /// proto 中未定义的枚举数值。
+    Unknown(i32),
+}
+
+impl AgentAction {
+    /// 返回 proto 数值。
+    pub fn value(self) -> i32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Check => 1,
+            Self::Install => 2,
+            Self::Restart => 3,
+            Self::Unknown(value) => value,
+        }
+    }
+
+    /// 从 proto 数值构造；未定义值保留为 `Unknown`。
+    pub fn from_value(value: i32) -> Self {
+        match value {
+            0 => Self::Unspecified,
+            1 => Self::Check,
+            2 => Self::Install,
+            3 => Self::Restart,
+            _ => Self::Unknown(value),
+        }
+    }
+}
+
 /// Proto 消息 `Frame`（字段号与 remote.proto 一致）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
@@ -982,6 +1022,10 @@ pub enum FrameBody {
     SetAgentDefault(SetAgentDefaultRequest),
     /// 字段 `clear_agent_default`（89）。
     ClearAgentDefault(ClearAgentDefaultRequest),
+    /// 字段 `agent_maintenance`（90）。
+    AgentMaintenance(AgentMaintenanceRequest),
+    /// 字段 `agent_maintenance_resp`（91）。
+    AgentMaintenanceResp(AgentMaintenanceResponse),
 }
 
 impl FrameBody {
@@ -1045,6 +1089,8 @@ impl FrameBody {
             Self::AgentDefaultResp(_) => 87,
             Self::SetAgentDefault(_) => 88,
             Self::ClearAgentDefault(_) => 89,
+            Self::AgentMaintenance(_) => 90,
+            Self::AgentMaintenanceResp(_) => 91,
         }
     }
 }
@@ -1130,6 +1176,8 @@ impl Frame {
                 FrameBody::AgentDefaultResp(value) => put_len_field(out, 87, &value.encode()),
                 FrameBody::SetAgentDefault(value) => put_len_field(out, 88, &value.encode()),
                 FrameBody::ClearAgentDefault(value) => put_len_field(out, 89, &value.encode()),
+                FrameBody::AgentMaintenance(value) => put_len_field(out, 90, &value.encode()),
+                FrameBody::AgentMaintenanceResp(value) => put_len_field(out, 91, &value.encode()),
             }
         }
     }
@@ -1142,7 +1190,7 @@ impl Frame {
         let mut out = Self::default();
         decode_fields(bytes, |field_number, value| {
             if out.body.is_some()
-                && matches!(field_number, 10..=12 | 20..=25 | 30..=32 | 40..=44 | 50..=89)
+                && matches!(field_number, 10..=12 | 20..=25 | 30..=32 | 40..=44 | 50..=91)
             {
                 return Err(CodecError::DuplicateChoice);
             }
@@ -1548,6 +1596,22 @@ impl Frame {
                         ))
                     }
                     _ => return Err(wrong_wire_type(89, 2, value)),
+                },
+                90 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.body = Some(FrameBody::AgentMaintenance(
+                            AgentMaintenanceRequest::decode(bytes)?,
+                        ))
+                    }
+                    _ => return Err(wrong_wire_type(90, 2, value)),
+                },
+                91 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.body = Some(FrameBody::AgentMaintenanceResp(
+                            AgentMaintenanceResponse::decode(bytes)?,
+                        ))
+                    }
+                    _ => return Err(wrong_wire_type(91, 2, value)),
                 },
                 _ => {}
             }
@@ -8671,6 +8735,146 @@ impl SwitchToTerminalResponse {
                     FieldValue::Len(bytes) => out.session = Some(Box::new(Session::decode(bytes)?)),
                     _ => return Err(wrong_wire_type(1, 2, value)),
                 }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `AgentMaintenanceRequest`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentMaintenanceRequest {
+    /// 字段 `session_id`（1）。
+    pub session_id: String,
+    /// 字段 `conversation_id`（2）。
+    pub conversation_id: String,
+    /// 字段 `action`（3）。
+    pub action: AgentAction,
+    /// 字段 `target_version`（4）。
+    pub target_version: String,
+}
+
+impl AgentMaintenanceRequest {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        if !self.session_id.is_empty() {
+            put_len_field(out, 1, self.session_id.as_bytes());
+        }
+        if !self.conversation_id.is_empty() {
+            put_len_field(out, 2, self.conversation_id.as_bytes());
+        }
+        if self.action.value() != 0 {
+            encode_tag(out, 3, 0);
+            encode_varint(out, (self.action.value() as i64) as u64);
+        }
+        if !self.target_version.is_empty() {
+            put_len_field(out, 4, self.target_version.as_bytes());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.session_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.conversation_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Varint(raw) => out.action = AgentAction::from_value(raw as i32),
+                    _ => return Err(wrong_wire_type(3, 0, value)),
+                },
+                4 => match value {
+                    FieldValue::Len(bytes) => out.target_version = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(4, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `AgentMaintenanceResponse`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentMaintenanceResponse {
+    /// 字段 `installed_version`（1）。
+    pub installed_version: String,
+    /// 字段 `latest_version`（2）。
+    pub latest_version: String,
+    /// 字段 `update_available`（3）。
+    pub update_available: bool,
+    /// 字段 `session`（4）。
+    pub session: Option<Box<Session>>,
+}
+
+impl AgentMaintenanceResponse {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 把编码追加到 `out`。
+    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
+        if !self.installed_version.is_empty() {
+            put_len_field(out, 1, self.installed_version.as_bytes());
+        }
+        if !self.latest_version.is_empty() {
+            put_len_field(out, 2, self.latest_version.as_bytes());
+        }
+        if self.update_available {
+            encode_tag(out, 3, 0);
+            encode_varint(out, u64::from(self.update_available));
+        }
+        if let Some(item) = &self.session {
+            put_len_field(out, 4, &item.encode());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.installed_version = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.latest_version = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Varint(raw) => out.update_available = raw != 0,
+                    _ => return Err(wrong_wire_type(3, 0, value)),
+                },
+                4 => match value {
+                    FieldValue::Len(bytes) => out.session = Some(Box::new(Session::decode(bytes)?)),
+                    _ => return Err(wrong_wire_type(4, 2, value)),
+                },
+                _ => {}
             }
             Ok(())
         })?;

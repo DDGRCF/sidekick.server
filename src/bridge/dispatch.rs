@@ -115,6 +115,9 @@ pub fn frame_order_key(frame: &Frame) -> String {
     };
     let session_key = |session_id: &str| format!("sess{SEP}{session_id}");
     match body {
+        FrameBody::AgentMaintenance(m) if m.action == crate::frames::AgentAction::Restart => {
+            session_key(&m.session_id)
+        }
         FrameBody::Input(input) => session_key(&input.session_id),
         FrameBody::Keys(keys) => session_key(&keys.session_id),
         FrameBody::Subscribe(subscribe) => session_key(&subscribe.session_id),

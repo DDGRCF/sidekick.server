@@ -213,7 +213,27 @@ impl AgentSession {
             }
             json!({"type":"prompt","id":id,"message":batch.inputs.join("\n\n")})
         };
-        match self.rpc_request(&line.to_string(), id, ACK) {
+        if codex {
+            self.with_driver(|d| {
+                if let Some(driver) = d
+                    .as_any_mut()
+                    .and_then(|v| v.downcast_mut::<super::codex::CodexDriver>())
+                {
+                    driver.stage_prompt(id, batch.inputs.clone(), false);
+                }
+            });
+        }
+        let response = self.rpc_request(&line.to_string(), id, ACK);
+        if codex
+            && !self.with_driver(|d| {
+                d.as_any_mut()
+                    .and_then(|v| v.downcast_mut::<super::codex::CodexDriver>())
+                    .is_some_and(|d| d.discard_prompt(id))
+            })
+        {
+            return; // 读线程已按序确认。
+        }
+        match response {
             Ok(reply) if codex && reply.get("result").is_some() && !reply["error"].is_object() => {
                 self.record_inputs(&batch);
             }

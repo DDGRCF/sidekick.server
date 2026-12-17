@@ -368,6 +368,17 @@ pub trait LocalBackend: Send + Sync {
             rewritten: false,
         })
     }
+    /// 查询、更新或重启已配对的本机会话。
+    ///
+    /// # Errors
+    /// 只允许受支持的活动会话和固定来源的版本。
+    fn agent_maintenance(
+        &self,
+        _req: &crate::frames::AgentMaintenanceRequest,
+    ) -> Result<crate::frames::AgentMaintenanceResponse, LocalError> {
+        Err(LocalError::unsupported("Agent maintenance unavailable"))
+    }
+
     /// 会话配置（GetSessionConfig）。
     fn session_config(&self, _id: &str) -> Result<crate::frames::SessionConfig, LocalError> {
         Err(LocalError::unsupported(

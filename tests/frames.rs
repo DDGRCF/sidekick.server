@@ -1155,3 +1155,24 @@ fn message_anchor_and_history_rewrite_roundtrip() -> TResult {
     assert_eq!(roundtrip, frame);
     Ok(())
 }
+
+#[test]
+fn maintenance_request_and_result_round_trip() -> TResult {
+    for body in [
+        FrameBody::AgentMaintenance(AgentMaintenanceRequest {
+            session_id: "s1".into(),
+            conversation_id: "c1".into(),
+            action: AgentAction::Install,
+            target_version: "1.10.3".into(),
+        }),
+        FrameBody::AgentMaintenanceResp(AgentMaintenanceResponse {
+            session: Some(Box::new(sample_session())),
+            installed_version: "1.10.3".into(),
+            ..Default::default()
+        }),
+    ] {
+        let original = frame(body);
+        assert_eq!(Frame::decode(&original.encode())?, original);
+    }
+    Ok(())
+}

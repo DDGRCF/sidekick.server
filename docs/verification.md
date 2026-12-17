@@ -2,6 +2,12 @@
 
 先标记每一项为通过、失败、阻塞或未测。每个结论要有命令、输入规模、断言、原始结果位置和可复现的提交。V0 与 V1 的隔离验证已可运行，包含状态恢复、配置、日志与跨进程写锁。其余按阶段验收。
 
+## 输入顺序及维护回归
+
+- 对当前提交依次执行 make verify、make lab-build、OMS_TEST_IMAGE=oms-rust-tests:local make docker-test、make release-build 和 OMS_TEST_IMAGE=oms-rust-tests:local deploy/test-release.sh。核对输入确认早于回复且仅一次，问答不变成常规输入，维护帧在编解码与清单中一致。原始日志在本机 /tmp/oms033.yWVJQoP4 下的 verify.log、docker-test.log 和 docker-release.log。
+- 只读预检通过。临时脚本 check 对当前 PATH 中 Codex、Pi、OpenCode、Gemini 的 npm 包路径、名称、三段版本号和 registry 最新版本响应逐项检查，结果见 registry.log。该检查未执行安装。
+- 未测的端到端场景应在隔离工作站安装旧版 npm CLI，先验证运行中拒绝重启，再等待空闲，确认安装并检查原会话 ID、目录、草稿、历史和后续消息订阅。另模拟断网、目标版本变化及恢复失败。若原进程已关闭而新进程启动失败，应从历史恢复，当前没有自动降级。
+
 ## 账户和工具状态回归
 
 从 `1fb198c` 开始，原先 `tool_quotas` 使用空实现，Codex 仅保存原始事件，命令无输出时未产生结果。用合成数据和管道替身验证以下行为。

@@ -66,6 +66,11 @@ pub trait Driver: Send {
         None
     }
 
+    /// 响应与下一条通知之间的有序提交点。只产生事件，不能等待其他 RPC。
+    fn on_response(&mut self, _value: &Value, _now_ms: i64) -> Vec<DriverEvent> {
+        Vec::new()
+    }
+
     /// 翻译一行子进程输出（已去掉首尾空白）。
     ///
     /// 无法识别的行必须返回空列表而不是报错：Agent 的日志/提示行很常见。

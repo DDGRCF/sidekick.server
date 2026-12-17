@@ -21,7 +21,8 @@ pub fn frame_timeout(body: Option<&FrameBody>) -> Duration {
         None => Duration::ZERO,
         Some(FrameBody::Subscribe(_)) => Duration::ZERO,
         Some(
-            FrameBody::StartSession(_)
+            FrameBody::AgentMaintenance(_)
+            | FrameBody::StartSession(_)
             | FrameBody::HandoverSession(_)
             | FrameBody::CompactSession(_)
             | FrameBody::BtwQuery(_),

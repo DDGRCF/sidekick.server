@@ -390,6 +390,11 @@ fn session_orchestrates_handshake_and_turns() -> TResult {
     let (session, responder) = boot("")?;
     assert_eq!(session.thread_id(), "thr-new");
     session.send_prompt("do something")?;
+    let rows = session.agent().session().messages(0, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].role, Role::User);
+    assert_eq!(rows[0].conversation_id, "thr-new");
+    assert!(matches!(&rows[0].parts[0],Part::Text(t) if t.text=="do something"));
     // turn/started 通知会把 turn id 记进驱动，interrupt 才有目标。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < deadline {

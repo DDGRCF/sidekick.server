@@ -61,9 +61,11 @@
 | 87 | `agent_default_resp` | `AgentDefaultResponse` | 待 V3 联调 |
 | 88 | `set_agent_default` | `SetAgentDefaultRequest` | 待 V3 联调 |
 | 89 | `clear_agent_default` | `ClearAgentDefaultRequest` | 待 V3 联调 |
+| 90 | `agent_maintenance` | `AgentMaintenanceRequest` | 版本检查、安装或原地重启 |
+| 91 | `agent_maintenance_resp` | `AgentMaintenanceResponse` | 版本或恢复后的会话 |
 
 ### NativeStart 从 Pi 终端切回
 
 Hello 的 pi_terminal_return_v1 表示可以在 NativeStart 的字段 1 传 source_terminal_id。必须是同一工作区的活动 Pi 终端，resume_conversation_id 留空。Bridge 从终端实例读取实际的会话号和落盘状态，已落盘时恢复该历史，否则创建空会话。返回 SessionStarted 中的真实 RPC 标识。客户端收到成功后替换路由。未声明能力时保留原终端并提示升级，禁止拿旧会话号发起新建。普通新建与历史恢复不传来源终端。
 
-Rust 和 Android 实验分支对应的 remote.proto SHA-256 为 42d7d5805ed6db5a0c9097da0c92a81bf1f984d51007587ee62d6d7e757784ff。
+Rust 和 Android 实验分支对应的 remote.proto SHA-256 为 622d24707393f66f0d0e7e3a44a53fa7386b05b9ee5bdc59e60c54dd0989fbab。

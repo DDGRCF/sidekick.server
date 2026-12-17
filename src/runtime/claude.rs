@@ -61,6 +61,7 @@ pub struct ClaudeDriver {
     cost_usd: f64,
     has_cost: bool,
     control_seq: u64,
+    pending_inputs: Vec<String>,
 }
 
 impl ClaudeDriver {
@@ -80,6 +81,7 @@ impl ClaudeDriver {
             cost_usd: 0.0,
             has_cost: false,
             control_seq: 0,
+            pending_inputs: Vec::new(),
         }
     }
 
@@ -187,6 +189,22 @@ impl ClaudeDriver {
     /// 从待回复表里移除（回应或对方撤回后）。
     pub fn forget_control(&mut self, request_id: &str) {
         self.pending.remove(request_id);
+    }
+
+    fn commit_inputs(&mut self, events: &mut Vec<DriverEvent>, now_ms: i64) {
+        if self.pending_inputs.is_empty() {
+            return;
+        }
+        for text in self.pending_inputs.drain(..) {
+            events.push(DriverEvent::Message(Box::new(super::text_message(
+                "",
+                Role::User,
+                &text,
+                "",
+                now_ms,
+            ))));
+        }
+        events.push(DriverEvent::Running(true));
     }
 
     fn current_draft(&self) -> StreamingDraft {
@@ -517,18 +535,35 @@ impl ClaudeSession {
     /// # Errors
     /// 会话已关闭或写入失败时返回错误。
     pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
-        let line = self.agent.with_driver(|driver| {
-            driver
+        let _guard = super::lock(&self.agent.input_gate);
+        let line = self
+            .agent
+            .with_driver(|driver| {
+                let driver = driver.as_any_mut()?.downcast_mut::<ClaudeDriver>()?;
+                if driver.pending_inputs.len() >= 8 {
+                    return None;
+                }
+                driver.pending_inputs.push(text.to_owned());
+                Some(driver.prompt_line(text))
+            })
+            .ok_or(crate::runtime::RuntimeError::QueueUnavailable)?;
+        let result = self.agent.write_raw(&line);
+        self.agent.with_driver(|driver| {
+            if let Some(driver) = driver
                 .as_any_mut()
-                .and_then(|any| any.downcast_mut::<ClaudeDriver>())
-                .map(|driver| driver.prompt_line(text))
+                .and_then(|d| d.downcast_mut::<ClaudeDriver>())
+            {
+                if result.is_err() {
+                    driver.pending_inputs.pop();
+                } else if !self.agent.session().conversation_id().is_empty() {
+                    let now = super::usage::unix_ms_now();
+                    let mut events = Vec::new();
+                    driver.commit_inputs(&mut events, now);
+                    self.agent.apply(events, now);
+                }
+            }
         });
-        let Some(line) = line else {
-            return Err(crate::runtime::RuntimeError::Unsupported(
-                "claude 驱动缺失".to_owned(),
-            ));
-        };
-        self.agent.write_raw(&line)
+        result
     }
 
     /// 中断当前轮次（`interrupt` 控制请求）。
@@ -642,6 +677,12 @@ impl Driver for ClaudeDriver {
         {
             self.session_id = session_id.to_owned();
         }
+        if matches!(
+            kind,
+            "assistant" | "stream_event" | "result" | "control_request"
+        ) {
+            self.commit_inputs(&mut events, now_ms);
+        }
         match kind {
             "system" => {
                 let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
@@ -664,6 +705,7 @@ impl Driver for ClaudeDriver {
                         live: true,
                         ..Default::default()
                     })));
+                    self.commit_inputs(&mut events, now_ms);
                 }
             }
             "control_request" => self.handle_control_request(&value, &mut events),
