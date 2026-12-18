@@ -50,6 +50,7 @@ pub struct CodexDriver {
     access: access::Access,
     thread_id: String,
     turn_id: String,
+    finished_turn: String,
     compacting: bool,
     model: String,
     thinking: String,
@@ -90,6 +91,7 @@ impl CodexDriver {
             access: access::Access::default(),
             thread_id: String::new(),
             turn_id: String::new(),
+            finished_turn: String::new(),
             compacting: false,
             model: String::new(),
             thinking: String::new(),
@@ -428,7 +430,7 @@ impl Driver for CodexDriver {
         if let Some(method) = value.get("method").and_then(Value::as_str) {
             // 服务端请求（带 id）与通知（无 id）要分开处理。
             if value.get("id").is_some() {
-                self.handle_server_request(&value, &mut events);
+                self.handle_server_request(&value, now_ms, &mut events);
                 return events;
             }
             let params = value.get("params").unwrap_or(&Value::Null);
@@ -436,6 +438,12 @@ impl Driver for CodexDriver {
                 && params["threadId"]
                     .as_str()
                     .is_some_and(|id| id != self.thread_id)
+            {
+                return events;
+            }
+            if !self.finished_turn.is_empty()
+                && method.starts_with("item/")
+                && params["turnId"] == self.finished_turn
             {
                 return events;
             }
@@ -515,6 +523,10 @@ impl Driver for CodexDriver {
                     {
                         return events;
                     }
+                    self.finished_turn = params["turn"]["id"]
+                        .as_str()
+                        .unwrap_or(&self.turn_id)
+                        .to_owned();
                     if self.compacting {
                         if self.turn_id.is_empty()
                             || params["turn"]["id"].as_str() != Some(self.turn_id.as_str())

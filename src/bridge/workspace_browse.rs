@@ -162,6 +162,11 @@ pub fn list_dir(root: &Path, rel_path: &str) -> Result<ListDirResponse, BrowseEr
         entries.push(DirEntry {
             name: entry.file_name().to_string_lossy().to_string(),
             is_dir: metadata.is_dir(),
+            is_git_repo: metadata.is_dir()
+                && resolved
+                    .join(".git")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() || m.is_dir()),
             size_bytes: metadata.len(),
             mod_unix_ms: metadata
                 .modified()

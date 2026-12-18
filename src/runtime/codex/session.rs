@@ -23,17 +23,20 @@ impl CodexSession {
         mode: RuntimeMode,
         timeout: std::time::Duration,
     ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
-        Self::start_with_rollout(spec, None, child, stdout, mode, timeout)
+        Self::start_with_rollout(spec, None, None, child, stdout, mode, timeout)
     }
 
     pub(crate) fn start_with_rollout(
         spec: crate::runtime::LaunchSpec,
         rollout: Option<&std::path::Path>,
+        fork: Option<&str>,
         child: Box<dyn crate::runtime::ChildProcess>,
         stdout: Box<dyn std::io::BufRead + Send>,
         mode: RuntimeMode,
         timeout: std::time::Duration,
     ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
+        let mut spec = spec;
+        let mut inherited = fork.map(|_| std::mem::take(&mut spec.initial_messages));
         let resume = spec.resume_conversation.clone();
         let path = rollout
             .filter(|_| !resume.is_empty())
@@ -52,7 +55,11 @@ impl CodexSession {
         handshake.notify(&CodexDriver::initialized_line())?;
 
         let thread_id = agent.next_request_id();
-        let response = if resume.is_empty() {
+        let response = if let Some(parent) = fork {
+            let line = serde_json::json!({"jsonrpc":"2.0","id":thread_id,"method":"thread/fork",
+                "params":{"threadId":parent,"cwd":cwd,"excludeTurns":true}});
+            handshake.request("派生会话", &line.to_string(), thread_id)?
+        } else if resume.is_empty() {
             handshake.request(
                 "新建会话",
                 &CodexDriver::thread_start_line(thread_id, &cwd),
@@ -87,7 +94,9 @@ impl CodexSession {
                 .and_then(|any| any.downcast_mut::<CodexDriver>());
             match driver {
                 Some(driver) => {
-                    let bound = driver.apply_thread_response(&response);
+                    let bound = driver
+                        .apply_thread_response(&response)
+                        .filter(|id| Some(id.as_str()) != fork);
                     driver.access.bind(&agent.session(), &response["result"]);
                     bound
                 }
@@ -96,6 +105,13 @@ impl CodexSession {
         });
         let bound = handshake.bind(applied, &resume)?;
         agent.session().set_conversation_id(&bound, 0);
+        if let Some(mut messages) = inherited.take() {
+            let first = messages.first().map_or(1, |m| m.seq.max(1));
+            for message in &mut messages {
+                message.conversation_id.clone_from(&bound);
+            }
+            agent.session().seed_from(messages, first, 0);
+        }
         if let Some(model) = response["result"]["model"].as_str() {
             agent.session().update_activity(false, model, 0);
         }
@@ -236,6 +252,11 @@ mod tests {
                     json!({"id":id,"result":{}})
                 }
                 (2, Some("initialized")) => return Ok(()),
+                (3, Some("thread/fork"))
+                    if args["threadId"] == "parent" && args["excludeTurns"] == true =>
+                {
+                    json!({"id":id,"result":{"thread":{"id":"branch"}}})
+                }
                 (3, Some("thread/resume")) if args.get("path").is_none() => {
                     json!({"id":id,"error":{"code":-32600,"message":"no rollout found for thread id test"}})
                 }
@@ -273,6 +294,32 @@ mod tests {
     }
 
     #[test]
+    fn fork_binds_new_thread() -> Result<(), Box<dyn std::error::Error>> {
+        let (reader, writer) = std::io::pipe()?;
+        let spec = LaunchSpec {
+            sid: "sid".into(),
+            tool: "codex".into(),
+            cwd: "/tmp".into(),
+            instance_id: "instance".into(),
+            resume_conversation: String::new(),
+            initial_messages: Vec::new(),
+            now_ms: 1,
+        };
+        let session = CodexSession::start_with_rollout(
+            spec,
+            None,
+            Some("parent"),
+            Box::new(Unindexed(writer, 0)),
+            Box::new(std::io::BufReader::new(reader)),
+            RuntimeMode::ApprovalRequired,
+            std::time::Duration::from_secs(2),
+        )?;
+        assert_eq!(session.thread_id(), "branch");
+        session.close("done");
+        Ok(())
+    }
+
+    #[test]
     fn missing_index_reuses_the_validated_rollout() -> Result<(), Box<dyn std::error::Error>> {
         let (reader, writer) = std::io::pipe()?;
         let spec = LaunchSpec {
@@ -287,6 +334,7 @@ mod tests {
         let session = CodexSession::start_with_rollout(
             spec,
             Some(std::path::Path::new("/tmp/test.jsonl")),
+            None,
             Box::new(Unindexed(writer, 0)),
             Box::new(std::io::BufReader::new(reader)),
             RuntimeMode::ApprovalRequired,

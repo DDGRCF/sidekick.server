@@ -149,6 +149,7 @@ impl BridgeService {
         mode: crate::frames::RuntimeMode,
         initial_usage: Option<crate::frames::ContextUsage>,
         rollout: Option<std::path::PathBuf>,
+        fork: Option<&str>,
     ) -> Result<Session, LocalError> {
         let sid = launch.sid.clone();
         let tool = launch.tool.clone();
@@ -170,6 +171,7 @@ impl BridgeService {
                 CodexSession::start_with_rollout(
                     launch,
                     rollout.as_deref(),
+                    fork,
                     Box::new(child),
                     stdout,
                     mode,

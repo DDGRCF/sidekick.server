@@ -9,6 +9,26 @@ impl CodexDriver {
         events: &mut Vec<DriverEvent>,
     ) {
         let item = params.get("item").unwrap_or(&Value::Null);
+        if item["type"] == "subAgentActivity" {
+            // These are snapshots of a child, not a new main-thread tool execution.
+            if method == "item/completed" {
+                let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+                    return;
+                };
+                events.push(DriverEvent::Message(Box::new(crate::frames::Message {
+                    id: id.to_owned(),
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall(ToolCallPart {
+                        call_id: id.to_owned(),
+                        name: "subagent_activity".into(),
+                        input_json: item.to_string(),
+                        status: ToolCallStatus::Completed,
+                    })],
+                    ..Default::default()
+                })));
+            }
+            return;
+        }
         match method {
             "item/started" => {
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -26,7 +46,12 @@ impl CodexDriver {
                     return;
                 }
                 self.calls.insert(call_id.clone(), false);
-                self.status = "运行工具…".to_owned();
+                self.status = match item["tool"].as_str() {
+                    Some("wait") => "等待子任务…",
+                    Some("spawnAgent") => "正在分派子任务…",
+                    _ => "运行工具…",
+                }
+                .to_owned();
                 events.push(DriverEvent::Message(Box::new(crate::frames::Message {
                     id: call_id.clone(),
                     role: Role::Assistant,
@@ -90,11 +115,22 @@ impl CodexDriver {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let output = item
-                            .get("aggregatedOutput")
-                            .and_then(Value::as_str)
-                            .or_else(|| item.get("output").and_then(Value::as_str))
-                            .unwrap_or("");
+                        let snapshot;
+                        let output = if item_type == "collabAgentToolCall" {
+                            let mut states = serde_json::Map::new();
+                            if let Some(agents) = item["agentsStates"].as_object() {
+                                for (id, state) in agents {
+                                    states.insert(id.clone(), state["status"].clone());
+                                }
+                            }
+                            snapshot=json!({"states":states,"receiverThreadIds":item["receiverThreadIds"]}).to_string();
+                            &snapshot
+                        } else {
+                            item.get("aggregatedOutput")
+                                .and_then(Value::as_str)
+                                .or_else(|| item.get("output").and_then(Value::as_str))
+                                .unwrap_or("")
+                        };
                         let is_error = item
                             .get("status")
                             .and_then(Value::as_str)
@@ -133,7 +169,12 @@ impl CodexDriver {
     }
 
     /// 处理服务端发起的请求（审批、提问），翻译成运行时请求事件。
-    pub(super) fn handle_server_request(&mut self, value: &Value, events: &mut Vec<DriverEvent>) {
+    pub(super) fn handle_server_request(
+        &mut self,
+        value: &Value,
+        now_ms: i64,
+        events: &mut Vec<DriverEvent>,
+    ) {
         let Some(method) = value.get("method").and_then(Value::as_str) else {
             return;
         };
@@ -167,7 +208,11 @@ impl CodexDriver {
         events.push(DriverEvent::Request(Box::new(RuntimeRequest {
             request_id,
             title: title.to_owned(),
-            detail: params.to_string(),
+            detail: if method == "item/tool/requestUserInput" {
+                crate::runtime::response::timed_detail(params, &params["autoResolutionMs"], now_ms)
+            } else {
+                params.to_string()
+            },
             resolved: false,
             ..crate::runtime::response::describe(
                 params,
@@ -211,6 +256,12 @@ fn normalize_started_tool(item: &Value) -> (String, String) {
         "webSearch" => (
             "web_search".to_owned(),
             input(json!({"query": item.get("query").cloned().unwrap_or(Value::Null)})),
+        ),
+        "collabAgentToolCall" => (
+            "subagent_call".into(),
+            input(json!({
+                "tool":item["tool"],"prompt":item["prompt"],"receiverThreadIds":item["receiverThreadIds"]
+            })),
         ),
         "plan" => ("plan".to_owned(), "{}".to_owned()),
         other => (other.to_owned(), "{}".to_owned()),

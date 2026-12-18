@@ -552,6 +552,7 @@ fn all_frames() -> Vec<(u32, Frame)> {
                     is_dir: false,
                     size_bytes: 10,
                     mod_unix_ms: 5,
+                    is_git_repo: false,
                 }],
                 truncated: true,
             })),

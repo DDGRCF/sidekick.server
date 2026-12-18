@@ -585,7 +585,13 @@ message StartSessionRequest {
     NativeStart native = 8;
     AttachExisting attach_existing = 9;
     PtyStart pty = 10;
+    // Separate target so an older Bridge cannot accidentally resume the parent.
+    ForkStart fork = 11;
   }
+}
+
+message ForkStart {
+  string conversation_id = 1;
 }
 
 message NativeStart {
@@ -918,6 +924,7 @@ message DirEntry {
   uint64 size_bytes = 3;
   // Modification time, milliseconds since the Unix epoch. 0 when unknown.
   int64 mod_unix_ms = 4;
+  bool is_git_repo = 5;
 }
 
 message ListDirResponse {

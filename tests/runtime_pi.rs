@@ -195,6 +195,14 @@ fn pi_writes_prompt_interrupt_and_parses_commands_and_ui() -> TResult {
                 && request.kind == RuntimeRequestKind::Approval)),
         "confirm 应成为审批请求"
     );
+    writeln!(
+        writer,
+        r#"{{"type":"extension_ui_request","id":"limited","method":"input","timeout":150}}"#
+    )?;
+    let state = session.agent().session();
+    assert!(wait_for(|| state.pending_requests().len() == 2));
+    assert!(wait_for(|| state.pending_requests().len() == 1));
+    assert_eq!(state.pending_requests()[0].request_id, "ui-1");
     session.close("done");
     drop(writer);
     drop(receiver);
@@ -549,11 +557,14 @@ fn pi_extension_ui_only_dialogs_need_answers() -> TResult {
         if method == "select" {
             request["options"] = json!(["A", "AB"]);
         }
+        request["timeout"] = json!(10000);
         let events = driver.on_json(request, 2);
         let Some(DriverEvent::Request(pending)) = events.last() else {
             return Err("missing question".into());
         };
         assert_eq!(pending.questions.len(), 1);
+        let detail: serde_json::Value = serde_json::from_str(&pending.detail)?;
+        assert_eq!(detail["sidekickDeadlineMs"], 10002);
         assert_eq!(pending.questions[0].allow_custom_answer, method != "select");
         let mut answer = RuntimeAnswer {
             question_id: "q".into(),

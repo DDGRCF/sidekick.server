@@ -727,3 +727,52 @@ fn missing_rollout_reports_resume_without_disclosing_error_body() -> TResult {
     assert!(!text.contains("hidden-id") && !text.contains("/private"));
     Ok(())
 }
+
+#[test]
+fn questions_keep_deadlines_and_nonblocking_mode() -> TResult {
+    let mut driver = driver();
+    let events = driver.on_json(
+        serde_json::json!({"id":71,"method":"item/tool/requestUserInput",
+            "params":{"autoResolutionMs":5000,"isBlocking":false,"questions":[]}}),
+        1000,
+    );
+    let Some(DriverEvent::Request(req)) = events.get(1) else {
+        return Err("missing request".into());
+    };
+    let detail: serde_json::Value = serde_json::from_str(&req.detail)?;
+    assert_eq!(detail["sidekickDeadlineMs"], 6000);
+    assert_eq!(detail["isBlocking"], false);
+    Ok(())
+}
+
+#[test]
+fn late_items_do_not_restart_a_finished_turn() {
+    let mut driver = driver();
+    driver.on_json(
+        serde_json::json!({"method":"turn/started","params":{"turn":{"id":"done"}}}),
+        1,
+    );
+    driver.on_json(
+        serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"done"}}}),
+        2,
+    );
+    let events=driver.on_json(serde_json::json!({"method":"item/started","params":{"turnId":"done","item":{"type":"commandExecution","id":"late"}}}),3);
+    assert!(events.is_empty(), "late tool must not revive a draft");
+}
+
+#[test]
+fn child_state_is_separate_from_parent_tool_lifetime() {
+    let mut driver = driver();
+    let item = serde_json::json!({"type":"collabAgentToolCall","id":"a","tool":"spawnAgent","receiverThreadIds":["kid"],"agentsStates":{"kid":{"status":"running","message":"private"}}});
+    let events = driver.on_json(
+        serde_json::json!({"method":"item/completed","params":{"item":item}}),
+        1,
+    );
+    assert!(events.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(m.parts.first(),Some(Part::ToolResult(t)) if t.output.contains("running") && !t.output.contains("private")))));
+    let child = serde_json::json!({"type":"subAgentActivity","id":"b","agentThreadId":"kid","kind":"completed"});
+    let events = driver.on_json(
+        serde_json::json!({"method":"item/completed","params":{"item":child}}),
+        2,
+    );
+    assert!(matches!(events.as_slice(), [DriverEvent::Message(_)]));
+}

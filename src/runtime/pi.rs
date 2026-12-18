@@ -201,7 +201,7 @@ impl PiDriver {
         ]
     }
 
-    fn on_ui(&mut self, line: &Value) -> Vec<DriverEvent> {
+    fn on_ui(&mut self, line: &Value, now_ms: i64) -> Vec<DriverEvent> {
         let Some(request_id) = line
             .get("id")
             .and_then(Value::as_str)
@@ -218,12 +218,18 @@ impl PiDriver {
             .as_str()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or("等待你的确认");
+        let message = line["message"].as_str().unwrap_or_default();
+        let detail = if line["timeout"].as_i64().is_some_and(|ms| ms > 0) {
+            super::response::timed_detail(&json!({"message":message}), &line["timeout"], now_ms)
+        } else {
+            message.to_owned()
+        };
         if method == "confirm" {
             return vec![DriverEvent::Request(Box::new(RuntimeRequest {
                 request_id: request_id.into(),
                 kind: RuntimeRequestKind::Approval,
                 title: title.into(),
-                detail: line["message"].as_str().unwrap_or_default().into(),
+                detail,
                 tool_name: tool.into(),
                 approval_options: [("accept", "允许"), ("reject", "拒绝")]
                     .into_iter()
@@ -262,6 +268,7 @@ impl PiDriver {
         events.push(DriverEvent::Request(Box::new(RuntimeRequest {
             request_id: request_id.into(),
             title: title.into(),
+            detail,
             tool_name: if inline {
                 "request_user_input".into()
             } else {
@@ -348,7 +355,7 @@ impl Driver for PiDriver {
                     crate::runtime::commands::to_slash_commands(&specs),
                 )]
             }
-            "extension_ui_request" => self.on_ui(&value),
+            "extension_ui_request" => self.on_ui(&value, now_ms),
             "response" => {
                 let success = value
                     .get("success")

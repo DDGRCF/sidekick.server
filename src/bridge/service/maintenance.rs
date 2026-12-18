@@ -198,7 +198,7 @@ impl BridgeService {
                     now_ms: Self::now_ms(),
                 };
                 runtime.close("restarting");
-                let session = self.launch_reserved(launch, mode, seed.usage, seed.rollout)?;
+                let session = self.launch_reserved(launch, mode, seed.usage, seed.rollout, None)?;
                 Ok(AgentMaintenanceResponse {
                     session: Some(Box::new(session)),
                     ..Default::default()

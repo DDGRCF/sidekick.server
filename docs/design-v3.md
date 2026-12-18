@@ -1,5 +1,21 @@
 # Rust Bridge 与 App 的 V3 设计
 
+## 文件树标识
+
+DirEntry.is_git_repo 仅检查工作区内已解析目录的直接 .git 文件或目录，不跟随该标记的符号链接。Git 状态沿用工作区上下文。
+
+## 2026-12-18　会话分支与子任务
+
+StartSessionRequest 新增独立 fork 目标，旧 Bridge 缺少目标时拒绝启动。仅 Codex 支持。先按历史恢复规则验证工作区、可恢复性并读取有界历史，再以新实例调用 thread/fork。拒绝空编号和原编号，确认后才以新编号填充消息。失败时不回退到恢复父会话。
+
+collabAgentToolCall 保存接收者和状态，不拷贝子任务返回正文。subAgentActivity 单独记录，不产生主轮次草稿。已结束轮次的迟到工具通知不能再次启动草稿。
+
+## 2026-12-18　交互请求时限与撤销
+
+Codex 的 autoResolutionMs 与 Pi / OMP 的 timeout 仅在正整数毫秒且加法不溢出时生效。Bridge 将首次接收时计算的绝对截止时间写入 RuntimeRequest.detail JSON 的 sidekickDeadlineMs，重连沿用原值。isBlocking 独立决定是否等待用户。Claude 的 control_cancel_request 和 Codex 的 serverRequest/resolved 均结束对应请求。没有时限的请求不推断截止时间。
+
+共享定时线程最多保留 256 条记录，入口队列容量 64。到期时在回复锁内校验请求编号和截止时间。队列满时仍在提交路径检查截止时间。Android 根据设备时钟显示剩余时间，最终以 Bridge 和 Agent 为准。
+
 ## 2026-12-18　模型切换
 
 按会话与精确模型编号记录有界的窗口容量。切换后不迁移计数。原生切换响应优先于模型目录，只有容量而用量未知时百分比为 -1。Pi 重新读取档位，ACP 通过配置选项声明档位。

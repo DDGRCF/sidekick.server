@@ -8,6 +8,29 @@ use crate::inline_questions;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+// Keep the original deadline on subscription replay, even after a disconnect.
+pub(super) fn timed_detail(input: &Value, timeout: &Value, now_ms: i64) -> String {
+    let mut detail = input.clone();
+    if let Some(fields) = detail.as_object_mut() {
+        fields.remove("sidekickDeadlineMs");
+        if let Some(end) = timeout
+            .as_i64()
+            .filter(|ms| *ms > 0)
+            .and_then(|ms| now_ms.checked_add(ms))
+        {
+            fields.insert("sidekickDeadlineMs".into(), end.into());
+        }
+    }
+    detail.to_string()
+}
+
+pub(super) fn deadline(request: &RuntimeRequest) -> Option<i64> {
+    if !request.detail.contains("sidekickDeadlineMs") {
+        return None;
+    }
+    serde_json::from_str::<Value>(&request.detail).ok()?["sidekickDeadlineMs"].as_i64()
+}
+
 fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
@@ -162,6 +185,11 @@ impl AgentSession {
             .inner
             .pending_request(id)
             .ok_or(ResponseError::Missing)?;
+        if deadline(&pending).is_some_and(|end| now_ms >= end) {
+            self.with_driver(|d| d.finish_response(id));
+            self.inner.resolve_request(id, now_ms);
+            return Err(ResponseError::Missing);
+        }
         if !valid(&pending, reply) {
             return Err(ResponseError::Invalid);
         }

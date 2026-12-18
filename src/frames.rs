@@ -5017,6 +5017,8 @@ pub enum StartSessionRequestTarget {
     AttachExisting(AttachExisting),
     /// 字段 `pty`（10）。
     Pty(PtyStart),
+    /// 字段 `fork`（11）。
+    Fork(ForkStart),
 }
 
 impl StartSessionRequest {
@@ -5054,6 +5056,9 @@ impl StartSessionRequest {
                 StartSessionRequestTarget::Pty(value) => {
                     out.nested(10, |child| value.encode_to(child))
                 }
+                StartSessionRequestTarget::Fork(value) => {
+                    out.nested(11, |child| value.encode_to(child))
+                }
             }
         }
     }
@@ -5065,7 +5070,7 @@ impl StartSessionRequest {
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut out = Self::default();
         decode_fields(bytes, |field_number, value| {
-            if out.target.is_some() && matches!(field_number, 8..=10) {
+            if out.target.is_some() && matches!(field_number, 8..=11) {
                 return Err(CodecError::DuplicateChoice);
             }
             match field_number {
@@ -5103,7 +5108,60 @@ impl StartSessionRequest {
                     }
                     _ => return Err(wrong_wire_type(10, 2, value)),
                 },
+                11 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.target =
+                            Some(StartSessionRequestTarget::Fork(ForkStart::decode(bytes)?))
+                    }
+                    _ => return Err(wrong_wire_type(11, 2, value)),
+                },
                 _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `ForkStart`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForkStart {
+    /// 字段 `conversation_id`（1）。
+    pub conversation_id: String,
+}
+
+impl ForkStart {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        if !self.conversation_id.is_empty() {
+            put_len_field(out, 1, self.conversation_id.as_bytes());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            if field_number == 1 {
+                match value {
+                    FieldValue::Len(bytes) => out.conversation_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                }
             }
             Ok(())
         })?;
@@ -8013,6 +8071,8 @@ pub struct DirEntry {
     pub size_bytes: u64,
     /// 字段 `mod_unix_ms`（4）。
     pub mod_unix_ms: i64,
+    /// 字段 `is_git_repo`（5）。
+    pub is_git_repo: bool,
 }
 
 impl DirEntry {
@@ -8045,6 +8105,10 @@ impl DirEntry {
             encode_tag(out, 4, 0);
             encode_varint(out, self.mod_unix_ms as u64);
         }
+        if self.is_git_repo {
+            encode_tag(out, 5, 0);
+            encode_varint(out, u64::from(self.is_git_repo));
+        }
     }
 
     /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
@@ -8070,6 +8134,10 @@ impl DirEntry {
                 4 => match value {
                     FieldValue::Varint(raw) => out.mod_unix_ms = raw as i64,
                     _ => return Err(wrong_wire_type(4, 0, value)),
+                },
+                5 => match value {
+                    FieldValue::Varint(raw) => out.is_git_repo = raw != 0,
+                    _ => return Err(wrong_wire_type(5, 0, value)),
                 },
                 _ => {}
             }

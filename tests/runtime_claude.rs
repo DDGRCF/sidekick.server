@@ -397,3 +397,17 @@ fn claude_reports_model_before_the_turn_finishes() -> TResult {
     }
     Ok(())
 }
+
+#[test]
+fn cancelled_question_is_resolved_once() {
+    let mut driver = ClaudeDriver::new(RuntimeMode::ApprovalRequired);
+    driver.on_json(
+        serde_json::json!({"type":"control_request","request_id":"ask",
+            "request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion"}}),
+        1,
+    );
+    let cancel = serde_json::json!({"type":"control_cancel_request","request_id":"ask"});
+    let events = driver.on_json(cancel.clone(), 2);
+    assert!(matches!(events.first(), Some(DriverEvent::Request(r)) if r.resolved));
+    assert!(driver.on_json(cancel, 3).is_empty());
+}

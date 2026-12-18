@@ -32,6 +32,7 @@ mod compact_input;
 mod draft_timer;
 pub mod driver;
 mod handshake;
+mod question_timer;
 pub use handshake::StartupFailure;
 pub(crate) mod agy_keyring;
 pub(crate) mod grok;
@@ -316,7 +317,19 @@ impl AgentSession {
                 let fatal = events
                     .iter()
                     .any(|event| matches!(event, DriverEvent::Error(_) | DriverEvent::Closed(_)));
+                let timed: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        DriverEvent::Request(req) if !req.resolved => {
+                            response::deadline(req).map(|end| (req.request_id.clone(), end))
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 agent_thread.apply(events, event_ms);
+                for (id, end) in timed {
+                    question_timer::schedule(&agent_thread, id, end, event_ms);
+                }
                 if fatal {
                     break;
                 }

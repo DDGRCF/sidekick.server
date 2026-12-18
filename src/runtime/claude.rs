@@ -759,6 +759,17 @@ impl Driver for ClaudeDriver {
                 }
             }
             "control_request" => self.handle_control_request(&value, &mut events),
+            "control_cancel_request" => {
+                if let Some(id) = value["request_id"].as_str()
+                    && self.pending.remove(id).is_some()
+                {
+                    events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+                        request_id: id.to_owned(),
+                        resolved: true,
+                        ..Default::default()
+                    })));
+                }
+            }
             "stream_event" => {
                 self.handle_stream_event(&value["event"], &mut events, now_ms);
             }

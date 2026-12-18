@@ -35,6 +35,19 @@ pub(super) fn start_remote(
             }
             service.take_over_pi(&source.source_terminal_id, &cwd)
         }
+        Target::Fork(source) => {
+            if tool != "codex" || !resume.is_empty() || source.conversation_id.trim().is_empty() {
+                return Err(LocalError::invalid("invalid fork target"));
+            }
+            start_native(
+                service,
+                tool,
+                &cwd,
+                "",
+                &super::random_instance_hex(),
+                Some(&source.conversation_id),
+            )
+        }
         Target::Native(_) => service.start_session(tool, &cwd, resume, ""),
         Target::AttachExisting(_) => {
             if resume.trim().is_empty() {
@@ -117,6 +130,17 @@ pub(super) fn start_session(
     resume: &str,
     instance: &str,
 ) -> Result<Session, LocalError> {
+    start_native(service, tool, cwd, resume, instance, None)
+}
+
+fn start_native(
+    service: &BridgeService,
+    tool: &str,
+    cwd: &str,
+    resume: &str,
+    instance: &str,
+    fork: Option<&str>,
+) -> Result<Session, LocalError> {
     if !service.validate_tool(tool) {
         return Err(LocalError::forbidden("tool is not enabled"));
     }
@@ -144,7 +168,7 @@ pub(super) fn start_session(
         &home,
     );
 
-    let seed = service.resume_messages(&tool, resume, &workspace, &home)?;
+    let seed = service.resume_messages(&tool, fork.unwrap_or(resume), &workspace, &home)?;
     let launch = LaunchSpec {
         sid: sid.clone(),
         tool: tool.clone(),
@@ -154,7 +178,7 @@ pub(super) fn start_session(
         initial_messages: seed.messages,
         now_ms: BridgeService::now_ms(),
     };
-    service.launch_reserved(launch, mode, seed.usage, seed.rollout)
+    service.launch_reserved(launch, mode, seed.usage, seed.rollout, fork)
 }
 
 pub(super) fn get_messages_page_anchored(

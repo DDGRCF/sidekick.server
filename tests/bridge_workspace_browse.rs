@@ -117,6 +117,9 @@ fn listing_sorts_directories_first_and_skips_escapes() -> TResult {
     let sub = list_dir(&root, "sub")?;
     assert_eq!(sub.rel_path, "sub");
     assert!(sub.entries.is_empty());
+    assert!(!listing.entries[0].is_git_repo);
+    write_file(&root.join("sub/.git"), b"gitdir: ../modules/sub")?;
+    assert!(list_dir(&root, "")?.entries[0].is_git_repo);
     let not_dir = list_dir(&root, "zeta.txt").err().ok_or("应报错")?;
     assert_eq!(not_dir.code, ErrorCode::InvalidArgument);
     let missing = list_dir(&root, "missing").err().ok_or("应报错")?;
