@@ -503,10 +503,36 @@ fn read_context(
             }
         }
     });
-    let used = usage["tokens"]
-        .as_u64()
-        .or_else(|| (window > 0 && state["messageCount"].as_u64() == Some(0)).then_some(0))?;
-    Some(Box::new(super::usage::context(used, window)))
+    pi_context(
+        usage["tokens"].as_u64(),
+        window,
+        state["messageCount"].as_u64(),
+    )
+}
+
+fn pi_context(
+    used: Option<u64>,
+    window: u64,
+    messages: Option<u64>,
+) -> Option<Box<crate::frames::ContextUsage>> {
+    if used.is_none() && window == 0 {
+        return None;
+    }
+    let mut usage = super::usage::context(used.unwrap_or_default(), window);
+    if used.is_none() && messages != Some(0) {
+        usage.percent = -1;
+    }
+    Some(Box::new(usage))
+}
+
+#[test]
+fn pi_window_without_stats_is_not_an_empty_session() {
+    assert_eq!(
+        pi_context(None, 8192, Some(2)).map(|u| (u.max_tokens, u.percent)),
+        Some((8192, -1))
+    );
+    assert_eq!(pi_context(None, 8192, Some(0)).map(|u| u.percent), Some(0));
+    assert!(pi_context(None, 0, None).is_none());
 }
 
 // 先确认会话标识。可选目录不能挡住首条输入，后台只合并目录字段。
@@ -567,22 +593,27 @@ fn refresh_discovery(
     !conversation.is_empty()
 }
 
-fn load_catalog(agent: &crate::runtime::AgentSession, deadline: std::time::Instant) {
-    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
-    let mut levels: Vec<String> = Vec::new();
-    let mut models: Vec<crate::frames::ModelOption> = Vec::new();
-    if let Some(data) = call_rpc(
+fn read_levels(agent: &crate::runtime::AgentSession, timeout: std::time::Duration) -> Vec<String> {
+    call_rpc(
         agent,
         "get_available_thinking_levels",
-        remaining().min(std::time::Duration::from_secs(2)),
-    ) && let Some(items) = data.get("levels").and_then(Value::as_array)
-    {
-        levels = items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-    }
+        timeout.min(std::time::Duration::from_secs(2)),
+    )
+    .and_then(|d| {
+        d["levels"].as_array().map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    })
+    .unwrap_or_default()
+}
+
+fn load_catalog(agent: &crate::runtime::AgentSession, deadline: std::time::Instant) {
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let levels = read_levels(agent, remaining());
+    let mut models: Vec<crate::frames::ModelOption> = Vec::new();
     if let Some(items) = call_rpc(agent, "get_available_models", remaining())
         .as_ref()
         .and_then(|data| data.get("models"))
@@ -799,22 +830,19 @@ impl PiSession {
         );
         let switched = cfg.model != actual;
         let context = switched.then(|| read_context(&self.agent, &state, remaining()));
-        let mut config = session.config();
-        if let Some(usage) = context {
-            config.context_usage = usage;
-        }
-        config.model = actual;
-        for item in &mut config.available_models {
-            item.current = item.id == config.model;
-        }
-        config.thinking_level = state["thinkingLevel"]
-            .as_str()
-            .ok_or_else(rejected)?
-            .to_owned();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        session.update_config(config.clone(), now.as_millis() as i64);
+        let levels = if switched {
+            read_levels(&self.agent, remaining())
+        } else {
+            Vec::new()
+        };
+        session.apply_options(crate::frames::SessionConfig {
+            model: actual,
+            thinking_level: state["thinkingLevel"].as_str().unwrap_or_default().into(),
+            available_thinking_levels: levels,
+            context_usage: context.flatten(),
+            ..Default::default()
+        });
+        let config = session.config();
         level_result?;
         if (!model.is_empty() && config.model != model)
             || (!thinking.is_empty() && config.thinking_level != thinking)

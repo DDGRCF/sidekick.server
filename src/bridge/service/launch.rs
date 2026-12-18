@@ -243,6 +243,7 @@ impl BridgeService {
         let runtime = managed.agent();
         lock(&self.agents).insert(sid, managed);
         if tool == "antigravity" {
+            self.agy_catalog.ensure(&runtime);
             self.refresh_quota(&runtime);
         }
         Ok(session)
@@ -305,7 +306,7 @@ pub(super) fn launch_command(
             let acp = AcpSpec::for_tool(tool)
                 .ok_or_else(|| LocalError::unsupported("native Agent driver is unavailable"))?;
             Ok((
-                acp.binary.to_owned(),
+                binary_for_tool(tool),
                 acp.args.iter().map(|arg| (*arg).to_owned()).collect(),
             ))
         }
@@ -315,27 +316,11 @@ pub(super) fn launch_command(
 pub(super) use crate::bridge::workspace_context::binary_for_tool;
 
 pub(super) fn executable_available(program: &str) -> bool {
+    use crate::runtime::is_executable;
     if program.contains('/') {
         return is_executable(std::path::Path::new(program));
     }
     std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(program)))
     })
-}
-
-fn is_executable(candidate: &std::path::Path) -> bool {
-    if !candidate.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(candidate)
-            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }

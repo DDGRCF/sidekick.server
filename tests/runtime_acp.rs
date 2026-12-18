@@ -336,6 +336,7 @@ fn acp_session_resume_uses_session_load() -> TResult {
     assert_eq!(config.available_thinking_levels, ["high", "low"]);
     assert_eq!(config.available_models.len(), 2);
     assert!(config.available_models[1].current);
+    assert!(config.available_models[1].reasoning);
     let usage = session
         .agent()
         .session()
@@ -641,43 +642,101 @@ fn acp_first_window_and_partial_updates() {
 }
 
 #[test]
-fn opencode_followups_wait_for_matching_completion() -> TResult {
+fn acp_followups_wait_for_matching_completion() -> TResult {
+    for spec in [
+        AcpSpec::ANTIGRAVITY,
+        AcpSpec::OPENCODE,
+        AcpSpec::DEVIN,
+        AcpSpec::GROK,
+    ] {
+        check_followup_order(spec)?;
+    }
+    Ok(())
+}
+
+fn check_followup_order(spec: AcpSpec) -> TResult {
     use std::io::Write;
     use std::time::Duration;
     let (reader, mut writer) = std::io::pipe()?;
     let (sender, rx) = std::sync::mpsc::channel::<String>();
     let timeout = Duration::from_secs(3);
-    let read = move || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let read = || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         Ok(serde_json::from_str(&rx.recv_timeout(timeout)?)?)
     };
     let boot = std::thread::spawn(move || {
         sidekick_core::runtime::acp::AcpSession::start(
-            launch(""),
-            AcpSpec::OPENCODE,
+            sidekick_core::runtime::LaunchSpec {
+                tool: spec.tool.into(),
+                sid: format!("{} abc 12345678", spec.tool),
+                ..launch("")
+            },
+            spec,
             Box::new(ChannelChild { sender }),
             Box::new(std::io::BufReader::new(reader)),
             timeout,
         )
     });
-    for result in [
-        serde_json::json!({"protocolVersion":1}),
-        serde_json::json!({"sessionId":"test"}),
-    ] {
-        let id = read()?["id"].clone();
+    let mut handshake = vec![("initialize", serde_json::json!({"protocolVersion":1}))];
+    if spec.authenticate {
+        handshake.push(("authenticate", serde_json::json!({})));
+    }
+    if spec.send_initialized {
+        handshake.push(("initialized", serde_json::Value::Null));
+    }
+    handshake.push(("session/new", serde_json::json!({"sessionId":"test"})));
+    for (method, result) in handshake {
+        let request = read()?;
+        assert_eq!(request["method"], method);
+        if method == "initialized" {
+            assert!(request.get("id").is_none());
+            continue;
+        }
         writeln!(
             writer,
             "{}",
-            serde_json::json!({"jsonrpc":"2.0","id":id,"result":result})
+            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})
         )?;
     }
     let session = boot.join().map_err(|_| "boot failed")??;
     let sub = session.agent().session().subscribe_window(0, 0, false);
     session.submit_prompt("one")?;
+    // 此时模拟进程还没返回任何事件，不能等模型输出后才开始计时。
+    let started = session.agent().session().config();
+    assert!(
+        started.is_running,
+        "{} 首次写入后应立即报告运行中",
+        spec.tool
+    );
+    assert!(started.turn_started_unix_ms > 0);
+    loop {
+        match sub.recv_timeout(timeout) {
+            SubscriptionRecv::Event(Event::Config(cfg)) if cfg.is_running => {
+                assert_eq!(cfg.turn_started_unix_ms, started.turn_started_unix_ms);
+                break;
+            }
+            SubscriptionRecv::Event(_) => {}
+            _ => return Err("未收到首次写入的运行状态".into()),
+        }
+    }
+    assert_eq!(
+        session.agent().session().latest_seq(),
+        0,
+        "写入不等于确认送达"
+    );
     session.submit_prompt("two")?;
+    assert_eq!(
+        session.agent().session().config().turn_started_unix_ms,
+        started.turn_started_unix_ms,
+        "排队不能重置当前轮次计时"
+    );
     session.submit_prompt("three")?;
     for text in ["one", "two", "three"] {
         let request = read()?;
         assert_eq!(request["params"]["prompt"][0]["text"], text);
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "不能并发发出多个 prompt"
+        );
         let done = serde_json::json!({"id":request["id"],"result":{"stopReason":"end_turn","usage":{"used":400,"size":4000}}});
         writeln!(writer, "{done}")?;
         writeln!(writer, "{done}")?;
@@ -704,6 +763,14 @@ fn opencode_followups_wait_for_matching_completion() -> TResult {
         .ok_or("result usage")?;
     assert_eq!(ctx.percent, 10);
     session.close("test");
+    session
+        .agent()
+        .session()
+        .set_running(true, started.turn_started_unix_ms);
+    assert!(
+        !session.agent().session().config().is_running,
+        "迟到的状态不能重新激活已关闭会话"
+    );
     Ok(())
 }
 
@@ -725,5 +792,60 @@ fn opencode_queue_limits_and_cancel_return_unsent_text() -> TResult {
         "关闭不能重复提交"
     );
     drop(responder);
+    Ok(())
+}
+
+#[test]
+fn agy_restore_keeps_last_model_when_load_only_returns_effort() -> TResult {
+    use sidekick_core::runtime::acp::AcpSession;
+    use std::io::Write;
+    use std::time::Duration;
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, rx) = std::sync::mpsc::channel::<String>();
+    let responder = std::thread::spawn(move || -> Result<(), String> {
+        for method in ["initialize", "initialized", "session/load"] {
+            let line = rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|e| e.to_string())?;
+            let req: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            assert_eq!(req["method"], method);
+            if method == "initialized" {
+                continue;
+            }
+            let result = if method == "initialize" {
+                serde_json::json!({"protocolVersion":1})
+            } else {
+                serde_json::json!({"configOptions":[{"id":"thought_level","currentValue":"low","options":[{"value":"low"}]}]})
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":result})
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+        Ok(())
+    });
+    let mut spec = launch("saved");
+    spec.tool = "antigravity".into();
+    spec.initial_messages.push(sidekick_core::frames::Message {
+        seq: 1,
+        role: Role::Assistant,
+        model: "gemini-4-neon-high".into(),
+        ..Default::default()
+    });
+    let session = AcpSession::start(
+        spec,
+        AcpSpec::ANTIGRAVITY,
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        Duration::from_secs(3),
+    )?;
+    let cfg = session.agent().session().config();
+    session.close("done");
+    responder.join().map_err(|_| "responder")??;
+    assert_eq!(cfg.model, "gemini-4-neon");
+    assert_eq!(cfg.thinking_level, "low");
     Ok(())
 }

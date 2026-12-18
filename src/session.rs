@@ -231,6 +231,33 @@ struct HistoryCursor {
     user: u64,
 }
 
+impl Inner {
+    // 仅缓存本会话按精确模型编号观察到的容量，绝不跨模型移用用量。
+    fn switch_model(&mut self, model: &str) {
+        let cfg = &mut self.config;
+        if !cfg.model.is_empty() {
+            if let Some(usage) = cfg.context_usage.as_ref()
+                && usage.max_tokens > 0
+                && self.windows.len() < 64
+                && cfg.model.len() <= 256
+            {
+                self.windows.insert(cfg.model.clone(), usage.max_tokens);
+            }
+            cfg.context_usage = self.windows.get(model).map(|&max_tokens| {
+                Box::new(crate::frames::ContextUsage {
+                    max_tokens,
+                    percent: -1,
+                    ..Default::default()
+                })
+            });
+        }
+        cfg.model = model.into();
+        for item in &mut cfg.available_models {
+            item.current = item.id == model;
+        }
+    }
+}
+
 struct Inner {
     sid: String,
     tool: String,
@@ -244,6 +271,7 @@ struct Inner {
     last_activity_ms: i64,
     activity_since_ms: i64,
     turn_started_ms: i64,
+    windows: std::collections::HashMap<String, u64>,
     config: SessionConfig,
     draft: Option<StreamingDraft>,
     draft_dirty: bool,
@@ -609,6 +637,7 @@ impl SingleSession {
                 last_activity_ms: now_ms,
                 activity_since_ms: now_ms,
                 turn_started_ms: 0,
+                windows: Default::default(),
                 config,
                 draft: None,
                 draft_dirty: false,
@@ -818,14 +847,24 @@ impl SingleSession {
         if inner.closed {
             return;
         }
-        let cfg = &mut inner.config;
-        let before = cfg.clone();
-        if !options.model.is_empty() && cfg.model != options.model {
-            if !cfg.model.is_empty() {
-                cfg.context_usage = None;
+        let before = inner.config.clone();
+        if !options.model.is_empty() && before.model != options.model {
+            inner.switch_model(&options.model);
+            if let Some(mut usage) = options.context_usage {
+                if usage.max_tokens == 0
+                    && let Some(known) = &inner.config.context_usage
+                {
+                    usage.max_tokens = known.max_tokens;
+                    usage.percent = compute_context_percent(usage.used_tokens, usage.max_tokens);
+                }
+                inner.config.context_usage = Some(usage);
             }
-            cfg.model = options.model;
+            if !before.model.is_empty() {
+                inner.config.available_thinking_levels.clear();
+                inner.config.thinking_level.clear();
+            }
         }
+        let cfg = &mut inner.config;
         if !options.thinking_level.is_empty() {
             cfg.thinking_level = options.thinking_level;
         }
@@ -837,11 +876,40 @@ impl SingleSession {
         }
         for model in &mut cfg.available_models {
             model.current = model.id == cfg.model;
+            if model.current && !cfg.available_thinking_levels.is_empty() {
+                model.reasoning = true;
+            }
         }
         if *cfg != before {
             let snapshot = cfg.clone();
             emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
         }
+    }
+
+    // CLI 的补充目录不能覆盖 ACP 原生选项，也不能把列表第一项当作当前模型。
+    pub(crate) fn fill_missing_models(&self, mut models: Vec<crate::frames::ModelOption>) {
+        let mut inner = lock(&self.inner);
+        if inner.closed || !inner.config.available_models.is_empty() || models.is_empty() {
+            return;
+        }
+        // 旧式 set_model 使用带档位的完整 ID。只允许精确匹配当前模型与档位。
+        if !inner.config.model.is_empty()
+            && !inner.config.thinking_level.is_empty()
+            && !models.iter().any(|m| m.id == inner.config.model)
+            && let Some(selected) = models.iter().find(|m| {
+                m.current
+                    && m.id == format!("{}-{}", inner.config.model, inner.config.thinking_level)
+            })
+        {
+            inner.config.model.clone_from(&selected.id);
+        }
+        for model in &mut models {
+            model.current = model.id == inner.config.model;
+            model.reasoning = model.current && !inner.config.available_thinking_levels.is_empty();
+        }
+        inner.config.available_models = models;
+        let snapshot = inner.config.clone();
+        emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
     }
 
     // 目录迟到时不能回写旧的运行状态、模型和上下文。
@@ -874,9 +942,9 @@ impl SingleSession {
     /// 配置写入与运行指标共用同一把锁，不能把读取后到达的指标覆盖掉。
     pub(crate) fn configure(&self, model: &str, thinking: &str, now_ms: i64) -> SessionConfig {
         let mut inner = lock(&self.inner);
-        let cfg = &mut inner.config;
-        if !model.is_empty() && cfg.model != model {
-            cfg.model = model.to_owned();
+        if !model.is_empty() && inner.config.model != model {
+            inner.switch_model(model);
+            let cfg = &mut inner.config;
             for option in &mut cfg.available_models {
                 option.current = option.id == model;
                 if option.current {
@@ -887,8 +955,8 @@ impl SingleSession {
                     }
                 }
             }
-            cfg.context_usage = None;
         }
+        let cfg = &mut inner.config;
         if !thinking.is_empty() {
             cfg.thinking_level = thinking.to_owned();
         }
@@ -930,10 +998,14 @@ impl SingleSession {
     /// 驱动的轮次边界只修改活动字段，保留能力、用量及会话标识。
     pub(crate) fn update_activity(&self, running: bool, model: &str, now_ms: i64) {
         let mut inner = lock(&self.inner);
+        // 进程可能在管道写入和状态更新之间退出，关闭后不再接受迟到的运行状态。
+        if inner.closed {
+            return;
+        }
         inner.last_activity_ms = now_ms;
         let changed = !model.is_empty() && model != inner.config.model;
         if changed {
-            inner.config.model = model.to_owned();
+            inner.switch_model(model);
         }
         if inner.config.is_running == running {
             if changed {
@@ -1120,4 +1192,29 @@ impl SingleSession {
         inner.subscribers.clear();
         persist_locked(&inner);
     }
+}
+
+#[test]
+fn switching_back_restores_only_this_models_window() -> Result<(), &'static str> {
+    let s = SingleSession::new(SessionSpec::default(), 0);
+    s.configure("supported", "", 0);
+    s.update_context(
+        Box::new(crate::frames::ContextUsage {
+            used_tokens: 100,
+            max_tokens: 1000,
+            percent: 10,
+            ..Default::default()
+        }),
+        false,
+    );
+    assert!(s.configure("unknown", "", 1).context_usage.is_none());
+    let usage = s
+        .configure("supported", "", 2)
+        .context_usage
+        .ok_or("capacity lost")?;
+    assert_eq!(
+        (usage.max_tokens, usage.used_tokens, usage.percent),
+        (1000, 0, -1)
+    );
+    Ok(())
 }

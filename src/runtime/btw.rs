@@ -428,11 +428,12 @@ impl BtwRunner for ProcessRunner {
         prompt: &str,
         timeout: Duration,
     ) -> Result<BtwRunOutput, String> {
-        let program = self
-            .binaries
-            .get(&spec.binary)
-            .cloned()
-            .unwrap_or_else(|| spec.binary.clone());
+        let program = self.binaries.get(&spec.binary).cloned().unwrap_or_else(|| {
+            match spec.binary.as_str() {
+                "grok" => super::grok::program(),
+                _ => spec.binary.clone(),
+            }
+        });
         let mut args = spec.args.clone();
         if spec.positional {
             args.push(prompt.to_owned());

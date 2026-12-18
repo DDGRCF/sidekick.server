@@ -140,6 +140,7 @@ pub struct BridgeService {
     config: BridgeConfig,
     history: Registry,
     quotas: crate::runtime::quota_providers::ProviderQuotas,
+    agy_catalog: Arc<crate::runtime::acp::agy_catalog::Catalog>,
     mux: Tmux,
     state_dir: PathBuf,
     agents: Arc<Mutex<HashMap<String, ManagedAgent>>>,
@@ -181,6 +182,7 @@ impl BridgeService {
             config,
             history: Registry::new(tool_configs).with_state_dir(state_dir),
             quotas: crate::runtime::quota_providers::ProviderQuotas::new(Arc::new(Self::now_ms)),
+            agy_catalog: Default::default(),
             agents: Arc::default(),
             starting: Mutex::new(HashMap::new()),
             media,
@@ -566,6 +568,9 @@ impl AgentBackend for BridgeService {
                 let runtime = agent.agent();
                 if let ManagedAgent::Codex(codex) = &agent {
                     codex.ensure_catalog();
+                }
+                if runtime.session().tool() == "antigravity" {
+                    self.agy_catalog.ensure(&runtime);
                 }
                 self.refresh_quota(&runtime);
                 Ok(runtime.session().config())

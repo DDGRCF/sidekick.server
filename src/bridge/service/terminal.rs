@@ -451,7 +451,7 @@ mod tests {
             ("codex", "codex", "resume"),
             ("claude", "claude", "--resume"),
             ("omp", "omp", "--resume"),
-            ("grok", "grok", "--resume"),
+            ("grok", crate::runtime::grok::program().as_str(), "--resume"),
             ("devin", "devin", "--resume"),
         ] {
             let (program, args) = terminal_command(tool, "thread-42");

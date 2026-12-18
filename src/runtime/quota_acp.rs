@@ -28,7 +28,7 @@ pub const AGENT_ARGS: [&str; 2] = ["agent", "stdio"];
 
 /// Grok 二进制的候选位置（`~/.grok/bin/grok` 只对交互式 shell 在 PATH 里）。
 pub fn binary_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![home.join(".grok").join("bin").join("grok")]
+    super::grok::candidates(home)
 }
 
 /// 找到 grok 二进制：先看覆盖表，再看候选路径。
@@ -44,14 +44,7 @@ pub fn resolve_binary(
     {
         return Ok(PathBuf::from(path.trim()));
     }
-    for candidate in binary_candidates(home) {
-        if let Ok(meta) = std::fs::metadata(&candidate)
-            && !meta.is_dir()
-        {
-            return Ok(candidate);
-        }
-    }
-    Err("grok binary not found".to_owned())
+    super::grok::resolve(home).ok_or_else(|| "grok binary not found".to_owned())
 }
 
 /// 一次 ACP 扩展调用的抽象（测试可替换成假服务器）。

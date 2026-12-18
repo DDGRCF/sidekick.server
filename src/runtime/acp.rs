@@ -11,6 +11,7 @@
 //!
 //! 不同工具的命令行与个别通知前缀不同，由 [`AcpSpec`] 参数化；协议翻译只写一份。
 
+pub(crate) mod agy_catalog;
 mod catalog;
 pub(super) mod context;
 mod followups;
@@ -106,6 +107,8 @@ pub struct AcpDriver {
     active_prompt: Option<ActivePrompt>,
     session_id: String,
     model: String,
+    windows: std::collections::HashMap<String, u64>,
+    model_from_history: bool,
     model_option: String,
     thinking_option: String,
     usage_seen: bool,
@@ -181,6 +184,8 @@ impl AcpDriver {
             followups: Default::default(),
             session_id: String::new(),
             model: String::new(),
+            windows: Default::default(),
+            model_from_history: false,
             model_option: String::new(),
             thinking_option: String::new(),
             usage_seen: false,
@@ -617,6 +622,7 @@ fn extract_text(content: Option<&Value>) -> Option<String> {
 /// ACP 会话编排：initialize →（grok authenticate）→（antigravity initialized）
 /// → `session/load`（恢复）或 `session/new`。
 pub struct AcpSession {
+    configuring: std::sync::Mutex<()>,
     agent: std::sync::Arc<crate::runtime::AgentSession>,
     timeout: std::time::Duration,
 }
@@ -633,6 +639,15 @@ impl AcpSession {
         stdout: Box<dyn std::io::BufRead + Send>,
         timeout: std::time::Duration,
     ) -> Result<std::sync::Arc<Self>, crate::runtime::RuntimeError> {
+        let history = if acp == AcpSpec::ANTIGRAVITY && !spec.resume_conversation.is_empty() {
+            spec.initial_messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant && !m.model.trim().is_empty())
+                .map(|m| super::usage::split_antigravity_model_and_thinking(&m.model))
+        } else {
+            None
+        };
         let resume = spec.resume_conversation.clone();
         let cwd = spec.cwd.clone();
         let mut driver = AcpDriver::new(acp);
@@ -678,7 +693,26 @@ impl AcpSession {
             driver.loading_history = false;
             let result = response.get("result")?;
             let id = driver.bind_result(result)?;
-            agent.session().apply_options(driver.options(result));
+            let mut options = driver.options(result);
+            if let Some((model, level)) = history {
+                let current = agent.session().config();
+                if driver.model.is_empty() && current.model.is_empty() && !model.is_empty() {
+                    driver.model_from_history = true;
+                    driver.model.clone_from(&model);
+                    options.model.clone_from(&model);
+                }
+                if driver.model == model
+                    && current.thinking_level.is_empty()
+                    && options.thinking_level.is_empty()
+                    && (options.available_thinking_levels.is_empty()
+                        || options.available_thinking_levels.contains(&level))
+                    && (current.available_thinking_levels.is_empty()
+                        || current.available_thinking_levels.contains(&level))
+                {
+                    options.thinking_level = level;
+                }
+            }
+            agent.session().apply_options(options);
             agent.apply(driver.bind_usage(result), 0);
             Some(id)
         });
@@ -701,7 +735,11 @@ impl AcpSession {
                 agent.session().seed_window(&config.model, window);
             }
         }
-        Ok(std::sync::Arc::new(Self { agent, timeout }))
+        Ok(std::sync::Arc::new(Self {
+            agent,
+            timeout,
+            configuring: std::sync::Mutex::new(()),
+        }))
     }
 
     /// 受管的会话状态机。

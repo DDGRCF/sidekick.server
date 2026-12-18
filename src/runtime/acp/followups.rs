@@ -1,7 +1,7 @@
-//! ACP 更新只携带会话编号。OpenCode 同一时间只写入一个 prompt，
+//! ACP 更新只携带会话编号。所有 ACP 驱动同一时间只写入一个 prompt，
 //! 下一条须等上条响应和正文都落入会话。停止与推进共用输入锁。
 
-use super::{AcpDriver, AcpSession, AcpSpec, ActivePrompt};
+use super::{AcpDriver, AcpSession, ActivePrompt};
 use crate::frames::{Part, Role, SystemEventPart, TextPart};
 use crate::runtime::{AgentSession, RuntimeError, lock};
 use std::collections::VecDeque;
@@ -26,7 +26,7 @@ impl AcpDriver {
     }
 
     fn enqueue(&mut self, text: &str) -> Result<(), RuntimeError> {
-        if self.spec != AcpSpec::OPENCODE || self.followups.cancelling {
+        if self.followups.cancelling {
             return Err(RuntimeError::Unsupported("ACP turn in progress".into()));
         }
         let pending = &mut self.followups.pending;
@@ -49,7 +49,7 @@ impl AcpSession {
     /// 只等待管道写入或进入有界队列，读取线程继续处理审批和流式更新。
     ///
     /// # Errors
-    /// 会话已关闭、正在停止、驱动不支持插话、队列已满或写入失败。
+    /// 会话已关闭、正在停止、队列已满或写入失败。
     pub fn submit_prompt(&self, text: &str) -> Result<(), RuntimeError> {
         let agent = &self.agent;
         let _gate = lock(&agent.input_gate);
@@ -71,6 +71,11 @@ impl AcpSession {
         })?;
         if let Some(line) = line {
             agent.write_acp_prompt(&line)?;
+            // 输入锁保证完成事件不会先切回空闲。这里只报告在途状态，
+            // 用户消息仍由 accept_input 在收到 Agent 事件后确认。
+            agent
+                .inner
+                .set_running(true, crate::runtime::usage::unix_ms_now());
         }
         Ok(())
     }

@@ -34,6 +34,7 @@ pub mod driver;
 mod handshake;
 pub use handshake::StartupFailure;
 pub(crate) mod agy_keyring;
+pub(crate) mod grok;
 pub mod http;
 pub mod local_mode;
 pub mod local_thinking;
@@ -652,5 +653,22 @@ pub fn text_message(id: &str, role: Role, text: &str, model: &str, created_ms: i
         model: model.to_owned(),
         created_unix_ms: created_ms,
         ..Default::default()
+    }
+}
+
+pub(crate) fn is_executable(candidate: &std::path::Path) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(candidate)
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }

@@ -70,10 +70,35 @@ impl AcpDriver {
                 .filter_map(|v| model(v, "modelId"))
                 .collect();
         }
+        for (item, key) in models["availableModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| (v, "modelId"))
+            .chain(
+                result["configOptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| text(o, "id") == "model" || text(o, "category") == "model")
+                    .flat_map(values)
+                    .map(|v| (v, "value")),
+            )
+        {
+            let id = text(item, key);
+            if !id.is_empty()
+                && id.len() <= 256
+                && self.windows.len() < 512
+                && let Some(size) = item["contextWindow"].as_u64().filter(|n| *n > 0)
+            {
+                self.windows.insert(id.into(), size);
+            }
+        }
         if !cfg.model.is_empty() {
             if !self.model.is_empty() && self.model != cfg.model {
-                self.usage = None;
+                cfg.context_usage = self.switched_usage(result, &cfg.model);
             }
+            self.model_from_history = false;
             self.model.clone_from(&cfg.model);
         }
         cfg
@@ -87,6 +112,10 @@ impl super::AcpSession {
         thinking: &str,
     ) -> Result<SessionConfig, crate::runtime::RuntimeError> {
         use crate::runtime::RuntimeError;
+        let _guard = self
+            .configuring
+            .try_lock()
+            .map_err(|_| RuntimeError::Unsupported("模型配置正在切换".into()))?;
         let session = self.agent.session();
         for (is_model, value) in [(true, model), (false, thinking)] {
             if value.is_empty() {
@@ -106,23 +135,23 @@ impl super::AcpSession {
                         .any(|level| level == value),
                 )
             };
-            if current == value {
+            let (option, historical) = self
+                .agent
+                .with_driver(|driver| {
+                    let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
+                    Some(if is_model {
+                        (driver.model_option.clone(), driver.model_from_history)
+                    } else {
+                        (driver.thinking_option.clone(), false)
+                    })
+                })
+                .ok_or(RuntimeError::Closed)?;
+            if current == value && !historical {
                 continue;
             }
             if !valid {
                 return Err(RuntimeError::Unsupported("unknown ACP option".into()));
             }
-            let option = self
-                .agent
-                .with_driver(|driver| {
-                    let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
-                    Some(if is_model {
-                        driver.model_option.clone()
-                    } else {
-                        driver.thinking_option.clone()
-                    })
-                })
-                .ok_or(RuntimeError::Closed)?;
             let sid = session.conversation_id();
             let (method, params) = if !option.is_empty() {
                 (
@@ -151,14 +180,38 @@ impl super::AcpSession {
                     .as_any_mut()
                     .and_then(|v| v.downcast_mut::<AcpDriver>())
                 {
+                    let was_unknown = driver.model.is_empty();
                     let mut options = driver.options(result);
                     if method == "session/set_model" && options.model.is_empty() {
-                        options.model = value.into();
-                        driver.model.clone_from(&options.model);
+                        if driver.model != current && driver.model != value {
+                            return;
+                        }
+                        let mut confirmed = result.clone();
+                        if confirmed.is_null() {
+                            confirmed = serde_json::json!({});
+                        }
+                        if !confirmed.is_object() {
+                            return;
+                        }
+                        confirmed["model"] = Value::String(value.into());
+                        options = driver.options(&confirmed);
+                    }
+                    if is_model && was_unknown && !options.model.is_empty() {
+                        options.context_usage = driver.switched_usage(result, &options.model);
                     }
                     session.apply_options(options);
                 }
             });
+            if historical
+                && self.agent.with_driver(|driver| {
+                    driver
+                        .as_any_mut()
+                        .and_then(|v| v.downcast_mut::<AcpDriver>())
+                        .is_none_or(|d| d.model_from_history)
+                })
+            {
+                return Err(RuntimeError::Unsupported("ACP model not confirmed".into()));
+            }
             let actual = session.config();
             if (if is_model {
                 actual.model
@@ -170,5 +223,172 @@ impl super::AcpSession {
             }
         }
         Ok(session.config())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{AcpSession, AcpSpec};
+    use crate::runtime::{ChildProcess, LaunchSpec, RuntimeError};
+    use serde_json::{Value, json};
+    use std::io::{BufReader, PipeWriter, Write};
+    use std::time::Duration;
+
+    struct FakeAgy {
+        writer: PipeWriter,
+        catalog: Value,
+        response: Value,
+        method: &'static str,
+    }
+    impl ChildProcess for FakeAgy {
+        fn write_line(&mut self, line: &str) -> Result<(), RuntimeError> {
+            let request: Value = serde_json::from_str(line).map_err(|_| RuntimeError::Closed)?;
+            let mut reply = match request["method"].as_str() {
+                Some("initialize") => json!({"result":{"protocolVersion":1}}),
+                Some("initialized") => return Ok(()),
+                Some("session/load") => json!({"result":self.catalog}),
+                Some(method) => {
+                    assert_eq!(method, self.method);
+                    let params = &request["params"];
+                    assert_eq!(params["sessionId"], "restored");
+                    if method == "session/set_model" {
+                        assert_eq!(params["modelId"], "new");
+                    } else {
+                        assert_eq!(params["configId"], "model");
+                        assert_eq!(params["value"], "new");
+                    }
+                    self.response.clone()
+                }
+                None => return Err(RuntimeError::Closed),
+            };
+            reply["id"] = request["id"].clone();
+            writeln!(self.writer, "{reply}").map_err(|_| RuntimeError::Closed)
+        }
+        fn kill(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+
+    fn start_fake(
+        catalog: Value,
+        response: Value,
+        method: &'static str,
+        initial_messages: Vec<crate::frames::Message>,
+    ) -> Result<std::sync::Arc<AcpSession>, Box<dyn std::error::Error>> {
+        let (reader, writer) = std::io::pipe()?;
+        let spec = LaunchSpec {
+            sid: "agy test".into(),
+            tool: "antigravity".into(),
+            cwd: "/tmp".into(),
+            instance_id: "test".into(),
+            resume_conversation: "restored".into(),
+            initial_messages,
+            now_ms: 1,
+        };
+        AcpSession::start(
+            spec,
+            AcpSpec::ANTIGRAVITY,
+            Box::new(FakeAgy {
+                writer,
+                catalog,
+                response,
+                method,
+            }),
+            Box::new(BufReader::new(reader)),
+            Duration::from_secs(2),
+        )
+        .map_err(Into::into)
+    }
+
+    #[test]
+    fn historical_selection_needs_live_confirmation() -> Result<(), Box<dyn std::error::Error>> {
+        for result in [json!({}), json!({"model":"new"})] {
+            let session = start_fake(
+                json!({"configOptions":[{"id":"model","options":[{"value":"new"}]}]}),
+                json!({"result":result}),
+                "session/set_config_option",
+                vec![crate::frames::Message {
+                    seq: 1,
+                    role: crate::frames::Role::Assistant,
+                    model: "new".into(),
+                    ..Default::default()
+                }],
+            )?;
+            assert_eq!(session.agent().session().config().model, "new");
+            assert_eq!(session.select("new", "").is_ok(), result["model"] == "new");
+            session.close("test");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_to_supported_resolves_window() -> Result<(), Box<dyn std::error::Error>> {
+        let session = start_fake(
+            json!({"models":{"availableModels":[{"modelId":"new","contextWindow":1000}]}}),
+            json!({"result":{}}),
+            "session/set_model",
+            Vec::new(),
+        )?;
+        let usage = session
+            .select("new", "")?
+            .context_usage
+            .ok_or("window missing")?;
+        assert_eq!((usage.max_tokens, usage.percent), (1000, -1));
+        session.close("test");
+        Ok(())
+    }
+
+    #[test]
+    fn agy_selection_checks_the_response_on_both_routes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = |current: &str| json!({"configOptions":[{"id":"model","currentValue":current,"options":[{"value":"old"},{"value":"new"}]}]});
+        for (method, response, expected) in [
+            (
+                "session/set_config_option",
+                json!({"result":{"configOptions":config("new")["configOptions"],"contextWindow":8192,"usage":{"used":1024}}}),
+                true,
+            ),
+            (
+                "session/set_config_option",
+                json!({"result":config("old")}),
+                false,
+            ),
+            (
+                "session/set_config_option",
+                json!({"error":{"code":-32602}}),
+                false,
+            ),
+            ("session/set_model", json!({"result":{}}), true),
+            (
+                "session/set_model",
+                json!({"result":{"model":"old"}}),
+                false,
+            ),
+            ("session/set_model", json!({"error":{"code":-32602}}), false),
+        ] {
+            let catalog = if method == "session/set_model" {
+                json!({"models":{"currentModelId":"old","availableModels":[{"modelId":"old"},{"modelId":"new","contextWindow":8192}]}})
+            } else {
+                config("old")
+            };
+            let session = start_fake(catalog, response, method, Vec::new())?;
+            let result = session.select("new", "");
+            assert_eq!(result.is_ok(), expected, "{method}");
+            assert_eq!(
+                session.agent().session().config().model,
+                if expected { "new" } else { "old" }
+            );
+            if expected {
+                let usage = result?
+                    .context_usage
+                    .ok_or("missing context after switch")?;
+                assert_eq!(usage.max_tokens, 8192);
+                if method == "session/set_config_option" {
+                    assert_eq!(usage.used_tokens, 1024);
+                }
+            }
+            session.close("test");
+        }
+        Ok(())
     }
 }

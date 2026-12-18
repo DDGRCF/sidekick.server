@@ -502,3 +502,28 @@ fn opencode_reports_only_explicit_plan_and_measured_windows() {
     );
     assert!(info.is_some_and(|q| q.plan == "go" && q.windows.len() == 1));
 }
+
+#[cfg(unix)]
+#[test]
+fn grok_agent_alias_is_scoped_to_its_installation() -> TResult {
+    use sidekick_core::runtime::quota_acp::resolve_binary;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = home("grok-alias")?;
+    let bin = root.join(".grok/bin");
+    std::fs::create_dir_all(&bin)?;
+    let installed = root.join(".grok/downloads/grok-test-linux");
+    write(&root, ".grok/downloads/grok-test-linux", "#!/bin/sh\n")?;
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o700))?;
+    symlink(&installed, bin.join("agent"))?;
+    assert_eq!(
+        resolve_binary(&Default::default(), &root)?,
+        bin.join("agent")
+    );
+    symlink(&installed, bin.join("grok"))?;
+    assert_eq!(
+        resolve_binary(&Default::default(), &root)?,
+        bin.join("grok")
+    );
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -4,6 +4,42 @@ use crate::history::{Parser, ToolCfg, devin, opencode};
 use crate::runtime::usage;
 
 impl AcpDriver {
+    pub(super) fn switched_usage(
+        &mut self,
+        result: &Value,
+        model: &str,
+    ) -> Option<Box<crate::frames::ContextUsage>> {
+        self.usage = None;
+        self.usage_seen = false;
+        // 切换响应、异步推送和直接 set_model 共用窗口解析。不要复用上个模型的计数。
+        let used = result["usage"]["used"].as_u64();
+        let size = [
+            result["usage"]["size"].as_u64(),
+            result["contextWindow"].as_u64(),
+            self.windows.get(model).copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| *v > 0)
+        .unwrap_or_else(|| match self.spec {
+            super::AcpSpec::ANTIGRAVITY => {
+                crate::runtime::usage::infer_antigravity_context_window(model)
+            }
+            super::AcpSpec::OPENCODE => super::catalog::window(model).unwrap_or_default(),
+            _ => 0,
+        });
+        if size > 0 || used.is_some() {
+            let mut usage = crate::runtime::usage::context(used.unwrap_or_default(), size);
+            if used.is_none() {
+                usage.percent = -1;
+            }
+            self.usage = Some((usage.used_tokens, size));
+            self.usage_seen = usage.used_tokens > 0;
+            return Some(Box::new(usage));
+        }
+        None
+    }
+
     pub(super) fn observe_usage(&mut self, update: &Value, events: &mut Vec<DriverEvent>) {
         let reported = update["used"].as_u64();
         let window = update["size"].as_u64().filter(|n| *n > 0);

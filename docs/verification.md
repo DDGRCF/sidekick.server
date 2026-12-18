@@ -1,6 +1,27 @@
 # 验证手册
 
+## 2026-12-18　模型切换
+
+验证 ACP 两种切换接口、拒绝和不匹配、窗口与用量分批到达，以及切回原模型只恢复容量。Pi 区分空会话和统计暂缺。
+
+
+## 2026-12-18　Agy 模型回填
+
+基线 63d5cd6 加 Grok 和 ACP 工作树。受限 make test 的 runtime_acp 覆盖历史带模型、恢复响应仅有档位。旧实现模型为空，修复后 20 项通过。目录测试覆盖去重、分组、直接模型编号、迟到结果、无默认项和已确认模型优先。日志位于 /tmp/oms-agy-resume.fJLI3hud 下的 red、green 和 full。Docker 继续使用临时管道传输同一测试清单。追加两个模型切换接口的成功、拒绝、返回其他模型测试后，final 记录本机 725 项、Docker 716 项和发布启动通过。没有读取手机真实会话日志，未验证截图对应的具体 ACP 报文或真实推理模型。
+
+## 2026-12-18　Grok 命令别名
+
+基线 63d5cd6 加当前工作树。受限 make test 的 runtime_quota_fetch 在仅有 ~/.grok/bin/agent 的模拟安装中复现 grok binary not found。回归场景包含双入口优先级、Cursor 同名链接和 PATH 中独立的 grok。通过空临时 HOME 检查本机 Grok 1.0.112 的两个入口，均支持 agent stdio --help。未发送真实消息或请求账号额度。本机 721 项、Docker 712 项和发布版 ec05022c 的隔离启动检查通过。常规容器暂存遇到 tmpfs 用户配额限制，改用 tar 管道将同一清单分批送入断网容器。记录见 /tmp/oms-grok-test.8F1mIm 的 red、full、stream.sh 和 docker。
+
 先标记每一项为通过、失败、阻塞或未测。每个结论要有命令、输入规模、断言、原始结果位置和可复现的提交。V0 与 V1 的隔离验证已可运行，包含状态恢复、配置、日志与跨进程写锁。其余按阶段验收。
+
+## 2026-12-18 ACP 首次运行反馈
+
+基线 63d5cd6 加追加输入工作树。受限 make test 执行 runtime_acp。模拟进程返回握手后暂停事件，首次提交后立即检查运行状态、开始时间、订阅事件和消息序号。Agy 旧实现的运行状态断言失败，修复后 19 项通过。覆盖 Agy、OpenCode、Devin、Grok，追加不重置计时，关闭后迟到的事件不能重新激活。原始记录位于 /tmp/oms-first.5MW1se 的 red、green、full。本机 719 项、Docker 710 项和发布版 4d006ba1 隔离启动检查通过。未部署，未测量真实模型或移动网络耗时。
+
+## 2026-12-18 ACP 追加输入
+
+基线 63d5cd6。通过受限 make test 运行 runtime_acp 的 acp_followups_wait_for_matching_completion。修复前 Agy 第二条输入返回 Unsupported("ACP turn in progress")。修复后四种 ACP 握手分别提交三条消息，断言写入次序、前一条完成前无额外请求、重复完成不多发、最终空闲和用量更新。runtime_acp 共 19 项通过。本机 719 项和 Docker 710 项通过，发布版 86b36964 在隔离容器中启动检查通过。使用模拟管道，不向真实账号发送测试消息。原始记录见 /tmp/oms-agy.bQioK7 的 red、green 和 full。
 
 ## 2026-12-18 长会话回收与草稿延迟
 

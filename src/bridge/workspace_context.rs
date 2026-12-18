@@ -305,6 +305,7 @@ pub(crate) fn binary_for_tool(tool: &str) -> String {
     let canonical = crate::runtime::local_thinking::canonical_tool(tool);
     match canonical.as_str() {
         "antigravity" => "agy".to_owned(),
+        "grok" => crate::runtime::grok::program(),
         _ => canonical,
     }
 }
@@ -327,6 +328,11 @@ pub fn build_resume_command(tool: &str, cwd: &str, conversation_id: &str) -> Str
         format!("cd {cwd:?} && ")
     };
     let binary = binary_for_tool(tool);
+    let binary = if binary.contains('/') {
+        format!("'{}'", binary.replace('\'', "'\\''"))
+    } else {
+        binary
+    };
     if conversation_id.is_empty() {
         return format!("{cd_prefix}{binary}");
     }
