@@ -333,3 +333,37 @@ pub fn load_handle_messages(handle: &Handle) -> Result<Vec<Message>, HistoryErro
         main_chain.unwrap_or(0),
     )
 }
+
+/// 仅读主链末尾的上下文指标，不使用累计账单，也不把缓存重复相加。
+pub fn context_usage(path: &Path, id: &str) -> Option<crate::frames::ContextUsage> {
+    if id.is_empty() || !path.is_file() {
+        return None;
+    }
+    let mut db = super::sqlite::open_metrics(path).ok()?;
+    let query = "WITH RECURSIVE tail(depth,node,parent) AS (
+        SELECT 1,node_id,parent_node_id FROM message_nodes
+        WHERE session_id=?1 AND node_id=(SELECT main_chain_id FROM sessions WHERE id=?1)
+        UNION ALL SELECT t.depth+1,m.node_id,m.parent_node_id FROM tail t
+        JOIN message_nodes m ON m.session_id=?1 AND m.node_id=t.parent WHERE t.depth<16
+    ) SELECT json_extract(m.chat_message,'$.metadata.metrics.context_input_tokens'),
+        coalesce(json_extract(m.chat_message,'$.metadata.metrics.output_tokens'),0)
+        FROM tail t JOIN message_nodes m ON m.session_id=?1 AND m.node_id=t.node
+        WHERE json_valid(m.chat_message) AND json_extract(m.chat_message,'$.role')='assistant'
+        AND json_extract(m.chat_message,'$.metadata.metrics.context_input_tokens')>0
+        ORDER BY t.depth LIMIT 1";
+    let (input, output) = block_on(
+        sqlx::query_as::<_, (i64, i64)>(query)
+            .bind(id)
+            .fetch_optional(&mut db),
+    )
+    .ok()??;
+    let input_tokens = u64::try_from(input).ok()?;
+    let output_tokens = u64::try_from(output).ok()?;
+    Some(crate::frames::ContextUsage {
+        used_tokens: input_tokens.saturating_add(output_tokens),
+        input_tokens,
+        output_tokens,
+        percent: -1,
+        ..Default::default()
+    })
+}

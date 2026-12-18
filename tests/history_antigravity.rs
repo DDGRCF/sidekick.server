@@ -86,7 +86,21 @@ fn antigravity_list_find_and_messages() -> TResult {
     let parser = AntigravityParser;
     let cache = SummaryCache::new();
     let entries = parser.list(&root, &cache)?;
-    assert_eq!(entries.len(), 1, "子会话必须被过滤: {entries:?}");
+    assert_eq!(entries.len(), 2);
+    let child = entries
+        .iter()
+        .find(|e| e.parent_id == "agy-conv-1")
+        .ok_or("缺少子会话")?;
+    assert_eq!(
+        child.relation,
+        sidekick_core::frames::HistoryRelation::Subagent
+    );
+    assert!(!child.conversation.as_ref().ok_or("缺少编号")?.resumable);
+    assert!(!parser.find(&root, "agy-sub-1", &cache)?.resumable);
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| e.parent_id.is_empty())
+        .collect();
     assert_eq!(entries[0].tool, "antigravity");
     assert_eq!(
         entries[0].conversation.as_ref().map(|c| c.id.as_str()),

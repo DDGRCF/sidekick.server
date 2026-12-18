@@ -33,6 +33,7 @@ mod draft_timer;
 pub mod driver;
 mod handshake;
 pub use handshake::StartupFailure;
+pub(crate) mod agy_keyring;
 pub mod http;
 pub mod local_mode;
 pub mod local_thinking;
@@ -71,7 +72,7 @@ pub enum RuntimeError {
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::QueueUnavailable => f.write_str("压缩待发队列已满或已停止"),
+            Self::QueueUnavailable => f.write_str("待发队列已满或已停止"),
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Closed => write!(f, "session is closed"),
             Self::Startup(failure) => failure.fmt(f),
@@ -149,6 +150,8 @@ pub trait ChildProcess: Send {
 pub enum DriverEvent {
     /// 原生压缩回合结束，通知等待任务。
     CompactFinished(bool),
+    /// ACP 响应已匹配并提交，推进等待中的输入。
+    AcpTurnEnded(bool),
     /// 仅更新运行状态，保留已有配置。
     Running(bool),
     /// 已提交消息。
@@ -159,8 +162,8 @@ pub enum DriverEvent {
     Context(Box<crate::frames::ContextUsage>),
     /// 已确认的模型与选项，独立于工具运行状态。
     Options(Box<SessionConfig>),
-    /// Agy 本轮没有发送 usage_update，释放驱动锁后读取有界的转录尾部。
-    ReadAgyUsage,
+    /// ACP 本轮没有上报用量，释放驱动锁后读取有界的转录尾部。
+    ReadAcpUsage,
     /// 当前工具的账户额度观测。
     Quota(Box<crate::frames::QuotaInfo>),
     /// 驱动只报告当前模型和运行状态。
@@ -223,8 +226,13 @@ impl AgentSession {
     ) -> Arc<Self> {
         let now_ms = spec.now_ms;
         let session = Arc::new(SingleSession::new(spec.session_spec(), now_ms));
-        if !spec.initial_messages.is_empty() {
-            session.seed_messages(spec.initial_messages, now_ms);
+        if let Some(first) = spec.initial_messages.first() {
+            let start = if spec.resume_conversation.is_empty() {
+                1
+            } else {
+                first.seq.max(1)
+            };
+            session.seed_from(spec.initial_messages, start, now_ms);
         }
         let agent = Arc::new(Self {
             inner: Arc::clone(&session),
@@ -331,6 +339,25 @@ impl AgentSession {
         f(driver.as_mut())
     }
 
+    /// 与输入串行，读线程无需此锁即可交付权限回执。
+    pub(crate) fn idle_access_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, RuntimeError> {
+        let guard = self
+            .input_gate
+            .try_lock()
+            .map_err(|_| RuntimeError::QueueUnavailable)?;
+        if self.is_closed() {
+            return Err(RuntimeError::Closed);
+        }
+        if self.inner.config().is_running
+            || self.inner.is_compact_active()
+            || !self.inner.pending_requests().is_empty()
+            || lock(&self.compact_batch).is_some()
+        {
+            return Err(RuntimeError::QueueUnavailable);
+        }
+        Ok(guard)
+    }
+
     /// 会话状态机（供上层读取快照、订阅、分页）。
     pub fn session(&self) -> Arc<SingleSession> {
         Arc::clone(&self.inner)
@@ -350,6 +377,7 @@ impl AgentSession {
     pub fn apply(&self, events: Vec<DriverEvent>, now_ms: i64) {
         for event in events {
             match event {
+                DriverEvent::AcpTurnEnded(ok) => self.advance_acp(ok, now_ms),
                 DriverEvent::CompactFinished(ok) => self.compact_done(ok),
                 DriverEvent::Running(running) => self.inner.set_running(running, now_ms),
                 DriverEvent::Message(message) => self.inner.apply_runtime_message(*message, now_ms),
@@ -360,12 +388,10 @@ impl AgentSession {
                     self.inner.set_quota(*quota);
                 }
                 DriverEvent::Options(options) => self.inner.apply_options(*options),
-                DriverEvent::ReadAgyUsage => {
-                    let snapshot = usage::read_antigravity_transcript_snapshot(
-                        &quota_providers::default_home(),
-                        &self.inner.conversation_id(),
-                    );
-                    if let Some(usage) = snapshot.usage {
+                DriverEvent::ReadAcpUsage => {
+                    if let Some(usage) =
+                        acp::context::local_usage(&self.inner.tool(), &self.inner.conversation_id())
+                    {
                         self.inner.update_context(Box::new(usage), false);
                     }
                 }
@@ -543,6 +569,9 @@ impl AgentSession {
             self.inner
                 .finish_compact(&self.inner.config().model, "会话已关闭", 0);
             self.report_batch(&batch, "未发送");
+        }
+        if self.inner.tool() == "opencode" {
+            self.drain_acp(now_ms);
         }
         self.inner.close(reason, now_ms);
     }

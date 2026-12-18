@@ -5,11 +5,19 @@ use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{path::Path, time::Duration};
 
 pub(super) fn open_ro(path: &Path) -> Result<SqliteConnection, HistoryError> {
+    open_with_timeout(path, Duration::from_secs(3))
+}
+
+pub(super) fn open_metrics(path: &Path) -> Result<SqliteConnection, HistoryError> {
+    open_with_timeout(path, Duration::from_millis(50))
+}
+
+fn open_with_timeout(path: &Path, timeout: Duration) -> Result<SqliteConnection, HistoryError> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
         .create_if_missing(false)
-        .busy_timeout(Duration::from_secs(3))
+        .busy_timeout(timeout)
         .statement_cache_capacity(8)
         .row_buffer_size(16);
     Ok(block_on(SqliteConnection::connect_with(&options))?)

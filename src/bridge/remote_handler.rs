@@ -495,6 +495,8 @@ impl RemoteHandler {
         let subscription =
             handle.subscribe_window(request.after_seq, request.initial_tail_limit, notify_only);
         Ok(RemoteSubscription {
+            backend: Arc::clone(&self.backend),
+            cwd: handle.proto_session().cwd,
             session_id: request.session_id.clone(),
             handle,
             subscription,

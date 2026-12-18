@@ -182,6 +182,9 @@ pub(crate) fn cli_quota(tool: &str, model: &str, now: i64) -> Option<QuotaInfo> 
         "antigravity" => ("agy", usage::AGY_USAGE_TIMEOUT),
         _ => return None,
     };
+    if binary == "agy" {
+        super::agy_keyring::retry_if_needed(&default_home());
+    }
     let mut child = Command::new("timeout")
         .args([
             "-k",

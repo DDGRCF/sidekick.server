@@ -9,9 +9,13 @@ use super::{
 impl SingleSession {
     /// 仅当当前无消息时灌入初始历史（seq 按顺序重排 1..），并广播各消息。
     /// 已有消息时整体忽略（基线 seedMessages 守卫）。
-    pub fn seed_messages(&self, mut seed: Vec<Message>, now_ms: i64) {
+    pub fn seed_messages(&self, seed: Vec<Message>, now_ms: i64) {
+        self.seed_from(seed, 1, now_ms);
+    }
+
+    pub(crate) fn seed_from(&self, mut seed: Vec<Message>, first: u64, now_ms: i64) {
         let mut inner = lock(&self.inner);
-        if !inner.messages.is_empty() {
+        if inner.history_cursor.is_some() || !inner.messages.is_empty() {
             return;
         }
         if seed.len() > SESSION_MESSAGE_COUNT_LIMIT {
@@ -20,7 +24,7 @@ impl SingleSession {
         }
         let mut total = 0usize;
         for (i, message) in seed.iter_mut().enumerate() {
-            message.seq = i as u64 + 1;
+            message.seq = first + i as u64;
             if message.conversation_id.is_empty() {
                 message.conversation_id.clone_from(&inner.conversation_id);
             }
@@ -69,7 +73,7 @@ impl SingleSession {
         if inner.closed || message.parts.is_empty() {
             return;
         }
-        if inner.history_only {
+        if inner.history_cursor.is_some() {
             if !inner.config.is_running {
                 emit_locked(&mut inner, Event::Reset);
             }
@@ -160,10 +164,10 @@ impl SingleSession {
         now_ms: i64,
     ) -> Option<Message> {
         let mut inner = lock(&self.inner);
-        if inner.closed || parts.is_empty() || seq == 0 || seq as usize > inner.messages.len() {
+        if inner.closed || parts.is_empty() {
             return None;
         }
-        let index = (seq - 1) as usize;
+        let index = inner.messages.binary_search_by_key(&seq, |m| m.seq).ok()?;
         let current = &inner.messages[index];
         if !id.is_empty() && !current.id.is_empty() && current.id != id {
             return append_locked(&mut inner, role, id, model, parts, now_ms);
@@ -200,10 +204,7 @@ impl SingleSession {
         now_ms: i64,
     ) -> Option<Message> {
         let mut inner = lock(&self.inner);
-        if seq == 0 || seq as usize > inner.messages.len() {
-            return None;
-        }
-        let index = (seq - 1) as usize;
+        let index = inner.messages.binary_search_by_key(&seq, |m| m.seq).ok()?;
         if inner.closed {
             return None;
         }
@@ -264,7 +265,12 @@ impl SingleSession {
             && !crate::history::anchor_matches(&inner.messages, anchor)
         {
             let (messages, has_more) = crate::history::tail_window(&inner.messages, limit);
-            return (messages, has_more, latest_seq, true);
+            return (
+                messages,
+                has_more || inner.messages.first().is_some_and(|m| m.seq > 1),
+                latest_seq,
+                true,
+            );
         }
         let (messages, has_more, latest) =
             session_page(&inner.messages, after_seq, before_seq, limit);
@@ -274,15 +280,47 @@ impl SingleSession {
     /// 按 seq 取单条消息（锚点校验用）。
     pub fn message_by_seq(&self, seq: u64) -> Option<Message> {
         let inner = lock(&self.inner);
-        if seq == 0 || seq as usize > inner.messages.len() {
-            return None;
+        let index = inner.messages.binary_search_by_key(&seq, |m| m.seq).ok()?;
+        Some(inner.messages[index].clone())
+    }
+
+    // 仅从磁盘取活动窗口之前的页。验证交界消息，避免把改写后的历史拼到当前会话。
+    pub(crate) fn prefix_page(
+        &self,
+        snapshot: &[Message],
+        after: u64,
+        before: u64,
+        limit: u32,
+        anchor: Option<&crate::history::MessageAnchor>,
+    ) -> (Vec<Message>, bool, u64, bool) {
+        let first = self.first_seq();
+        let end = snapshot.partition_point(|m| m.seq < first);
+        if snapshot.get(end).is_none_or(|m| {
+            m.seq != first
+                || self
+                    .message_by_seq(first)
+                    .is_none_or(|live| live.id != m.id)
+        }) || anchor.is_some_and(|a| {
+            if a.seq >= first {
+                self.message_by_seq(a.seq)
+                    .is_none_or(|m| m.id != a.message_id)
+            } else {
+                !crate::history::anchor_matches(snapshot, a)
+            }
+        }) {
+            let (page, more, latest) = self.messages_page(0, 0, limit);
+            return (page, more, latest, true);
         }
-        let found = &inner.messages[(seq - 1) as usize];
-        if found.seq == seq {
-            Some(found.clone())
-        } else {
-            inner.messages.iter().find(|m| m.seq == seq).cloned()
+        if before == 0 && after == first - 1 {
+            let (page, more, latest) = self.messages_page(after, 0, limit);
+            return (page, more, latest, false);
         }
+        let (page, more, _) = session_page(&snapshot[..end], after, before, limit);
+        (page, more || before == 0, self.latest_seq(), false)
+    }
+
+    pub(crate) fn first_seq(&self) -> u64 {
+        lock(&self.inner).messages.first().map_or(1, |m| m.seq)
     }
 }
 fn session_page(
@@ -308,7 +346,11 @@ fn session_page(
         } else {
             start_bound
         };
-        return (messages[start..end].to_vec(), start > start_bound, latest);
+        return (
+            messages[start..end].to_vec(),
+            start > start_bound || messages[0].seq > after_seq.saturating_add(1),
+            latest,
+        );
     }
     if after_seq > 0 {
         let start = after_index(messages, after_seq);
@@ -319,7 +361,11 @@ fn session_page(
         return (messages[start..end].to_vec(), end < n, latest);
     }
     let start = n.saturating_sub(limit);
-    (messages[start..n].to_vec(), start > 0, latest)
+    (
+        messages[start..n].to_vec(),
+        start > 0 || messages[0].seq > 1,
+        latest,
+    )
 }
 
 /// 历史分页语义（对照 history.paginateMessagesBefore）：limit 0→100、>500→500；
@@ -381,4 +427,50 @@ pub fn merge_tool_call(existing: &ToolCallPart, update: &ToolCallPart) -> ToolCa
         merged.status = existing.status;
     }
     merged
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    #[test]
+    fn resumed_tail_keeps_sequence_and_pages_across_boundary() {
+        let s = SingleSession::new(crate::session::SessionSpec::default(), 0);
+        let mut history: Vec<_> = (1..=6)
+            .map(|seq| Message {
+                seq,
+                id: seq.to_string(),
+                ..Message::default()
+            })
+            .collect();
+        s.seed_from(history[4..].to_vec(), 5, 0);
+        assert!(s.messages_page(0, 0, 10).1);
+        let parts = vec![Part::Text(crate::frames::TextPart {
+            text: "test".into(),
+        })];
+        assert!(
+            s.update_message(5, Role::User, "5", "", parts.clone(), 0)
+                .is_some()
+        );
+        assert!(s.message_by_seq(4).is_none());
+        assert_eq!(
+            s.append_message(Role::User, "7", "", parts, 0)
+                .map(|m| m.seq),
+            Some(7)
+        );
+        let (page, more, latest, reset) = s.prefix_page(&history, 0, 5, 10, None);
+        assert_eq!(page, history[..4]);
+        assert_eq!((more, latest, reset), (false, 7, false));
+        let (page, more, _, _) = s.prefix_page(&history, 3, 0, 10, None);
+        assert_eq!(page, history[3..4]);
+        assert!(more);
+        let anchor = crate::history::MessageAnchor {
+            seq: 4,
+            message_id: "4".into(),
+        };
+        let (page, more, _, reset) = s.prefix_page(&history, 4, 0, 10, Some(&anchor));
+        assert_eq!(page.first().map(|m| m.seq), Some(5));
+        assert!(!more && !reset);
+        history[4].id.clear();
+        assert!(s.prefix_page(&history, 0, 5, 10, None).3);
+    }
 }

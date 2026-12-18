@@ -67,6 +67,7 @@ impl Default for TreeJsonlParser {
 /// 一个树节点（`session`/`title`/`message`/`model_change` 等）。
 #[derive(Clone, Debug, Default)]
 struct PiNode {
+    fork_parent: String,
     kind: String,
     id: String,
     parent_id: String,
@@ -79,6 +80,18 @@ struct PiNode {
 impl PiNode {
     fn from_value(mut raw: Value) -> Self {
         Self {
+            fork_parent: raw
+                .get("parentSession")
+                .and_then(Value::as_str)
+                .and_then(|path| {
+                    Path::new(path)
+                        .file_name()?
+                        .to_str()?
+                        .strip_suffix(".jsonl")
+                })
+                .and_then(|name| name.split_once('_'))
+                .map(|(_, id)| id.to_owned())
+                .unwrap_or_default(),
             kind: raw
                 .get("type")
                 .and_then(Value::as_str)
@@ -113,6 +126,7 @@ impl PiNode {
 /// 一次性解析结果。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TreeParsed {
+    fork_parent: String,
     /// 会话 id（`type=session` 的 `id`）。
     pub id: String,
     /// 会话工作目录。
@@ -176,6 +190,7 @@ pub fn parse_tree_file(path: &Path) -> Result<TreeParsed, HistoryError> {
             "session" => {
                 if !node.id.is_empty() {
                     parsed.id = node.id.clone();
+                    parsed.fork_parent.clone_from(&node.fork_parent);
                 }
                 if !node.cwd.is_empty() {
                     parsed.cwd = node.cwd.clone();
@@ -514,10 +529,12 @@ fn parse_tree_summary(
             .map(|entry| (entry, cached.id, cached.cwd)));
     }
     let mut entry = None;
+    let mut fork_parent = String::new();
     let mut id = String::new();
     let mut cwd = String::new();
     if meta.size <= FULL_PARSE_LIMIT {
         let parsed = parse_tree_file(&meta.path)?;
+        fork_parent = parsed.fork_parent;
         id = parsed.id.clone();
         cwd = parsed.cwd.clone();
         if !parsed.id.is_empty() {
@@ -562,6 +579,7 @@ fn parse_tree_summary(
                 }
                 match node.kind.as_str() {
                     "session" => {
+                        fork_parent.clone_from(&node.fork_parent);
                         if !node.id.is_empty() {
                             id = node.id.clone();
                         }
@@ -619,6 +637,9 @@ fn parse_tree_summary(
                 },
             ));
         }
+    }
+    if let Some(e) = entry.as_mut() {
+        super::relation::Origin::fork(&fork_parent).attach(e);
     }
     cache.put(key, meta.size, meta.mod_nano, &id, &cwd, entry.clone());
     Ok(entry.map(|entry| (entry, id, cwd)))

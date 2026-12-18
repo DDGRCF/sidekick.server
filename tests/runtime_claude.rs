@@ -16,9 +16,17 @@ fn control_lines_carry_expected_shapes() -> TResult {
     assert_eq!(initialize["request_id"], "req-1");
     assert_eq!(initialize["request"]["subtype"], "initialize");
 
-    assert!(
-        ClaudeDriver::permission_mode_line("req-2", RuntimeMode::ApprovalRequired).is_none(),
-        "审批模式不需要切换"
+    assert_eq!(
+        ClaudeDriver::permission_mode(RuntimeMode::ApprovalRequired),
+        Some("default")
+    );
+    assert_eq!(
+        ClaudeDriver::permission_mode(RuntimeMode::Auto),
+        Some("auto")
+    );
+    assert_eq!(
+        ClaudeDriver::permission_mode(RuntimeMode::AutoAcceptEdits),
+        Some("acceptEdits")
     );
     let bypass: serde_json::Value = serde_json::from_str(
         &ClaudeDriver::permission_mode_line("req-3", RuntimeMode::FullAccess)
@@ -327,7 +335,7 @@ fn claude_initialize_commands_populate_catalog() -> TResult {
             let request_id = value["request_id"].as_str().unwrap_or("").to_owned();
             let subtype = value["request"]["subtype"].as_str().unwrap_or("");
             let extra = if subtype == "initialize" {
-                ",\"response\":{\"commands\":[{\"name\":\"/compact\",\"description\":\"压缩上下文\"},{\"name\":\"bad name\"}]}"
+                ",\"response\":{\"current_permission_mode\":\"acceptEdits\",\"commands\":[{\"name\":\"/compact\",\"description\":\"压缩上下文\"},{\"name\":\"bad name\"}]}"
             } else {
                 ""
             };
@@ -347,6 +355,12 @@ fn claude_initialize_commands_populate_catalog() -> TResult {
         RuntimeMode::ApprovalRequired,
         std::time::Duration::from_secs(2),
     )?;
+    let cfg = session.agent().session().config();
+    assert_eq!(cfg.runtime_mode, RuntimeMode::AutoAcceptEdits);
+    assert!(
+        !cfg.supported_runtime_modes
+            .contains(&RuntimeMode::FullAccess)
+    );
     let commands = session.agent().commands_snapshot();
     assert_eq!(commands.len(), 1, "非法名称必须被过滤");
     assert_eq!(commands[0].name, "compact");

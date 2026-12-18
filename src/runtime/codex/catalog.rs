@@ -1,7 +1,7 @@
 //! Codex 会话自己的模型目录。慢查询不阻塞启动、用户输入或配置读取。
 
 use super::{CodexDriver, CodexSession};
-use crate::frames::{ModelOption, RuntimeMode, SessionConfig};
+use crate::frames::{ModelOption, SessionConfig};
 use crate::runtime::RuntimeError;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -85,7 +85,6 @@ impl CodexSession {
         &self,
         model: &str,
         effort: &str,
-        mode: RuntimeMode,
         now: i64,
     ) -> Result<SessionConfig, RuntimeError> {
         let session = self.agent.session();
@@ -115,7 +114,7 @@ impl CodexSession {
                 return Err(RuntimeError::Unsupported("当前模型不支持此推理强度".into()));
             }
             driver.selection = Some((id.to_owned(), level.to_owned()));
-            Ok(session.configure(id, level, mode, now))
+            Ok(session.configure(id, level, now))
         })
     }
 }
@@ -154,7 +153,7 @@ mod tests {
 
     #[test]
     fn options_only_on_start() -> Result<(), serde_json::Error> {
-        let mut driver = CodexDriver::new(RuntimeMode::ApprovalRequired);
+        let mut driver = CodexDriver::new(crate::frames::RuntimeMode::ApprovalRequired);
         driver.set_thread_id("thread");
         driver.selection = Some(("chosen".into(), "high".into()));
         let start: Value = serde_json::from_str(&driver.turn_start_line(1, "x"))?;

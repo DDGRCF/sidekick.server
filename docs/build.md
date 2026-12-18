@@ -33,7 +33,7 @@ rustc --version   # 必须是 1.100.1
 ## 资源预算
 
 - 启动前 MemAvailable 至少 3 GiB。不足就暂停。每次只启动一个 make，固定 scope 名防止第二次并发。
-- CPUQuota 为单核总量，nice 15，最多 96 个任务。Cargo 作业、测试线程、Rayon、CMake 并行为 1。开发构建关闭调试信息与增量编译，单代码生成单元，关闭发布 LTO。Linux x86_64 使用工具链默认 LLD 的单线程链接选项。
+- CPUQuota 为单核总量，nice 15，最多 96 个任务。Cargo 作业、测试线程、Rayon、CMake 并行为 1。开发构建关闭调试信息与增量编译，依赖使用单代码生成单元。sidekick-core 开发和测试按 16 个代码生成单元拆分，降低 LLVM 单次处理量，仍限制单 Cargo 作业和单核总量。关闭发布 LTO。Linux x86_64 使用工具链默认 LLD 的单线程链接选项。
 - MemoryHigh 为 1 GiB，MemoryMax 为 1536 MiB，MemorySwapMax 为 0。限制覆盖本次命令和其子进程。超限可能结束构建。任务在编译前读取实际 cgroup 限值，不满足就退出。
 - 这些限制只作用于 Make 入口。裸 Cargo、IDE、另开终端运行的服务不会自动继承。测试时不同时运行 Android 构建、Go 基准或其他大型任务。
 

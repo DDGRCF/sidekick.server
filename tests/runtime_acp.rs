@@ -270,7 +270,7 @@ fn boot_acp(resume: &str) -> Result<AcpBoot, Box<dyn std::error::Error>> {
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1}}}}"
                 )),
                 "session/new" => Some(format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-new\",\"model\":\"gpt-5\"}}}}"
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"ses-new\",\"model\":\"gpt-5\",\"usage\":{{\"size\":32000}}}}}}"
                 )),
                 "session/load" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
                     "models":{"currentModelId":"gemini-high"},
@@ -308,6 +308,16 @@ fn acp_session_orchestrates_session_new_and_prompt() -> TResult {
     let (session, responder) = boot_acp("")?;
     assert_eq!(session.session_id(), "ses-new");
     assert_eq!(session.agent().session().config().model, "gpt-5");
+    let ctx = session
+        .agent()
+        .session()
+        .config()
+        .context_usage
+        .ok_or("window missing")?;
+    assert_eq!(
+        (ctx.used_tokens, ctx.max_tokens, ctx.percent),
+        (0, 32000, 0)
+    );
     session.send_prompt("do it")?;
     // 本轮结束后必须落「未在运行」。
     assert!(!session.agent().session().config().is_running);
@@ -607,5 +617,113 @@ fn agy_new_session_rejection_preserves_stage_and_redacts_details() -> TResult {
         "{text}"
     );
     assert!(!text.contains("secret"));
+    Ok(())
+}
+
+#[test]
+fn acp_first_window_and_partial_updates() {
+    for spec in [
+        AcpSpec::OPENCODE,
+        AcpSpec::DEVIN,
+        AcpSpec::GROK,
+        AcpSpec::ANTIGRAVITY,
+    ] {
+        let mut driver = AcpDriver::new(spec);
+        let events = driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","size":40000}}}"#);
+        assert!(
+            matches!(events.as_slice(), [DriverEvent::Context(u)] if u.max_tokens == 40000 && u.percent == 0),
+            "{spec:?}"
+        );
+        driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":5000}}}"#);
+        driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","size":50000}}}"#);
+        assert_eq!(driver.usage(), Some((5000, 50000)));
+    }
+}
+
+#[test]
+fn opencode_followups_wait_for_matching_completion() -> TResult {
+    use std::io::Write;
+    use std::time::Duration;
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, rx) = std::sync::mpsc::channel::<String>();
+    let timeout = Duration::from_secs(3);
+    let read = move || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_str(&rx.recv_timeout(timeout)?)?)
+    };
+    let boot = std::thread::spawn(move || {
+        sidekick_core::runtime::acp::AcpSession::start(
+            launch(""),
+            AcpSpec::OPENCODE,
+            Box::new(ChannelChild { sender }),
+            Box::new(std::io::BufReader::new(reader)),
+            timeout,
+        )
+    });
+    for result in [
+        serde_json::json!({"protocolVersion":1}),
+        serde_json::json!({"sessionId":"test"}),
+    ] {
+        let id = read()?["id"].clone();
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":result})
+        )?;
+    }
+    let session = boot.join().map_err(|_| "boot failed")??;
+    let sub = session.agent().session().subscribe_window(0, 0, false);
+    session.submit_prompt("one")?;
+    session.submit_prompt("two")?;
+    session.submit_prompt("three")?;
+    for text in ["one", "two", "three"] {
+        let request = read()?;
+        assert_eq!(request["params"]["prompt"][0]["text"], text);
+        let done = serde_json::json!({"id":request["id"],"result":{"stopReason":"end_turn","usage":{"used":400,"size":4000}}});
+        writeln!(writer, "{done}")?;
+        writeln!(writer, "{done}")?;
+    }
+    use sidekick_core::session::{Event, SubscriptionRecv};
+    loop {
+        match sub.recv_timeout(timeout) {
+            SubscriptionRecv::Event(Event::Config(cfg))
+                if !cfg.is_running && session.agent().session().latest_seq() == 3 =>
+            {
+                break;
+            }
+            SubscriptionRecv::Event(_) => {}
+            _ => return Err("missing idle event".into()),
+        }
+    }
+    assert_eq!(session.agent().session().latest_seq(), 3);
+    assert!(!session.agent().session().config().is_running);
+    let ctx = session
+        .agent()
+        .session()
+        .config()
+        .context_usage
+        .ok_or("result usage")?;
+    assert_eq!(ctx.percent, 10);
+    session.close("test");
+    Ok(())
+}
+
+#[test]
+fn opencode_queue_limits_and_cancel_return_unsent_text() -> TResult {
+    let (session, responder) = boot_acp_quiet(std::time::Duration::from_secs(2))?;
+    session.submit_prompt("active")?;
+    session.submit_prompt("unsent")?;
+    assert!(matches!(
+        session.submit_prompt(&"x".repeat(256 * 1024)),
+        Err(sidekick_core::runtime::RuntimeError::QueueUnavailable)
+    ));
+    session.interrupt()?;
+    assert_eq!(session.agent().session().latest_seq(), 2, "原文和取消提示");
+    session.close("done");
+    assert_eq!(
+        session.agent().session().latest_seq(),
+        2,
+        "关闭不能重复提交"
+    );
+    drop(responder);
     Ok(())
 }

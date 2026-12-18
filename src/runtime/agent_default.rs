@@ -75,7 +75,7 @@ pub fn config_request(
         session_id: config.session_id.clone(),
         model,
         thinking_level,
-        runtime_mode: config.runtime_mode,
+        runtime_mode: crate::frames::RuntimeMode::Unspecified,
     })
 }
 

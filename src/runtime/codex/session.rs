@@ -46,7 +46,7 @@ impl CodexSession {
         let initialize_id = agent.next_request_id();
         handshake.request(
             "初始化",
-            &CodexDriver::initialize_for_resume(initialize_id, path.is_some()),
+            &CodexDriver::initialize_line(initialize_id),
             initialize_id,
         )?;
         handshake.notify(&CodexDriver::initialized_line())?;
@@ -86,7 +86,11 @@ impl CodexSession {
                 .as_any_mut()
                 .and_then(|any| any.downcast_mut::<CodexDriver>());
             match driver {
-                Some(driver) => driver.apply_thread_response(&response),
+                Some(driver) => {
+                    let bound = driver.apply_thread_response(&response);
+                    driver.access.bind(&agent.session(), &response["result"]);
+                    bound
+                }
                 None => None,
             }
         });
@@ -96,9 +100,7 @@ impl CodexSession {
             agent.session().update_activity(false, model, 0);
         }
         if let Some(level) = response["result"]["reasoningEffort"].as_str() {
-            agent
-                .session()
-                .configure("", level, RuntimeMode::Unspecified, 0);
+            agent.session().configure("", level, 0);
         }
         Ok(std::sync::Arc::new(Self {
             agent,
@@ -242,7 +244,24 @@ mod tests {
                         && args["threadId"] == "test"
                         && args["excludeTurns"] == true =>
                 {
-                    json!({"id":id,"result":{"thread":{"id":"test"}}})
+                    json!({"id":id,"result":{"thread":{"id":"test"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}})
+                }
+                (5, Some("thread/settings/update"))
+                    if args["threadId"] == "test"
+                        && args["approvalPolicy"] == "never"
+                        && args["sandboxPolicy"]["type"] == "dangerFullAccess" =>
+                {
+                    let update = json!({"method":"thread/settings/updated","params":{"threadId":"test","threadSettings":args}});
+                    writeln!(self.0, "{update}").map_err(|_| RuntimeError::Closed)?;
+                    json!({"id":id,"result":{}})
+                }
+                (6, Some("thread/settings/update")) => {
+                    json!({"id":id,"error":{"message":"denied"}})
+                }
+                (7, Some("thread/settings/update")) => {
+                    let other = json!({"method":"thread/settings/updated","params":{"threadId":"other","threadSettings":args}});
+                    writeln!(self.0, "{other}").map_err(|_| RuntimeError::Closed)?;
+                    json!({"id":id,"result":{}})
                 }
                 _ => return Err(RuntimeError::Closed),
             };
@@ -274,6 +293,30 @@ mod tests {
             std::time::Duration::from_secs(2),
         )?;
         assert_eq!(session.thread_id(), "test");
+        let runtime = session.agent();
+        assert_eq!(
+            runtime.session().config().runtime_mode,
+            RuntimeMode::ApprovalRequired
+        );
+        runtime.session().set_running(true, 2);
+        assert!(runtime.idle_access_guard().is_err());
+        runtime.session().set_running(false, 3);
+        session.change_access(RuntimeMode::FullAccess)?;
+        assert!(session.change_access(RuntimeMode::Auto).is_err());
+        assert_eq!(
+            runtime.session().config().runtime_mode,
+            RuntimeMode::FullAccess
+        );
+        // 只有回执和另一条会话的通知不能证明已经收紧权限。
+        assert!(
+            session
+                .change_access(RuntimeMode::ApprovalRequired)
+                .is_err()
+        );
+        assert_eq!(
+            runtime.session().config().runtime_mode,
+            RuntimeMode::Unspecified
+        );
         session.close("done");
         Ok(())
     }

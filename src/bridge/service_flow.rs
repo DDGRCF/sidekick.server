@@ -17,6 +17,7 @@ pub const BASE_CAPABILITIES: &[&str] = &[
     "commands",
     "rpc_runtime",
     "session_config",
+    "native_access_v1",
     "agent_defaults",
     "runtime_requests",
     "workspace_context",

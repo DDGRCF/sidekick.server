@@ -49,10 +49,25 @@ fn resume_budget(tool: &str) -> usize {
     }
 }
 
-fn resume_fits(tool: &str, messages: &[Message]) -> bool {
-    messages.len() <= crate::session::SESSION_MESSAGE_COUNT_LIMIT
-        && crate::history::incremental::estimate_cost("", &[], messages)
-            <= resume_budget(tool) as i64
+// 为恢复后的实时消息预留空间。只复制尾部，避免克隆整个共享快照。
+fn resume_tail<'a>(tool: &str, messages: &'a [Message]) -> &'a [Message] {
+    let mut remaining = resume_budget(tool) * 3 / 4;
+    let mut start = messages.len();
+    for message in messages
+        .iter()
+        .rev()
+        .take(crate::session::SESSION_MESSAGE_COUNT_LIMIT * 3 / 4)
+    {
+        let cost =
+            crate::history::incremental::estimate_cost("", &[], std::slice::from_ref(message))
+                as usize;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        start -= 1;
+    }
+    &messages[start..]
 }
 
 #[derive(Clone)]
@@ -158,13 +173,13 @@ impl BridgeService {
             .unwrap_or_else(|_| {
                 crate::bridge::agent_defaults::AgentDefaultStore::empty(&state_dir)
             });
-        let media = crate::bridge::media::MediaStore::new(&config.workspaces, &home);
+        let media = crate::bridge::media::MediaStore::new(&home);
         let workspace_list = config.workspaces.clone();
         Ok(Self {
-            state_dir,
+            state_dir: state_dir.clone(),
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
             config,
-            history: Registry::new(tool_configs),
+            history: Registry::new(tool_configs).with_state_dir(state_dir),
             quotas: crate::runtime::quota_providers::ProviderQuotas::new(Arc::new(Self::now_ms)),
             agents: Arc::default(),
             starting: Mutex::new(HashMap::new()),
@@ -275,7 +290,7 @@ impl BridgeService {
                 LocalError::unavailable(failure.to_string())
             }
             RuntimeError::Unsupported(_) => LocalError::unsupported("当前 Agent 不支持此操作"),
-            RuntimeError::QueueUnavailable => LocalError::unavailable("压缩待发队列已满或已停止"),
+            RuntimeError::QueueUnavailable => LocalError::unavailable("待发队列已满或已停止"),
             RuntimeError::Closed => LocalError::not_found("runtime session not found"),
             RuntimeError::Io(_) => LocalError::unavailable("Agent process could not be started"),
             RuntimeError::TimedOut(_) => {
@@ -303,13 +318,17 @@ impl SessionBackend for BridgeService {
                 name: tool.clone(),
                 installed: executable_available(&binary_for_tool(tool)),
                 structured_history: self.history.supports_structured(tool),
-                quota: quotas.get(tool).cloned().map(Box::new),
+                quota: quotas
+                    .get(&crate::runtime::local_thinking::canonical_tool(tool))
+                    .cloned()
+                    .map(Box::new),
             })
             .collect();
         let mut capabilities = vec![
             "history".to_owned(),
             "rpc_runtime".to_owned(),
             "session_config".to_owned(),
+            "native_access_v1".to_owned(),
             "agent_maintenance".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
@@ -565,29 +584,57 @@ impl AgentBackend for BridgeService {
         let Some(agent) = agent else {
             return Err(LocalError::not_found("session not found"));
         };
+        if runtime_mode != crate::frames::RuntimeMode::Unspecified {
+            if !model.trim().is_empty() || !thinking.trim().is_empty() {
+                return Err(LocalError::invalid("请单独切换访问权限"));
+            }
+            let runtime = agent.agent();
+            let _guard = runtime
+                .idle_access_guard()
+                .map_err(|_| LocalError::unavailable("请等当前操作完成后再切换权限"))?;
+            let session = runtime.session();
+            let config = session.config();
+            if !config.supported_runtime_modes.contains(&runtime_mode) {
+                return Err(LocalError::invalid("当前 Agent 不支持切换到此权限"));
+            }
+            if config.runtime_mode == runtime_mode {
+                return Ok(config);
+            }
+            let result = match &agent {
+                ManagedAgent::Codex(codex) => codex.change_access(runtime_mode),
+                ManagedAgent::Claude(claude) => claude.change_access(runtime_mode),
+                _ => return Err(LocalError::invalid("权限由 Agent 管理")),
+            };
+            result.map_err(|_| LocalError::unavailable("Agent 未确认权限切换，请检查当前权限"))?;
+            let actual = session.config();
+            if runtime.is_closed() || actual.runtime_mode != runtime_mode {
+                return Err(LocalError::unavailable("Agent 当前权限与请求不一致"));
+            }
+            return Ok(actual);
+        }
         if let ManagedAgent::Codex(codex) = &agent
             && (!model.trim().is_empty() || !thinking.trim().is_empty())
         {
             return codex
-                .select(model.trim(), thinking.trim(), runtime_mode, Self::now_ms())
+                .select(model.trim(), thinking.trim(), Self::now_ms())
                 .map_err(Self::map_runtime_error);
         }
         if let ManagedAgent::Pi(pi) = &agent
             && (!model.trim().is_empty() || !thinking.trim().is_empty())
         {
             return pi
-                .configure(model.trim(), thinking.trim(), runtime_mode)
+                .configure(model.trim(), thinking.trim())
                 .map_err(Self::map_runtime_error);
         }
         if let ManagedAgent::Acp(acp) = &agent
             && (!model.trim().is_empty() || !thinking.trim().is_empty())
         {
             return acp
-                .select(model.trim(), thinking.trim(), runtime_mode, Self::now_ms())
+                .select(model.trim(), thinking.trim())
                 .map_err(Self::map_runtime_error);
         }
         let session = agent.agent().session();
-        let config = session.configure(model.trim(), thinking.trim(), runtime_mode, Self::now_ms());
+        let config = session.configure(model.trim(), thinking.trim(), Self::now_ms());
         Ok(config)
     }
     fn list_commands(
@@ -744,6 +791,10 @@ impl TerminalBackend for BridgeService {
     }
 }
 impl WorkspaceBackend for BridgeService {
+    fn attach_files(&self, cwd: &str, message: &mut crate::frames::Message) {
+        self.media.attach_files(cwd, message);
+    }
+
     fn list_dir(
         &self,
         request: &crate::frames::ListDirRequest,
@@ -821,11 +872,7 @@ fn resolve_session_cwd(
     if let Some(agent) = { lock(agents).get(sid).cloned() } {
         return Some(agent.agent().session().cwd());
     }
-    crate::state::list(state_dir)
-        .ok()?
-        .into_iter()
-        .find(|record| record.key == sid)
-        .map(|record| record.cwd)
+    crate::state::read(state_dir, sid).map(|record| record.cwd)
 }
 
 fn map_manage_error(error: crate::bridge::workspace_manage::ManageError) -> LocalError {
@@ -955,9 +1002,12 @@ mod session_start_tests {
             };
             4097
         ];
-        assert!(resume_fits("codex", &seed));
-        assert!(!resume_fits("pi", &seed));
-        assert!(!resume_fits("codex", &vec![Message::default(); 10_001]));
+        assert_eq!(resume_tail("codex", &seed).len(), seed.len());
+        assert!((1..seed.len()).contains(&resume_tail("pi", &seed).len()));
+        assert_eq!(
+            resume_tail("codex", &vec![Message::default(); 10_001]).len(),
+            7500
+        );
         assert!(!admission_fits(0, 3 * resume_budget("codex")));
     }
 

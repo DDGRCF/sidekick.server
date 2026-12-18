@@ -13,6 +13,7 @@ use std::io::BufRead;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::frames::{Message, Part, ToolCallStatus};
 use crate::history::HistoryError;
@@ -77,6 +78,7 @@ fn restore(
 }
 
 struct CacheEntry {
+    touched: Instant,
     original: Vec<OriginalStatus>,
     messages: Arc<Vec<Message>>,
     state: Option<Box<dyn IncrementalState>>,
@@ -188,6 +190,7 @@ impl TranscriptCache {
             self.put(
                 key.to_owned(),
                 CacheEntry {
+                    touched: Instant::now(),
                     messages: Arc::clone(&messages),
                     original: Vec::new(),
                     state: None,
@@ -289,6 +292,7 @@ impl TranscriptCache {
                 self.put(
                     key.to_owned(),
                     CacheEntry {
+                        touched: Instant::now(),
                         messages: messages.clone(),
                         original,
                         state: entry.state,
@@ -314,6 +318,7 @@ impl TranscriptCache {
         self.put(
             key.to_owned(),
             CacheEntry {
+                touched: Instant::now(),
                 messages: messages.clone(),
                 original,
                 state: Some(state),
@@ -330,10 +335,11 @@ impl TranscriptCache {
 
     fn hit(&self, key: &str, size: i64, mod_nano: i64, inode: u64) -> Option<Arc<Vec<Message>>> {
         let mut inner = lock(&self.inner);
-        let entry = inner.entries.get(key)?;
+        let entry = inner.entries.get_mut(key)?;
         if entry.inode != inode || entry.size != size || entry.mod_nano != mod_nano {
             return None;
         }
+        entry.touched = Instant::now();
         let messages = entry.messages.clone();
         inner.order.retain(|item| item != key);
         inner.order.insert(0, key.to_owned());
@@ -357,6 +363,31 @@ impl TranscriptCache {
         inner.order.retain(|item| item != key);
         inner.used -= entry.cost;
         Some(entry)
+    }
+
+    // 历史列表仍在使用时也释放长时间没有被翻页的正文。外部 Arc 快照继续有效。
+    pub(super) fn expire(&self, now: Instant, idle: Duration) {
+        let mut inner = lock(&self.inner);
+        let mut retired = Vec::new();
+        let CacheInner {
+            entries,
+            order,
+            used,
+        } = &mut *inner;
+        order.retain(|key| {
+            if entries
+                .get(key)
+                .is_some_and(|e| now.saturating_duration_since(e.touched) >= idle)
+                && let Some(entry) = entries.remove(key)
+            {
+                *used -= entry.cost;
+                retired.push(entry);
+                return false;
+            }
+            true
+        });
+        drop(inner);
+        drop(retired);
     }
 
     fn put(&self, key: String, entry: CacheEntry) {
@@ -539,4 +570,36 @@ fn leased_history_restores_raw_calls_without_mutating_readers() -> Result<(), Hi
     restore(&mut state, second, original);
     assert_eq!(state.parsed.msgs.as_ptr(), allocation);
     Ok(())
+}
+
+#[test]
+fn cold_body_expires_without_invalidating_reader() {
+    let c = TranscriptCache::new();
+    let start = Instant::now();
+    let messages = Arc::new(vec![Message {
+        id: "held".into(),
+        ..Default::default()
+    }]);
+    for (key, touched) in [("old", start), ("hot", start + Duration::from_secs(60))] {
+        c.put(
+            key.into(),
+            CacheEntry {
+                touched,
+                messages: messages.clone(),
+                original: vec![],
+                state: None,
+                size: 1,
+                mod_nano: 2,
+                inode: 3,
+                offset: 0,
+                anchor: vec![],
+                cost: 1024,
+            },
+        );
+    }
+    c.expire(start + Duration::from_secs(90), Duration::from_secs(90));
+    assert_eq!((c.len(), c.used()), (1, 1024));
+    assert!(c.hit("old", 1, 2, 3).is_none());
+    assert!(c.hit("hot", 1, 2, 3).is_some());
+    assert_eq!(messages[0].id, "held");
 }

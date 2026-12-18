@@ -90,12 +90,20 @@ impl SubscriberInner {
             return;
         }
         let mut replace = false;
-        if !snapshot
-            && state.queue.len() >= 32
-            && let Event::Draft(draft) = ev.event.as_ref()
-        {
-            replace = matches!(state.queue.back().map(|e|e.event.as_ref()),
-                Some(Event::Draft(last)) if last.active && last.turn_id==draft.turn_id);
+        if !snapshot && let Event::Draft(draft) = ev.event.as_ref() {
+            // 保留首帧和最新帧，不跨越消息、轮次、状态切换或结束帧。
+            let same = |e: &QueuedEvent| {
+                matches!(e.event.as_ref(),Event::Draft(last)
+                if last.active && last.turn_id==draft.turn_id && last.model==draft.model
+                && last.status==draft.status && last.text.is_empty()==draft.text.is_empty()
+                && last.thinking.is_empty()==draft.thinking.is_empty())
+            };
+            replace = (draft.active
+                && state.queue.len() >= 2
+                && state.queue.iter().rev().take(2).all(same))
+                || (draft.active
+                    && state.queue.len() >= 32
+                    && state.queue.back().is_some_and(same));
             if !replace && state.queue.len() >= SUBSCRIBER_QUEUE_SOFT_LIMIT && draft.active {
                 state.dropped += 1;
                 return;
@@ -199,7 +207,12 @@ impl SubscriberInner {
     }
 
     fn cancel(&self) {
+        let mut state = lock(&self.state);
         self.cancelled.store(true, Ordering::SeqCst);
+        let pending = std::mem::take(&mut state.queue);
+        state.bytes = 0;
+        drop(state);
+        drop(pending);
         self.ready.notify_all();
         if let Some(relay) = self.relay.get() {
             relay.notify_one();
@@ -458,7 +471,15 @@ mod tests {
     #[test]
     fn runtime_budget_requests_history_without_renumbering() {
         let s = SingleSession::new(SessionSpec::default(), 0);
-        s.seed_messages(vec![Message::default(); SESSION_MESSAGE_COUNT_LIMIT], 0);
+        let mut seed = vec![
+            Message {
+                role: Role::Assistant,
+                ..Default::default()
+            };
+            SESSION_MESSAGE_COUNT_LIMIT
+        ];
+        seed[SESSION_MESSAGE_COUNT_LIMIT - 2].role = Role::User;
+        s.seed_messages(seed, 0);
         let sub = s.subscribe_window(SESSION_MESSAGE_COUNT_LIMIT as u64, 1, false);
         s.apply_runtime_message(
             Message {
@@ -471,10 +492,94 @@ mod tests {
             1,
         );
         assert!(s.history_only());
+        assert_eq!(s.latest_user_seq(), SESSION_MESSAGE_COUNT_LIMIT as u64 - 1);
+        let resumed = s.subscribe_window(0, 1, false);
+        assert_eq!(resumed.snapshot_user_seq, s.latest_user_seq());
+        assert!(
+            queue_snapshot(&resumed.inner)
+                .iter()
+                .any(|e| matches!(e, Event::Reset))
+        );
+        assert_eq!(
+            s.memory_usage().message_bytes,
+            0,
+            "历史分页已接管，不再持有整段正文"
+        );
         assert_eq!(s.latest_seq(), SESSION_MESSAGE_COUNT_LIMIT as u64);
         assert!(matches!(
             queue_snapshot(&sub.inner).last(),
             Some(Event::Reset)
         ));
+    }
+
+    #[test]
+    fn adjacent_drafts_replace_before_queue_saturation() {
+        let sub = SubscriberInner::new(false);
+        let push = |body: &str, turn: &str| {
+            sub.push(Event::Draft(StreamingDraft {
+                text: body.into(),
+                turn_id: turn.into(),
+                active: true,
+                status: "typing".into(),
+                ..Default::default()
+            }))
+        };
+        push("a", "1");
+        push("ab", "1");
+        push("abc", "1");
+        sub.push(Event::Message(Message::default()));
+        push("abcd", "1");
+        push("x", "2");
+        let events = queue_snapshot(&sub);
+        assert_eq!(events.len(), 5);
+        assert!(matches!(&events[0],Event::Draft(d) if d.text=="a"));
+        assert!(matches!(&events[2], Event::Message(_)));
+        assert!(matches!(&events[1],Event::Draft(d) if d.text=="abc"));
+        sub.cancel();
+        assert_eq!(sub.queue_bytes(), 0);
+    }
+
+    #[test]
+    fn slow_reader_keeps_two_of_thirty_growing_snapshots() {
+        let sub = SubscriberInner::new(false);
+        let draft = |kb: usize| {
+            Event::Draft(StreamingDraft {
+                active: true,
+                text: "x".repeat(kb * 1024usize),
+                ..Default::default()
+            })
+        };
+        for kb in 1usize..=30 {
+            sub.push(draft(kb));
+        }
+        assert_eq!(sub.stats(), (2, 0));
+        assert_eq!(
+            sub.queue_bytes(),
+            event_bytes(&draft(1)) + event_bytes(&draft(30))
+        );
+        assert!(
+            matches!(sub.pop_timeout(Duration::ZERO),Some(Event::Draft(d)) if d.text.len()==1024)
+        );
+        assert!(
+            matches!(sub.pop_timeout(Duration::ZERO),Some(Event::Draft(d)) if d.text.len()==30*1024)
+        );
+    }
+
+    #[test]
+    fn completed_draft_releases_body_after_broadcast() {
+        let s = SingleSession::new(SessionSpec::default(), 0);
+        let sub = s.subscribe_window(0, 1, false);
+        s.publish_draft(
+            StreamingDraft {
+                text: "x".repeat(65536),
+                active: false,
+                ..Default::default()
+            },
+            1,
+        );
+        assert!(
+            matches!(queue_snapshot(&sub.inner).last(),Some(Event::Draft(d)) if !d.active && d.text.len()==65536)
+        );
+        assert_eq!(s.memory_usage().draft_bytes, 0);
     }
 }

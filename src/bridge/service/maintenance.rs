@@ -155,7 +155,9 @@ impl BridgeService {
         };
         match req.action {
             AgentAction::Restart => {
-                idle()?;
+                let _guard = agent
+                    .idle_access_guard()
+                    .map_err(|_| LocalError::unavailable("当前操作尚未完成，请稍后重试"))?;
                 let cwd = current.cwd();
                 let home = crate::home_from_env();
                 let path = self

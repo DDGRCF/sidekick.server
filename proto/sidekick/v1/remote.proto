@@ -198,6 +198,12 @@ message ListSessionsResponse {
 }
 
 // A stored provider conversation, live or not.
+enum HistoryRelation {
+  HISTORY_RELATION_UNSPECIFIED = 0;
+  HISTORY_RELATION_SUBAGENT = 1;
+  HISTORY_RELATION_FORK = 2;
+}
+
 message HistoryEntry {
   Conversation conversation = 1;
   string tool = 2;
@@ -210,6 +216,9 @@ message HistoryEntry {
   string preview = 8;
   // Id of the live Session currently running this conversation, if any.
   string session_id = 9;
+  // Native conversation id scoped to this Bridge and provider. Never a file path.
+  string parent_id = 10;
+  HistoryRelation relation = 11;
 }
 
 message ListHistoryRequest {

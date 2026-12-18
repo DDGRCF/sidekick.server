@@ -1,8 +1,9 @@
-//! 只对已接入的运行时刷新账户指标。配置查询和列表不等待外部 I/O。
+//! 新建面板按已安装的工具刷新账户指标，聊天只刷新当前运行时。配置查询和列表不等待外部 I/O。
 use super::{AgentSession, Arc, BridgeService, lock};
 use crate::frames::QuotaInfo;
+use crate::runtime::local_thinking::canonical_tool;
 use crate::runtime::{quota::merge_newer, quota_providers as providers};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl BridgeService {
     pub(super) fn quota_snapshots(&self, refresh: bool) -> BTreeMap<String, QuotaInfo> {
@@ -11,16 +12,28 @@ impl BridgeService {
             .map(super::ManagedAgent::agent)
             .collect();
         let mut out = BTreeMap::new();
-        for tool in &self.config.tools {
-            merge_newer(&mut out, tool, self.quotas.peek(tool).as_ref());
-        }
+        let mut active = BTreeSet::new();
         for agent in agents {
+            if agent.is_closed() {
+                continue;
+            }
             let session = agent.session();
-            let tool = session.tool();
+            let tool = canonical_tool(&session.tool());
             let config = session.config();
             merge_newer(&mut out, &tool, config.quota.as_deref());
-            if refresh && !agent.is_closed() {
+            if refresh && active.insert(tool) {
                 self.refresh_quota(&agent);
+            }
+        }
+        for name in &self.config.tools {
+            let tool = canonical_tool(name);
+            merge_newer(&mut out, &tool, self.quotas.peek(&tool).as_ref());
+            if refresh
+                && !active.contains(&tool)
+                && supports_idle(&tool)
+                && super::executable_available(&super::binary_for_tool(&tool))
+            {
+                self.request_quota(tool, None);
             }
         }
         out
@@ -28,19 +41,22 @@ impl BridgeService {
 
     pub(super) fn refresh_quota(&self, agent: &Arc<AgentSession>) {
         let session = agent.session();
-        let tool = crate::runtime::local_thinking::canonical_tool(&session.tool());
-        let Some((ttl, retry)) = providers::cache_policy(&tool) else {
-            return;
-        };
+        let tool = canonical_tool(&session.tool());
+        if let Some(quota) = self.request_quota(tool, Some(agent)) {
+            session.set_quota(quota);
+        }
+    }
+
+    fn request_quota(&self, tool: String, agent: Option<&Arc<AgentSession>>) -> Option<QuotaInfo> {
+        let (ttl, retry) = providers::cache_policy(&tool)?;
         let cache = self.quotas.channel(&tool);
-        let weak = Arc::downgrade(agent);
+        let weak = agent.map(Arc::downgrade);
         let registry = Arc::downgrade(&self.agents);
-        let cached = cache.get(ttl, retry.max(15_000), true, move || {
-            let agent = weak.upgrade()?;
-            if agent.is_closed() {
-                return None;
-            }
-            let quota = fetch(&tool, &agent, Self::now_ms())?;
+        cache.get(ttl, retry.max(30_000), true, move || {
+            let agent = weak
+                .and_then(|owner| owner.upgrade())
+                .filter(|a| !a.is_closed());
+            let quota = fetch(&tool, agent.as_deref(), Self::now_ms())?;
             // 同一工具只发起一次查询。返回时再取订阅者，覆盖查询期间新加入的会话。
             let agents: Vec<_> = registry
                 .upgrade()
@@ -60,19 +76,30 @@ impl BridgeService {
                     .map(|peer| peer.session()),
             );
             Some(quota)
-        });
-        if let Some(quota) = cached {
-            session.set_quota(quota);
-        }
+        })
     }
 }
 
-fn fetch(tool: &str, agent: &AgentSession, now: i64) -> Option<QuotaInfo> {
+// 不为额度启动 Codex 会话、扫描对话正文或拉起 Grok ACP 进程。
+fn supports_idle(tool: &str) -> bool {
+    matches!(
+        tool,
+        "devin" | "claude" | "opencode" | "antigravity" | "omp"
+    )
+}
+
+fn fetch(tool: &str, agent: Option<&AgentSession>, now: i64) -> Option<QuotaInfo> {
     let http = crate::net::outbound::CurlTransport::default();
     match tool {
-        "codex" => crate::runtime::codex::read_account_quota(agent, now),
+        "codex" => crate::runtime::codex::read_account_quota(agent?, now),
         "claude" => crate::runtime::quota_claude::observe(&http, &providers::default_home(), now),
-        "omp" | "antigravity" => providers::cli_quota(tool, &agent.session().config().model, now),
+        "omp" | "antigravity" => {
+            let model = agent
+                .map(|a| a.session().config().model)
+                .unwrap_or_default();
+            providers::cli_quota(tool, &model, now)
+        }
+        "grok" if agent.is_none() => None,
         _ => providers::fetch_for_tool(
             tool,
             &providers::QuotaSources {
@@ -101,6 +128,20 @@ fn distribute(
 mod tests {
     use super::{Arc, QuotaInfo, distribute};
     use crate::session::{SessionSpec, SingleSession};
+
+    #[test]
+    fn picker_can_refresh_installed_providers_without_a_session() {
+        for tool in ["devin", "claude", "opencode", "agy", "omp"] {
+            let key = super::canonical_tool(tool);
+            assert!(
+                super::supports_idle(&key) && super::providers::supports(&key),
+                "{tool} 应可独立查询"
+            );
+        }
+        for tool in ["pi", "shell", "codex", "grok"] {
+            assert!(!super::supports_idle(tool), "{tool} 不应隐式启动会话");
+        }
+    }
 
     #[test]
     fn quota_reaches_each_session_of_the_same_tool_only() -> Result<(), Box<dyn std::error::Error>>

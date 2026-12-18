@@ -407,6 +407,9 @@ pub trait TerminalBackend: Send + Sync {
 
 /// 工作区与附件。未实现的操作显式返回不支持。
 pub trait WorkspaceBackend: Send + Sync {
+    /// 为已提交的出站消息登记附件。无媒体通道的后端保持原文。
+    fn attach_files(&self, _cwd: &str, _message: &mut Message) {}
+
     /// 列出工作区目录（ListDir）。
     fn list_dir(
         &self,

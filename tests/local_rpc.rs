@@ -74,6 +74,8 @@ impl FakeBackend {
                 message_count: 5,
                 preview: "msg5".to_owned(),
                 session_id: "pi abc".to_owned(),
+                parent_id: "source".into(),
+                relation: sidekick_core::frames::HistoryRelation::Fork,
             }],
             sent_prompts: Arc::new(Mutex::new(Vec::new())),
             stopped: Arc::new(Mutex::new(Vec::new())),

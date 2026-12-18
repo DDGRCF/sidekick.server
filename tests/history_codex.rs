@@ -424,3 +424,30 @@ fn async_answer_replay_handles_function_receipt_and_missing_call() -> TResult {
     assert_eq!(partial.parsed.msgs[1].role, Role::User);
     Ok(())
 }
+
+#[test]
+fn codex_delegation_is_read_only_but_fork_is_independent() -> TResult {
+    let root = temp_dir("relations")?;
+    write(
+        &root.join("child.jsonl"),
+        r#"{"type":"session_meta","payload":{"id":"child","cwd":"/tmp","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root"}}},"forked_from_id":"other"}}"#,
+    )?;
+    write(
+        &root.join("fork.jsonl"),
+        r#"{"type":"session_meta","payload":{"id":"fork","cwd":"/tmp","forked_from_id":"root"}}"#,
+    )?;
+    let cache = SummaryCache::new();
+    let entries = CodexParser.list(&root, &cache)?;
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry.parent_id, "root");
+        let conv = entry.conversation.ok_or("会话")?;
+        assert_eq!(conv.resumable, conv.id == "fork");
+        assert_eq!(
+            CodexParser.find(&root, &conv.id, &cache)?.resumable,
+            conv.resumable
+        );
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

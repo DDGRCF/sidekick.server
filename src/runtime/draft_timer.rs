@@ -15,8 +15,24 @@ fn queue() -> &'static mpsc::SyncSender<Wake> {
     QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Wake>(64);
         std::thread::spawn(move || {
-            for wake in rx {
-                std::thread::sleep(wake.at.saturating_duration_since(Instant::now()));
+            // 后到的会话可能有更早的截止时间，不能在队首固定睡满一个周期。
+            let mut pending: Vec<Wake> = Vec::new();
+            loop {
+                let Some((index, first)) = pending.iter().enumerate().min_by_key(|(_, w)| w.at)
+                else {
+                    let Ok(wake) = rx.recv() else { break };
+                    pending.push(wake);
+                    continue;
+                };
+                let wait = first.at.saturating_duration_since(Instant::now());
+                if !wait.is_zero()
+                    && pending.len() < 64
+                    && let Ok(wake) = rx.recv_timeout(wait)
+                {
+                    pending.push(wake);
+                    continue;
+                }
+                let wake = pending.swap_remove(index);
                 if let Some(agent) = wake.agent.upgrade() {
                     let mut driver = lock(&agent.driver);
                     agent.draft_timer.flush(&agent, driver.as_mut());
@@ -58,14 +74,14 @@ impl DraftTimer {
             )
         }) {
             lock(&self.0).pending_ms = None;
-        } else if deferred {
+        } else if let Some(wait_ms) = deferred {
             let mut state = lock(&self.0);
             state.pending_ms = Some(now_ms);
             if !state.armed {
                 state.armed = true;
                 drop(state);
                 let wake = Wake {
-                    at: Instant::now() + Duration::from_millis(40),
+                    at: Instant::now() + Duration::from_millis(wait_ms),
                     agent: Arc::downgrade(agent),
                 };
                 if queue().try_send(wake).is_err() {

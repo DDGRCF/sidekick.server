@@ -8,23 +8,17 @@ pub(super) fn read_file(
     request: &crate::frames::ReadFileRequest,
 ) -> Result<crate::frames::ReadFileResponse, LocalError> {
     let home = crate::home_from_env();
-    let root = service
-        .resolve_workspace(&request.cwd, &home)
-        .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
-    let workspaces: Vec<String> = service
-        .workspaces_snapshot()
-        .iter()
-        .map(|workspace| crate::bridge::workspace_manage::expand_path_with_home(workspace, &home))
-        .collect();
-    crate::bridge::workspace_browse::read_file(
-        &root,
-        &request.rel_path,
-        request.offset,
-        request.limit,
-        &workspaces,
-        &home,
-    )
-    .map_err(map_browse_error)
+    let path = crate::config::expand_home(request.rel_path.trim(), &home)
+        .map_err(|_| LocalError::invalid("invalid file path"))?;
+    let root = if std::path::Path::new(&path).is_absolute() {
+        std::path::PathBuf::new()
+    } else {
+        service
+            .resolve_workspace(&request.cwd, &home)
+            .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?
+    };
+    crate::bridge::workspace_browse::read_file(&root, &path, request.offset, request.limit)
+        .map_err(map_browse_error)
 }
 
 pub(super) fn upload_media(
@@ -79,8 +73,14 @@ pub(super) fn get_workspace_context(
 ) -> Result<crate::frames::WorkspaceContext, LocalError> {
     use std::collections::BTreeMap;
     let home = crate::home_from_env();
+    // App 的会话列表可能晚于订阅。优先取实际会话的目录，仍按原工作区规则校验。
+    let session_dir = resolve_session_cwd(&service.agents, &service.state_dir, &request.session_id);
+    let requested = session_dir
+        .as_deref()
+        .filter(|cwd| !cwd.is_empty())
+        .unwrap_or(&request.cwd);
     let root = service
-        .resolve_workspace(&request.cwd, &home)
+        .resolve_workspace(requested, &home)
         .map_err(|_| LocalError::forbidden("cwd is outside configured workspaces"))?;
     let cwd = root.to_string_lossy().into_owned();
     let status = run_git(&cwd, &["status", "--porcelain=v1", "-z", "--branch"]).unwrap_or_default();
@@ -288,7 +288,6 @@ pub(super) fn add_workspace(
                     "persist workspace config: {error}"
                 )));
             }
-            service.media.set_workspaces(&current);
             added = true;
         }
     }

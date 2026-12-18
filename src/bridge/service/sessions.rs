@@ -175,8 +175,26 @@ pub(super) fn get_messages_page_anchored(
     let tool = crate::runtime::local_thinking::canonical_tool(tool);
     let session = live_session(&lock(&service.agents), &tool, conv);
     if let Some(session) = session.filter(|s| !s.history_only()) {
-        let (messages, has_more, latest_seq, rewritten) =
-            session.messages_page_anchored(after, before, limit, anchor);
+        let first = session.first_seq();
+        let older = first > 1
+            && ((before > 0 && before <= first) || (before == 0 && after > 0 && after < first));
+        let (mut messages, has_more, latest_seq, rewritten) = if older {
+            let (handle, _) = service
+                .history
+                .find(&tool, conv)
+                .map_err(BridgeService::map_history_error)?;
+            let snapshot = service
+                .history
+                .snapshot(&handle)
+                .map_err(BridgeService::map_history_error)?;
+            session.prefix_page(&snapshot, after, before, limit, anchor)
+        } else {
+            session.messages_page_anchored(after, before, limit, anchor)
+        };
+        let cwd = session.cwd();
+        for message in &mut messages {
+            service.media.attach_files(&cwd, message);
+        }
         return Ok(crate::history::AnchoredPage {
             messages,
             has_more,
@@ -184,10 +202,13 @@ pub(super) fn get_messages_page_anchored(
             rewritten,
         });
     }
-    let page = service
+    let mut page = service
         .history
         .get_messages_page_anchored(&tool, conv, after, before, limit, anchor)
         .map_err(BridgeService::map_history_error)?;
+    for message in &mut page.messages {
+        service.media.attach_files(&page.cwd, message);
+    }
     Ok(crate::history::AnchoredPage {
         messages: page.messages,
         has_more: page.has_more,

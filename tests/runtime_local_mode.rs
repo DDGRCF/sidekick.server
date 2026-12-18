@@ -55,7 +55,7 @@ fn parses_all_documented_aliases() {
     for raw in ["auto", "on-request"] {
         assert_eq!(parse_runtime_mode(raw), Some(RuntimeMode::Auto), "{raw}");
     }
-    for raw in ["full-access", "never", "bypassPermissions", "dontask"] {
+    for raw in ["full-access", "bypassPermissions"] {
         assert_eq!(
             parse_runtime_mode(raw),
             Some(RuntimeMode::FullAccess),
@@ -107,14 +107,15 @@ fn per_tool_cli_defaults_when_config_absent() -> TResult {
     let home_str = root.to_string_lossy().to_string();
     let empty = BTreeMap::new();
 
-    // pi/omp 本地交互默认不弹确认。
+    assert_eq!(parse_runtime_mode("never"), None);
+    assert_eq!(parse_runtime_mode("dontask"), None);
     assert_eq!(
         resolve_local_default_runtime_mode("pi", &cwd, "", &empty, &home_str),
-        RuntimeMode::FullAccess
+        RuntimeMode::Unspecified
     );
     assert_eq!(
         resolve_local_default_runtime_mode("omp", &cwd, "", &empty, &home_str),
-        RuntimeMode::FullAccess
+        RuntimeMode::ApprovalRequired
     );
     // 其余默认审批。
     for tool in ["grok", "codex", "claude", "antigravity", "devin", "unknown"] {
@@ -144,7 +145,7 @@ fn reads_codex_toml_and_claude_permissions() -> TResult {
 
     assert_eq!(
         resolve_local_default_runtime_mode("codex", &cwd, "", &empty, &home_str),
-        RuntimeMode::FullAccess
+        RuntimeMode::ApprovalRequired
     );
     assert_eq!(
         resolve_local_default_runtime_mode("claude", &cwd, "", &empty, &home_str),

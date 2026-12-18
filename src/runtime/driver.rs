@@ -11,18 +11,20 @@ use serde_json::Value;
 #[derive(Debug, Default)]
 pub(super) struct DraftPacer {
     last: Option<(bool, i64)>,
-    pub(super) deferred: bool,
+    pub(super) deferred: Option<u64>,
 }
 
 impl DraftPacer {
     pub(super) fn ready(&mut self, thinking: bool, first: bool, now_ms: i64) -> bool {
+        self.deferred = None;
         if now_ms != i64::MIN
             && !first
-            && self.last.is_some_and(|(kind, ms)| {
-                kind == thinking && (0..40).contains(&now_ms.saturating_sub(ms))
-            })
+            && let Some((kind, ms)) = self.last
+            && kind == thinking
+            && let elapsed = now_ms.saturating_sub(ms)
+            && (0..40).contains(&elapsed)
         {
-            self.deferred = true;
+            self.deferred = Some((40 - elapsed) as u64);
             return false;
         }
         self.last = Some((thinking, now_ms));
@@ -37,9 +39,9 @@ pub trait Driver: Send {
         None
     }
 
-    /// 取走本次解析产生的延迟刷新请求，不复制草稿正文。
-    fn take_deferred(&mut self) -> bool {
-        false
+    /// 取走距离上一帧截止时间的剩余毫秒数，不复制草稿正文。
+    fn take_deferred(&mut self) -> Option<u64> {
+        None
     }
 
     /// 定时器持有驱动锁时读取尚未提交的完整草稿。
@@ -119,4 +121,14 @@ pub trait Driver: Send {
     fn encode_close(&mut self) -> Option<String> {
         None
     }
+}
+
+#[test]
+fn burst_deadline_is_relative_to_last_emission() {
+    let mut pacer = DraftPacer::default();
+    assert!(pacer.ready(false, true, 100));
+    assert!(!pacer.ready(false, false, 139));
+    assert_eq!(pacer.deferred.take(), Some(1));
+    assert!(pacer.ready(false, false, 140));
+    assert!(pacer.ready(true, false, 141));
 }

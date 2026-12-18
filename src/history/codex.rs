@@ -39,6 +39,7 @@ pub struct CodexParser;
 /// 一次完整解析的结果。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexParsed {
+    origin: super::relation::Origin,
     /// 会话 id（`session_meta.id`）。
     pub id: String,
     /// 会话工作目录（`session_meta.cwd`）。
@@ -91,6 +92,7 @@ impl CodexState {
                     && !id.is_empty()
                 {
                     self.parsed.id = id.to_owned();
+                    self.parsed.origin = super::relation::Origin::codex(payload);
                 }
                 if let Some(cwd) = payload.get("cwd").and_then(Value::as_str)
                     && !cwd.is_empty()
@@ -338,10 +340,12 @@ fn parse_codex_summary(
             .map(|entry| (entry, cached.id, cached.cwd)));
     }
     let mut entry = None;
+    let mut origin = super::relation::Origin::default();
     let mut id = String::new();
     let mut cwd = String::new();
     if meta.size <= FULL_PARSE_LIMIT {
         let parsed = parse_codex_file(&meta.path)?;
+        origin = parsed.origin;
         id = parsed.id.clone();
         cwd = parsed.cwd.clone();
         if !parsed.id.is_empty() {
@@ -387,6 +391,7 @@ fn parse_codex_summary(
                             && !meta_id.is_empty()
                         {
                             id = meta_id.to_owned();
+                            origin = super::relation::Origin::codex(payload);
                         }
                         if let Some(meta_cwd) = payload.get("cwd").and_then(Value::as_str)
                             && !meta_cwd.is_empty()
@@ -445,6 +450,9 @@ fn parse_codex_summary(
             ));
         }
     }
+    if let Some(e) = entry.as_mut() {
+        origin.attach(e);
+    }
     cache.put(key, meta.size, meta.mod_nano, &id, &cwd, entry.clone());
     Ok(entry.map(|entry| (entry, id, cwd)))
 }
@@ -476,9 +484,9 @@ fn build_entry(
 }
 
 /// 只读头部若干行拿 `session_meta` 的 id 与 cwd。
-fn read_header_meta(path: &Path) -> (String, String) {
+fn read_header_meta(path: &Path) -> (String, String, bool) {
     let Ok(lines) = read_header_lines(path, HEADER_BYTES, HEADER_LINES) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), false);
     };
     let mut id = String::new();
     let mut cwd = String::new();
@@ -501,10 +509,10 @@ fn read_header_meta(path: &Path) -> (String, String) {
             .unwrap_or("")
             .to_owned();
         if !id.is_empty() {
-            return (id, cwd);
+            return (id, cwd, super::relation::Origin::codex(payload).resumable());
         }
     }
-    (id, cwd)
+    (id, cwd, false)
 }
 
 impl Parser for CodexParser {
@@ -551,16 +559,24 @@ impl Parser for CodexParser {
             if !meta.name.contains(conv_id) {
                 continue;
             }
-            let (id, cwd) = read_header_meta(&meta.path);
+            let (id, cwd, resumable) = read_header_meta(&meta.path);
             if id == conv_id {
-                return Ok(make_handle(conv_id, meta, cwd));
+                return Ok(make_handle(conv_id, meta, cwd, resumable));
             }
         }
         for meta in &files {
             let key = format!("codex\u{0}{}", meta.path.display());
             if let Some(cached) = cache.get(&key, meta.size, meta.mod_nano) {
                 if cached.id == conv_id {
-                    return Ok(make_handle(conv_id, meta, cached.cwd));
+                    return Ok(make_handle(
+                        conv_id,
+                        meta,
+                        cached.cwd,
+                        cached
+                            .entry
+                            .and_then(|e| e.conversation)
+                            .is_some_and(|c| c.resumable),
+                    ));
                 }
                 if cached.size == meta.size
                     && cached.mod_nano == meta.mod_nano
@@ -569,9 +585,9 @@ impl Parser for CodexParser {
                     continue;
                 }
             }
-            let (id, cwd) = read_header_meta(&meta.path);
+            let (id, cwd, resumable) = read_header_meta(&meta.path);
             if id == conv_id {
-                return Ok(make_handle(conv_id, meta, cwd));
+                return Ok(make_handle(conv_id, meta, cwd, resumable));
             }
         }
         Err(HistoryError::NotFound)
@@ -599,13 +615,13 @@ impl Parser for CodexParser {
     }
 }
 
-fn make_handle(conv_id: &str, meta: &FileMeta, cwd: String) -> Handle {
+fn make_handle(conv_id: &str, meta: &FileMeta, cwd: String, resumable: bool) -> Handle {
     Handle {
         provider: "codex".to_owned(),
         conversation_id: conv_id.to_owned(),
         path: meta.path.clone(),
         cwd,
-        resumable: true,
+        resumable,
     }
 }
 

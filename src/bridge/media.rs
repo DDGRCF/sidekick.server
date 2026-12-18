@@ -1,10 +1,5 @@
-//! 工作区媒体库存与分块下发（对照基线 `media.go` 的解析/缓存/分块部分）。
-//!
-//! 职责：把消息里引用的工作区图片/音视频变成可下发条目，并支持按偏移分块
-//! 读取。路径解析刻意严格：必须落在白名单工作区内（解析软链接后判断），
-//! 普通散文里出现的 `.apk` 不会变成安装卡片，只有 `![name](file:///…)`
-//! 这样显式投递才无条件成卡。
-
+//! 已配对设备的附件库存与按需分块读取。上传和目录浏览的权限检查独立执行。
+mod attachments;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use crate::config::expand_home;
 use crate::frames::{GetMediaResponse, MediaKind};
 
 /// 单次按需流式下发的媒体上限（48 MiB）。
@@ -73,7 +67,6 @@ struct CachedFileHash {
 /// 工作区媒体库存。
 #[derive(Debug, Default)]
 pub struct MediaStore {
-    workspaces: Mutex<Vec<String>>,
     items: Mutex<HashMap<String, MediaEntry>>,
     order: Mutex<Vec<String>>,
     stat_hashes: Mutex<HashMap<String, CachedFileHash>>,
@@ -82,10 +75,9 @@ pub struct MediaStore {
 }
 
 impl MediaStore {
-    /// 用白名单工作区构造。
-    pub fn new(workspaces: &[String], home: &str) -> Self {
+    /// 使用工作站主目录展开附件路径。
+    pub fn new(home: &str) -> Self {
         Self {
-            workspaces: Mutex::new(workspaces.to_vec()),
             items: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             stat_hashes: Mutex::new(HashMap::new()),
@@ -102,16 +94,6 @@ impl MediaStore {
     /// 构造时注入的 home 目录（`~` 展开用）。
     pub fn home(&self) -> &str {
         &self.home
-    }
-
-    /// 更新白名单工作区。
-    pub fn set_workspaces(&self, workspaces: &[String]) {
-        *lock(&self.workspaces) = workspaces.to_vec();
-    }
-
-    /// 当前白名单快照。
-    pub fn workspaces_snapshot(&self) -> Vec<String> {
-        lock(&self.workspaces).clone()
     }
 
     /// 目录条目数（诊断/测试用）。
@@ -143,7 +125,7 @@ impl MediaStore {
             return Err("media_id required".to_owned());
         }
         let entry = lock(&self.items).get(media_id).cloned();
-        let Some(entry) = entry else {
+        let Some(mut entry) = entry else {
             return Ok(None);
         };
         let mut total = entry.size_bytes;
@@ -167,8 +149,27 @@ impl MediaStore {
             let stop = end as usize;
             chunk.copy_from_slice(&entry.data[start..stop]);
         } else if !entry.file_path.is_empty() && !chunk.is_empty() {
-            let mut file = std::fs::File::open(&entry.file_path)
-                .map_err(|error| format!("media file unavailable: {error}"))?;
+            let mut file = super::workspace_browse::open_regular(Path::new(&entry.file_path))
+                .map_err(|_| "media file unavailable".to_owned())?;
+            if media_id.starts_with("file-") {
+                let metadata = file
+                    .metadata()
+                    .map_err(|_| "media metadata unavailable".to_owned())?;
+                if attachments::file_id(&entry.file_path, &metadata) != media_id {
+                    return Err("文件已变化，请刷新会话".to_owned());
+                }
+            }
+            // 只有手机真正请求首块时才计算内容摘要，历史分页和消息推送不读取正文。
+            if offset == 0 && entry.sha256.is_empty() {
+                let mut limited = file.by_ref().take(total);
+                entry.sha256 = hash_reader(&mut limited)?;
+                if limited.limit() != 0 {
+                    return Err("附件长度已变化".to_owned());
+                }
+                if let Some(saved) = lock(&self.items).get_mut(media_id) {
+                    saved.sha256.clone_from(&entry.sha256);
+                }
+            }
             file.seek(SeekFrom::Start(offset))
                 .map_err(|error| format!("seek media chunk: {error}"))?;
             let mut filled = 0;
@@ -282,76 +283,6 @@ impl MediaStore {
         );
         Ok(sum)
     }
-
-    /// 解析候选媒体路径；`deliver=true` 时跳过扩展名白名单（显式投递）。
-    ///
-    /// 返回 (解析后绝对路径, 大小, mtime 纳秒)。
-    pub fn resolve_workspace_media(
-        &self,
-        conversation_cwd: &str,
-        raw_path: &str,
-        deliver: bool,
-    ) -> Option<(PathBuf, u64, i128)> {
-        if raw_path.is_empty() || raw_path.starts_with("data:") {
-            return None;
-        }
-        let clean = raw_path
-            .trim_matches(|ch| ch == '"' || ch == '\'' || ch == '<' || ch == '>')
-            .trim_start_matches("file://");
-        if clean.is_empty() || clean.contains("://") {
-            return None;
-        }
-        let expanded = expand_home(clean, &self.home).ok()?;
-
-        let workspaces = self.workspaces_snapshot();
-        let mut attempts: Vec<PathBuf> = Vec::new();
-        if Path::new(&expanded).is_absolute() {
-            attempts.push(PathBuf::from(&expanded));
-        } else {
-            if !conversation_cwd.is_empty() {
-                attempts.push(Path::new(conversation_cwd).join(&expanded));
-            }
-            for workspace in &workspaces {
-                attempts.push(Path::new(workspace).join(&expanded));
-            }
-        }
-
-        for candidate in attempts {
-            let Ok(resolved) = std::fs::canonicalize(&candidate) else {
-                continue;
-            };
-            if !deliver {
-                let extension = resolved
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .map(|value| format!(".{}", value.to_lowercase()))
-                    .unwrap_or_default();
-                if !is_attachable_media_ext(&extension) {
-                    continue;
-                }
-            }
-            let Ok(metadata) = std::fs::metadata(&resolved) else {
-                continue;
-            };
-            if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_STREAM_MEDIA_BYTES
-            {
-                continue;
-            }
-            if !is_inside_allowlisted_workspace(&workspaces, &resolved, &self.home) {
-                continue;
-            }
-            let modified = metadata
-                .modified()
-                .map(|time| {
-                    time.duration_since(std::time::UNIX_EPOCH)
-                        .map(|elapsed| elapsed.as_nanos() as i128)
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            return Some((resolved, metadata.len(), modified));
-        }
-        None
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -389,7 +320,10 @@ pub fn entry_sha_id(sum: &[u8]) -> String {
 /// # Errors
 /// 文件不可读时返回错误描述。
 pub fn hash_file_sha256(path: &Path) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    hash_reader(std::fs::File::open(path).map_err(|error| error.to_string())?)
+}
+
+fn hash_reader(mut file: impl Read) -> Result<Vec<u8>, String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -406,7 +340,17 @@ pub fn hash_file_sha256(path: &Path) -> Result<Vec<u8>, String> {
 pub fn is_attachable_media_ext(extension: &str) -> bool {
     matches!(
         extension,
-        ".png"
+        ".html"
+            | ".htm"
+            | ".xhtml"
+            | ".svg"
+            | ".md"
+            | ".markdown"
+            | ".bmp"
+            | ".heif"
+            | ".heic"
+            | ".avif"
+            | ".png"
             | ".jpg"
             | ".jpeg"
             | ".webp"
@@ -423,32 +367,6 @@ pub fn is_attachable_media_ext(extension: &str) -> bool {
             | ".aac"
             | ".flac"
     )
-}
-
-/// 文件是否落在白名单工作区内（软链接解析后判断，含目录自身）。
-pub fn is_inside_allowlisted_workspace(
-    workspaces: &[String],
-    resolved_file: &Path,
-    home: &str,
-) -> bool {
-    if workspaces.is_empty() {
-        return false;
-    }
-    let Some(parent) = resolved_file.parent() else {
-        return false;
-    };
-    for workspace in workspaces {
-        let Ok(expanded) = expand_home(workspace, home) else {
-            continue;
-        };
-        let Ok(resolved_workspace) = std::fs::canonicalize(&expanded) else {
-            continue;
-        };
-        if is_subpath(&resolved_workspace, parent) {
-            return true;
-        }
-    }
-    false
 }
 
 /// `target` 是否是 `root` 的子路径（含相等）。
@@ -490,48 +408,75 @@ fn md_image_re() -> Option<&'static Regex> {
 
 fn md_file_link_re() -> Option<&'static Regex> {
     static RE: std::sync::LazyLock<Option<Regex>> =
-        std::sync::LazyLock::new(|| Regex::new(r"\[[^\]]*\]\((file://[^) \t\n]+)\)").ok());
+        std::sync::LazyLock::new(|| Regex::new(r"\[[^\]]*\]\([^)\n]*\)").ok());
     RE.as_ref()
 }
 
 fn path_media_re() -> Option<&'static Regex> {
     static RE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
         Regex::new(
-            r#"(?:^|[ \t\n"'(])((?:\.{0,2}/)?[^ \t\n"'()<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|mkv|mp3|m4a|wav|ogg|opus|aac|flac))(?:[^A-Za-z0-9_]|$)"#,
+            r#"(?:^|[ \t\n"'(：])((?:file:///|/|~/|\.{1,2}/|[a-zA-Z0-9_.-]+/)[^ \t\n"'()<>，。；：、！？]+)"#,
         )
         .ok()
     });
     RE.as_ref()
 }
 
-/// 从散文或工具输出里提取文件引用。
+/// 提取助手正文中的显式投递和独立文件路径。普通链接、代码、外部 URL 不触发读取。
 pub fn extract_image_candidates(text: &str) -> Vec<MediaCandidate> {
-    if text.is_empty() {
+    if !text.contains("![") && (!text.contains('.') || !text.contains('/')) {
         return Vec::new();
     }
-    let mut out: Vec<MediaCandidate> = Vec::new();
+    let mut prose = String::with_capacity(text.len());
+    let mut fence = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        fence = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| trimmed.starts_with(marker));
+        if fence.is_some() || line.starts_with("    ") {
+            continue;
+        }
+        for part in line.split('`').step_by(2) {
+            prose.push_str(part);
+            prose.push(' ');
+        }
+        prose.push('\n');
+    }
+    let mut out = Vec::new();
     if let Some(regex) = md_image_re() {
-        for captures in regex.captures_iter(text) {
-            if let Some(path) = captures.get(1) {
+        for cap in regex.captures_iter(&prose).take(12) {
+            let path = &cap[1];
+            if (!path.contains("://") || path.starts_with("file:///")) && !path.starts_with("data:")
+            {
                 out.push(MediaCandidate {
-                    path: path.as_str().to_owned(),
+                    path: path.to_owned(),
                     deliver: true,
                 });
             }
         }
     }
-    // 普通链接的标签与目标都不再参与裸路径识别；显式嵌入上面已收集。
-    let stripped = match md_file_link_re() {
-        Some(regex) => regex.replace_all(text, " ").into_owned(),
-        None => text.to_owned(),
-    };
-    if let Some(regex) = path_media_re() {
-        for captures in regex.captures_iter(&stripped) {
-            if let Some(path) = captures.get(1) {
-                out.push(MediaCandidate {
-                    path: path.as_str().to_owned(),
-                    deliver: false,
-                });
+    if let (Some(links), Some(regex)) = (md_file_link_re(), path_media_re()) {
+        let stripped = links.replace_all(&prose, " ");
+        for cap in regex.captures_iter(&stripped) {
+            let path = cap[1].trim_end_matches(['.', ',', ';', ':', '!', '?', '）', '】']);
+            if path.starts_with("//")
+                || !is_attachable_media_ext(&attachments::extension(Path::new(path)))
+            {
+                continue;
+            }
+            out.push(MediaCandidate {
+                path: path.to_owned(),
+                deliver: false,
+            });
+            if out.len() >= 12 {
+                break;
             }
         }
     }
@@ -567,6 +512,14 @@ pub fn detect_image_mime(filename: &str, raw: &[u8]) -> String {
 /// 按扩展名给出 MIME。
 pub fn mime_type_for_ext(extension: &str) -> String {
     match extension {
+        ".html" | ".htm" => "text/html",
+        ".xhtml" => "application/xhtml+xml",
+        ".svg" => "image/svg+xml",
+        ".md" | ".markdown" => "text/markdown",
+        ".bmp" => "image/bmp",
+        ".heic" => "image/heic",
+        ".heif" => "image/heif",
+        ".avif" => "image/avif",
         ".png" => "image/png",
         ".jpg" | ".jpeg" => "image/jpeg",
         ".webp" => "image/webp",

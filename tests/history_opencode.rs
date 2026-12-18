@@ -65,7 +65,21 @@ fn opencode_list_find_and_messages() -> TResult {
     let parser = OpenCodeParser;
     let cache = SummaryCache::new();
     let entries = parser.list(&db, &cache)?;
-    assert_eq!(entries.len(), 1, "只保留未归档的无父会话: {entries:?}");
+    assert_eq!(entries.len(), 2);
+    let child = entries
+        .iter()
+        .find(|e| e.parent_id == "ses_real")
+        .ok_or("缺少子会话")?;
+    assert_eq!(
+        child.relation,
+        sidekick_core::frames::HistoryRelation::Subagent
+    );
+    assert!(!child.conversation.as_ref().ok_or("缺少编号")?.resumable);
+    assert!(!parser.find(&db, "ses_child", &cache)?.resumable);
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| e.parent_id.is_empty())
+        .collect();
     assert_eq!(
         entries[0].conversation.as_ref().map(|c| c.id.as_str()),
         Some("ses_real")

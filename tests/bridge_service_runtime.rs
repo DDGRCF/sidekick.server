@@ -27,7 +27,7 @@ fn temp_state_dir() -> std::path::PathBuf {
 fn service() -> Result<BridgeService, Box<dyn std::error::Error>> {
     let dir = temp_state_dir();
     let config = BridgeConfig {
-        tools: vec!["codex".to_owned(), "claude".to_owned()],
+        tools: vec!["codex".to_owned(), "pi".to_owned()],
         state_dir: dir.to_string_lossy().into_owned(),
         ..Default::default()
     };

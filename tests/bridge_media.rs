@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::bridge::media::{
     MAX_THUMBNAIL_BYTES, MediaStore, THUMBNAIL_MAX_DIM, detect_image_mime, entry_sha_id,
-    extract_image_candidates, fit_bounds, is_attachable_media_ext, is_inside_allowlisted_workspace,
-    is_subpath, kind_from_media, make_thumbnail, mime_type_for_ext, normalize,
-    probe_image_dimensions, read_file_capped,
+    extract_image_candidates, fit_bounds, is_attachable_media_ext, is_subpath, kind_from_media,
+    make_thumbnail, mime_type_for_ext, normalize, probe_image_dimensions, read_file_capped,
 };
 use sidekick_core::frames::MediaKind;
 
@@ -143,7 +142,7 @@ fn entry_ids_are_short_hex() {
 
 #[test]
 fn register_and_serve_chunks() -> TResult {
-    let store = MediaStore::new(&[], "");
+    let store = MediaStore::new("");
     let payload: Vec<u8> = (0..1024).map(|index| (index % 251) as u8).collect();
     let entry = store.register_bytes(&payload, "image/png", "shot.png");
     assert_eq!(entry.size_bytes, 1024);
@@ -188,7 +187,7 @@ fn file_backed_chunks_read_from_disk() -> TResult {
     let payload: Vec<u8> = (0..5000).map(|index| (index % 97) as u8).collect();
     write_file(&path, &payload)?;
 
-    let store = MediaStore::new(&[], "");
+    let store = MediaStore::new("");
     let sum = sidekick_core::bridge::media::hash_file_sha256(&path)?;
     let id = entry_sha_id(&sum);
     store.put_item(
@@ -213,7 +212,7 @@ fn file_backed_chunks_read_from_disk() -> TResult {
 
 #[test]
 fn lru_eviction_bounds_items() -> TResult {
-    let store = MediaStore::new(&[], "");
+    let store = MediaStore::new("");
     for index in 0..300u32 {
         let payload = index.to_le_bytes();
         store.register_bytes(&payload, "application/octet-stream", "a.bin");
@@ -227,7 +226,7 @@ fn lru_eviction_bounds_items() -> TResult {
 }
 
 #[test]
-fn workspace_resolution_requires_allowlist() -> TResult {
+fn attachment_can_live_outside_workspace() -> TResult {
     let root = temp_root("resolve");
     let workspace = root.join("ws");
     std::fs::create_dir_all(&workspace)?;
@@ -238,19 +237,19 @@ fn workspace_resolution_requires_allowlist() -> TResult {
     let apk = workspace.join("app.apk");
     write_file(&apk, b"apk-bytes")?;
 
-    let store = MediaStore::new(&[workspace.to_string_lossy().to_string()], "");
+    let store = MediaStore::new("");
     // 相对路径 + 会话 cwd。
     let resolved = store
         .resolve_workspace_media(&workspace.to_string_lossy(), "pics/a.png", false)
         .ok_or("应解析出工作区图片")?;
     assert!(resolved.0.ends_with("a.png"));
-    assert_eq!(resolved.1, 9);
+    assert_eq!(resolved.1.len(), 9);
 
-    // 白名单外一律拒绝。
+    // 下载与预览均可读取工作区外的普通文件。
     assert!(
         store
             .resolve_workspace_media("", &outside.to_string_lossy(), false)
-            .is_none()
+            .is_some()
     );
     // 非白名单扩展名需要显式投递。
     assert!(
@@ -275,17 +274,6 @@ fn workspace_resolution_requires_allowlist() -> TResult {
             .is_none()
     );
 
-    assert!(is_inside_allowlisted_workspace(
-        &[workspace.to_string_lossy().to_string()],
-        &inside,
-        ""
-    ));
-    assert!(!is_inside_allowlisted_workspace(
-        &[workspace.to_string_lossy().to_string()],
-        &outside,
-        ""
-    ));
-    assert!(!is_inside_allowlisted_workspace(&[], &inside, ""));
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
@@ -299,7 +287,7 @@ fn capped_reads_and_hash_cache() -> TResult {
     assert_eq!(capped.len(), 11, "读到上限+1 以便判断超限");
     assert!(read_file_capped(&root.join("missing"), 10).is_err());
 
-    let store = MediaStore::new(&[], "");
+    let store = MediaStore::new("");
     let first = store.hash_file_sha256_cached(&path, 100, 1)?;
     let second = store.hash_file_sha256_cached(&path, 100, 1)?;
     assert_eq!(first, second);
@@ -389,7 +377,7 @@ fn probes_dimensions_and_scales_thumbnails() -> TResult {
 #[test]
 fn registered_images_carry_dimensions_and_thumbnail() -> TResult {
     let png = gradient_png(800, 400)?;
-    let store = MediaStore::new(&[], "");
+    let store = MediaStore::new("");
     let entry = store.register_bytes(&png, "", "shot.png");
     assert_eq!(entry.mime_type, "image/png");
     assert_eq!((entry.width, entry.height), (800, 400));
@@ -402,5 +390,73 @@ fn registered_images_carry_dimensions_and_thumbnail() -> TResult {
     assert_eq!(text.thumb, b"hello world".to_vec());
     let big = store.register_bytes(&[0u8; MAX_THUMBNAIL_BYTES + 1], "text/plain", "b.txt");
     assert!(big.thumb.is_empty(), "超限且不可解码时无缩略图");
+    Ok(())
+}
+
+#[test]
+fn auto_preview_ignores_links_examples_and_network() {
+    let text = "图：/tmp/a.SVG， /tmp/b.HTML ./img/p.png\n[下载](/tmp/d.html) [view](./img/s.png) [x](file:///tmp/x.svg) https://example.org/a.jpg //example.org/b.png\n`/tmp/code.png`\n```html\n/tmp/sample.svg\n```\n/tmp/file.png.bak";
+    let paths: Vec<_> = extract_image_candidates(text)
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(paths, ["/tmp/a.SVG", "/tmp/b.HTML", "./img/p.png"]);
+}
+
+#[test]
+fn cards_are_bounded_versioned_and_assistant_only() -> TResult {
+    use sidekick_core::frames::{Message, Part, Role, TextPart};
+    let root = temp_root("cards");
+    let store = MediaStore::new("");
+    let mut text = String::new();
+    for index in 0..9 {
+        write_file(&root.join(format!("{index}.svg")), b"<svg/>")?;
+        text.push_str(&format!("./{index}.svg "));
+    }
+    let mut msg = Message {
+        role: Role::User,
+        parts: vec![Part::Text(TextPart { text })],
+        ..Default::default()
+    };
+    store.attach_files(&root.to_string_lossy(), &mut msg);
+    assert_eq!(msg.parts.len(), 1);
+    msg.role = Role::Assistant;
+    let mut replay = msg.clone();
+    store.attach_files(&root.to_string_lossy(), &mut msg);
+    store.attach_files(&root.to_string_lossy(), &mut replay);
+    assert_eq!(msg, replay);
+    assert_eq!(msg.parts.len(), 7);
+    assert_eq!(store.item_count(), 6);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn uploaded_references_keep_text_and_hide_digest_in_card() -> TResult {
+    use sidekick_core::frames::{Message, Part, Role, TextPart};
+    let root = temp_root("user-cards");
+    let store = MediaStore::new("");
+    let file = ".sidekick/attachments/0123456789abcdef01234567_截图 1.jpg";
+    write_file(&root.join(file), b"image")?;
+    for (text, count) in [
+        (format!("看看\n\n@{file}"), 2),
+        (format!("例子 @{file}"), 1),
+        (format!("@{file}\n尾文"), 1),
+        (format!("@{file}/../x"), 1),
+    ] {
+        let original = Part::Text(TextPart { text });
+        let mut msg = Message {
+            role: Role::User,
+            parts: vec![original.clone()],
+            ..Default::default()
+        };
+        store.attach_files(&root.to_string_lossy(), &mut msg);
+        assert_eq!(msg.parts[0], original);
+        assert_eq!(msg.parts.len(), count);
+        if count == 2 {
+            assert!(matches!(&msg.parts[1], Part::Media(m) if m.filename == "截图 1.jpg"));
+        }
+    }
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }

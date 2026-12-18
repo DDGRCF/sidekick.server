@@ -168,3 +168,23 @@ fn claude_roots_follow_root_and_home() {
         vec![PathBuf::from("/home/r/.claude/projects")]
     );
 }
+
+#[test]
+fn claude_child_log_does_not_shadow_parent_session_id() -> TResult {
+    let root = temp_dir("relations")?;
+    let dir = root.join("parent/subagents");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("agent-a.jsonl"),
+        r#"{"type":"assistant","sessionId":"parent","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#,
+    )?;
+    let cache = SummaryCache::new();
+    let entries = ClaudeParser.list(&root, &cache)?;
+    let child = entries.first().ok_or("缺少子会话")?;
+    assert_eq!(child.parent_id, "parent");
+    let id = &child.conversation.as_ref().ok_or("会话")?.id;
+    assert_ne!(id, "parent");
+    assert!(!ClaudeParser.find(&root, id, &cache)?.resumable);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

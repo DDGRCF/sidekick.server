@@ -85,8 +85,6 @@ impl super::AcpSession {
         &self,
         model: &str,
         thinking: &str,
-        mode: crate::frames::RuntimeMode,
-        now: i64,
     ) -> Result<SessionConfig, crate::runtime::RuntimeError> {
         use crate::runtime::RuntimeError;
         let session = self.agent.session();
@@ -171,10 +169,6 @@ impl super::AcpSession {
                 return Err(RuntimeError::Unsupported("ACP option not confirmed".into()));
             }
         }
-        if mode == crate::frames::RuntimeMode::Unspecified {
-            Ok(session.config())
-        } else {
-            Ok(session.configure("", "", mode, now))
-        }
+        Ok(session.config())
     }
 }

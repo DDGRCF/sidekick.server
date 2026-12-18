@@ -174,3 +174,26 @@ fn devin_roots_and_missing_database() -> TResult {
     }
     Ok(())
 }
+
+#[test]
+fn devin_context_uses_latest_main_chain_metrics_only() -> TResult {
+    let dir = temp_dir("metrics")?;
+    let db = dir.join("sessions.db");
+    create_db(&db)?;
+    use sidekick_core::history::devin::context_usage;
+    assert!(context_usage(&db, "devin-conv-1").is_none());
+    sqlite::apply(
+        &db,
+        r#"UPDATE message_nodes SET chat_message=json_set(chat_message,
+        '$.metadata.metrics.context_input_tokens',1000,'$.metadata.metrics.output_tokens',23,
+        '$.metadata.metrics.cache_read_tokens',600) WHERE node_id=2;
+        UPDATE message_nodes SET chat_message=json_set(chat_message,
+        '$.metadata.metrics.context_input_tokens',99999) WHERE node_id=99;"#,
+    )?;
+    let usage = context_usage(&db, "devin-conv-1").ok_or("missing context")?;
+    assert_eq!(usage.used_tokens, 1023);
+    assert_eq!(usage.percent, -1);
+    assert!(context_usage(&db, "devin-hidden").is_none());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

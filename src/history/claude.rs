@@ -505,8 +505,28 @@ fn parse_claude_summary(
             ));
         }
     }
+    // 子任务日志可能复用主会话 sessionId，以原生子任务文件和父目录联合标识。
+    if let Some(e) = entry.as_mut()
+        && let Some((parent, child)) = child_identity(&meta.path)
+    {
+        id = child;
+        if let Some(c) = e.conversation.as_mut() {
+            c.id.clone_from(&id);
+        }
+        super::relation::Origin::child(parent).attach(e);
+    }
     cache.put(key, meta.size, meta.mod_nano, &id, &cwd, entry.clone());
     Ok(entry.map(|entry| (entry, id, cwd)))
+}
+
+fn child_identity(path: &Path) -> Option<(&str, String)> {
+    let dir = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    if dir.file_name()? != "subagents" || !stem.starts_with("agent-") {
+        return None;
+    }
+    let parent = dir.parent()?.file_name()?.to_str()?;
+    Some((parent, format!("{parent}:{stem}")))
 }
 
 fn read_claude_header_cwd(path: &Path) -> String {
@@ -560,13 +580,17 @@ impl Parser for ClaudeParser {
     ) -> Result<Handle, HistoryError> {
         let files = collect_recent_jsonl(root, 0)?;
         for meta in &files {
-            if meta.name.strip_suffix(".jsonl") == Some(conv_id) {
+            let child = child_identity(&meta.path);
+            if child.as_ref().map_or_else(
+                || meta.name.strip_suffix(".jsonl") == Some(conv_id),
+                |(_, id)| id == conv_id,
+            ) {
                 return Ok(Handle {
                     provider: "claude".to_owned(),
                     conversation_id: conv_id.to_owned(),
                     path: meta.path.clone(),
                     cwd: read_claude_header_cwd(&meta.path),
-                    resumable: true,
+                    resumable: child.is_none(),
                 });
             }
         }

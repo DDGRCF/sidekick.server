@@ -505,25 +505,25 @@ fn query_summaries(root: &Path) -> Result<Option<Vec<SummaryRow>>, HistoryError>
     Ok(Some(out))
 }
 
-fn query_workspace_uri(root: &Path, conv_id: &str) -> String {
+fn query_workspace_uri(root: &Path, conv_id: &str) -> (String, bool) {
     let db_path = summaries_db(root);
     if !db_path.exists() {
-        return String::new();
+        return (String::new(), true);
     }
     let Ok(mut connection) = open_ro(&db_path) else {
-        return String::new();
+        return (String::new(), false);
     };
-    let Ok(Some(uris)) = block_on(
-        sqlx::query_scalar::<_, String>(
-            "SELECT COALESCE(workspace_uris, '') FROM conversation_summaries
+    let Ok(Some((uris,parent))) = block_on(
+        sqlx::query_as::<_, (String,String)>(
+            "SELECT COALESCE(workspace_uris, ''),COALESCE(parent_conversation_id, '') FROM conversation_summaries
          WHERE conversation_id = ?1 LIMIT 1",
         )
         .bind(conv_id)
         .fetch_optional(&mut connection),
     ) else {
-        return String::new();
+        return (String::new(),false);
     };
-    parse_workspace_uri(&uris)
+    (parse_workspace_uri(&uris), parent.trim().is_empty())
 }
 
 impl Parser for AntigravityParser {
@@ -552,9 +552,6 @@ impl Parser for AntigravityParser {
         let mut entries = Vec::new();
         if let Some(summaries) = query_summaries(root)? {
             for summary in summaries {
-                if !summary.parent_id.trim().is_empty() {
-                    continue;
-                }
                 let Ok(path) = transcript_path(root, &summary.id) else {
                     continue;
                 };
@@ -567,7 +564,7 @@ impl Parser for AntigravityParser {
                 } else {
                     summary.title.trim().to_owned()
                 };
-                entries.push(HistoryEntry {
+                let mut entry = HistoryEntry {
                     conversation: Some(Box::new(Conversation {
                         id: summary.id,
                         provider: "antigravity".to_owned(),
@@ -581,7 +578,11 @@ impl Parser for AntigravityParser {
                     message_count: u32::try_from(summary.step_count.max(0)).unwrap_or(0),
                     preview: preview(&summary.preview),
                     ..Default::default()
-                });
+                };
+                if !summary.parent_id.trim().is_empty() {
+                    super::relation::Origin::child(&summary.parent_id).attach(&mut entry);
+                }
+                entries.push(entry);
             }
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_unix_ms));
             return Ok(entries);
@@ -642,12 +643,13 @@ impl Parser for AntigravityParser {
             Ok(meta) if !meta.is_dir() => {}
             _ => return Err(HistoryError::NotFound),
         }
+        let (cwd, resumable) = query_workspace_uri(root, conv_id);
         Ok(Handle {
             provider: "antigravity".to_owned(),
             conversation_id: conv_id.to_owned(),
             path,
-            cwd: query_workspace_uri(root, conv_id),
-            resumable: true,
+            cwd,
+            resumable,
         })
     }
 

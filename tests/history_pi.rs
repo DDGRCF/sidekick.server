@@ -252,3 +252,19 @@ fn pi_history_preserves_examples_and_marks_unexecuted_write() -> TResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn pi_fork_uses_session_header_and_never_exposes_file_path() -> TResult {
+    let root = temp_dir("relations")?;
+    fs::write(
+        root.join("fork.jsonl"),
+        r#"{"type":"session","id":"fork","cwd":"/tmp","parentSession":"/private/2026-12-17T20-00-00Z_root.jsonl"}"#,
+    )?;
+    let entries = TreeJsonlParser::pi().list(&root, &SummaryCache::new())?;
+    let fork = entries.first().ok_or("缺少派生会话")?;
+    assert_eq!(fork.parent_id, "root");
+    assert_eq!(fork.relation, sidekick_core::frames::HistoryRelation::Fork);
+    assert!(fork.conversation.as_ref().is_some_and(|c| c.resumable));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

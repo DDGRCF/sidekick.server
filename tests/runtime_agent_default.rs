@@ -117,7 +117,8 @@ fn unknown_level_is_clamped_into_supported_list() {
 }
 
 #[test]
-fn config_request_carries_session_and_mode() -> Result<(), Box<dyn std::error::Error>> {
+fn config_request_preserves_session_without_setting_permissions()
+-> Result<(), Box<dyn std::error::Error>> {
     let Some(request) = config_request(
         &config(),
         &AgentDefault {
@@ -130,7 +131,7 @@ fn config_request_carries_session_and_mode() -> Result<(), Box<dyn std::error::E
     assert_eq!(request.session_id, "sess-1");
     assert_eq!(request.model, "other-model");
     assert_eq!(request.thinking_level, "medium");
-    assert_eq!(request.runtime_mode, RuntimeMode::ApprovalRequired);
+    assert_eq!(request.runtime_mode, RuntimeMode::Unspecified);
     Ok(())
 }
 

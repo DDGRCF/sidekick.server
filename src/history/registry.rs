@@ -1,16 +1,9 @@
 //! Provider 注册表：跨 Provider 聚合列表、定位会话与分页读取。
 //!
-//! 对照基线 `internal/history/registry.go`。列表结果按 `updated_unix_ms` 降序，
-//! 带 2 秒 TTL 缓存与 base64url 游标分页；`Find` 按 Root 顺序逐个尝试；
-//! `GetMessagesPage` 一次定位后返回窗口、是否还有更多、会话最新序号与 cwd。
-//!
-//! 与基线的差异：没有进程级全局状态（缓存挂在实例上），Provider 列表按注册
-//! 顺序串行执行而不是并发 goroutine——当前只注册了 codex，串行不会成为瓶颈，
-//! 后续 Provider 补齐后再按需并行。
-
+//! 按查询合并并发读取，在短期内共享分页快照。原生文件索引独立校验。
+use super::idle::IdleCache;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use crate::frames::{HistoryEntry, Message};
 use crate::history::antigravity::AntigravityParser;
@@ -18,10 +11,9 @@ use crate::history::claude::ClaudeParser;
 use crate::history::codex::CodexParser;
 use crate::history::devin::DevinParser;
 use crate::history::grok::GrokParser;
-use crate::history::incremental::TranscriptCache;
 use crate::history::opencode::OpenCodeParser;
 use crate::history::tree::TreeJsonlParser;
-use crate::history::{Handle, HistoryError, Parser, SummaryCache, ToolCfg, normalize_tool};
+use crate::history::{Handle, HistoryError, Parser, ToolCfg, normalize_tool};
 
 /// 历史分页的带锚点结果（比元组多 cwd 与改写标记）。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,27 +30,12 @@ pub struct AnchoredHistoryPage {
     pub rewritten: bool,
 }
 
-/// 聚合列表缓存有效期（毫秒），与基线 `historyListCacheTTL` 一致。
-const LIST_CACHE_TTL_MS: i64 = 2_000;
-/// 列表默认条目数。
-const DEFAULT_LIST_LIMIT: u32 = 50;
-/// 列表条目上限。
-const MAX_LIST_LIMIT: u32 = 200;
-
-const LIST_CACHE_KEYS: usize = 32;
-
-struct CachedList {
-    entries: Arc<Vec<HistoryEntry>>,
-    at_ms: i64,
-}
-
 /// 历史解析器注册表。
 pub struct Registry {
     parsers: Vec<Box<dyn Parser>>,
     cfgs: HashMap<String, ToolCfg>,
-    summary: SummaryCache,
-    transcripts: TranscriptCache,
-    list_cache: Mutex<HashMap<String, CachedList>>,
+    cache: std::sync::Arc<IdleCache>,
+    state_dir: Option<std::path::PathBuf>,
 }
 
 impl Registry {
@@ -84,15 +61,19 @@ impl Registry {
         Self {
             parsers,
             cfgs,
-            summary: SummaryCache::new(),
-            transcripts: TranscriptCache::new(),
-            list_cache: Mutex::new(HashMap::new()),
+            cache: Default::default(),
+            state_dir: None,
         }
+    }
+
+    pub(crate) fn with_state_dir(mut self, path: std::path::PathBuf) -> Self {
+        self.state_dir = Some(path);
+        self
     }
 
     /// 清空列表缓存。
     pub fn invalidate_list_cache(&self) {
-        lock(&self.list_cache).clear();
+        self.cache.invalidate_list();
     }
 
     /// 该工具是否有结构化历史解析器（`agy` 按 `antigravity` 处理）。
@@ -132,22 +113,16 @@ impl Registry {
         now_ms: i64,
     ) -> (Vec<HistoryEntry>, String) {
         let tool = normalize_tool(tool);
-        let limit = if limit == 0 {
-            DEFAULT_LIST_LIMIT
-        } else {
-            limit.min(MAX_LIST_LIMIT)
-        };
-        let cache_key = format!("{tool}\u{0}{cwd}");
-        let cached = {
-            let mut guard = lock(&self.list_cache);
-            guard.retain(|_, entry| {
-                (0..LIST_CACHE_TTL_MS).contains(&now_ms.saturating_sub(entry.at_ms))
-            });
-            guard.get(&cache_key).map(|entry| entry.entries.clone())
-        };
-        let all = match cached {
-            Some(all) => all,
-            None => {
+        let cache = self.cache.get();
+        cache.lists.page(
+            format!("{tool}\u{0}{cwd}"),
+            limit,
+            page_token,
+            now_ms,
+            || {
+                if let Some(dir) = &self.state_dir {
+                    cache.summary.warm(dir);
+                }
                 let mut all: Vec<HistoryEntry> = Vec::new();
                 for parser in &self.parsers {
                     if !tool.is_empty() && parser.provider() != tool {
@@ -155,7 +130,7 @@ impl Registry {
                     }
                     let cfg = self.cfg(parser.provider());
                     for root in parser.roots(&cfg) {
-                        let Ok(entries) = parser.list(&root, &self.summary) else {
+                        let Ok(entries) = parser.list(&root, &cache.summary) else {
                             continue;
                         };
                         for entry in entries {
@@ -166,40 +141,20 @@ impl Registry {
                         }
                     }
                 }
-                all.sort_by_key(|entry| std::cmp::Reverse(entry.updated_unix_ms));
-                let all = Arc::new(all);
-                let mut cache = lock(&self.list_cache);
-                if cache.len() >= LIST_CACHE_KEYS
-                    && !cache.contains_key(&cache_key)
-                    && let Some(oldest) = cache
-                        .iter()
-                        .min_by_key(|(_, e)| e.at_ms)
-                        .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&oldest);
-                }
-                cache.insert(
-                    cache_key,
-                    CachedList {
-                        entries: all.clone(),
-                        at_ms: now_ms,
-                    },
-                );
-                all
-            }
-        };
 
-        let offset = decode_offset(page_token);
-        if offset >= all.len() {
-            return (Vec::new(), String::new());
-        }
-        let end = (offset + limit as usize).min(all.len());
-        let next = if end < all.len() {
-            encode_offset(end)
-        } else {
-            String::new()
-        };
-        (all[offset..end].to_vec(), next)
+                if !all.is_empty()
+                    && let Some(dir) = &self.state_dir
+                    && let Ok(records) = crate::state::list(dir)
+                {
+                    super::relation::apply_forks(&mut all, records);
+                }
+
+                if let Some(dir) = &self.state_dir {
+                    cache.summary.flush(dir);
+                }
+                all
+            },
+        )
     }
 
     /// 定位会话，返回句柄与所属 Provider。
@@ -213,8 +168,9 @@ impl Registry {
             .parser(tool)
             .ok_or_else(|| HistoryError::UnsupportedTool(tool.to_owned()))?;
         let cfg = self.cfg(tool);
+        let cache = self.cache.get();
         for root in parser.roots(&cfg) {
-            if let Ok(handle) = parser.find(&root, conv_id, &self.summary) {
+            if let Ok(handle) = parser.find(&root, conv_id, &cache.summary) {
                 return Ok((handle, parser));
             }
         }
@@ -228,7 +184,7 @@ impl Registry {
         let parser = self
             .parser(&handle.provider)
             .ok_or_else(|| HistoryError::UnsupportedTool(handle.provider.clone()))?;
-        parser.snapshot(handle, &self.transcripts)
+        parser.snapshot(handle, &self.cache.get().transcripts)
     }
 
     /// 读取消息窗口并返回会话最新序号与 cwd（用于 reset 检测与媒体补全）。
@@ -265,7 +221,7 @@ impl Registry {
         anchor: Option<&super::MessageAnchor>,
     ) -> Result<AnchoredHistoryPage, HistoryError> {
         let (handle, parser) = self.find(tool, conv_id)?;
-        let snapshot = parser.snapshot(&handle, &self.transcripts)?;
+        let snapshot = parser.snapshot(&handle, &self.cache.get().transcripts)?;
         let latest_seq = snapshot.last().map_or(0, |message| message.seq);
         if let Some(anchor) = anchor
             && !super::anchor_matches(&snapshot, anchor)
@@ -306,14 +262,8 @@ impl Registry {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// base64url（无填充）游标解码；非法输入视为 0。
-fn decode_offset(token: &str) -> usize {
+pub(super) fn decode_offset(token: &str) -> usize {
     if token.is_empty() {
         return 0;
     }
@@ -327,7 +277,7 @@ fn decode_offset(token: &str) -> usize {
 }
 
 /// base64url（无填充）游标编码。
-fn encode_offset(offset: usize) -> String {
+pub(super) fn encode_offset(offset: usize) -> String {
     encode_base64url(offset.to_string().as_bytes())
 }
 

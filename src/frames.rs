@@ -458,6 +458,42 @@ impl SessionActivity {
     }
 }
 
+/// Proto 枚举 `HistoryRelation`。未知数值保留为 `Unknown`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HistoryRelation {
+    /// HISTORY_RELATION_UNSPECIFIED = 0。
+    #[default]
+    Unspecified,
+    /// HISTORY_RELATION_SUBAGENT = 1。
+    Subagent,
+    /// HISTORY_RELATION_FORK = 2。
+    Fork,
+    /// proto 中未定义的枚举数值。
+    Unknown(i32),
+}
+
+impl HistoryRelation {
+    /// 返回 proto 数值。
+    pub fn value(self) -> i32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Subagent => 1,
+            Self::Fork => 2,
+            Self::Unknown(value) => value,
+        }
+    }
+
+    /// 从 proto 数值构造；未定义值保留为 `Unknown`。
+    pub fn from_value(value: i32) -> Self {
+        match value {
+            0 => Self::Unspecified,
+            1 => Self::Subagent,
+            2 => Self::Fork,
+            _ => Self::Unknown(value),
+        }
+    }
+}
+
 /// Proto 枚举 `Role`。未知数值保留为 `Unknown`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -2373,6 +2409,10 @@ pub struct HistoryEntry {
     pub preview: String,
     /// 字段 `session_id`（9）。
     pub session_id: String,
+    /// 字段 `parent_id`（10）。
+    pub parent_id: String,
+    /// 字段 `relation`（11）。
+    pub relation: HistoryRelation,
 }
 
 impl HistoryEntry {
@@ -2419,6 +2459,13 @@ impl HistoryEntry {
         }
         if !self.session_id.is_empty() {
             put_len_field(out, 9, self.session_id.as_bytes());
+        }
+        if !self.parent_id.is_empty() {
+            put_len_field(out, 10, self.parent_id.as_bytes());
+        }
+        if self.relation.value() != 0 {
+            encode_tag(out, 11, 0);
+            encode_varint(out, (self.relation.value() as i64) as u64);
         }
     }
 
@@ -2467,6 +2514,16 @@ impl HistoryEntry {
                 9 => match value {
                     FieldValue::Len(bytes) => out.session_id = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(9, 2, value)),
+                },
+                10 => match value {
+                    FieldValue::Len(bytes) => out.parent_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(10, 2, value)),
+                },
+                11 => match value {
+                    FieldValue::Varint(raw) => {
+                        out.relation = HistoryRelation::from_value(raw as i32)
+                    }
+                    _ => return Err(wrong_wire_type(11, 0, value)),
                 },
                 _ => {}
             }

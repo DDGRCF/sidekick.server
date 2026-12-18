@@ -225,6 +225,12 @@ mod subscription;
 use subscription::{QueuedEvent, SubscriberInner};
 pub use subscription::{Subscription, SubscriptionRecv};
 
+// 历史分页接管后仅保留序号，防止重新从 1 开始或将草稿绑定到旧轮次。
+struct HistoryCursor {
+    latest: u64,
+    user: u64,
+}
+
 struct Inner {
     sid: String,
     tool: String,
@@ -243,7 +249,7 @@ struct Inner {
     draft_dirty: bool,
     messages: Vec<Message>,
     message_bytes: usize,
-    history_only: bool,
+    history_cursor: Option<HistoryCursor>,
     last_reply_preview: String,
     pending: Vec<RuntimeRequest>,
     approved_keys: Vec<String>,
@@ -423,9 +429,31 @@ fn flush_pending_draft_locked(inner: &mut Inner) {
     broadcast_draft(inner);
 }
 
-// 超限时不改写已有消息或序号。已有订阅者重新通过历史接口取分页。
+// 超限后保留原序号游标，释放正文，通知订阅者改走历史分页。
+fn user_seq(inner: &Inner) -> u64 {
+    inner.history_cursor.as_ref().map_or_else(
+        || {
+            inner
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .map_or(0, |m| m.seq)
+        },
+        |cursor| cursor.user,
+    )
+}
+
 fn require_history(inner: &mut Inner) {
-    inner.history_only = true;
+    if inner.history_cursor.is_some() {
+        return;
+    }
+    inner.history_cursor = Some(HistoryCursor {
+        latest: inner.messages.last().map_or(0, |m| m.seq),
+        user: user_seq(inner),
+    });
+    inner.messages = Vec::new();
+    inner.message_bytes = 0;
     flush_pending_draft_locked(inner);
     emit_locked(inner, Event::Reset);
 }
@@ -498,11 +526,11 @@ fn append_locked(
     parts: Vec<Part>,
     now_ms: i64,
 ) -> Option<Message> {
-    if parts.is_empty() {
+    if inner.history_cursor.is_some() || parts.is_empty() {
         return None;
     }
     inner.last_activity_ms = now_ms;
-    let seq = inner.messages.len() as u64 + 1;
+    let seq = inner.messages.last().map_or(1, |m| m.seq + 1);
     let message_id = if id.is_empty() {
         format!("{}-{seq}", inner.tool)
     } else {
@@ -559,20 +587,11 @@ impl SingleSession {
         } else {
             spec.title.clone()
         };
-        let runtime_mode = if spec.runtime_mode == RuntimeMode::Unspecified {
-            RuntimeMode::ApprovalRequired
-        } else {
-            spec.runtime_mode
-        };
         let config = SessionConfig {
             session_id: spec.sid.clone(),
-            runtime_mode,
-            supported_runtime_modes: vec![
-                RuntimeMode::ApprovalRequired,
-                RuntimeMode::AutoAcceptEdits,
-                RuntimeMode::Auto,
-                RuntimeMode::FullAccess,
-            ],
+            runtime_mode: spec.runtime_mode,
+            // 驱动确认原生能力后再开放切换。
+            supported_runtime_modes: Vec::new(),
             supports_interrupt: true,
             ..Default::default()
         };
@@ -595,7 +614,7 @@ impl SingleSession {
                 draft_dirty: false,
                 messages: Vec::new(),
                 message_bytes: 0,
-                history_only: false,
+                history_cursor: None,
                 last_reply_preview: String::new(),
                 pending: Vec::new(),
                 approved_keys: Vec::new(),
@@ -612,7 +631,7 @@ impl SingleSession {
 
     /// 内存快照已停止增长，分页必须回到 Agent 自身的持久历史。
     pub(crate) fn history_only(&self) -> bool {
-        lock(&self.inner).history_only
+        lock(&self.inner).history_cursor.is_some()
     }
 
     /// 当前内存占用（消息与订阅队列），用于预算诊断与验收。
@@ -698,23 +717,16 @@ impl SingleSession {
 
     /// 最新消息 seq（无消息时 0）。
     pub fn latest_seq(&self) -> u64 {
-        lock(&self.inner)
-            .messages
-            .last()
-            .map(|m| m.seq)
-            .unwrap_or(0)
+        let inner = lock(&self.inner);
+        inner.history_cursor.as_ref().map_or_else(
+            || inner.messages.last().map_or(0, |m| m.seq),
+            |cursor| cursor.latest,
+        )
     }
 
     /// 最新用户消息 seq（草稿轮次戳用；无时 0）。
     pub fn latest_user_seq(&self) -> u64 {
-        let inner = lock(&self.inner);
-        inner
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
-            .map(|m| m.seq)
-            .unwrap_or(0)
+        user_seq(&lock(&self.inner))
     }
 
     /// 仍存活的订阅者数（顺带清理已结束者）。
@@ -734,6 +746,26 @@ impl SingleSession {
         lock(&self.inner).config.clone()
     }
 
+    // 模型目录读取期间可能已有原生更新，必须在同一把锁内复核。
+    pub(crate) fn seed_window(&self, model: &str, window: u64) {
+        let mut inner = lock(&self.inner);
+        if inner.closed
+            || inner.config.model != model
+            || inner
+                .config
+                .context_usage
+                .as_ref()
+                .is_some_and(|u| u.max_tokens > 0 || window == 0)
+        {
+            return;
+        }
+        let usage = inner.config.context_usage.get_or_insert_with(Box::default);
+        usage.max_tokens = window;
+        usage.percent = compute_context_percent(usage.used_tokens, window);
+        let snapshot = inner.config.clone();
+        emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+    }
+
     /// 恢复时仅补缺。OpenCode 可能只回传窗口和零占位，已校验的历史提供占用。
     pub(crate) fn update_context(&self, mut usage: Box<crate::frames::ContextUsage>, seed: bool) {
         let mut inner = lock(&self.inner);
@@ -749,12 +781,31 @@ impl SingleSession {
             }
             usage.percent = compute_context_percent(usage.used_tokens, usage.max_tokens);
         }
+        // ACP 的窗口和计数可能来自不同通知，尤其是恢复后迟到的零占位。
+        if matches!(
+            inner.tool.as_str(),
+            "opencode" | "devin" | "grok" | "antigravity"
+        ) && usage.used_tokens == 0
+            && let Some(current) = inner.config.context_usage.as_ref()
+            && current.used_tokens > 0
+        {
+            let size = usage.max_tokens;
+            usage.clone_from(current);
+            usage.max_tokens = size;
+            usage.percent = compute_context_percent(usage.used_tokens, size);
+        }
         if usage.max_tokens == 0
-            && inner.tool == "codex"
+            && matches!(
+                inner.tool.as_str(),
+                "codex" | "opencode" | "devin" | "grok" | "antigravity"
+            )
             && let Some(current) = inner.config.context_usage.as_ref()
         {
             usage.max_tokens = current.max_tokens;
             usage.percent = compute_context_percent(usage.used_tokens, usage.max_tokens);
+        }
+        if inner.config.context_usage.as_ref() == Some(&usage) {
+            return;
         }
         inner.config.context_usage = Some(usage);
         let snapshot = inner.config.clone();
@@ -821,13 +872,7 @@ impl SingleSession {
     }
 
     /// 配置写入与运行指标共用同一把锁，不能把读取后到达的指标覆盖掉。
-    pub(crate) fn configure(
-        &self,
-        model: &str,
-        thinking: &str,
-        mode: RuntimeMode,
-        now_ms: i64,
-    ) -> SessionConfig {
+    pub(crate) fn configure(&self, model: &str, thinking: &str, now_ms: i64) -> SessionConfig {
         let mut inner = lock(&self.inner);
         let cfg = &mut inner.config;
         if !model.is_empty() && cfg.model != model {
@@ -847,13 +892,24 @@ impl SingleSession {
         if !thinking.is_empty() {
             cfg.thinking_level = thinking.to_owned();
         }
-        if mode != RuntimeMode::Unspecified {
-            cfg.runtime_mode = mode;
-        }
         let snapshot = cfg.clone();
         inner.last_activity_ms = now_ms;
         emit_locked(&mut inner, Event::Config(Box::new(snapshot.clone())));
         snapshot
+    }
+
+    /// 仅发布原生进程确认的权限，保留并发收到的用量、模型和活动状态。
+    pub(crate) fn publish_access(&self, mode: RuntimeMode, modes: &[RuntimeMode]) {
+        let mut inner = lock(&self.inner);
+        if inner.closed
+            || (inner.config.runtime_mode == mode && inner.config.supported_runtime_modes == modes)
+        {
+            return;
+        }
+        inner.config.runtime_mode = mode;
+        inner.config.supported_runtime_modes = modes.to_vec();
+        let snapshot = inner.config.clone();
+        emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
     }
 
     /// 整体替换配置并向订阅者广播 Config 事件。
@@ -897,7 +953,7 @@ impl SingleSession {
         }
         inner.config.turn_started_unix_ms = inner.turn_started_ms;
         if !running {
-            if inner.history_only {
+            if inner.history_cursor.is_some() {
                 emit_locked(&mut inner, Event::Reset);
             }
             let updated = proto_session_locked(&inner);
@@ -985,20 +1041,16 @@ impl SingleSession {
                 inner.subscribers.push(Arc::clone(&sub_inner));
                 sub_inner.push_snapshot(Event::Config(Box::new(inner.config.clone())));
                 if !notify_only {
-                    let messages: &[Message] = if inner.history_only {
-                        &[]
-                    } else {
-                        &inner.messages
-                    };
-                    snapshot_user_seq = messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == Role::User)
-                        .map_or(0, |m| m.seq);
+                    let messages = &inner.messages;
+                    snapshot_user_seq = user_seq(&inner);
                     let mut start = after_index(messages, after_seq);
-                    let reset = after_seq > 0
-                        && (after_seq > messages.last().map_or(0, |m| m.seq)
-                            || messages.len() - start > 500);
+                    let reset = inner.history_cursor.is_some()
+                        || after_seq > 0
+                            && (after_seq > messages.last().map_or(0, |m| m.seq)
+                                || messages
+                                    .first()
+                                    .is_some_and(|m| m.seq > after_seq.saturating_add(1))
+                                || messages.len() - start > 500);
                     if reset {
                         sub_inner.push_snapshot(Event::Reset);
                     }

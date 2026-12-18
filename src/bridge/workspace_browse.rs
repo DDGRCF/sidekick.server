@@ -1,12 +1,6 @@
-//! 工作区浏览：列目录与分块读文件（对照基线 `workspace_browse.go`）。
-//!
-//! 只读实现，且严格留在白名单工作区内：根目录先 `canonicalize` 一次，
-//! 之后每次路径解析都再解析软链接并复核包含关系；指向工作区外的软链接条目
-//! 直接跳过，不会泄漏目标元数据。
-
+//! 列目录限于工作区。只读文件请求可以按路径读取 Bridge 账号有权访问的普通文件。
 use std::path::{Path, PathBuf};
 
-use crate::config::expand_home;
 use crate::frames::{DirEntry, ListDirResponse, ReadFileResponse};
 
 /// 单次 `ListDir` 返回的条目上限。
@@ -97,46 +91,36 @@ pub fn resolve_browse_path(
     Ok((resolved, rel_out))
 }
 
-/// 把「任意白名单工作区内的绝对路径」映射成 (解析后路径, 相对该工作区的路径)。
-///
-/// Agent 散文里的链接通常是绝对路径，手机并不知道它属于哪个工作区，因此这里
-/// 对全部白名单工作区做包含判断。
-///
-/// # Errors
-/// 含 NUL、路径不存在或不在任何工作区内时返回对应错误。
-pub fn resolve_absolute_browse_path(
-    workspaces: &[String],
-    abs: &str,
-    home: &str,
-) -> Result<(PathBuf, String), BrowseError> {
-    let clean = abs.trim();
-    if clean.contains('\0') {
-        return Err(BrowseError::new(
-            crate::frames::ErrorCode::InvalidArgument,
-            "path contains NUL",
-        ));
+// 拒绝设备、管道和内核伪文件。打开后仍校验同一描述符，避免文件被替换成阻塞管道。
+pub(super) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    if ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|root| path.starts_with(root))
+        || !path.metadata()?.is_file()
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
-    let resolved = std::fs::canonicalize(clean)
-        .map_err(|_| BrowseError::new(crate::frames::ErrorCode::NotFound, "path not found"))?;
-    for workspace in workspaces {
-        let Ok(expanded) = expand_home(workspace, home) else {
-            continue;
-        };
-        let Ok(workspace_resolved) = std::fs::canonicalize(&expanded) else {
-            continue;
-        };
-        if !crate::bridge::media::is_subpath(&workspace_resolved, &resolved) {
-            continue;
-        }
-        if let Ok(rest) = resolved.strip_prefix(&workspace_resolved) {
-            let rel = rest.to_string_lossy().replace('\\', "/");
-            return Ok((resolved.clone(), rel));
-        }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+    let file = std::fs::File::from(open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
-    Err(BrowseError::new(
-        crate::frames::ErrorCode::Forbidden,
-        "path is outside configured workspaces",
-    ))
+    Ok(file)
+}
+
+fn file_error(err: std::io::Error) -> BrowseError {
+    use crate::frames::ErrorCode;
+    match err.kind() {
+        std::io::ErrorKind::NotFound => BrowseError::new(ErrorCode::NotFound, "file not found"),
+        std::io::ErrorKind::PermissionDenied => {
+            BrowseError::new(ErrorCode::Forbidden, "file access denied")
+        }
+        std::io::ErrorKind::InvalidInput => {
+            BrowseError::new(ErrorCode::InvalidArgument, "not a regular file")
+        }
+        _ => BrowseError::new(ErrorCode::Internal, "cannot read file"),
+    }
 }
 
 /// 列出一个目录（只读，不读文件内容）。
@@ -202,7 +186,7 @@ pub fn list_dir(root: &Path, rel_path: &str) -> Result<ListDirResponse, BrowseEr
     })
 }
 
-/// 读取一段工作区文件内容（文本与二进制都下发）。
+/// 读取普通文件分块。绝对路径独立解析，相对路径以会话目录为基准。
 ///
 /// `limit >= DOWNLOAD_FILE_SENTINEL` 表示整包下载模式：单块提升到 1 MiB，
 /// 总上限从 2 MiB 提升到 512 MiB。
@@ -214,8 +198,6 @@ pub fn read_file(
     rel_path: &str,
     offset: u64,
     limit: u32,
-    workspaces: &[String],
-    home: &str,
 ) -> Result<ReadFileResponse, BrowseError> {
     if rel_path.trim().is_empty() {
         return Err(BrowseError::new(
@@ -223,26 +205,15 @@ pub fn read_file(
             "rel_path required",
         ));
     }
-    let root_resolved = resolve_browse_root(root)?;
-    let (path, rel_out) = match resolve_browse_path(&root_resolved, rel_path) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            // 绝对路径可能落在另一个白名单工作区里。
-            if Path::new(rel_path.trim()).is_absolute() {
-                resolve_absolute_browse_path(workspaces, rel_path, home)?
-            } else {
-                return Err(error);
-            }
-        }
-    };
-    let metadata = std::fs::metadata(&path)
-        .map_err(|_| BrowseError::new(crate::frames::ErrorCode::NotFound, "file not found"))?;
-    if !metadata.is_file() {
-        return Err(BrowseError::new(
-            crate::frames::ErrorCode::InvalidArgument,
-            "not a regular file",
-        ));
-    }
+    let requested = Path::new(rel_path.trim());
+    let path = std::fs::canonicalize(root.join(requested)).map_err(file_error)?;
+    let rel_out = requested
+        .strip_prefix("./")
+        .unwrap_or(requested)
+        .to_string_lossy()
+        .into_owned();
+    let file = open_regular(&path).map_err(file_error)?;
+    let metadata = file.metadata().map_err(file_error)?;
     let total = metadata.len();
     if offset > total {
         return Err(BrowseError::new(
@@ -269,7 +240,7 @@ pub fn read_file(
     };
     let truncated = total > cap_bytes;
 
-    let is_binary = sniff_binary(&path)
+    let is_binary = sniff_binary(&file)
         .map_err(|_| BrowseError::new(crate::frames::ErrorCode::Internal, "read file head"))?;
 
     if truncated && offset >= cap_bytes {
@@ -292,8 +263,6 @@ pub fn read_file(
         end = cap_bytes;
     }
     let mut buffer = vec![0u8; (end - offset) as usize];
-    let file = std::fs::File::open(&path)
-        .map_err(|_| BrowseError::new(crate::frames::ErrorCode::Internal, "open file"))?;
     use std::os::unix::fs::FileExt;
     let read = file
         .read_at(&mut buffer, offset)
@@ -313,9 +282,8 @@ pub fn read_file(
 }
 
 /// 文件头部是否含 NUL 字节（基线 `sniffBinary`）。
-fn sniff_binary(path: &Path) -> std::io::Result<bool> {
+fn sniff_binary(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::unix::fs::FileExt;
-    let file = std::fs::File::open(path)?;
     let mut head = vec![0u8; BINARY_SNIFF_BYTES];
     let read = file.read_at(&mut head, 0)?;
     Ok(head[..read].contains(&0))

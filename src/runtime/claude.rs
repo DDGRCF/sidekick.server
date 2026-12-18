@@ -48,7 +48,7 @@ pub struct PendingControl {
 
 /// Claude 驱动的翻译状态。
 pub struct ClaudeDriver {
-    mode: RuntimeMode,
+    awaiting_result: bool,
     session_id: String,
     model: String,
     thinking: String,
@@ -66,9 +66,9 @@ pub struct ClaudeDriver {
 
 impl ClaudeDriver {
     /// 以运行时模式创建驱动。
-    pub fn new(mode: RuntimeMode) -> Self {
+    pub fn new(_mode: RuntimeMode) -> Self {
         Self {
-            mode,
+            awaiting_result: false,
             session_id: String::new(),
             model: String::new(),
             thinking: String::new(),
@@ -139,19 +139,26 @@ impl ClaudeDriver {
 
     /// 运行时模式 → Claude 权限模式名。
     pub fn permission_mode(mode: RuntimeMode) -> Option<&'static str> {
-        match mode {
-            RuntimeMode::Unspecified | RuntimeMode::ApprovalRequired => None,
-            RuntimeMode::FullAccess => Some("bypassPermissions"),
-            RuntimeMode::AutoAcceptEdits => Some("acceptEdits"),
-            RuntimeMode::Auto => Some("acceptEdits"),
-            _ => None,
-        }
+        (mode != RuntimeMode::Unspecified)
+            .then(|| super::local_mode::map_claude_permission_mode(mode))
+    }
+
+    fn native_access(value: &Value) -> RuntimeMode {
+        [
+            RuntimeMode::ApprovalRequired,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess,
+        ]
+        .into_iter()
+        .find(|mode| Self::permission_mode(*mode) == value.as_str())
+        .unwrap_or_default()
     }
 
     /// 组装一轮用户输入行。
     pub fn prompt_line(&mut self, text: &str) -> String {
-        self.thinking.clear();
-        self.text.clear();
+        self.thinking = String::new();
+        self.text = String::new();
         self.status.clear();
         json!({
             "type": "user",
@@ -480,28 +487,67 @@ impl ClaudeSession {
             &ClaudeDriver::initialize_line(&initialize_id),
             &initialize_id,
             timeout,
-        ) && let Some(array) = response
-            .get("response")
-            .and_then(|envelope| envelope.get("response"))
-            .and_then(|payload| payload.get("commands"))
-        {
-            // 命令目录整体替换；空数组同样清空旧目录。
-            let specs = crate::runtime::commands::CommandSpec::parse_list(array);
-            session.agent.apply(
-                vec![crate::runtime::DriverEvent::Commands(
-                    crate::runtime::commands::to_slash_commands(&specs),
-                )],
-                0,
-            );
-        }
-        if ClaudeDriver::permission_mode(mode).is_some() {
-            let mode_id = session.next_control_id("mode");
-            if let Some(line) = ClaudeDriver::permission_mode_line(&mode_id, mode) {
-                // 切换失败沿用基线的「忽略」语义：会话仍然可用。
-                let _ = session.agent.rpc_request_key(&line, &mode_id, timeout);
+        ) {
+            let payload = &response["response"]["response"];
+            if let Some(native) = payload.get("current_permission_mode") {
+                let actual = ClaudeDriver::native_access(native);
+                let mut modes = vec![
+                    RuntimeMode::ApprovalRequired,
+                    RuntimeMode::AutoAcceptEdits,
+                    RuntimeMode::Auto,
+                ];
+                // 不给普通进程追加绕过审批的启动参数。
+                if actual == RuntimeMode::FullAccess {
+                    modes.push(actual);
+                }
+                session.agent.session().publish_access(actual, &modes);
+            }
+            if let Some(array) = payload.get("commands") {
+                let specs = crate::runtime::commands::CommandSpec::parse_list(array);
+                session.agent.apply(
+                    vec![DriverEvent::Commands(
+                        crate::runtime::commands::to_slash_commands(&specs),
+                    )],
+                    0,
+                );
             }
         }
         Ok(std::sync::Arc::new(session))
+    }
+
+    pub(crate) fn change_access(&self, mode: RuntimeMode) -> Result<(), super::RuntimeError> {
+        use super::RuntimeError;
+        if self.agent.with_driver(|driver| {
+            driver
+                .as_any_mut()
+                .and_then(|d| d.downcast_mut::<ClaudeDriver>())
+                .is_none_or(|d| d.awaiting_result)
+        }) {
+            return Err(RuntimeError::QueueUnavailable);
+        }
+        let id = self.next_control_id("mode");
+        let line = ClaudeDriver::permission_mode_line(&id, mode)
+            .ok_or_else(|| RuntimeError::Unsupported("权限模式".into()))?;
+        let session = self.agent.session();
+        let modes = session.config().supported_runtime_modes;
+        let response = self
+            .agent
+            .rpc_request_key(
+                &line,
+                &id,
+                self.timeout.min(std::time::Duration::from_secs(5)),
+            )
+            .inspect_err(|_| session.publish_access(RuntimeMode::Unspecified, &modes))?;
+        let envelope = &response["response"];
+        if envelope["subtype"] != "success" {
+            return Err(RuntimeError::Unsupported("Claude 拒绝权限切换".into()));
+        }
+        let actual = ClaudeDriver::native_access(&envelope["response"]["mode"]);
+        session.publish_access(actual, &modes);
+        if actual != mode {
+            return Err(RuntimeError::Unsupported("Claude 未确认权限".into()));
+        }
+        Ok(())
     }
 
     /// 受管的会话状态机。
@@ -545,6 +591,7 @@ impl ClaudeSession {
                     return None;
                 }
                 driver.pending_inputs.push(text.to_owned());
+                driver.awaiting_result = true;
                 Some(driver.prompt_line(text))
             })
             .ok_or(crate::runtime::RuntimeError::QueueUnavailable)?;
@@ -556,6 +603,7 @@ impl ClaudeSession {
             {
                 if result.is_err() {
                     driver.pending_inputs.pop();
+                    driver.awaiting_result = !driver.pending_inputs.is_empty();
                 } else if !self.agent.session().conversation_id().is_empty() {
                     let now = super::usage::unix_ms_now();
                     let mut events = Vec::new();
@@ -660,7 +708,7 @@ impl Driver for ClaudeDriver {
             .map(str::to_owned)
     }
 
-    fn take_deferred(&mut self) -> bool {
+    fn take_deferred(&mut self) -> Option<u64> {
         std::mem::take(&mut self.pacer.deferred)
     }
 
@@ -720,8 +768,8 @@ impl Driver for ClaudeDriver {
                 self.observe_context(&message, &mut events);
                 let content = message.get("content").cloned().unwrap_or(Value::Null);
                 self.content_parts(&content, &mut events);
-                self.thinking.clear();
-                self.text.clear();
+                self.thinking = String::new();
+                self.text = String::new();
                 events.push(DriverEvent::Draft(Box::new(StreamingDraft {
                     active: false,
                     ..self.current_draft()
@@ -734,6 +782,7 @@ impl Driver for ClaudeDriver {
                 self.content_parts(&content, &mut events);
             }
             "result" => {
+                self.awaiting_result = false;
                 if let Some(usage) = value.get("usage") {
                     self.usage = ClaudeUsage {
                         input_tokens: usage
@@ -776,6 +825,8 @@ impl Driver for ClaudeDriver {
                     active: false,
                     ..self.current_draft()
                 })));
+                self.thinking = String::new();
+                self.text = String::new();
                 events.push(self.config_event(false));
                 if value
                     .get("is_error")
@@ -793,7 +844,7 @@ impl Driver for ClaudeDriver {
             }
             _ => {}
         }
-        let _ = self.mode;
+
         events
     }
 

@@ -289,7 +289,7 @@ impl Driver for PiDriver {
         }
     }
 
-    fn take_deferred(&mut self) -> bool {
+    fn take_deferred(&mut self) -> Option<u64> {
         std::mem::take(&mut self.pacer.deferred)
     }
 
@@ -750,7 +750,6 @@ impl PiSession {
         &self,
         model: &str,
         thinking: &str,
-        mode: crate::frames::RuntimeMode,
     ) -> Result<crate::frames::SessionConfig, crate::runtime::RuntimeError> {
         use crate::runtime::RuntimeError;
         use std::time::{Duration, Instant};
@@ -812,9 +811,6 @@ impl PiSession {
             .as_str()
             .ok_or_else(rejected)?
             .to_owned();
-        if mode != crate::frames::RuntimeMode::Unspecified {
-            config.runtime_mode = mode;
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();

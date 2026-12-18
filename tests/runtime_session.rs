@@ -559,3 +559,37 @@ fn context_survives_turn_config_and_preserves_session_capabilities() -> TResult 
     agent.close("done");
     Ok(())
 }
+
+#[test]
+fn acp_window_and_count_can_arrive_in_either_order() -> TResult {
+    let (reader, _writer) = std::io::pipe()?;
+    let mut launch = spec("", Vec::new());
+    launch.tool = "devin".into();
+    let agent = AgentSession::start(
+        launch,
+        Box::new(FakeDriver),
+        Box::new(RecordingChild::default()),
+        Box::new(std::io::BufReader::new(reader)),
+    );
+    for (used, window, percent) in [(1200, 0, -1), (0, 12000, 10), (2400, 0, 20), (0, 12000, 20)] {
+        agent.apply(
+            vec![DriverEvent::Context(Box::new(
+                sidekick_core::frames::ContextUsage {
+                    used_tokens: used,
+                    max_tokens: window,
+                    percent: sidekick_core::session::compute_context_percent(used, window),
+                    ..Default::default()
+                },
+            ))],
+            NOW,
+        );
+        let context = agent
+            .session()
+            .config()
+            .context_usage
+            .ok_or("missing context")?;
+        assert_eq!(context.percent, percent);
+    }
+    agent.close("done");
+    Ok(())
+}

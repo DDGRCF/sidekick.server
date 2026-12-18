@@ -10,6 +10,7 @@
 //! 本模块只做翻译与状态记录：请求的发送/等待由
 //! [`crate::runtime::AgentSession::rpc_request`] 完成，进程生命周期也归它。
 
+mod access;
 mod catalog;
 mod items;
 mod session;
@@ -46,6 +47,7 @@ pub struct ServerRequest {
 
 /// Codex 驱动的翻译状态。
 pub struct CodexDriver {
+    access: access::Access,
     thread_id: String,
     turn_id: String,
     compacting: bool,
@@ -85,6 +87,7 @@ impl CodexDriver {
     /// 以指定运行时模式创建驱动。
     pub fn new(_mode: RuntimeMode) -> Self {
         Self {
+            access: access::Access::default(),
             thread_id: String::new(),
             turn_id: String::new(),
             compacting: false,
@@ -136,14 +139,8 @@ impl CodexDriver {
 
     /// 组装 `initialize` 请求行。
     pub fn initialize_line(id: u64) -> String {
-        Self::initialize_for_resume(id, false)
-    }
-
-    fn initialize_for_resume(id: u64, path_available: bool) -> String {
-        let mut params = json!({"clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}});
-        if path_available {
-            params["capabilities"] = json!({"experimentalApi":true});
-        }
+        // 会话权限更新和按路径恢复都要求实验能力。
+        let params = json!({"clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},"capabilities":{"experimentalApi":true}});
         json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":params}).to_string()
     }
 
@@ -222,8 +219,8 @@ impl CodexDriver {
         self.apply_selection(&mut line["params"]);
         let line = line.to_string();
         // 新一轮：清空上一轮的流式缓冲。
-        self.thinking.clear();
-        self.text.clear();
+        self.thinking = String::new();
+        self.text = String::new();
         self.text_item.clear();
         self.status = String::new();
         line
@@ -418,7 +415,7 @@ impl Driver for CodexDriver {
         None
     }
 
-    fn take_deferred(&mut self) -> bool {
+    fn take_deferred(&mut self) -> Option<u64> {
         std::mem::take(&mut self.pacer.deferred)
     }
 
@@ -450,6 +447,11 @@ impl Driver for CodexDriver {
                 return events;
             }
             match method {
+                "thread/settings/updated"
+                    if !self.thread_id.is_empty() && params["threadId"] == self.thread_id =>
+                {
+                    self.access.updated(&params["threadSettings"]);
+                }
                 "thread/tokenUsage/updated" => {
                     let usage = &params["tokenUsage"];
                     let last = &usage["last"];
@@ -493,8 +495,8 @@ impl Driver for CodexDriver {
                     if self.compacting {
                         return events;
                     }
-                    self.thinking.clear();
-                    self.text.clear();
+                    self.thinking = String::new();
+                    self.text = String::new();
                     self.text_item.clear();
                     self.status = "思考中…".to_owned();
                     events.push(DriverEvent::Config(Box::new(
@@ -538,7 +540,7 @@ impl Driver for CodexDriver {
                             now_ms,
                         ))));
                     }
-                    self.text.clear();
+                    self.text = String::new();
                     self.text_item.clear();
                     self.calls.clear();
                     self.turn_id.clear();
@@ -547,6 +549,7 @@ impl Driver for CodexDriver {
                         active: false,
                         ..self.current_draft()
                     })));
+                    self.thinking = String::new();
                     if failed {
                         let reason = params
                             .get("error")

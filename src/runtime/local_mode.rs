@@ -19,9 +19,7 @@ pub fn parse_runtime_mode(raw: &str) -> Option<RuntimeMode> {
             Some(RuntimeMode::AutoAcceptEdits)
         }
         "auto" | "on-request" => Some(RuntimeMode::Auto),
-        "full-access" | "full_access" | "never" | "bypasspermissions" | "dontask" => {
-            Some(RuntimeMode::FullAccess)
-        }
+        "full-access" | "full_access" | "bypasspermissions" => Some(RuntimeMode::FullAccess),
         _ => None,
     }
 }
@@ -61,8 +59,7 @@ pub fn resolve_local_default_runtime_mode(
             ) {
                 return mode;
             }
-            // 本地交互式 pi 默认不弹确认。
-            RuntimeMode::FullAccess
+            RuntimeMode::Unspecified
         }
         "omp" => {
             if let Some(mode) = read_json_mode_field(
@@ -71,7 +68,7 @@ pub fn resolve_local_default_runtime_mode(
             ) {
                 return mode;
             }
-            RuntimeMode::FullAccess
+            RuntimeMode::ApprovalRequired
         }
         "grok" => RuntimeMode::ApprovalRequired,
         "codex" => read_codex_config_mode(&home.join(".codex").join("config.toml"))

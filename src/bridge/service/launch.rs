@@ -2,7 +2,7 @@
 use super::{
     AcpSession, AcpSpec, Arc, BridgeService, ClaudeSession, CodexSession, Duration, LaunchSpec,
     LocalError, MAX_MANAGED_AGENT_SESSIONS, ManagedAgent, Message, ResumeKey, Session, StartGuard,
-    StdChild, admission_fits, live_session, lock, resume_budget, resume_fits,
+    StdChild, admission_fits, live_session, lock, resume_budget, resume_tail,
 };
 
 #[derive(Default)]
@@ -83,8 +83,10 @@ impl BridgeService {
             .history
             .find(tool, conv)
             .map_err(Self::map_history_error)?;
-        if !handle.resumable
-            || handle.conversation_id != conv
+        if !handle.resumable {
+            return Err(LocalError::forbidden("此历史会话仅支持查看"));
+        }
+        if handle.conversation_id != conv
             || handle.provider != tool
             || self.resolve_workspace(&handle.cwd, home).ok().as_deref() != Some(workspace)
         {
@@ -96,11 +98,6 @@ impl BridgeService {
             .history
             .snapshot(&handle)
             .map_err(Self::map_history_error)?;
-        if !resume_fits(tool, &snapshot) {
-            return Err(LocalError::unavailable(
-                "conversation exceeds resume budget",
-            ));
-        }
         if snapshot.iter().enumerate().any(|(i, m)| {
             m.seq != i as u64 + 1 || (!m.conversation_id.is_empty() && m.conversation_id != conv)
         }) {
@@ -108,8 +105,21 @@ impl BridgeService {
                 "inconsistent history identity or sequence",
             ));
         }
+        let tail = resume_tail(tool, &snapshot);
+        if tail.is_empty() && !snapshot.is_empty() {
+            return Err(LocalError::unavailable(
+                "conversation exceeds resume budget",
+            ));
+        }
+        let messages = if tail.len() == snapshot.len() {
+            Arc::unwrap_or_clone(snapshot)
+        } else {
+            tail.to_vec()
+        };
         let usage = if tool == "opencode" {
             crate::history::opencode::context_usage(&handle.path, conv).map(|(_, _, usage)| usage)
+        } else if tool == "devin" {
+            crate::history::devin::context_usage(&handle.path, conv)
         } else {
             crate::runtime::usage::read_transcript_snapshot(tool, &handle.path).usage
         };
@@ -126,7 +136,7 @@ impl BridgeService {
                 None
             };
         Ok(ResumeSeed {
-            messages: Arc::unwrap_or_clone(snapshot),
+            messages,
             usage,
             rollout,
         })
@@ -145,6 +155,11 @@ impl BridgeService {
         let cwd = launch.cwd.clone();
         let resume = launch.resume_conversation.clone();
         let (program, args) = launch_command(&tool, &resume, mode)?;
+        if program == "agy" {
+            crate::runtime::agy_keyring::retry_if_needed(
+                &crate::runtime::quota_providers::default_home(),
+            );
+        }
         let mut child =
             StdChild::spawn(&program, &args, &cwd, &[]).map_err(Self::map_runtime_error)?;
         let stdout = child
@@ -204,6 +219,16 @@ impl BridgeService {
         }
         if managed.agent().is_closed() {
             return Err(LocalError::unavailable("Agent exited during startup"));
+        }
+        if tool == "omp" {
+            // OMP 仅支持启动参数，不宣称可以在会话中切换。
+            use crate::frames::RuntimeMode;
+            let applied = match mode {
+                RuntimeMode::FullAccess => RuntimeMode::FullAccess,
+                RuntimeMode::AutoAcceptEdits | RuntimeMode::Auto => RuntimeMode::AutoAcceptEdits,
+                _ => RuntimeMode::ApprovalRequired,
+            };
+            managed.agent().session().publish_access(applied, &[]);
         }
         if let Some(usage) = initial_usage {
             managed

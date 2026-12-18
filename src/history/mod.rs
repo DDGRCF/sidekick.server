@@ -15,19 +15,20 @@ pub mod claude;
 pub mod codex;
 pub mod devin;
 pub mod grok;
+mod idle;
 pub mod incremental;
 pub mod jsonl;
+mod list_cache;
 pub mod media;
 pub mod opencode;
 pub mod registry;
+mod relation;
 mod sqlite;
 pub mod tool_status;
 pub mod tree;
 pub mod watch;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// 历史层错误。接口边界把它们转成协议错误码或本地 RPC 错误。
 #[derive(Debug)]
@@ -86,73 +87,8 @@ pub struct Handle {
     pub resumable: bool,
 }
 
-/// 列表摘要缓存项（按 provider+路径缓存，按大小与修改时间失效）。
-#[derive(Clone, Debug, PartialEq)]
-pub struct CachedSummary {
-    /// 命中时的文件大小。
-    pub size: i64,
-    /// 命中时的修改时间（Unix 纳秒）。
-    pub mod_nano: i64,
-    /// 解析出的会话 id（可能为空）。
-    pub id: String,
-    /// 解析出的 cwd。
-    pub cwd: String,
-    /// 生成的列表条目（id 为空时为 None）。
-    pub entry: Option<crate::frames::HistoryEntry>,
-}
-
-/// 列表摘要缓存：只保存按文件大小+修改时间校验后的摘要，不做隐式全局状态。
-#[derive(Debug, Default)]
-pub struct SummaryCache {
-    inner: Mutex<HashMap<String, CachedSummary>>,
-}
-
-impl SummaryCache {
-    /// 创建空缓存。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 读取缓存项；文件已变化（大小或修改时间不同）则视为未命中。
-    pub fn get(&self, key: &str, size: i64, mod_nano: i64) -> Option<CachedSummary> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cached = guard.get(key)?;
-        if cached.size == size && cached.mod_nano == mod_nano {
-            Some(cached.clone())
-        } else {
-            None
-        }
-    }
-
-    /// 写入缓存项。
-    pub fn put(
-        &self,
-        key: String,
-        size: i64,
-        mod_nano: i64,
-        id: &str,
-        cwd: &str,
-        entry: Option<crate::frames::HistoryEntry>,
-    ) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(
-            key,
-            CachedSummary {
-                size,
-                mod_nano,
-                id: id.to_owned(),
-                cwd: cwd.to_owned(),
-                entry,
-            },
-        );
-    }
-}
+mod summary;
+pub use summary::{CachedSummary, SummaryCache};
 
 /// 一个 Provider 的历史解析接口。
 ///

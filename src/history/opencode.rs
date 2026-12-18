@@ -249,7 +249,7 @@ pub fn context_usage(db_path: &Path, conv_id: &str) -> Option<(String, String, C
     if !db_path.exists() || conv_id.is_empty() {
         return None;
     }
-    let mut connection = open_ro(db_path).ok()?;
+    let mut connection = super::sqlite::open_metrics(db_path).ok()?;
     let query="SELECT COALESCE(json_extract(data,'$.providerID'), json_extract(data,'$.model.providerID'), ''),
                     COALESCE(json_extract(data,'$.modelID'), json_extract(data,'$.model.modelID'), ''),
                     json_extract(data,'$.tokens')
@@ -352,11 +352,11 @@ impl Parser for OpenCodeParser {
         }
         let mut connection = open_ro(root)?;
         let rows = block_on(
-            sqlx::query_as::<_, (String, String, String, i64, i64)>(
+            sqlx::query_as::<_, (String, String, String, i64, i64, String)>(
                 "SELECT id, COALESCE(directory, ''), COALESCE(title, ''),
-                        time_created, time_updated
+                        time_created, time_updated, COALESCE(parent_id, '')
                  FROM session
-                 WHERE COALESCE(time_archived, 0) = 0 AND parent_id IS NULL
+                 WHERE COALESCE(time_archived, 0) = 0
                  ORDER BY time_updated DESC
                  LIMIT ?1",
             )
@@ -364,11 +364,11 @@ impl Parser for OpenCodeParser {
             .fetch_all(&mut connection),
         )?;
         let mut entries = Vec::with_capacity(rows.len());
-        for (id, cwd, title, created, updated) in rows {
+        for (id, cwd, title, created, updated, parent) in rows {
             if is_btw_title(&title) {
                 continue;
             }
-            entries.push(HistoryEntry {
+            let mut entry = HistoryEntry {
                 conversation: Some(Box::new(Conversation {
                     id,
                     provider: "opencode".to_owned(),
@@ -380,7 +380,11 @@ impl Parser for OpenCodeParser {
                 created_unix_ms: created,
                 updated_unix_ms: updated,
                 ..Default::default()
-            });
+            };
+            if !parent.trim().is_empty() {
+                super::relation::Origin::child(&parent).attach(&mut entry);
+            }
+            entries.push(entry);
         }
         Ok(entries)
     }
@@ -399,9 +403,9 @@ impl Parser for OpenCodeParser {
             return Err(HistoryError::NotFound);
         }
         let mut connection = open_ro(root)?;
-        let (cwd, title) = block_on(
-            sqlx::query_as::<_, (String, String)>(
-                "SELECT COALESCE(directory, ''), COALESCE(title, '') FROM session WHERE id = ?1",
+        let (cwd, title,parent) = block_on(
+            sqlx::query_as::<_, (String, String,String)>(
+                "SELECT COALESCE(directory, ''), COALESCE(title, ''), COALESCE(parent_id, '') FROM session WHERE id = ?1",
             )
             .bind(conv_id)
             .fetch_optional(&mut connection),
@@ -415,7 +419,7 @@ impl Parser for OpenCodeParser {
             conversation_id: conv_id.to_owned(),
             path: root.to_path_buf(),
             cwd,
-            resumable: true,
+            resumable: parent.trim().is_empty(),
         })
     }
 

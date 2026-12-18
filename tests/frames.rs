@@ -242,6 +242,7 @@ fn all_frames() -> Vec<(u32, Frame)> {
                     message_count: 3,
                     preview: "prev".to_owned(),
                     session_id: "pi abc".to_owned(),
+                    ..Default::default()
                 }],
                 next_page_token: "next".to_owned(),
             })),
@@ -1174,6 +1175,21 @@ fn maintenance_request_and_result_round_trip() -> TResult {
     ] {
         let original = frame(body);
         assert_eq!(Frame::decode(&original.encode())?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_relationship_fields_roundtrip() -> TResult {
+    for relation in [HistoryRelation::Subagent, HistoryRelation::Fork] {
+        let entry = HistoryEntry {
+            parent_id: "p".into(),
+            relation,
+            ..Default::default()
+        };
+        let bytes = entry.encode();
+        assert_eq!(bytes, [82, 1, b'p', 88, relation.value() as u8]);
+        assert_eq!(HistoryEntry::decode(&bytes)?, entry);
     }
     Ok(())
 }

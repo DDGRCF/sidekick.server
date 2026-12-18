@@ -116,6 +116,10 @@ impl SingleSession {
         inner.draft_dirty = false;
         inner.draft = Some(draft);
         broadcast_draft(&mut inner);
+        // 终态已入队，新订阅者只回放活跃草稿。
+        if inner.draft.as_ref().is_some_and(|d| !d.active) {
+            inner.draft = None;
+        }
     }
 
     /// 合并流式草稿：状态翻转（active 变化，或新激活且无正文/思考）立即广播；

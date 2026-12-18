@@ -569,6 +569,10 @@ fn history_to_json(entry: &HistoryEntry) -> serde_json::Value {
             serde_json::Value::Number(entry.message_count.into()),
         );
     }
+    put_str(&mut map, "parent_id", &entry.parent_id);
+    if entry.relation.value() != 0 {
+        map.insert("relation".into(), entry.relation.value().into());
+    }
     put_str(&mut map, "preview", &entry.preview);
     put_str(&mut map, "session_id", &entry.session_id);
     serde_json::Value::Object(map)
@@ -579,6 +583,10 @@ fn history_from_json(value: &serde_json::Value) -> Result<HistoryEntry, String> 
         .as_object()
         .ok_or_else(|| "history entry must be an object".to_owned())?;
     Ok(HistoryEntry {
+        parent_id: obj_str(object, "parent_id").to_owned(),
+        relation: crate::frames::HistoryRelation::from_value(
+            i32::try_from(obj_i64(object, "relation")).unwrap_or_default(),
+        ),
         conversation: object.get("conversation").and_then(conversation_from_json),
         tool: obj_str(object, "tool").to_owned(),
         cwd: obj_str(object, "cwd").to_owned(),

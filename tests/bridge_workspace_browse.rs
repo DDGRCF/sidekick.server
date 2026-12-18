@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sidekick_core::bridge::workspace_browse::{
     DOWNLOAD_FILE_SENTINEL, MAX_DIR_ENTRIES, MAX_READ_FILE_BYTES, list_dir, read_file,
-    resolve_absolute_browse_path, resolve_browse_path, resolve_browse_root,
+    resolve_browse_path, resolve_browse_root,
 };
 use sidekick_core::frames::ErrorCode;
 
@@ -71,30 +71,15 @@ fn path_resolution_stays_inside_root() -> TResult {
 }
 
 #[test]
-fn absolute_paths_require_a_workspace() -> TResult {
-    let first = workspace("ws1")?;
-    let second = workspace("ws2")?;
-    write_file(&second.join("x/y.md"), b"doc")?;
-    let workspaces = vec![
-        first.to_string_lossy().to_string(),
-        second.to_string_lossy().to_string(),
-    ];
-
-    let (path, rel) =
-        resolve_absolute_browse_path(&workspaces, &second.join("x/y.md").to_string_lossy(), "")?;
-    assert!(path.ends_with("x/y.md"));
-    assert_eq!(rel, "x/y.md");
-
-    // 不在任何工作区内。
-    let outside = std::env::temp_dir().join("sk-browse-outside.txt");
-    write_file(&outside, b"nope")?;
-    let error = resolve_absolute_browse_path(&workspaces, &outside.to_string_lossy(), "")
-        .err()
-        .ok_or("应拒绝")?;
-    assert_eq!(error.code, ErrorCode::Forbidden);
-    let _ = std::fs::remove_file(&outside);
-    let _ = std::fs::remove_dir_all(&first);
-    let _ = std::fs::remove_dir_all(&second);
+fn downloads_reject_special_files() -> TResult {
+    let root = workspace("special")?;
+    for name in ["/dev/null", "/proc/self/status"] {
+        assert_eq!(
+            read_file(&root, name, 0, 0).err().map(|e| e.code),
+            Some(ErrorCode::InvalidArgument)
+        );
+    }
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -161,9 +146,8 @@ fn reads_text_and_binary_in_chunks() -> TResult {
     let text = "hello world".repeat(100);
     write_file(&root.join("t.txt"), text.as_bytes())?;
     write_file(&root.join("bin.dat"), &[0u8, 1, 2, 3, 0, 5])?;
-    let workspaces = vec![root.to_string_lossy().to_string()];
 
-    let first = read_file(&root, "t.txt", 0, 10, &workspaces, "")?;
+    let first = read_file(&root, "t.txt", 0, 10)?;
     assert_eq!(first.total_size, text.len() as u64);
     assert_eq!(first.data, text.as_bytes()[..10].to_vec());
     assert_eq!(first.next_offset, 10);
@@ -173,7 +157,7 @@ fn reads_text_and_binary_in_chunks() -> TResult {
     assert_eq!(first.rel_path, "t.txt");
 
     // 默认块。
-    let default_chunk = read_file(&root, "t.txt", 0, 0, &workspaces, "")?;
+    let default_chunk = read_file(&root, "t.txt", 0, 0)?;
     assert_eq!(
         default_chunk.data.len(),
         text.len(),
@@ -182,26 +166,20 @@ fn reads_text_and_binary_in_chunks() -> TResult {
     assert!(default_chunk.eof);
 
     // 二进制嗅探。
-    let binary = read_file(&root, "bin.dat", 0, 0, &workspaces, "")?;
+    let binary = read_file(&root, "bin.dat", 0, 0)?;
     assert!(binary.is_binary);
     assert_eq!(binary.data.len(), 6);
 
     // 偏移越界 / 非文件 / 缺失。
-    let over = read_file(&root, "t.txt", 1_000_000, 0, &workspaces, "")
+    let over = read_file(&root, "t.txt", 1_000_000, 0)
         .err()
         .ok_or("应报错")?;
     assert_eq!(over.code, ErrorCode::InvalidArgument);
-    let dir = read_file(&root, ".", 0, 0, &workspaces, "")
-        .err()
-        .ok_or("应报错")?;
+    let dir = read_file(&root, ".", 0, 0).err().ok_or("应报错")?;
     assert_eq!(dir.code, ErrorCode::InvalidArgument);
-    let missing = read_file(&root, "nope", 0, 0, &workspaces, "")
-        .err()
-        .ok_or("应报错")?;
+    let missing = read_file(&root, "nope", 0, 0).err().ok_or("应报错")?;
     assert_eq!(missing.code, ErrorCode::NotFound);
-    let empty_rel = read_file(&root, "  ", 0, 0, &workspaces, "")
-        .err()
-        .ok_or("应报错")?;
+    let empty_rel = read_file(&root, "  ", 0, 0).err().ok_or("应报错")?;
     assert_eq!(empty_rel.code, ErrorCode::InvalidArgument);
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
@@ -212,25 +190,24 @@ fn inline_preview_is_capped_and_download_mode_lifts_it() -> TResult {
     let root = workspace("cap")?;
     let size = (MAX_READ_FILE_BYTES + 4096) as usize;
     write_file(&root.join("big.bin"), &vec![b'a'; size])?;
-    let workspaces = vec![root.to_string_lossy().to_string()];
 
-    let first = read_file(&root, "big.bin", 0, 0, &workspaces, "")?;
+    let first = read_file(&root, "big.bin", 0, 0)?;
     assert!(first.truncated, "超过 2 MiB 的内联预览应标记截断");
     // 未指定 limit 时用默认 256 KiB。
     assert_eq!(first.data.len(), 256 * 1024);
     // 显式要求超过 1 MiB 时被夹到 1 MiB。
-    let clamped = read_file(&root, "big.bin", 0, 8 * 1024 * 1024, &workspaces, "")?;
+    let clamped = read_file(&root, "big.bin", 0, 8 * 1024 * 1024)?;
     assert_eq!(clamped.data.len(), 1024 * 1024);
 
     // 越过分页上限后直接 eof。
-    let beyond = read_file(&root, "big.bin", MAX_READ_FILE_BYTES, 0, &workspaces, "")?;
+    let beyond = read_file(&root, "big.bin", MAX_READ_FILE_BYTES, 0)?;
     assert!(beyond.eof);
     assert!(beyond.truncated);
     assert!(beyond.data.is_empty());
     assert_eq!(beyond.next_offset, MAX_READ_FILE_BYTES);
 
     // 下载模式：哨兵值解除 2 MiB 限制，仍按 1 MiB 分块。
-    let download = read_file(&root, "big.bin", 0, DOWNLOAD_FILE_SENTINEL, &workspaces, "")?;
+    let download = read_file(&root, "big.bin", 0, DOWNLOAD_FILE_SENTINEL)?;
     assert!(!download.truncated, "下载模式不应标记截断");
     assert!(!download.eof, "首块不是末尾");
     assert_eq!(download.data.len(), 1024 * 1024);
@@ -240,8 +217,6 @@ fn inline_preview_is_capped_and_download_mode_lifts_it() -> TResult {
         "big.bin",
         MAX_READ_FILE_BYTES,
         DOWNLOAD_FILE_SENTINEL,
-        &workspaces,
-        "",
     )?;
     assert_eq!(tail.data.len(), 4096);
     assert!(tail.eof);
@@ -255,31 +230,13 @@ fn absolute_links_resolve_from_any_workspace() -> TResult {
     let other = workspace("abs-other")?;
     write_file(&root.join("here.md"), b"root")?;
     write_file(&other.join("there.md"), b"other")?;
-    let workspaces = vec![
-        root.to_string_lossy().to_string(),
-        other.to_string_lossy().to_string(),
-    ];
-
-    // 会话根在 root，但散文链接指向 other：应通过。
-    let response = read_file(
-        &root,
-        &other.join("there.md").to_string_lossy(),
-        0,
-        0,
-        &workspaces,
-        "",
-    )?;
-    assert_eq!(response.data, b"other".to_vec());
-    assert_eq!(response.rel_path, "there.md");
-
-    // 非白名单绝对路径：拒绝。
-    let error = read_file(&root, "/etc/hostname", 0, 0, &workspaces, "")
-        .err()
-        .ok_or("应拒绝")?;
-    assert!(matches!(
-        error.code,
-        ErrorCode::Forbidden | ErrorCode::NotFound
-    ));
+    let target = other.join("there.md");
+    let response = read_file(&root, &target.to_string_lossy(), 0, 0)?;
+    assert_eq!(response.data, b"other");
+    assert_eq!(response.rel_path, target.to_string_lossy());
+    std::os::unix::fs::symlink(&target, root.join("alias"))?;
+    assert_eq!(read_file(&root, "alias", 1, 2)?.data, b"th");
+    assert!(resolve_browse_path(&root, "alias").is_err());
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&other);
     Ok(())

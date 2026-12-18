@@ -53,7 +53,7 @@ impl CodexDriver {
                         if text.trim().is_empty() && question.is_none() {
                             return;
                         }
-                        self.text.clear();
+                        self.text = String::new();
                         self.text_item.clear();
                         self.status.clear();
                         events.push(DriverEvent::Draft(Box::new(StreamingDraft {
@@ -81,7 +81,7 @@ impl CodexDriver {
                         }
                     }
                     "reasoning" => {
-                        self.thinking.clear();
+                        self.thinking = String::new();
                         self.push_draft(events);
                     }
                     _ => {

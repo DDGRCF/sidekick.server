@@ -143,3 +143,61 @@ fn upload_rejects_unknown_session_and_oversize_chunk() -> TResult {
     let _ = std::fs::remove_dir_all(&fixture.base);
     Ok(())
 }
+
+#[test]
+fn outside_link_and_card_share_file_but_not_directory_access() -> TResult {
+    use sidekick_core::frames::{ListDirRequest, Message, Part, ReadFileRequest, Role, TextPart};
+    let fixture = fixture()?;
+    let path = fixture.base.join("outside test.HTML");
+    std::fs::write(&path, "<h1>hello</h1>")?;
+    let url = format!("file://{}", path.to_string_lossy().replace(' ', "%20"));
+    let full = path.to_string_lossy().into_owned();
+    let cwd = fixture.dir.to_string_lossy();
+    let file = fixture
+        .service
+        .read_file(&ReadFileRequest {
+            rel_path: full.clone(),
+            ..Default::default()
+        })
+        .map_err(|e| e.message().to_owned())?;
+    assert_eq!(file.data, b"<h1>hello</h1>");
+    assert!(
+        fixture
+            .service
+            .list_dir(&ListDirRequest {
+                cwd: fixture.base.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    let mut msg = Message {
+        role: Role::Assistant,
+        parts: vec![Part::Text(TextPart {
+            text: format!("![doc]({url}) ![dup]({url})"),
+        })],
+        ..Default::default()
+    };
+    fixture.service.attach_files(&cwd, &mut msg);
+    fixture.service.attach_files(&cwd, &mut msg);
+    assert_eq!(msg.parts.len(), 2);
+    let Part::Media(media) = &msg.parts[1] else {
+        return Err("应产生附件".into());
+    };
+    assert_eq!(media.mime_type, "text/html");
+    assert_eq!(media.path, full);
+    assert!(media.thumbnail.is_empty());
+    let request = GetMediaRequest {
+        media_id: media.media_id.clone(),
+        ..Default::default()
+    };
+    let chunk = fixture
+        .service
+        .get_media(&request)
+        .map_err(|e| e.message().to_owned())?;
+    assert_eq!(chunk.sha256_plain, sha256(&file.data));
+    assert_eq!(chunk.data, file.data);
+    std::fs::write(path, "updated")?;
+    assert!(fixture.service.get_media(&request).is_err());
+    std::fs::remove_dir_all(fixture.base)?;
+    Ok(())
+}

@@ -23,6 +23,8 @@ pub enum RemoteReceive {
 
 /// 单个远端会话订阅。断开连接或丢弃对象会自动取消底层订阅。
 pub struct RemoteSubscription {
+    pub(super) backend: Arc<dyn crate::local_rpc::LocalBackend>,
+    pub(super) cwd: String,
     pub(super) session_id: String,
     pub(super) handle: Arc<dyn RpcSessionHandle>,
     pub(super) subscription: Subscription,
@@ -87,10 +89,13 @@ impl RemoteSubscription {
             event_seq: 0,
             kind: Some(kind),
         };
-        if let Some(SessionEventKind::Message(message)) = &mut event.kind
-            && message.conversation_id.is_empty()
-        {
-            message.conversation_id = self.handle.conversation_id();
+        if let Some(SessionEventKind::Message(message)) = &mut event.kind {
+            if message.conversation_id.is_empty() {
+                message.conversation_id = self.handle.conversation_id();
+            }
+            if !self.notify_only {
+                self.backend.attach_files(&self.cwd, message);
+            }
         }
         let mut tracker = lock(&self.tracker);
         if !matches!(

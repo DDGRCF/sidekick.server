@@ -200,6 +200,42 @@ fn run_git(dir: &std::path::Path, args: &[&str]) -> TResult {
 }
 
 #[test]
+fn workspace_context_uses_session_directory_before_app_hint() -> TResult {
+    let workspace = workspace()?;
+    let cwd = workspace.dir.join("sub").to_string_lossy().into_owned();
+    let sid = sidekick_core::sid::generate_sid(
+        "agy",
+        &cwd,
+        &std::env::var("HOME").unwrap_or_default(),
+        &cwd,
+        Some("12345678"),
+    )
+    .map_err(|error| format!("sid: {error}"))?;
+    sidekick_core::state::save(
+        &workspace.state_dir,
+        &sidekick_core::state::Record {
+            key: sid.clone(),
+            tool: "agy".into(),
+            cwd: cwd.clone(),
+            instance_id: "12345678".into(),
+            ..Default::default()
+        },
+    )?;
+    for hint in [String::new(), workspace.dir.to_string_lossy().into_owned()] {
+        let context = workspace
+            .service
+            .get_workspace_context(&GetWorkspaceContextRequest {
+                session_id: sid.clone(),
+                cwd: hint,
+                include_diff: false,
+            })?;
+        assert_eq!(context.cwd, cwd, "应按会话定位工作目录");
+    }
+    let _ = std::fs::remove_dir_all(workspace.state_dir.parent().unwrap_or(&workspace.state_dir));
+    Ok(())
+}
+
+#[test]
 fn workspace_context_reports_git_state() -> TResult {
     if !git_available() {
         return Ok(());

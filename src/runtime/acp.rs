@@ -11,6 +11,9 @@
 //!
 //! 不同工具的命令行与个别通知前缀不同，由 [`AcpSpec`] 参数化；协议翻译只写一份。
 
+mod catalog;
+pub(super) mod context;
+mod followups;
 mod options;
 
 use serde_json::{Value, json};
@@ -99,6 +102,7 @@ pub struct PendingPermission {
 pub struct AcpDriver {
     spec: AcpSpec,
     loading_history: bool,
+    followups: followups::Followups,
     active_prompt: Option<ActivePrompt>,
     session_id: String,
     model: String,
@@ -174,6 +178,7 @@ impl AcpDriver {
             spec,
             loading_history: false,
             active_prompt: None,
+            followups: Default::default(),
             session_id: String::new(),
             model: String::new(),
             model_option: String::new(),
@@ -500,31 +505,7 @@ impl AcpDriver {
             "config_option_update" => {
                 events.push(DriverEvent::Options(Box::new(self.options(update))));
             }
-            "usage_update" => {
-                if let Some(used) = update["used"].as_u64() {
-                    // OpenCode 恢复末尾可能补发空占位，不能冲掉回放中的有效用量。
-                    if used == 0
-                        && self.loading_history
-                        && self.usage.is_some_and(|(previous, _)| previous > 0)
-                    {
-                        return;
-                    }
-                    self.usage_seen = true;
-                    let size = update["size"]
-                        .as_u64()
-                        .filter(|s| *s > 0)
-                        .unwrap_or_else(|| self.usage.map_or(0, |(_, max)| max));
-                    let size = if size == 0 && self.spec == AcpSpec::ANTIGRAVITY {
-                        super::usage::infer_antigravity_context_window(&self.model)
-                    } else {
-                        size
-                    };
-                    self.usage = Some((used, size));
-                    events.push(DriverEvent::Context(Box::new(super::usage::context(
-                        used, size,
-                    ))));
-                }
-            }
+            "usage_update" => self.observe_usage(update, events),
             "available_commands_update" => {
                 if let Some(array) = update.get("availableCommands") {
                     let specs = crate::runtime::commands::CommandSpec::parse_list(array);
@@ -698,10 +679,28 @@ impl AcpSession {
             let result = response.get("result")?;
             let id = driver.bind_result(result)?;
             agent.session().apply_options(driver.options(result));
+            agent.apply(driver.bind_usage(result), 0);
             Some(id)
         });
         let bound = handshake.bind(bound, &resume)?;
         agent.session().set_conversation_id(&bound, 0);
+        let config = agent.session().config();
+        if config
+            .context_usage
+            .as_ref()
+            .is_none_or(|u| u.max_tokens == 0)
+        {
+            let window = match acp {
+                AcpSpec::OPENCODE => catalog::window(&config.model).unwrap_or_default(),
+                AcpSpec::ANTIGRAVITY => {
+                    super::usage::infer_antigravity_context_window(&config.model)
+                }
+                _ => 0,
+            };
+            if window > 0 || (resume.is_empty() && config.context_usage.is_none()) {
+                agent.session().seed_window(&config.model, window);
+            }
+        }
         Ok(std::sync::Arc::new(Self { agent, timeout }))
     }
 
@@ -719,32 +718,6 @@ impl AcpSession {
                 .map(|driver| driver.session_id().to_owned())
                 .unwrap_or_default()
         })
-    }
-
-    /// Bridge 仅等待管道写入，完整轮次交给读取线程收尾，以便继续接收审批。
-    pub fn submit_prompt(&self, text: &str) -> Result<(), super::RuntimeError> {
-        let id = self.agent.next_request_id().to_string();
-        let line = self
-            .agent
-            .with_driver(|driver| {
-                let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
-                if driver.active_prompt.is_some() {
-                    return None;
-                }
-                driver.active_prompt = Some(ActivePrompt {
-                    id: id.clone(),
-                    input: Some(text.to_owned()),
-                    segment: 0,
-                });
-                driver.tool_messages.clear();
-                Some(driver.prompt_line(&id, text))
-            })
-            .ok_or_else(|| super::RuntimeError::Unsupported("ACP turn in progress".into()))?;
-        if let Err(err) = self.agent.write_raw(&line) {
-            self.agent.close("ACP prompt write failed");
-            return Err(err);
-        }
-        Ok(())
     }
 
     /// 发送一轮输入（`session/prompt`，等待响应表示本轮结束）。
@@ -780,17 +753,15 @@ impl AcpSession {
     /// # Errors
     /// 会话已关闭或写入失败时返回错误。
     pub fn interrupt(&self) -> Result<(), crate::runtime::RuntimeError> {
-        let line = self.agent.with_driver(|driver| {
-            driver
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<AcpDriver>())
-                .map(|driver| driver.cancel_line())
-        });
-        let Some(line) = line else {
-            return Err(crate::runtime::RuntimeError::Unsupported(
-                "acp 驱动缺失".to_owned(),
-            ));
-        };
+        let _gate = super::lock(&self.agent.input_gate);
+        let (line, cancelled) = self
+            .agent
+            .with_driver(|driver| {
+                let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
+                Some((driver.cancel_line(), driver.stop_followups()))
+            })
+            .ok_or(super::RuntimeError::Closed)?;
+        self.agent.note_cancelled(cancelled, 0);
         self.agent.write_raw(&line)
     }
 
@@ -876,7 +847,7 @@ impl Driver for AcpDriver {
         (!self.active_prompt.as_ref().is_some_and(|p| p.id == key)).then_some(key)
     }
 
-    fn take_deferred(&mut self) -> bool {
+    fn take_deferred(&mut self) -> Option<u64> {
         std::mem::take(&mut self.pacer.deferred)
     }
 
@@ -887,11 +858,12 @@ impl Driver for AcpDriver {
     fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         let Some(method) = value.get("method").and_then(Value::as_str) else {
-            if self
-                .active_prompt
-                .as_ref()
-                .is_some_and(|turn| value["id"] == turn.id)
-                && (value.get("result").is_some() || value.get("error").is_some())
+            if self.active_prompt.as_ref().is_some_and(|turn| {
+                value["id"] == turn.id
+                    || value["id"]
+                        .as_u64()
+                        .is_some_and(|n| n.to_string() == turn.id)
+            }) && (value.get("result").is_some() || value.get("error").is_some())
             {
                 self.accept_input(&mut events);
                 self.commit_segment(&mut events);
@@ -904,19 +876,25 @@ impl Driver for AcpDriver {
                         0,
                     ))));
                 }
+                self.observe_usage(&value["result"]["usage"], &mut events);
                 if value.get("error").is_none()
+                    && value["result"]["stopReason"] != "cancelled"
                     && !self.usage_seen
-                    && self.spec == AcpSpec::ANTIGRAVITY
+                    && matches!(
+                        self.spec,
+                        AcpSpec::ANTIGRAVITY | AcpSpec::OPENCODE | AcpSpec::DEVIN
+                    )
                 {
-                    events.push(DriverEvent::ReadAgyUsage);
+                    events.push(DriverEvent::ReadAcpUsage);
                 }
-                self.active_prompt = None;
                 self.status.clear();
                 events.push(DriverEvent::Draft(Box::new(StreamingDraft {
                     active: false,
                     ..Default::default()
                 })));
-                events.push(DriverEvent::Running(false));
+                events.push(DriverEvent::AcpTurnEnded(
+                    value.get("error").is_none() && value["result"]["stopReason"] != "cancelled",
+                ));
             }
             return events;
         };
