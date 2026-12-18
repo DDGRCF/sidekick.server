@@ -33,6 +33,7 @@ mod draft_timer;
 pub mod driver;
 mod handshake;
 mod question_timer;
+mod tasks;
 pub use handshake::StartupFailure;
 pub(crate) mod agy_keyring;
 pub(crate) mod grok;

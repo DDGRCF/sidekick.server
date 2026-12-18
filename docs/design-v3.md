@@ -1,5 +1,9 @@
 # Rust Bridge 与 App 的 V3 设计
 
+## 2026-12-19　多 Agent 后台任务
+
+Claude 的 task_started、task_progress、task_notification 复用已结束的 background_task_state 工具快照，输入只传 taskId、callId、state。同一任务同一状态在同一轮合并，不启动草稿。Pi/OMP 的委派工具收到 tool_execution_end 后在工具结果中附加 sidekickExecutionEnded。ACP 根据明确的工具名、subagent_type 或 TaskId 与 Action 识别任务，保留已有文本和白名单内的任务标识与状态。未变更帧定义。
+
 ## 文件树标识
 
 DirEntry.is_git_repo 仅检查工作区内已解析目录的直接 .git 文件或目录，不跟随该标记的符号链接。Git 状态沿用工作区上下文。

@@ -849,3 +849,20 @@ fn agy_restore_keeps_last_model_when_load_only_returns_effort() -> TResult {
     assert_eq!(cfg.thinking_level, "low");
     Ok(())
 }
+
+#[test]
+fn task_metadata_survives_descriptive_titles_for_acp_agents() {
+    for spec in [
+        AcpSpec::OPENCODE,
+        AcpSpec::ANTIGRAVITY,
+        AcpSpec::DEVIN,
+        AcpSpec::GROK,
+    ] {
+        let mut driver = AcpDriver::new(spec);
+        driver.set_session_id("test");
+        let start=driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"x","title":"Explore src","rawInput":{"subagent_type":"explore"}}}}"#);
+        assert!(start.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(&m.parts[..],[Part::ToolCall(c)] if c.name=="subagent"))));
+        let end=driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"x","title":"Done","status":"completed","rawOutput":{"metadata":{"sessionId":"kid","secret":"hidden"}}}}}"#);
+        assert!(end.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(&m.parts[..],[Part::ToolResult(r)] if r.output==r#"{"sessionId":"kid"}"#))));
+    }
+}

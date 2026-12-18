@@ -118,6 +118,7 @@ pub struct AcpDriver {
     pacer: super::driver::DraftPacer,
     /// 当前轮已发出的工具调用 ID。
     tool_messages: std::collections::HashSet<String>,
+    task_calls: std::collections::HashSet<String>,
     /// 运行时请求 id → 待回复权限。
     permissions: std::collections::HashMap<String, PendingPermission>,
     /// 上下文用量（used, size）。
@@ -194,6 +195,7 @@ impl AcpDriver {
             status: String::new(),
             pacer: Default::default(),
             tool_messages: std::collections::HashSet::new(),
+            task_calls: std::collections::HashSet::new(),
             permissions: std::collections::HashMap::new(),
             usage: None,
         }
@@ -425,12 +427,20 @@ impl AcpDriver {
                     return;
                 }
                 self.commit_segment(events);
-                let name = update
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .or_else(|| update.get("kind").and_then(Value::as_str))
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or("tool");
+                let finished = matches!(update["status"].as_str(), Some("completed" | "failed"));
+                let task_name = super::tasks::acp_name(update);
+                let name = if let Some(task) = task_name {
+                    if !finished && self.task_calls.len() < 1024 {
+                        self.task_calls.insert(call_id.to_owned());
+                    }
+                    task
+                } else {
+                    update["title"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| update["kind"].as_str())
+                        .unwrap_or("tool")
+                };
                 let input = update
                     .get("rawInput")
                     .map(|value| value.to_string())
@@ -443,11 +453,25 @@ impl AcpDriver {
                         call_id: call_id.to_owned(),
                         name: name.to_owned(),
                         input_json: input,
-                        status: ToolCallStatus::Running,
+                        status: match update["status"].as_str() {
+                            Some("completed") => ToolCallStatus::Completed,
+                            Some("failed") => ToolCallStatus::Failed,
+                            _ => ToolCallStatus::Running,
+                        },
                     })],
                     model: self.model.clone(),
                     ..Default::default()
                 })));
+                if finished {
+                    self.task_result(
+                        events,
+                        update,
+                        call_id,
+                        task_name.is_some(),
+                        update["status"] == "failed",
+                    );
+                    return;
+                }
                 self.status = format!("正在执行 {name}…");
                 self.push_draft(events);
             }
@@ -466,10 +490,19 @@ impl AcpDriver {
                     "pending" | "in_progress" => ToolCallStatus::Running,
                     _ => ToolCallStatus::Unspecified,
                 };
-                let name = update
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let known = self.task_calls.contains(call_id);
+                let task = super::tasks::acp_name(update);
+                let name = if known {
+                    ""
+                } else {
+                    task.or_else(|| update["title"].as_str())
+                        .unwrap_or_default()
+                };
+                if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                    self.task_calls.remove(call_id);
+                } else if task.is_some() && self.task_calls.len() < 1024 {
+                    self.task_calls.insert(call_id.to_owned());
+                }
                 if self.tool_messages.contains(call_id) || !name.is_empty() {
                     self.tool_messages.insert(call_id.to_owned());
                     events.push(DriverEvent::Message(Box::new(Message {
@@ -489,23 +522,13 @@ impl AcpDriver {
                         ..Default::default()
                     })));
                 }
-                let output = extract_text(update.get("rawOutput"))
-                    .or_else(|| extract_text(update.get("content")))
-                    .unwrap_or_default();
-                if !output.is_empty() {
-                    events.push(DriverEvent::Message(Box::new(Message {
-                        id: format!("{call_id}-res"),
-                        role: Role::Tool,
-                        parts: vec![Part::ToolResult(ToolResultPart {
-                            call_id: call_id.to_owned(),
-                            output,
-                            is_error: status == ToolCallStatus::Failed,
-                            truncated: false,
-                        })],
-                        model: self.model.clone(),
-                        ..Default::default()
-                    })));
-                }
+                self.task_result(
+                    events,
+                    update,
+                    call_id,
+                    known || task.is_some(),
+                    status == ToolCallStatus::Failed,
+                );
             }
             "config_option_update" => {
                 events.push(DriverEvent::Options(Box::new(self.options(update))));
@@ -520,6 +543,42 @@ impl AcpDriver {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn task_result(
+        &self,
+        events: &mut Vec<DriverEvent>,
+        update: &Value,
+        call_id: &str,
+        is_task: bool,
+        failed: bool,
+    ) {
+        let mut output = extract_text(update.get("rawOutput"))
+            .or_else(|| extract_text(update.get("content")))
+            .unwrap_or_default();
+        if is_task {
+            let mut fields = super::tasks::fields(&update["rawOutput"]);
+            if !fields.is_empty() {
+                if !output.is_empty() {
+                    fields.insert("text".into(), Value::String(output));
+                }
+                output = Value::Object(fields).to_string();
+            }
+        }
+        if !output.is_empty() {
+            events.push(DriverEvent::Message(Box::new(Message {
+                id: format!("{call_id}-res"),
+                role: Role::Tool,
+                parts: vec![Part::ToolResult(ToolResultPart {
+                    call_id: call_id.to_owned(),
+                    output,
+                    is_error: failed,
+                    truncated: false,
+                })],
+                model: self.model.clone(),
+                ..Default::default()
+            })));
         }
     }
 

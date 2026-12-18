@@ -315,6 +315,28 @@ impl Driver for PiDriver {
                     DriverEvent::Draft(self.draft(true)),
                 ]
             }
+            "tool_execution_end"
+                if super::tasks::is_task(value["toolName"].as_str().unwrap_or_default()) =>
+            {
+                let Some(call) = value["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+                    return Vec::new();
+                };
+                let failed = value["isError"] == true;
+                let mut fields = super::tasks::fields(&value["result"]);
+                fields.insert("sidekickExecutionEnded".into(), Value::Bool(true));
+                let output = Value::Object(fields).to_string();
+                vec![DriverEvent::Message(Box::new(Message {
+                    id: format!("{call}-res"),
+                    role: Role::Tool,
+                    parts: vec![Part::ToolResult(ToolResultPart {
+                        call_id: call.into(),
+                        output,
+                        is_error: failed,
+                        truncated: false,
+                    })],
+                    ..Default::default()
+                }))]
+            }
             "message_start" => self.observe_model(&value["message"]).into_iter().collect(),
             "message_update" => self.on_update(&value, now_ms),
             "message_end" => {
@@ -720,7 +742,11 @@ fn parse_parts(content: Option<&Value>) -> Vec<Part> {
                         .unwrap_or("")
                         .to_owned(),
                     input_json: arguments,
-                    status: ToolCallStatus::Completed,
+                    status: if super::tasks::is_task(block["name"].as_str().unwrap_or_default()) {
+                        ToolCallStatus::Running
+                    } else {
+                        ToolCallStatus::Completed
+                    },
                 }));
             }
             "toolResult" => {

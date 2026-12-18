@@ -719,6 +719,14 @@ impl Driver for ClaudeDriver {
     fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "system"
+            && matches!(
+                value["subtype"].as_str(),
+                Some("task_started" | "task_progress" | "task_notification")
+            )
+        {
+            return super::tasks::claude(&value).into_iter().collect();
+        }
         if let Some(session_id) = value
             .get("session_id")
             .and_then(Value::as_str)

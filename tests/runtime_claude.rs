@@ -411,3 +411,34 @@ fn cancelled_question_is_resolved_once() {
     assert!(matches!(events.first(), Some(DriverEvent::Request(r)) if r.resolved));
     assert!(driver.on_json(cancel, 3).is_empty());
 }
+
+#[test]
+fn detached_task_notifications_do_not_restart_parent() -> TResult {
+    let mut driver = ClaudeDriver::new(RuntimeMode::ApprovalRequired);
+    for (kind, status) in [
+        ("task_started", "running"),
+        ("task_progress", "running"),
+        ("task_notification", "failed"),
+    ] {
+        let events = driver.on_json(
+            serde_json::json!({
+                "type":"system","subtype":kind,"task_id":"a1","tool_use_id":"call",
+                "status":status,"summary":"private-result","session_id":"parent"
+            }),
+            123,
+        );
+        let [DriverEvent::Message(message)] = events.as_slice() else {
+            return Err("任务通知应只更新任务，不改变主会话".into());
+        };
+        let [Part::ToolCall(call)] = message.parts.as_slice() else {
+            return Err("缺少任务快照".into());
+        };
+        assert_eq!(call.name, "background_task_state");
+        let data: serde_json::Value = serde_json::from_str(&call.input_json)?;
+        assert_eq!(data["taskId"], "a1");
+        assert_eq!(data["callId"], "call");
+        assert_eq!(data["state"], status);
+        assert!(!call.input_json.contains("private-result"));
+    }
+    Ok(())
+}

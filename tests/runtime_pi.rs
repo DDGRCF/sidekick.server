@@ -591,3 +591,16 @@ fn pi_extension_ui_only_dialogs_need_answers() -> TResult {
     }
     Ok(())
 }
+
+#[test]
+fn delegated_tools_wait_for_execution_end() {
+    use sidekick_core::frames::Part;
+    use sidekick_core::runtime::{DriverEvent, driver::Driver, pi::PiDriver};
+    let mut driver = PiDriver::new();
+    let start=driver.on_line(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"subagent","arguments":{}}]}}"#);
+    assert!(start.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(&m.parts[..],[Part::ToolCall(c)] if c.status==ToolCallStatus::Running))));
+    let end = driver.on_line(
+        r#"{"type":"tool_execution_end","toolName":"subagent","toolCallId":"a","isError":true}"#,
+    );
+    assert!(end.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(&m.parts[..],[Part::ToolResult(r)] if r.call_id=="a"&&r.is_error))));
+}

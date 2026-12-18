@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Bridge 转发 Claude 独立任务状态、Pi/OMP 委派工具的执行结果和 ACP 子会话编号，保留任务名称。
 - 目录列表返回 Git 仓库标识，兼容工作树和子模块的 .git 文件。
 - Bridge 新增 Codex 原生分支启动，传递子任务编号与状态，过滤上一轮迟到的工具事件。
 - Bridge 按 Codex、Pi 和 OMP 提供的时限结束请求，处理 Claude 撤销，拦截迟到的回复。
