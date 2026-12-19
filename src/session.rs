@@ -1112,6 +1112,16 @@ impl SingleSession {
                 inner.subscribers.retain(|sub| sub.is_active());
                 inner.subscribers.push(Arc::clone(&sub_inner));
                 sub_inner.push_snapshot(Event::Config(Box::new(inner.config.clone())));
+                // ACP 只有在途 prompt 可以恢复草稿。空闲快照不能在 Config
+                // 之后再发旧的 active=true，普通订阅和通知订阅使用同一条件。
+                let draft = inner.draft.as_ref().filter(|d| {
+                    d.active
+                        && (inner.config.is_running
+                            || !matches!(
+                                inner.tool.as_str(),
+                                "antigravity" | "agy" | "opencode" | "devin" | "grok"
+                            ))
+                });
                 if !notify_only {
                     let messages = &inner.messages;
                     snapshot_user_seq = user_seq(&inner);
@@ -1137,23 +1147,18 @@ impl SingleSession {
                     for message in &messages[start..] {
                         sub_inner.push_snapshot(Event::Message(message.clone()));
                     }
-                    if let Some(draft) = &inner.draft
-                        && draft.active
-                    {
+                    if let Some(draft) = draft {
                         sub_inner.push_snapshot(Event::Draft(draft.clone()));
                     }
                     for request in inner.pending.clone() {
                         sub_inner.push_snapshot(Event::Request(request));
                     }
-                } else if let Some(draft) = &inner.draft {
-                    // notify 快照同样剥离草稿正文（push 路径会过滤，但快照要一致）
-                    if draft.active {
-                        sub_inner.push_snapshot(Event::Draft(StreamingDraft {
-                            active: draft.active,
-                            status: draft.status.clone(),
-                            ..Default::default()
-                        }));
-                    }
+                } else if let Some(draft) = draft {
+                    sub_inner.push_snapshot(Event::Draft(StreamingDraft {
+                        active: true,
+                        status: draft.status.clone(),
+                        ..Default::default()
+                    }));
                 }
             }
         }

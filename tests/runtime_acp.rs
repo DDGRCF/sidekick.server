@@ -762,6 +762,80 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
         .context_usage
         .ok_or("result usage")?;
     assert_eq!(ctx.percent, 10);
+    // 模拟会话已经空闲，但 ACP 仍推送迟到的思考和工具通知。
+    for update in [
+        serde_json::json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"late"}}),
+        serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"late","title":"edit"}),
+        serde_json::json!({"sessionUpdate":"usage_update","used":800,"size":4000}),
+    ] {
+        let event = serde_json::json!({"method":"session/update","params":{"sessionId":"test","update":update}});
+        writeln!(writer, "{event}")?;
+    }
+    // 以同一管道后续的用量回调作同步点，不能靠固定等待判定。
+    loop {
+        match sub.recv_timeout(timeout) {
+            SubscriptionRecv::Event(Event::Config(cfg))
+                if cfg.context_usage.as_ref().is_some_and(|u| u.percent == 20) =>
+            {
+                break;
+            }
+            SubscriptionRecv::Event(_) => {}
+            _ => return Err("missing usage update after idle".into()),
+        }
+    }
+    let state = session.agent().session();
+    assert!(!state.config().is_running);
+    assert!(
+        state.current_draft().is_none(),
+        "{} 空闲时迟到的更新不能复活草稿",
+        spec.tool
+    );
+    let replay = state.subscribe_window(state.latest_seq(), 0, false);
+    assert!(matches!(
+        replay.try_recv(),
+        SubscriptionRecv::Event(Event::Config(cfg)) if !cfg.is_running
+    ));
+    assert!(matches!(replay.try_recv(), SubscriptionRecv::Timeout));
+    session.submit_prompt("next")?;
+    let next = read()?;
+    assert_eq!(next["params"]["prompt"][0]["text"], "next");
+    let chunk = serde_json::json!({"method":"session/update","params":{"sessionId":"test",
+        "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh"}}}});
+    writeln!(writer, "{chunk}")?;
+    loop {
+        match replay.recv_timeout(timeout) {
+            SubscriptionRecv::Event(Event::Draft(draft)) if draft.active => {
+                assert_eq!(draft.text, "fresh");
+                assert!(draft.thinking.is_empty());
+                break;
+            }
+            SubscriptionRecv::Event(_) => {}
+            _ => return Err("new prompt did not stream".into()),
+        }
+    }
+    session.interrupt()?;
+    assert_eq!(read()?["method"], "session/cancel");
+    assert!(state.config().is_running, "停止回执前不能假定已结束");
+    let cancelled = serde_json::json!({"id":next["id"],"result":{"stopReason":"cancelled"}});
+    writeln!(writer, "{cancelled}")?;
+    writeln!(writer, "{chunk}")?;
+    let usage = serde_json::json!({"method":"session/update","params":{"sessionId":"test",
+        "update":{"sessionUpdate":"usage_update","used":1200,"size":4000}}});
+    writeln!(writer, "{usage}")?;
+    loop {
+        match replay.recv_timeout(timeout) {
+            SubscriptionRecv::Event(Event::Config(cfg))
+                if cfg.context_usage.as_ref().is_some_and(|u| u.percent == 30) =>
+            {
+                assert!(!cfg.is_running);
+                break;
+            }
+            SubscriptionRecv::Event(Event::Draft(draft)) => assert!(!draft.active),
+            SubscriptionRecv::Event(_) => {}
+            _ => return Err("missing usage update after cancellation".into()),
+        }
+    }
+    assert!(state.current_draft().is_none());
     session.close("test");
     session
         .agent()

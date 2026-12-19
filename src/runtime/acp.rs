@@ -103,6 +103,9 @@ pub struct PendingPermission {
 pub struct AcpDriver {
     spec: AcpSpec,
     loading_history: bool,
+    // ACP 的分片只标识会话，不标识轮次。已握手但尚未发送下一轮时，
+    // 迟到的分片和工具通知不得重新激活主会话。
+    between_prompts: bool,
     followups: followups::Followups,
     active_prompt: Option<ActivePrompt>,
     session_id: String,
@@ -181,6 +184,7 @@ impl AcpDriver {
         Self {
             spec,
             loading_history: false,
+            between_prompts: false,
             active_prompt: None,
             followups: Default::default(),
             session_id: String::new(),
@@ -309,6 +313,7 @@ impl AcpDriver {
 
     /// 组装 `session/prompt` 请求。
     pub fn prompt_line(&mut self, id: &str, text: &str) -> String {
+        self.between_prompts = false;
         self.usage_seen = false;
         self.thinking.clear();
         self.text.clear();
@@ -394,6 +399,7 @@ impl AcpDriver {
             return;
         }
         match kind {
+            "agent_thought_chunk" | "agent_message_chunk" if self.between_prompts => {}
             "agent_thought_chunk" => {
                 let text = extract_text(update.get("content")).unwrap_or_default();
                 if !text.is_empty() {
@@ -470,6 +476,9 @@ impl AcpDriver {
                         task_name.is_some(),
                         update["status"] == "failed",
                     );
+                    return;
+                }
+                if self.between_prompts {
                     return;
                 }
                 self.status = format!("正在执行 {name}…");
@@ -750,6 +759,7 @@ impl AcpSession {
         let bound = agent.with_driver(|driver| {
             let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
             driver.loading_history = false;
+            driver.between_prompts = true;
             let result = response.get("result")?;
             let id = driver.bind_result(result)?;
             let mut options = driver.options(result);
@@ -834,14 +844,14 @@ impl AcpSession {
                 "acp 驱动缺失".to_owned(),
             ));
         };
-        let response = self.agent.rpc_request(&line, id, self.timeout)?;
+        let response = self.agent.rpc_request(&line, id, self.timeout);
+        self.agent.apply(self.turn_finished_events(), 0);
+        let response = response?;
         if let Some(error) = response.get("error") {
             return Err(crate::runtime::RuntimeError::Unsupported(format!(
                 "session/prompt: {error}"
             )));
         }
-        // 本轮结束：收尾草稿并清运行态。
-        self.agent.apply(self.turn_finished_events(), 0);
         Ok(())
     }
 
@@ -885,6 +895,7 @@ impl AcpSession {
                 .as_any_mut()
                 .and_then(|any| any.downcast_mut::<AcpDriver>())
                 .map(|driver| {
+                    driver.between_prompts = true;
                     vec![
                         DriverEvent::Draft(Box::new(StreamingDraft {
                             active: false,
@@ -949,7 +960,7 @@ impl Driver for AcpDriver {
     }
 
     fn draft_snapshot(&mut self) -> Option<crate::frames::StreamingDraft> {
-        Some(self.current_draft())
+        (!self.between_prompts).then(|| self.current_draft())
     }
 
     fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
@@ -984,6 +995,7 @@ impl Driver for AcpDriver {
                 {
                     events.push(DriverEvent::ReadAcpUsage);
                 }
+                self.between_prompts = true;
                 self.status.clear();
                 events.push(DriverEvent::Draft(Box::new(StreamingDraft {
                     active: false,

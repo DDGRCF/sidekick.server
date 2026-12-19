@@ -1,5 +1,9 @@
 # Rust Bridge 与 App 的 V3 设计
 
+## 2026-12-19　ACP 空闲快照
+
+Agy、OpenCode、Devin 和 Grok 的 session/update 没有轮次编号。握手完成或本轮结束后，直到下一次 session/prompt 才重新开放主轮次的草稿。迟到的工具更新仍可补充历史和后台任务，不能启动主轮次。普通及通知订阅在会话锁内同时检查运行状态和草稿标记，空闲时不回放活跃草稿。停止请求仍等待本轮响应，不提前放行队列。
+
 ## 2026-12-19　多 Agent 后台任务
 
 Claude 的 task_started、task_progress、task_notification 复用已结束的 background_task_state 工具快照，输入只传 taskId、callId、state。同一任务同一状态在同一轮合并，不启动草稿。Pi/OMP 的委派工具收到 tool_execution_end 后在工具结果中附加 sidekickExecutionEnded。ACP 根据明确的工具名、subagent_type 或 TaskId 与 Action 识别任务，保留已有文本和白名单内的任务标识与状态。未变更帧定义。

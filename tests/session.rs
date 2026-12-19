@@ -917,3 +917,43 @@ fn seeded_history_anchor_survives_tail_pagination() -> TResult {
     assert_eq!(latest, 550);
     Ok(())
 }
+
+#[test]
+fn agy_idle_snapshot_never_replays_an_active_draft() {
+    let s = SingleSession::new(
+        SessionSpec {
+            tool: "antigravity".into(),
+            ..spec()
+        },
+        NOW,
+    );
+    s.set_running(true, NOW);
+    s.update_draft_coalesced(
+        StreamingDraft {
+            active: true,
+            status: "正在执行".into(),
+            ..Default::default()
+        },
+        NOW,
+    );
+    for notify in [false, true] {
+        let sub = s.subscribe_window(0, 0, notify);
+        assert!(matches!(
+            sub.try_recv(),
+            SubscriptionRecv::Event(sidekick_core::session::Event::Config(c)) if c.is_running
+        ));
+        assert!(matches!(
+            sub.try_recv(),
+            SubscriptionRecv::Event(sidekick_core::session::Event::Draft(d)) if d.active
+        ));
+    }
+    s.set_running(false, NOW + 1);
+    for notify in [false, true] {
+        let sub = s.subscribe_window(0, 0, notify);
+        assert!(matches!(
+            sub.try_recv(),
+            SubscriptionRecv::Event(sidekick_core::session::Event::Config(c)) if !c.is_running
+        ));
+        assert!(matches!(sub.try_recv(), SubscriptionRecv::Timeout));
+    }
+}
