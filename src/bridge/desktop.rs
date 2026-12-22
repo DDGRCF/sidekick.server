@@ -172,6 +172,95 @@ fn store_grant(path: &std::path::Path, token: &str) -> bool {
     true
 }
 
+// GNOME 锁屏时会禁止新建 RemoteDesktop。只读取状态，不唤醒显示器或启动服务。
+// 非 GNOME 或查询不可用时仍交给 Portal 判断。
+fn desktop_locked() -> bool {
+    screensaver_active() == Some(true)
+}
+
+fn screensaver_active() -> Option<bool> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    bus.call_sync(
+        Some("org.gnome.ScreenSaver"),
+        "/org/gnome/ScreenSaver",
+        "org.gnome.ScreenSaver",
+        "GetActive",
+        None,
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        750,
+        gio::Cancellable::NONE,
+    )
+    .ok()
+    .and_then(|v| v.get::<(bool,)>())
+    .map(|(active,)| active)
+}
+
+fn output_state<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let mut off = false;
+    let mut unknown = false;
+    for state in states {
+        match state.trim() {
+            "On" => return "on",
+            "Off" => off = true,
+            _ => unknown = true,
+        }
+    }
+    if off && !unknown { "off" } else { "unknown" }
+}
+
+// 只查询已连接的显示输出。没有 DPMS 属性时不能据此判定黑屏。
+fn display_power() -> &'static str {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return "unknown";
+    };
+    let states = entries
+        .flatten()
+        .take(256)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let status = std::fs::read_to_string(path.join("status")).ok()?;
+            (status.trim() == "connected")
+                .then(|| std::fs::read_to_string(path.join("dpms")).unwrap_or_default())
+        })
+        .collect::<Vec<_>>();
+    output_state(states.iter().map(String::as_str))
+}
+
+pub(super) fn status() -> Result<()> {
+    let portal = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        .and_then(|bus| {
+            bus.call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                Some(&(DEST,).to_variant()),
+                None,
+                gio::DBusCallFlags::NO_AUTO_START,
+                750,
+                gio::Cancellable::NONE,
+            )
+        })
+        .ok()
+        .and_then(|v| v.get::<(bool,)>())
+        .map(|(active,)| active);
+    let label = |value| match value {
+        Some(true) => "active",
+        Some(false) => "inactive",
+        None => "unknown",
+    };
+    writeln!(
+        io::stdout().lock(),
+        "screensaver={} display_power={} portal={} display_gpu={}",
+        label(screensaver_active()),
+        display_power(),
+        label(portal),
+        transport::display_gpu(std::path::Path::new("/sys/class/drm")).name()
+    )?;
+    Ok(())
+}
+
 fn screen(control: bool) -> Result<Screen> {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
     let interface = if control { REMOTE } else { CAST };
@@ -201,6 +290,9 @@ fn screen(control: bool) -> Result<Screen> {
         .map(|path| take_grant(path, reset))
         .transpose()?
         .flatten();
+    if restore.is_none() && std::env::args().any(|s| s == "--resume") {
+        return Err(io::Error::from(io::ErrorKind::NotFound).into());
+    }
     if control {
         request(
             &bus,
@@ -222,6 +314,12 @@ fn screen(control: bool) -> Result<Screen> {
         "Start",
         (&session, "", Options::new()).to_variant(),
     )?;
+    // Start 已轮换单次授权。后续 PipeWire 打开失败也必须保留下一次恢复机会。
+    let remembered = persist
+        && grant
+            .as_deref()
+            .zip(started.get("restore_token").and_then(Variant::str))
+            .is_some_and(|(path, token)| store_grant(path, token));
     let devices = started
         .get("devices")
         .and_then(Variant::get::<u32>)
@@ -246,11 +344,6 @@ fn screen(control: bool) -> Result<Screen> {
         .into_iter()
         .map(|(node, _)| open_remote(&bus, &session).map(|fd| (fd, node)))
         .collect::<Result<Vec<_>>>()?;
-    let remembered = persist
-        && grant
-            .as_deref()
-            .zip(started.get("restore_token").and_then(Variant::str))
-            .is_some_and(|(path, token)| store_grant(path, token));
     Ok(Screen {
         _clipboard: subscription,
         pointer: control.then(|| pointer::Target::Portal(bus.clone(), session, devices, clip)),
@@ -305,6 +398,44 @@ fn send(value: &str) -> Result<()> {
 #[path = "desktop_transport.rs"]
 mod transport;
 
+#[derive(Default)]
+struct DisconnectGrace(Option<Instant>);
+
+impl DisconnectGrace {
+    fn expired(&mut self, state: Peer, now: Instant) -> bool {
+        match state {
+            Peer::Connected => self.0 = None,
+            Peer::Disconnected => {
+                self.0.get_or_insert(now);
+            }
+            Peer::Closed | Peer::Failed => return true,
+            _ => {}
+        }
+        self.0
+            .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(8))
+    }
+}
+
+// 工作进程独占一条会话总线连接，进程退出时 Portal 自动释放请求。
+// 不阻止注销、切换用户或手动锁屏，系统拒绝时继续播放。
+fn inhibit_stream() -> Option<gio::DBusConnection> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let options = Options::from([("reason".into(), "Sidekick 屏幕共享中".to_variant())]);
+    bus.call_sync(
+        Some(DEST),
+        PATH,
+        "org.freedesktop.portal.Inhibit",
+        "Inhibit",
+        Some(&("", 4_u32 | 8, options).to_variant()),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        500,
+        gio::Cancellable::NONE,
+    )
+    .ok()?;
+    Some(bus)
+}
+
 fn stream(
     sources: &[String],
     remembered: bool,
@@ -314,19 +445,26 @@ fn stream(
     pattern: bool,
 ) -> Result<()> {
     let hardware = path != transport::VideoPath::Vp8;
-    let processing = path.processing();
-    let codec = transport::encoding(hardware);
+    let processing = path.processing(sources.len() > 1);
+    let codec = transport::encoding(path);
+    let trickle = std::env::args().any(|arg| arg == "--trickle");
     if pattern {
         eprintln!("test path {path:?}");
     }
-    // PipeWire 的每条输入自带源线程。选择器直接丢弃未选中来源，不复制或排队整张桌面。
+    // 每条输入单独命名，启动和切换后暂停非活动来源。
     let (source, branches) = if sources.len() == 1 {
         (sources[0].clone(), String::new())
     } else {
         let inputs = sources
             .iter()
             .enumerate()
-            .map(|(i, source)| format!("{source} ! screens.sink_{i}"))
+            .map(|(i, source)| {
+                let (factory, options) = source.split_once(' ').unwrap_or((source, ""));
+                format!(
+                    "{factory} name=display{i} {options}{} ! screens.sink_{i}",
+                    path.source_import()
+                )
+            })
             .collect::<Vec<_>>()
             .join(" ");
         (
@@ -357,6 +495,14 @@ fn stream(
     if let Some(switch) = &selector {
         switch.set_property("active-pad", switch.static_pad("sink_0").ok_or("source")?);
     }
+    let displays = (0..sources.len())
+        .filter_map(|i| pipeline.0.by_name(&format!("display{i}")))
+        .collect::<Vec<_>>();
+    // VA 变换后尺寸已是输出尺寸，必须从源 pad 读取当前屏幕的原始宽高。
+    if let Some(first) = displays.first() {
+        transport.select_source(first)?;
+    }
+    let mut active = 0;
     let rtc = pipeline.0.by_name("rtc").ok_or("rtc")?;
     // 只使用已有接口上的直连候选，禁止 libnice 在路由器创建 UPnP 映射。
     let ice = rtc.property::<glib::Object>("ice-agent");
@@ -381,6 +527,9 @@ fn stream(
         )
         .ok_or("handshake probe")?;
     pipeline.0.set_state(gst::State::Playing)?;
+    for display in displays.iter().skip(1) {
+        let _ = display.set_state(gst::State::Paused);
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     while pad.current_caps().is_none() {
         if Instant::now() > deadline {
@@ -398,14 +547,35 @@ fn stream(
         .get_reply()
         .ok_or("no offer")?
         .get::<Description>("offer")?;
-    describe(&rtc, "set-local-description", &offer)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while rtc.property::<Ice>("ice-gathering-state") != Ice::Complete && Instant::now() < deadline {
-        tick(&bus, 8)?;
+    if trickle {
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        rtc.connect("on-ice-candidate", false, move |values| {
+            if values.get(1)?.get::<u32>().ok()? == 0
+                && let Ok(value) = values.get(2)?.get::<String>()
+                && value.starts_with("candidate:")
+                && value.len() <= 1024
+                && !value.contains(char::is_control)
+                && sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32
+            {
+                let _ = send(&format!("ice {value}"));
+            }
+            None
+        });
     }
-    let local = rtc
-        .property::<Option<Description>>("local-description")
-        .ok_or("no local")?;
+    describe(&rtc, "set-local-description", &offer)?;
+    let local = if trickle {
+        offer
+    } else {
+        // 独立媒体冒烟工具没有候选回传通道。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rtc.property::<Ice>("ice-gathering-state") != Ice::Complete
+            && Instant::now() < deadline
+        {
+            tick(&bus, 8)?;
+        }
+        rtc.property::<Option<Description>>("local-description")
+            .ok_or("no local")?
+    };
     send(&serde_json::to_string(&local.sdp().as_text()?)?)?;
     let text = answer.recv_timeout(Duration::from_secs(20))?;
     let sdp = gst_sdp::SDPMessage::parse_buffer(text.as_bytes())?;
@@ -422,6 +592,8 @@ fn stream(
     )?;
     let deadline = Instant::now() + Duration::from_secs(18);
     let mut handshake = Some(handshake);
+    let mut grace = DisconnectGrace::default();
+    let mut _inhibitor = None;
     let mut sample = Instant::now();
     let mut started = None;
     let mut switched = false;
@@ -446,6 +618,9 @@ fn stream(
         }
         match command {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(command) if command.starts_with("candidate:") => {
+                rtc.emit_by_name::<()>("add-ice-candidate", &[&0_u32, &command]);
+            }
             Ok(command) if matches!(command.as_str(), "A" | "B" | "C" | "D") => {
                 transport.profile(&command)?;
             }
@@ -455,12 +630,25 @@ fn stream(
                 let pad = switch
                     .static_pad(&format!("sink_{index}"))
                     .ok_or("source")?;
+                if index == active {
+                    continue;
+                }
+                let next = displays.get(index).ok_or("source")?;
+                next.set_state(gst::State::Playing)?;
                 switch.set_property("active-pad", pad);
+                if let Some(old) = displays.get(active) {
+                    let _ = old.set_state(gst::State::Paused);
+                }
+                transport.select_source(next)?;
+                active = index;
                 // 先让新输入协商格式，再调整输出比例，避免硬编连续重配。
                 switched = true;
                 transport.connected()?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if started.is_some() {
+            transport.feedback(&rtc);
         }
         if started.is_some() && sample.elapsed() >= Duration::from_secs(1) {
             sample = Instant::now();
@@ -480,13 +668,17 @@ fn stream(
                     },
                 );
             }
-            if let Some(rate) = transport.update(&rtc)
+            if let Some(rate) = transport.update()
                 && pattern
             {
                 eprintln!("test video target {rate} kbps");
             }
         }
-        match rtc.property::<Peer>("connection-state") {
+        let state = rtc.property::<Peer>("connection-state");
+        if started.is_some() && grace.expired(state, Instant::now()) {
+            return send("interrupted");
+        }
+        match state {
             Peer::Connected => {
                 let Some(probe) = handshake.take() else {
                     continue;
@@ -495,10 +687,13 @@ fn stream(
                 pad.remove_probe(probe);
                 transport.connected()?;
                 send(&format!("live {} {remembered}", sources.len()))?;
+                if !pattern {
+                    _inhibitor = inhibit_stream();
+                }
                 sample = Instant::now();
                 started = Some(sample);
             }
-            Peer::Closed | Peer::Failed | Peer::Disconnected => return Err("disconnected".into()),
+            Peer::Closed | Peer::Failed => return Err("disconnected".into()),
             _ if started.is_none() && Instant::now() > deadline => return Err("timeout".into()),
             _ => {}
         }
@@ -530,7 +725,9 @@ fn test_source() -> &'static str {
         Ok("motion") => {
             "videotestsrc is-live=true pattern=smpte ! video/x-raw,format=BGRx,width=2560,height=1440,framerate=30/1"
         }
-        _ => "videotestsrc is-live=true",
+        _ => {
+            "videotestsrc is-live=true ! video/x-raw,format=BGRx,width=1280,height=720,framerate=30/1"
+        }
     }
 }
 
@@ -546,8 +743,23 @@ pub(super) fn run(pattern: bool, h264: bool) -> Result<()> {
             && tx.send(answer).is_ok()
         {
             let mut cmd = [0];
-            while input.read_exact(&mut cmd).is_ok() && matches!(cmd[0],b'1'..=b'4'|b'A'..=b'D') {
-                if tx.send(char::from(cmd[0]).to_string()).is_err() {
+            while input.read_exact(&mut cmd).is_ok() {
+                let value = match cmd[0] {
+                    b'1'..=b'4' | b'A'..=b'D' => char::from(cmd[0]).to_string(),
+                    b'!' => {
+                        let mut ice = String::new();
+                        if input.by_ref().take(1026).read_line(&mut ice).is_err()
+                            || !ice.ends_with('\n')
+                            || !ice.starts_with("candidate:")
+                        {
+                            break;
+                        }
+                        ice.pop();
+                        ice
+                    }
+                    _ => break,
+                };
+                if tx.send(value).is_err() {
                     break;
                 }
             }
@@ -584,7 +796,10 @@ pub(super) fn run(pattern: bool, h264: bool) -> Result<()> {
         return send("missing");
     }
     let control = std::env::args().any(|s| s == "--pointer");
-    let (selection, path) = std::thread::scope(|scope| {
+    if !pattern && desktop_locked() {
+        return send("locked");
+    }
+    let (selection, (path, gpu)) = std::thread::scope(|scope| {
         let probe = h264.then(|| scope.spawn(transport::hardware_path));
         let selection = if pattern {
             Ok(None)
@@ -598,6 +813,14 @@ pub(super) fn run(pattern: bool, h264: bool) -> Result<()> {
     });
     let mut capture = match selection {
         Ok(value) => value,
+        Err(_) if !pattern && desktop_locked() => return send("locked"),
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && std::env::args().any(|s| s == "--resume") =>
+        {
+            return send("no-grant");
+        }
         Err(e)
             if e.downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
@@ -624,6 +847,9 @@ pub(super) fn run(pattern: bool, h264: bool) -> Result<()> {
     } else {
         capture.as_mut().and_then(|s| s.pointer.take())
     };
+    if std::env::args().any(|arg| arg == "--trickle") {
+        send(&format!("path {}:{}", gpu.name(), path.name()))?;
+    }
     if stream(&sources, remembered, pointer, rx, path, pattern).is_err() {
         send("failed")?;
     }
@@ -633,6 +859,19 @@ pub(super) fn run(pattern: bool, h264: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_disconnect_grace_is_bounded_and_resets() {
+        let now = Instant::now();
+        let mut grace = DisconnectGrace::default();
+        assert!(!grace.expired(Peer::Disconnected, now));
+        assert!(!grace.expired(Peer::Connecting, now + Duration::from_secs(5)));
+        assert!(grace.expired(Peer::Disconnected, now + Duration::from_secs(8)));
+        assert!(!grace.expired(Peer::Connected, now + Duration::from_secs(9)));
+        assert!(!grace.expired(Peer::Disconnected, now + Duration::from_secs(10)));
+        assert!(grace.expired(Peer::Failed, now));
+        assert!(grace.expired(Peer::Closed, now));
+    }
 
     #[test]
     fn restore_tokens_are_private_consumed_once_and_resettable() -> Result<()> {
@@ -694,5 +933,17 @@ mod tests {
             Some("test")
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod desktop_status_tests {
+    #[test]
+    fn output_power_is_independent_of_lock() {
+        use super::output_state;
+        assert_eq!(output_state(["Off", "Off"]), "off");
+        assert_eq!(output_state(["Off", "On"]), "on");
+        assert_eq!(output_state(["Off", ""]), "unknown");
+        assert_eq!(output_state([]), "unknown");
     }
 }

@@ -122,6 +122,13 @@ impl Router {
         Ok(backlog)
     }
 
+    pub(super) fn preview_deadline(&self) -> Option<std::time::Instant> {
+        self.active
+            .values()
+            .filter_map(RemoteConnection::preview_deadline)
+            .min()
+    }
+
     pub(super) fn samples_terminal(&self) -> bool {
         self.active.values().any(RemoteConnection::samples_terminal)
     }

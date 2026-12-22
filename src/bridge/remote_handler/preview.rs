@@ -3,12 +3,30 @@ use crate::frames::{DesktopPreviewRequest as Request, DesktopPreviewResponse as 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+// 只在当前进程中缓存一个实际连通的编码路径，不保存桌面、设备或网络信息。
+static VIDEO_PATH: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+const MAX_ICE: usize = 32;
+
+fn valid_ice(candidate: &str) -> bool {
+    candidate.starts_with("candidate:")
+        && candidate.len() <= 1024
+        && candidate.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+}
+
+fn cached_path(entry: Option<&(Instant, String)>, now: Instant) -> Option<&str> {
+    entry
+        .filter(|(time, _)| now.saturating_duration_since(*time) < Duration::from_secs(300))
+        .map(|(_, path)| path.as_str())
+}
 
 const MAX_SDP: usize = 32 * 1024;
 const EXPIRED: &str = "预览已结束，请重新打开";
@@ -27,13 +45,25 @@ struct Capture {
     answer: mpsc::SyncSender<String>,
     done: Arc<AtomicBool>,
     updates: mpsc::Receiver<Result<Reply>>,
+    changed: Arc<AtomicBool>,
+    received_ice: usize,
     current: Reply,
 }
 
 #[derive(Default)]
-pub(super) struct Preview(Option<Capture>, Option<PathBuf>);
+pub(super) struct Preview(
+    Option<Capture>,
+    Option<PathBuf>,
+    pub(super) Option<Arc<Notify>>,
+);
 
 impl Preview {
+    pub(super) fn changed(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|c| c.changed.load(Ordering::Acquire) || c.done.load(Ordering::Acquire))
+    }
+
     pub(super) fn bind(&mut self, path: &Path, id: &str, pin: &[u8]) {
         use sha2::{Digest, Sha256};
         let hash = Sha256::new()
@@ -70,12 +100,17 @@ impl Preview {
             || (req.source_index != 0 && req.action != "poll")
             || (req.video_profile != 0
                 && (req.action != "poll" || req.source_index != 0 || req.video_profile > 4))
+            || req.ice.len() > MAX_ICE
+            || (!req.ice.is_empty()
+                && (!matches!(req.action.as_str(), "answer" | "poll")
+                    || req.ice.iter().any(|v| !valid_ice(v))))
             || req.answer.len() > MAX_SDP
             || (req.action != "answer" && !req.answer.is_empty())
         {
             return Err("无效的预览参数");
         }
-        if matches!(req.action.as_str(), "start" | "interact") {
+        let resume = matches!(req.action.as_str(), "resume" | "resume_interact");
+        if resume || matches!(req.action.as_str(), "start" | "interact") {
             if !cfg!(all(target_os = "linux", feature = "desktop-preview")) {
                 return Err("请使用支持屏幕预览的 Linux Bridge");
             }
@@ -98,13 +133,21 @@ impl Preview {
                     self.forget()?;
                 }
                 let grant = self.1.as_ref().map(|path| {
-                    if req.action == "interact" {
+                    if matches!(req.action.as_str(), "interact" | "resume_interact") {
                         path.with_extension("interact.token")
                     } else {
                         path.clone()
                     }
                 });
-                self.0 = Some(Capture::launch(req, grant.as_deref(), busy)?);
+                if resume && !grant.as_deref().is_some_and(Path::is_file) {
+                    return Err("没有可恢复的共享授权");
+                }
+                self.0 = Some(Capture::launch(
+                    req,
+                    grant.as_deref(),
+                    busy,
+                    self.2.clone(),
+                )?);
             }
         }
         let c = self
@@ -112,6 +155,13 @@ impl Preview {
             .as_mut()
             .filter(|c| c.token == req.token)
             .ok_or(EXPIRED)?;
+        if c.received_ice + req.ice.len() > MAX_ICE
+            || (!req.ice.is_empty()
+                && req.action == "poll"
+                && !matches!(c.current.state.as_str(), "connecting" | "live"))
+        {
+            return Err("无效的网络候选");
+        }
         match req.action.as_str() {
             "stop" | "forget" => {
                 if req.action == "forget" {
@@ -145,7 +195,7 @@ impl Preview {
                     .try_send(req.source_index.to_string())
                     .map_err(|_| EXPIRED)?;
             }
-            "start" | "interact" | "poll" => {}
+            "start" | "interact" | "resume" | "resume_interact" | "poll" | "wait" => {}
             "answer" if c.current.state == "offer" && req.answer.starts_with("v=0") => {
                 c.answer.try_send(req.answer.clone()).map_err(|_| EXPIRED)?;
                 c.current = Reply {
@@ -155,15 +205,18 @@ impl Preview {
             }
             _ => return Err("无效的预览操作"),
         }
-        let mut result = c.poll();
-        if let Ok(reply) = &mut result
-            && reply.state == "live"
-            && !reply.remembered
-            && let Some(path) = &self.1
-        {
-            reply.remembered = path.is_file() || path.with_extension("interact.token").is_file();
+        if !req.ice.is_empty() {
+            let mut batch = String::new();
+            for candidate in &req.ice {
+                batch.push('!');
+                batch.push_str(candidate);
+                batch.push('\n');
+            }
+            c.answer.try_send(batch).map_err(|_| EXPIRED)?;
+            c.received_ice += req.ice.len();
         }
-        if result.is_err() {
+        let result = c.poll();
+        if result.is_err() || result.as_ref().is_ok_and(|r| r.state == "interrupted") {
             self.0 = None;
         }
         result
@@ -171,26 +224,45 @@ impl Preview {
 }
 
 impl Capture {
-    fn launch(req: &Request, grant: Option<&Path>, busy: &Arc<AtomicBool>) -> Result<Self> {
+    fn launch(
+        req: &Request,
+        grant: Option<&Path>,
+        busy: &Arc<AtomicBool>,
+        wake: Option<Arc<Notify>>,
+    ) -> Result<Self> {
         busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "已有屏幕预览，请稍后重试")?;
         let lease = Lease(Arc::clone(busy));
         let mut command = Command::new(std::env::current_exe().map_err(|_| EXPIRED)?);
-        command.env_remove("SIDEKICK_PORTAL_GRANT");
+        command
+            .env_remove("SIDEKICK_PORTAL_GRANT")
+            .env_remove("SIDEKICK_VIDEO_PATH")
+            .env_remove("SIDEKICK_VIDEO_CACHE");
+        if req.h264
+            && let Ok(cache) = VIDEO_PATH.lock()
+            && let Some(path) = cached_path(cache.as_ref(), Instant::now())
+        {
+            command.env("SIDEKICK_VIDEO_CACHE", path);
+        }
         if let Some(path) = grant {
             command.env("SIDEKICK_PORTAL_GRANT", path);
         }
         let mut child = command
             .arg("desktop-preview-worker")
+            .arg("--trickle")
             .args(req.h264.then_some("--h264"))
-            .args((req.action == "interact").then_some("--pointer"))
+            .args(
+                (matches!(req.action.as_str(), "interact" | "resume_interact"))
+                    .then_some("--pointer"),
+            )
+            .args(matches!(req.action.as_str(), "resume" | "resume_interact").then_some("--resume"))
             .args(req.choose_again.then_some("--choose-again"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "无法启动屏幕预览")?;
-        let (send, updates) = mpsc::sync_channel(4);
+        let (send, updates) = mpsc::sync_channel(MAX_ICE + 4);
         let (answer, rx) = mpsc::sync_channel::<String>(4);
         let (heartbeat, beats) = mpsc::sync_channel(1);
         let Some((mut input, output)) = child.stdin.take().zip(child.stdout.take()) else {
@@ -211,13 +283,49 @@ impl Capture {
                 }
             }
         });
+        let changed = Arc::new(AtomicBool::new(false));
+        let dirty = changed.clone();
+        let notify = wake.clone();
+        let h264 = req.h264;
         std::thread::spawn(move || {
-            // 最多等待授权、offer、连接和结束四条通知，禁止无界读取。
-            let mut lines = BufReader::new(output.take(2 * MAX_SDP as u64 + 512)).lines();
-            for line in lines.by_ref().take(4).map_while(std::result::Result::ok) {
+            let mut lines = BufReader::new(output.take(2 * MAX_SDP as u64 + 35_000)).lines();
+            let mut path = None;
+            for line in lines
+                .by_ref()
+                .take(MAX_ICE + 5)
+                .map_while(std::result::Result::ok)
+            {
+                if let Some(value) = line.strip_prefix("path ") {
+                    path = match value.split_once(':') {
+                        Some((
+                            "va" | "nvidia" | "unknown",
+                            "cuda" | "nvenc" | "va" | "valp" | "vp8",
+                        )) => Some(value.to_owned()),
+                        _ => None,
+                    };
+                    continue;
+                }
+                if h264 && let Ok(mut cache) = VIDEO_PATH.lock() {
+                    if line.starts_with("live ") {
+                        if let Some(value) = path.take()
+                            && cached_path(cache.as_ref(), Instant::now()) != Some(value.as_str())
+                        {
+                            *cache = Some((Instant::now(), value));
+                        }
+                    } else if line == "failed" {
+                        *cache = None;
+                    }
+                }
                 let update = parse_update(&line);
                 let failed = update.is_err();
-                if send.try_send(update).is_err() || failed {
+                if send.try_send(update).is_err() {
+                    break;
+                }
+                dirty.store(true, Ordering::Release);
+                if let Some(w) = &notify {
+                    w.notify_one();
+                }
+                if failed {
                     break;
                 }
             }
@@ -236,6 +344,9 @@ impl Capture {
             let _ = child.wait();
             drop(lease);
             finished.store(true, Ordering::Release);
+            if let Some(w) = wake {
+                w.notify_one();
+            }
         });
         Ok(Self {
             token: req.token.clone(),
@@ -243,6 +354,8 @@ impl Capture {
             answer,
             done,
             updates,
+            changed,
+            received_ice: 0,
             current: Reply {
                 state: "waiting".into(),
                 ..Default::default()
@@ -251,8 +364,21 @@ impl Capture {
     }
 
     fn poll(&mut self) -> Result<Reply> {
+        self.changed.store(false, Ordering::Release);
+        let mut ice = std::mem::take(&mut self.current.ice);
         while let Ok(update) = self.updates.try_recv() {
-            self.current = update?;
+            let mut reply = update?;
+            if reply.state == "ice" {
+                ice.append(&mut reply.ice);
+            } else {
+                self.current = reply;
+            }
+        }
+        if ice.len() > MAX_ICE {
+            return Err(EXPIRED);
+        }
+        if self.current.state == "waiting" {
+            self.current.ice = std::mem::take(&mut ice);
         }
         if matches!(
             self.heartbeat.try_send(()),
@@ -260,11 +386,23 @@ impl Capture {
         ) {
             return Err(EXPIRED);
         }
-        Ok(self.current.clone())
+        let mut reply = self.current.clone();
+        reply.ice = ice;
+        Ok(reply)
     }
 }
 
 fn parse_update(line: &str) -> Result<Reply> {
+    if let Some(value) = line.strip_prefix("ice ") {
+        if !valid_ice(value) {
+            return Err(EXPIRED);
+        }
+        return Ok(Reply {
+            state: "ice".into(),
+            ice: vec![value.into()],
+            ..Default::default()
+        });
+    }
     match line {
         _ if line.starts_with("live ") => {
             let (count, remembered) = line[5..].split_once(' ').ok_or(EXPIRED)?;
@@ -279,6 +417,12 @@ fn parse_update(line: &str) -> Result<Reply> {
                 ..Default::default()
             })
         }
+        "interrupted" => Ok(Reply {
+            state: "interrupted".into(),
+            ..Default::default()
+        }),
+        "no-grant" => Err("没有可恢复的共享授权"),
+        "locked" => Err("电脑已锁屏，请解锁后重新连接"),
         "denied" => Err("电脑端已取消共享"),
         "missing" => Err("电脑端缺少 GStreamer 组件，请检查 libnice、WebRTC 和 VP8 编码器"),
         "portal" => Err("电脑端无法共享屏幕，请检查图形会话与 PipeWire"),
@@ -317,6 +461,37 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "desktop-preview"))]
+    #[test]
+    fn resume_requires_a_matching_saved_grant() {
+        let mut preview = Preview::default();
+        let busy = Arc::default();
+        for action in ["resume", "resume_interact"] {
+            let mut req = Request {
+                token: "phone".into(),
+                action: action.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                preview.request(&req, &busy).err(),
+                Some("没有可恢复的共享授权")
+            );
+            req.choose_again = true;
+            assert!(preview.request(&req, &busy).is_err());
+        }
+        assert!(!busy.load(Ordering::Acquire));
+        assert!(parse_update("interrupted").is_ok_and(|reply| reply.state == "interrupted"));
+        assert!(parse_update("no-grant").is_err());
+    }
+
+    #[test]
+    fn locked_desktop_is_not_an_expired_share() {
+        assert_eq!(
+            parse_update("locked").err(),
+            Some("电脑已锁屏，请解锁后重新连接")
+        );
+    }
+
     #[test]
     fn preview_answer_is_single_use_and_stop_releases_owner() -> Result<()> {
         let (heartbeat, beats) = mpsc::sync_channel(1);
@@ -328,12 +503,15 @@ mod tests {
                 heartbeat,
                 answer,
                 updates,
+                changed: Arc::default(),
+                received_ice: 0,
                 done: Arc::default(),
                 current: Reply {
                     state: "waiting".into(),
                     ..Default::default()
                 },
             }),
+            None,
             None,
         );
         let busy = Arc::new(AtomicBool::new(true));
@@ -345,12 +523,36 @@ mod tests {
         assert!(preview.request(&req, &busy).is_err());
         req.token = "owner".into();
         req.action = "poll".into();
+        tx.send(parse_update(
+            "ice candidate:1 1 UDP 1 192.0.2.1 1234 typ host",
+        ))
+        .map_err(|_| EXPIRED)?;
+        assert!(preview.request(&req, &busy)?.ice.is_empty());
         tx.send(parse_update(r#""v=0""#)).map_err(|_| EXPIRED)?;
-        assert_eq!(preview.request(&req, &busy)?.state, "offer");
+        let offer = preview.request(&req, &busy)?;
+        assert_eq!(offer.state, "offer");
+        assert_eq!(offer.ice.len(), 1);
+        assert!(preview.request(&req, &busy)?.ice.is_empty());
         req.action = "answer".into();
         req.answer = "v=0".into();
         assert_eq!(preview.request(&req, &busy)?.state, "connecting");
         assert_eq!(input.try_recv().map_err(|_| EXPIRED)?, "v=0");
+        let mut wait = Request {
+            token: req.token.clone(),
+            action: "wait".into(),
+            ..Default::default()
+        };
+        assert_eq!(preview.request(&wait, &busy)?.state, "connecting");
+        wait.action = "poll".into();
+        wait.ice = vec!["candidate:1 1 UDP 1 192.0.2.1 1234 typ host".into()];
+        preview.request(&wait, &busy)?;
+        assert_eq!(
+            input.try_recv().map_err(|_| EXPIRED)?,
+            format!("!{}\n", wait.ice[0])
+        );
+        wait.ice = vec!["candidate:2\nA".into()];
+        assert!(preview.request(&wait, &busy).is_err());
+        assert!(input.try_recv().is_err());
         assert!(preview.request(&req, &busy).is_err());
         req.answer.clear();
         tx.send(parse_update("live 2 true")).map_err(|_| EXPIRED)?;
@@ -396,6 +598,23 @@ mod tests {
         for file in [view, &pointer, &other] {
             std::fs::write(file, b"test").map_err(|_| "write")?;
         }
+        #[cfg(all(target_os = "linux", feature = "desktop-preview"))]
+        {
+            let mut resume = Preview(None, Some(view.clone()), None);
+            let busy = Arc::default();
+            std::fs::remove_file(&pointer).map_err(|_| "remove")?;
+            let req = Request {
+                action: "resume_interact".into(),
+                token: "phone".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resume.request(&req, &busy).err(),
+                Some("没有可恢复的共享授权")
+            );
+            assert!(view.exists() && !busy.load(Ordering::Acquire));
+            std::fs::write(&pointer, b"test").map_err(|_| "write")?;
+        }
         a.forget()?;
         assert!(!view.exists() && !pointer.exists());
         assert!(other.exists());
@@ -424,6 +643,15 @@ mod tests {
 
     #[test]
     fn preview_rejects_stale_signals_and_bounds_offers() {
+        let now = Instant::now();
+        let entry = (now, String::from("va:va"));
+        assert_eq!(cached_path(Some(&entry), now), Some("va:va"));
+        assert_eq!(
+            cached_path(Some(&entry), now + Duration::from_secs(300)),
+            None
+        );
+        assert!(parse_update("ice candidate:1\nA").is_err());
+        assert!(parse_update("ice invalid").is_err());
         let mut preview = Preview::default();
         let busy = Arc::default();
         for action in ["stop", "answer", "poll"] {

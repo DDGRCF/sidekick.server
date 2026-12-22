@@ -9650,6 +9650,8 @@ pub struct DesktopPreviewRequest {
     pub choose_again: bool,
     /// 字段 `video_profile`（7）。
     pub video_profile: u32,
+    /// 字段 `ice`（8）。
+    pub ice: Vec<String>,
 }
 
 impl DesktopPreviewRequest {
@@ -9692,6 +9694,9 @@ impl DesktopPreviewRequest {
             encode_tag(out, 7, 0);
             encode_varint(out, u64::from(self.video_profile));
         }
+        for item in &self.ice {
+            put_len_field(out, 8, item.as_bytes());
+        }
     }
 
     /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
@@ -9730,6 +9735,10 @@ impl DesktopPreviewRequest {
                     FieldValue::Varint(raw) => out.video_profile = raw as u32,
                     _ => return Err(wrong_wire_type(7, 0, value)),
                 },
+                8 => match value {
+                    FieldValue::Len(bytes) => out.ice.push(decode_string(bytes)?),
+                    _ => return Err(wrong_wire_type(8, 2, value)),
+                },
                 _ => {}
             }
             Ok(())
@@ -9749,6 +9758,8 @@ pub struct DesktopPreviewResponse {
     pub source_count: u32,
     /// 字段 `remembered`（4）。
     pub remembered: bool,
+    /// 字段 `ice`（5）。
+    pub ice: Vec<String>,
 }
 
 impl DesktopPreviewResponse {
@@ -9780,6 +9791,9 @@ impl DesktopPreviewResponse {
             encode_tag(out, 4, 0);
             encode_varint(out, u64::from(self.remembered));
         }
+        for item in &self.ice {
+            put_len_field(out, 5, item.as_bytes());
+        }
     }
 
     /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
@@ -9805,6 +9819,10 @@ impl DesktopPreviewResponse {
                 4 => match value {
                     FieldValue::Varint(raw) => out.remembered = raw != 0,
                     _ => return Err(wrong_wire_type(4, 0, value)),
+                },
+                5 => match value {
+                    FieldValue::Len(bytes) => out.ice.push(decode_string(bytes)?),
+                    _ => return Err(wrong_wire_type(5, 2, value)),
                 },
                 _ => {}
             }

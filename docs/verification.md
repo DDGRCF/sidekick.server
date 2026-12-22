@@ -1,5 +1,25 @@
 # 验证手册
 
+## 2026-12-22　投屏显卡选择
+
+启用 desktop-preview 运行 make verify。对照 /sys/class/drm 下连接器 status、enabled 和所属 card 的 device/vendor，核对 desktop-status 的 display_gpu。使用 --test-pattern --trickle --h264 在本机回环验证选择路径，再通过 SIDEKICK_VIDEO_CACHE 注入其他输出类型的缓存，确认旧缓存失效。禁止记录协商正文。
+
+## 2026-12-22　核显多屏验证
+
+本机安装完整 iHD 驱动后检查 vainfo 和 gst-inspect-1.0 va。合成双屏以 1280×720 或 2560×1440 横屏和 720×1280 竖屏切换，分别指定 va、valp、cuda 和 VP8，逐次确认接收端尺寸变化并检查无 gst_video_frame_copy 断言。另用 GStreamer 合成 1920×1080 的 XB24 DMA-BUF，经 videorate 和 vapostproc 输出 NV12 VA 表面到 vah264enc。此测试不覆盖真实 Portal 和 PipeWire 的缓冲类型。
+
+## 2026-12-22　投屏 v5
+
+启用 desktop-preview 执行 make verify，核对帧 92 和 93 的双向候选、先于 offer 的候选、候选边界、缓存过期与局部单像素变化。合成测试接收端以 --test-pattern --trickle 启动工作进程，按 BUNDLE 的第 0 条媒体线交换 ICE。只记录阶段时间、路径和尺寸，不记录 SDP 或候选。使用 SIDEKICK_TEST_MULTI=1，在横竖两个来源间切换四次，检查尺寸和退出。真机测试须另行确认实际解码器、输入时延、息屏影响、VA 驱动和内存类型。
+
+## 2026-12-22　投屏锁屏提示和重连
+
+断线宽限测试使用注入的 Instant 覆盖短断线、超时、恢复、再次断开和终止。验证仅查看授权不能恢复键鼠模式，恢复不能使用 choose_again，旧连接轮询仍然失败。Android 用虚拟时间验证恢复期限、退避、授权拒绝和循环保护。系统防休眠效果、网络切换和前后台切换需要另行真机验证。
+
+启用 desktop-preview 验证 locked 错误区别于预览结束。Android 测试验证重连保持原模式，只在点按仅查看后关闭键鼠。
+
+运行调试构建的 `target/debug/sidekick-bridge desktop-status`，对照 GNOME GetActive、已连接显示器的 DPMS 与 Portal 运行状态。使用不存在的临时 D-Bus 地址时屏保和 Portal 应返回 unknown。合成测试覆盖双屏关闭、部分开启、属性缺失及无输出。
+
 ## 2026-12-22　按模型查询额度
 
 启用 desktop-preview 执行 make verify。模拟 Pi 四种响应，检查重置时间、使用比例、账号指纹、过期和不支持的登录。检查 OMP 同一快照服务不同会话、同名多账号、缺少用量的账号、未知供应商及迟到响应。Android 全量测试覆盖工具汇总与模型额度隔离、通知隐私和排序。所有样例均为合成数据。

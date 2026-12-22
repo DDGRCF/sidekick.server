@@ -1096,12 +1096,13 @@ message AgentMaintenanceResponse {
 // Connection-local desktop, read-only unless explicitly started with interact. Only signaling traverses the paired channel.
 message DesktopPreviewRequest {
   string token = 1;
-  string action = 2; // start, interact (video, pointer, keyboard and optional clipboard), poll, answer, stop, forget
+  string action = 2; // start, interact, resume, resume_interact, wait, poll, answer, stop, forget
   string answer = 3;
   bool h264 = 4; // Receiver supports H.264 constrained baseline, packetization mode 1.
   uint32 source_index = 5; // poll: 1-based authorized source, 0 keeps the current source.
   bool choose_again = 6; // start/interact: discard remembered selections.
   uint32 video_profile = 7; // live poll only: 0 unchanged, 1 full, 2 balanced, 3 small, 4 thermal.
+  repeated string ice = 8; // Bundled m-line 0, bounded trickle candidates (answer or poll).
 }
 
 message DesktopPreviewResponse {
@@ -1109,4 +1110,5 @@ message DesktopPreviewResponse {
   string offer = 2;
   uint32 source_count = 3;
   bool remembered = 4;
+  repeated string ice = 5; // Bundled m-line 0, delivered incrementally.
 }

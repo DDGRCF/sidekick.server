@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // 从完整帧率的最低档开始，避免首个 RTCP 报告到达前就占满窄链路。
 const START: u32 = 1400;
@@ -18,6 +18,8 @@ const MAX: u32 = 5000;
 struct Feedback {
     sequence: Option<u32>,
     good: u8,
+    clean: u8,
+    proven_rate: u32,
     warmup_done: bool,
     base_rtt: Option<f64>,
     recent: [f64; 4],
@@ -51,6 +53,15 @@ impl Feedback {
         if loss >= 0.01 || queued >= 0.015 || rate >= WARM_TARGET {
             self.warmup_done = true;
         }
+        // 只向曾经无排队接收过的速率快速恢复。新网络尚未证明容量时仍小步探测。
+        if loss == 0.0 && queued < 0.015 {
+            self.clean = self.clean.saturating_add(1);
+            if self.clean >= 2 {
+                self.proven_rate = self.proven_rate.max(rate.min(1650));
+            }
+        } else {
+            self.clean = 0;
+        }
         if loss >= 0.08 || queued >= 0.25 {
             self.good = 0;
             return (rate * 60 / 100).max(MIN);
@@ -67,7 +78,11 @@ impl Feedback {
             }
             if self.good >= 3 {
                 self.good = 0;
-                return (rate + rate / 10 + 50).min(MAX);
+                let normal = (rate + rate / 10 + 50).min(MAX);
+                if self.clean >= 3 && rate < self.proven_rate {
+                    return normal.max((rate + rate / 4 + 80).min(self.proven_rate));
+                }
+                return normal;
             }
         } else {
             self.good = 0;
@@ -77,27 +92,40 @@ impl Feedback {
 }
 
 // 采样不读取本地地址、SDP 或媒体内容。只处理主视频流最近一次接收报告。
-fn report(rtc: &gst::Element) -> Option<(u32, f64, f64)> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let promise = gst::Promise::with_change_func(move |response| {
-        let value = response.ok().flatten().and_then(|stats| {
-            stats.iter().find_map(|(_, value)| {
-                let row = value.get::<gst::Structure>().ok()?;
-                let loss = row.get::<f64>("fraction-lost").ok()?;
-                let rtt = row.get::<f64>("round-trip-time").ok()?;
-                let source = row.get::<gst::Structure>("gst-rtpsource-stats").ok()?;
-                Some((source.get::<u32>("rb-exthighestseq").ok()?, loss, rtt))
-            })
+type Report = (u32, f64, f64);
+struct PendingReport {
+    promise: gst::Promise,
+    reply: mpsc::Receiver<Option<Report>>,
+    since: Instant,
+}
+
+impl PendingReport {
+    fn request(rtc: &gst::Element) -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let promise = gst::Promise::with_change_func(move |response| {
+            let value = response.ok().flatten().and_then(|stats| {
+                stats.iter().find_map(|(_, value)| {
+                    let row = value.get::<gst::Structure>().ok()?;
+                    let loss = row.get::<f64>("fraction-lost").ok()?;
+                    let rtt = row.get::<f64>("round-trip-time").ok()?;
+                    let source = row.get::<gst::Structure>("gst-rtpsource-stats").ok()?;
+                    Some((source.get::<u32>("rb-exthighestseq").ok()?, loss, rtt))
+                })
+            });
+            let _ = tx.try_send(value);
         });
-        let _ = tx.try_send(value);
-    });
-    rtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
-    match rx.recv_timeout(Duration::from_millis(100)) {
-        Ok(sample) => sample,
-        Err(_) => {
-            promise.interrupt();
-            None
+        rtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+        Self {
+            promise,
+            reply: rx,
+            since: Instant::now(),
         }
+    }
+}
+
+impl Drop for PendingReport {
+    fn drop(&mut self) {
+        self.promise.interrupt();
     }
 }
 
@@ -109,6 +137,7 @@ struct Frames {
     pts: Option<u64>,
     scaled: bool,
     sample: Option<[u8; 256]>,
+    hot: usize,
     motion_frames: u16,
     waiting: bool,
     primed: bool,
@@ -192,9 +221,26 @@ impl Frames {
         }
         if let Some(last) = &self.last
             && let Ok(before) = last.peek_memory(0).map_readable()
-            && before.as_slice() == raw
         {
-            return true;
+            let old = before.as_slice();
+            // PipeWire 未提供变化矩形时优先检查上次变化的 4 KiB 区域。
+            // 只有完整比较一致才允许跳帧，避免漏掉细小文字或光标变化。
+            if old.len() == raw.len() {
+                let start = self.hot.min(raw.len());
+                let end = (start + 4096).min(raw.len());
+                if old[start..end] == raw[start..end] {
+                    // 单次扫描，不为定位变化位置再从头比较整帧。
+                    let changed = old
+                        .chunks(4096)
+                        .zip(raw.chunks(4096))
+                        .enumerate()
+                        .find(|(index, (a, b))| index * 4096 != start && a != b);
+                    let Some((index, _)) = changed else {
+                        return true;
+                    };
+                    self.hot = index * 4096;
+                }
+            }
         }
         self.last = Some(buffer.clone());
         false
@@ -289,6 +335,8 @@ pub(super) struct Transport {
     hardware: bool,
     rate: Arc<AtomicU32>,
     feedback: Feedback,
+    pending: Option<PendingReport>,
+    next_report: Instant,
     input: gst::Pad,
     geometry: gst::Element,
     dimensions: (i32, i32),
@@ -335,6 +383,8 @@ impl Transport {
             hardware,
             rate,
             feedback: Feedback::default(),
+            pending: None,
+            next_report: Instant::now(),
             input: gate.static_pad("sink").ok_or("capture format")?,
             dimensions: (1280, 720),
             geometry: pipeline.by_name("geometry").ok_or("video caps")?,
@@ -392,14 +442,34 @@ impl Transport {
         Ok(())
     }
 
-    pub(super) fn update(&mut self, rtc: &gst::Element) -> Option<u32> {
-        // 即使暂时没有接收报告，也按时结束本次画面统计，确保停止滚动后能恢复清晰度。
-        let old = self.rate.load(Ordering::Relaxed);
-        let rate = report(rtc).map_or(old, |(seq, loss, rtt)| {
-            self.feedback.adjust(old, seq, loss, rtt)
-        });
-        let rate = rate.min(self.ceiling.1);
-        self.set_rate(rate);
+    // 最多一个未完成请求，统计超时不阻塞切屏和键鼠控制。
+    pub(super) fn feedback(&mut self, rtc: &gst::Element) {
+        if let Some(pending) = &self.pending {
+            match pending.reply.try_recv() {
+                Ok(Some((seq, loss, rtt))) => {
+                    let old = self.rate.load(Ordering::Relaxed);
+                    let rate = self.feedback.adjust(old, seq, loss, rtt);
+                    self.set_rate(rate.min(self.ceiling.1));
+                }
+                Err(mpsc::TryRecvError::Empty)
+                    if pending.since.elapsed() < Duration::from_millis(800) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+            self.pending = None;
+        }
+        let now = Instant::now();
+        if now >= self.next_report {
+            self.pending = Some(PendingReport::request(rtc));
+            let fast = !self.feedback.warmup_done || self.rate.load(Ordering::Relaxed) < START;
+            self.next_report = now + Duration::from_millis(if fast { 400 } else { 1000 });
+        }
+    }
+
+    pub(super) fn update(&mut self) -> Option<u32> {
+        let rate = self.rate.load(Ordering::Relaxed);
         let motion = {
             let mut state = self.frames.lock().ok()?;
             std::mem::take(&mut state.motion_frames) >= 4
@@ -412,6 +482,11 @@ impl Transport {
     }
 
     // 只在实际捕获尺寸变化后重配，避免拉伸窗口时逐帧重建解码器。
+    pub(super) fn select_source(&mut self, source: &gst::Element) -> Result<()> {
+        self.input = source.static_pad("src").ok_or("capture source")?;
+        Ok(())
+    }
+
     pub(super) fn fit(&mut self) -> Option<()> {
         let input = self.input.current_caps()?;
         let video = input.structure(0)?;
@@ -440,12 +515,20 @@ impl Transport {
     }
 }
 
-pub(super) fn encoding(hardware: bool) -> String {
-    if hardware {
+pub(super) fn encoding(path: VideoPath) -> String {
+    if path != VideoPath::Vp8 {
+        let encoder = if matches!(path, VideoPath::Va | VideoPath::VaLp) {
+            format!(
+                "{} name=encoder rate-control=cbr bitrate={START} key-int-max=60 b-frames=0 target-usage=7",
+                path.element()
+            )
+        } else {
+            format!(
+                "nvh264enc name=encoder preset=p1 tune=ultra-low-latency rc-mode=cbr bitrate={START} gop-size=60 zerolatency=true bframes=0 repeat-sequence-header=true vbv-buffer-size=400"
+            )
+        };
         format!(
-            "nvh264enc name=encoder preset=p1 tune=ultra-low-latency rc-mode=cbr bitrate={START} gop-size=60 zerolatency=true bframes=0 repeat-sequence-header=true vbv-buffer-size=400 \
-          ! video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1150 pt=96 \
-          ! application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000"
+            "{encoder} ! video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1150 pt=96 ! application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000"
         )
     } else {
         format!(
@@ -461,11 +544,59 @@ pub(super) enum VideoPath {
     Vp8,
     Nvenc,
     Cuda,
+    Va,
+    VaLp,
 }
 
 impl VideoPath {
-    pub(super) fn processing(self) -> String {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Nvenc => "nvenc",
+            Self::Va => "va",
+            Self::VaLp => "valp",
+            Self::Vp8 => "vp8",
+        }
+    }
+    fn element(self) -> &'static str {
+        match self {
+            Self::Va => "vah264enc",
+            Self::VaLp => "vah264lpenc",
+            Self::Cuda | Self::Nvenc => "nvh264enc",
+            Self::Vp8 => "vp8enc",
+        }
+    }
+    fn available(self) -> bool {
+        // CUDA 转换元素在 nvcodec 加载驱动后才动态注册。先查询注册表会误判。
+        if matches!(self, Self::Cuda | Self::Nvenc) && gst::Plugin::load_by_name("nvcodec").is_err()
+        {
+            return false;
+        }
+        let has = |name| gst::ElementFactory::find(name).is_some();
+        has(self.element())
+            && match self {
+                Self::Va | Self::VaLp => has("vapostproc"),
+                Self::Cuda => has("cudaconvertscale") && has("cudaupload"),
+                _ => true,
+            }
+    }
+
+    const VA_PROCESS: &'static str = r#"capsfilter caps="video/x-raw(memory:DMABuf),format=DMA_DRM;video/x-raw(memory:DMABuf);video/x-raw(memory:VAMemory);video/x-raw" ! vapostproc add-borders=true"#;
+    // 每个来源使用独立的 VA 导入池，避免复用另一屏的帧尺寸和步幅。
+    // 只用于多屏，单屏仍在同一个处理器内完成导入、缩放和转色。
+    pub(super) fn source_import(self) -> String {
+        match self {
+            Self::Va | Self::VaLp => format!(" ! {}", Self::VA_PROCESS),
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn processing(self, multi: bool) -> String {
         let (scale, format) = match self {
+            Self::Va | Self::VaLp => (
+                if multi { "" } else { Self::VA_PROCESS },
+                "video/x-raw(memory:VAMemory),format=NV12",
+            ),
             Self::Cuda => (
                 "cudaupload ! cudaconvertscale add-borders=true",
                 "video/x-raw(memory:CUDAMemory),format=NV12",
@@ -476,34 +607,117 @@ impl VideoPath {
             ),
             Self::Vp8 => ("videoscale ! videoconvert", "video/x-raw,format=I420"),
         };
+        let join = if scale.is_empty() { "" } else { " ! " };
         format!(
-            r#"{scale} ! capsfilter name=geometry caps="{format},width=1280,height=720,framerate=30/1,pixel-aspect-ratio=1/1""#
+            r#"{scale}{join}capsfilter name=geometry caps="{format},width=1280,height=720,framerate=30/1,pixel-aspect-ratio=1/1""#
         )
     }
 }
 
-// 驱动和插件注册表可能不同步。只用合成画面实测缩放、转色、编码和打包。
-pub(super) fn hardware_path() -> VideoPath {
-    let Ok(_plugin) = gst::Plugin::load_by_name("nvcodec") else {
-        return VideoPath::Vp8;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DisplayGpu {
+    Nvidia,
+    Va,
+    #[default]
+    Unknown,
+}
+
+impl DisplayGpu {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Nvidia => "nvidia",
+            Self::Va => "va",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn paths(self) -> [VideoPath; 4] {
+        use VideoPath::{Cuda, Nvenc, Va, VaLp};
+        match self {
+            Self::Nvidia => [Cuda, Nvenc, Va, VaLp],
+            Self::Va | Self::Unknown => [Va, VaLp, Cuda, Nvenc],
+        }
+    }
+
+    fn cached(self, value: &str) -> Option<VideoPath> {
+        let (owner, path) = value.split_once(':')?;
+        if owner != self.name() {
+            return None;
+        }
+        self.paths()
+            .into_iter()
+            .chain([VideoPath::Vp8])
+            .find(|p| p.name() == path)
+    }
+}
+
+// 息屏时全部输出可能暂时 disabled。只在没有启用输出时参考已连接的接口。
+fn output_owner(outputs: impl IntoIterator<Item = (bool, DisplayGpu)>) -> DisplayGpu {
+    let mut owners = [None; 2];
+    for (enabled, gpu) in outputs {
+        let owner = &mut owners[usize::from(enabled)];
+        *owner = Some(match *owner {
+            Some(previous) if previous != gpu => DisplayGpu::Unknown,
+            _ => gpu,
+        });
+    }
+    owners[1].or(owners[0]).unwrap_or_default()
+}
+
+pub(super) fn display_gpu(root: &std::path::Path) -> DisplayGpu {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return DisplayGpu::Unknown;
     };
-    if gst::ElementFactory::find("nvh264enc").is_none() {
-        return VideoPath::Vp8;
+    output_owner(entries.flatten().take(256).filter_map(|entry| {
+        let name = entry.file_name();
+        let (card, _) = name.to_str()?.split_once('-')?;
+        card.strip_prefix("card")?.parse::<u32>().ok()?;
+        let read = |file| std::fs::read_to_string(entry.path().join(file)).ok();
+        if read("status")?.trim() != "connected" {
+            return None;
+        }
+        let enabled = read("enabled").is_some_and(|v| v.trim() == "enabled");
+        let vendor =
+            std::fs::read_to_string(root.join(card).join("device/vendor")).unwrap_or_default();
+        let gpu = match vendor.trim() {
+            "0x10de" => DisplayGpu::Nvidia,
+            "0x8086" | "0x1002" => DisplayGpu::Va,
+            _ => DisplayGpu::Unknown,
+        };
+        Some((enabled, gpu))
+    }))
+}
+
+// 驱动和插件注册表可能不同步。只用合成画面实测缩放、转色、编码和打包。
+pub(super) fn hardware_path() -> (VideoPath, DisplayGpu) {
+    let gpu = display_gpu(std::path::Path::new("/sys/class/drm"));
+    let paths = gpu.paths();
+    if let Ok(name) = std::env::var("SIDEKICK_VIDEO_PATH")
+        && let Some(path) = paths
+            .into_iter()
+            .chain([VideoPath::Vp8])
+            .find(|p| p.name() == name && p.available())
+    {
+        return (path, gpu);
     }
-    if gst::ElementFactory::find("cudaconvertscale").is_some() && probe(VideoPath::Cuda) {
-        VideoPath::Cuda
-    } else if probe(VideoPath::Nvenc) {
-        VideoPath::Nvenc
-    } else {
-        VideoPath::Vp8
+    if let Ok(value) = std::env::var("SIDEKICK_VIDEO_CACHE")
+        && let Some(path) = gpu.cached(&value)
+        && (path == VideoPath::Vp8 || path.available())
+    {
+        return (path, gpu);
     }
+    let path = paths
+        .into_iter()
+        .find(|p| p.available() && probe(*p))
+        .unwrap_or_default();
+    (path, gpu)
 }
 
 fn probe(path: VideoPath) -> bool {
     let Ok(element) = gst::parse::launch(&format!(
         "videotestsrc num-buffers=1 ! video/x-raw,format=BGRx,width=1600,height=900,framerate=30/1 ! {} ! {} ! fakesink",
-        path.processing(),
-        encoding(true)
+        path.processing(false),
+        encoding(path)
     )) else {
         return false;
     };
@@ -526,6 +740,67 @@ fn probe(path: VideoPath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_owner_controls_encoder_order() {
+        use DisplayGpu::{Nvidia, Unknown, Va};
+        for (outputs, expected) in [
+            (vec![], Unknown),
+            (vec![(false, Nvidia)], Nvidia),
+            (vec![(true, Va), (false, Nvidia)], Va),
+            (vec![(false, Va), (true, Nvidia)], Nvidia),
+            (vec![(true, Nvidia), (true, Nvidia)], Nvidia),
+            (vec![(true, Nvidia), (true, Va)], Unknown),
+            (vec![(true, Unknown), (true, Nvidia)], Unknown),
+        ] {
+            assert_eq!(output_owner(outputs), expected);
+        }
+        assert_eq!(
+            Nvidia.paths(),
+            [
+                VideoPath::Cuda,
+                VideoPath::Nvenc,
+                VideoPath::Va,
+                VideoPath::VaLp
+            ]
+        );
+        assert_eq!(Va.paths()[0], VideoPath::Va);
+        assert_eq!(Unknown.paths(), Va.paths());
+    }
+
+    #[test]
+    fn cache_tracks_output_family_including_software_fallback() {
+        use DisplayGpu::{Nvidia, Unknown, Va};
+        assert_eq!(Nvidia.cached("nvidia:va"), Some(VideoPath::Va));
+        assert_eq!(Va.cached("nvidia:cuda"), None);
+        assert_eq!(Nvidia.cached("va:vp8"), None);
+        assert_eq!(Unknown.cached("unknown:vp8"), Some(VideoPath::Vp8));
+        assert_eq!(Unknown.cached("unknown:invalid"), None);
+    }
+
+    #[test]
+    fn multi_display_import_is_scoped_to_va_sources() {
+        for path in [VideoPath::Va, VideoPath::VaLp] {
+            assert!(path.source_import().contains("vapostproc"));
+            assert!(path.source_import().contains("memory:DMABuf"));
+            assert!(!path.processing(true).contains("vapostproc"));
+            assert!(path.processing(true).contains("memory:VAMemory"));
+        }
+        for path in [VideoPath::Cuda, VideoPath::Nvenc, VideoPath::Vp8] {
+            assert!(path.source_import().is_empty());
+        }
+    }
+
+    #[test]
+    fn va_keeps_scaled_frames_in_video_memory() {
+        for path in [VideoPath::Va, VideoPath::VaLp] {
+            let processing = path.processing(false);
+            assert!(processing.contains("memory:VAMemory"));
+            assert!(processing.contains("memory:DMABuf"));
+            assert!(encoding(path).contains("b-frames=0"));
+            assert!(encoding(path).starts_with(path.element()));
+        }
+    }
+
     #[test]
     fn geometry_preserves_portrait_ultrawide_and_standard_sources() {
         assert_eq!(Size::Full.dimensions(1080, 1920), (720, 1280));
@@ -610,6 +885,28 @@ mod tests {
         assert_eq!(control.adjust(MAX, 7, f64::NAN, 0.0), MAX);
     }
     #[test]
+    fn clean_recovery_is_capped_and_queueing_disables_it() {
+        let mut control = Feedback::default();
+        let mut rate = 1800;
+        for i in 1..=2 {
+            rate = control.adjust(rate, i, 0.0, 0.10);
+        }
+        for i in 3..=7 {
+            rate = control.adjust(rate, i, 0.1, 0.10);
+        }
+        assert_eq!(rate, MIN);
+        for i in 8..=10 {
+            rate = control.adjust(rate, i, 0.0, 0.12);
+        }
+        assert_eq!(rate, 435);
+        for i in 11..=22 {
+            rate = control.adjust(rate, i, 0.0, 0.10);
+        }
+        assert!((1400..=1650).contains(&rate));
+        assert!(control.adjust(rate, 23, 0.08, 0.10) < rate);
+    }
+
+    #[test]
     fn delayed_reports_are_ignored_across_sequence_wrap() {
         let mut control = Feedback::default();
         assert_eq!(control.adjust(START, u32::MAX - 1, 0.0, 0.0), START);
@@ -671,6 +968,12 @@ mod tests {
         let changed = raw_frame(&pixels)?;
         assert!(!frames.duplicate(&changed));
         assert!(frames.duplicate(&changed));
+        pixels[7001] = 1;
+        assert!(!frames.duplicate(&raw_frame(&pixels)?));
+        assert_eq!(frames.hot, 4096);
+        pixels[7002] = 1;
+        assert!(!frames.duplicate(&raw_frame(&pixels)?));
+        assert!(frames.duplicate(&raw_frame(&pixels)?));
         let large = gst::Buffer::with_size(MAX_REFERENCE + 1)?;
         assert!(!frames.inspect(&large, START, false));
         assert!(frames.scaled && frames.last.is_none());

@@ -43,6 +43,7 @@ pub struct RemoteConnection {
     outbox: VecDeque<Frame>,
     last_request: u64,
     preview: super::preview::Preview,
+    preview_wait: Option<(u64, crate::frames::DesktopPreviewRequest, Instant)>,
 }
 
 impl RemoteConnection {
@@ -62,6 +63,7 @@ impl RemoteConnection {
             outbox: VecDeque::new(),
             last_request: 0,
             preview: super::preview::Preview::default(),
+            preview_wait: None,
         }
     }
 
@@ -95,18 +97,10 @@ impl RemoteConnection {
             ));
         }
         match body {
-            FrameBody::DesktopPreview(req) => Some(
-                match self.preview.request(req, &self.handler.preview_busy) {
-                    Ok(res) => super::reply_frame(
-                        request.id,
-                        self.handler.next_event_id(),
-                        FrameBody::DesktopPreviewResp(res),
-                    ),
-                    Err(reason) => self
-                        .handler
-                        .error(request.id, ErrorCode::Unavailable, reason),
-                },
-            ),
+            FrameBody::DesktopPreview(req) => {
+                self.preview.2 = self.handler.dispatcher().map(|d| d.ready.clone());
+                self.preview_reply(request.id, req, true)
+            }
             FrameBody::Subscribe(subscribe) => {
                 let reply_to = request.id;
                 let plan = crate::bridge::remote_logic::plan_subscribe(&subscribe.streams);
@@ -189,6 +183,40 @@ impl RemoteConnection {
     /// 读循环把分发器结果放回本连接的出站队列。
     pub fn push_response(&mut self, frame: Frame) {
         self.outbox.push_back(frame);
+    }
+
+    pub(crate) fn preview_deadline(&self) -> Option<Instant> {
+        self.preview_wait.as_ref().map(|v| v.2)
+    }
+
+    // 每个连接仅保留一次等待，不占用分发线程。工作进程通知或截止时间唤醒。
+    fn preview_reply(
+        &mut self,
+        id: u64,
+        req: &crate::frames::DesktopPreviewRequest,
+        defer: bool,
+    ) -> Option<Frame> {
+        Some(
+            match self.preview.request(req, &self.handler.preview_busy) {
+                Ok(res)
+                    if defer
+                        && req.action == "wait"
+                        && res.ice.is_empty()
+                        && matches!(res.state.as_str(), "waiting" | "connecting")
+                        && self.preview_wait.is_none() =>
+                {
+                    self.preview_wait =
+                        Some((id, req.clone(), Instant::now() + Duration::from_secs(3)));
+                    return None;
+                }
+                Ok(res) => super::reply_frame(
+                    id,
+                    self.handler.next_event_id(),
+                    FrameBody::DesktopPreviewResp(res),
+                ),
+                Err(reason) => self.handler.error(id, ErrorCode::Unavailable, reason),
+            },
+        )
     }
 
     pub(crate) fn samples_terminal(&self) -> bool {
@@ -307,6 +335,13 @@ impl RemoteConnection {
 
     /// 从已安装订阅中公平轮询下一条事件；超时返回 `None`。
     pub fn next_event(&mut self, timeout: Duration) -> Result<Option<Frame>, &'static str> {
+        if self
+            .preview_deadline()
+            .is_some_and(|end| self.preview.changed() || Instant::now() >= end)
+            && let Some((id, req, _)) = self.preview_wait.take()
+        {
+            return Ok(self.preview_reply(id, &req, false));
+        }
         if let Some(frame) = self.outbox.pop_front() {
             return Ok(Some(frame));
         }

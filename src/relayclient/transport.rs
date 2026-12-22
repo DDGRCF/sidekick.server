@@ -193,6 +193,9 @@ impl RelayClient {
             if let Some(deadline) = dispatcher.deadline() {
                 next = next.min(deadline)
             }
+            if let Some(deadline) = router.preview_deadline() {
+                next = next.min(deadline);
+            }
             if router.samples_terminal() {
                 next = next.min(now + Duration::from_millis(40))
             }

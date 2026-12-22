@@ -26,6 +26,10 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(all(target_os = "linux", feature = "desktop-preview"))]
+    if args.as_slice() == ["desktop-status"] {
+        return desktop::status();
+    }
+    #[cfg(all(target_os = "linux", feature = "desktop-preview"))]
     if args.first().is_some_and(|s| s == "desktop-preview-worker") {
         return desktop::run(
             args.iter().any(|s| s == "--test-pattern"),

@@ -337,7 +337,7 @@ impl SessionBackend for BridgeService {
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
         if cfg!(all(target_os = "linux", feature = "desktop-preview")) {
-            capabilities.push("desktop_preview_v4".into());
+            capabilities.push("desktop_preview_v5".into());
         }
         if executable_available(self.mux.binary_path()) && executable_available("setsid") {
             capabilities.push(crate::bridge::service_flow::NATIVE_PTY_CAPABILITY.to_owned());

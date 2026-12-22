@@ -1,5 +1,35 @@
 # 进度与交接
 
+## 2026-12-22　投屏显卡识别
+
+基线 8fba591 加本地 v5。先记录固定顺序缺少输出识别的回归测试失败，按 DRM 输出类型选编码顺序并隔离缓存。启用 desktop-preview 的 make verify 通过 781 项。本机息屏识别为 va，独立工作进程约 202 ms 生成 offer，前后独显均为 suspended。Chromium 合成回环自动选择 VA，注入 nvidia:cuda 旧缓存后仍选 VA，同类 va:valp 命中。回环首轮约 1.8 秒，复测 323 至 393 ms，首轮差异原因未确定。未验证 NVIDIA 直连显示器或真实手机，未部署。记录在 /tmp/sk-gpu.UErLzOeP。
+
+## 2026-12-22　核显多屏验证
+
+基线 8fba591 加本地 v5 改动。Fedora 43 的 Intel iHD 26.1.5 驱动已生效。合成横竖屏切换复现 VA 导入错误并冻结，按源隔离后 VA 和低功耗 VA 各 24 次、CUDA 和 VP8 各 12 次通过。启用 desktop-preview 的 make verify 通过 779 项。合成 DMA-BUF 至 VA 编码路径通过。固定 2560×1440 运动源输出 720p 时，三轮首帧中位数分别为自动选择 370 ms、指定 VA 337 ms、指定低功耗 VA 307 ms、指定 CUDA 1693 ms。未使用真实桌面和手机，未部署。记录在 /tmp/sk-va.cGEFhLBG。
+
+## 2026-12-22　投屏 v5 性能
+
+基线 Bridge 8fba591、Android 25a460b 加本地轻量投屏恢复改动。先复现旧协议缺少 ICE 字段。修正 NV 插件动态注册顺序以及合成多屏的自适应测试源尺寸。启用 desktop-preview 的 make verify 通过 778 项，Android 离线全量 526 项通过并构建 Debug APK。双端协议已同步，需要同时升级，未部署。
+
+同机 Chromium 回环，合成画面 CUDA H.264。每组交替三轮，从启动工作进程至 video.currentTime 首次大于 0 的毫秒数为原版 2232、2142、2167，新版未缓存 2132、2063、2123，新版按已验证路径启动 1722、1729、1646。缓存命中组通过环境变量复现父进程传参。这些数据不含真实手机、Portal 授权和中继延迟。VP8 和 CUDA 均通过键鼠通道协商及四次横竖屏切换。随机丢包初测 20 秒内未恢复全分辨率，增加向已验证速率的受限回升后再次观察到恢复 720p。随机样本不足以推算改善比例。
+
+本机没有注册 VA H.264 编码和 vapostproc，未实测 VA 和 DMA-BUF 导入。未实测 Android 设备解码延迟、功耗及真实多屏暂停后的资源变化。验证目录 /tmp/skperf.4n2iQUqp。
+
+## 2026-12-22　轻量投屏恢复
+
+基线 Bridge 8fba591、Android 25a460b 加上述版本之后的本地修复。临时断线首次验证发现旧 poll 被当作正常中断应答，恢复拒绝语义后启用 desktop-preview 的 make verify 通过 776 项。Android 离线全量 524 项通过。合成视频 VP8 和 CUDA H.264 均在本地 Chromium 收到 1280 × 720 并在 EOF 后退出，独立关闭接收端也收到了 interrupted。8 秒仅指 WebRTC 已报告断线之后的宽限，非端到端时限。
+
+未使用真实配对连接、屏幕内容或电源策略验证。未部署。新版自动恢复需同步更新 Bridge 与 Android，系统锁屏后仍需解锁。
+
+## 2026-12-22　投屏锁屏提示和重连
+
+基线 8fba591。合成 locked 状态曾被报告为预览结束。工作进程现在先检查 GNOME 屏保状态，锁屏时返回解锁提示。Portal 启动成功后在打开视频源前保存轮换令牌。未调整锁屏时间或部署。
+
+内置只读 desktop-status 在 Fedora 43 / GNOME 49 Wayland 上返回 screensaver=active display_power=off portal=active。logind 另行确认已锁屏。内屏和 HDMI 的 DPMS 均为 Off。当前用户不能直接写入虚拟输入设备。未测试真实捕获、虚拟输入或解锁。现有 Portal 无法保证锁屏接回原会话，独立远程登录不满足原桌面要求。未安装其他服务。
+
+启用 desktop-preview 的 make verify 通过 774 项，Android 离线全量 520 项通过，Debug APK 构建成功。未做真机投屏验证。
+
 ## 2026-12-22　模型额度和 Android 常驻通知
 
 Bridge 以 1a55243 加当前投屏工作树为基线，Android 基线 cbb9e62。回归测试先复现 OMP 切换供应商后仍保留旧套餐。修复后按模型和来源隔离 Pi 与 OMP 额度，Pi 仅查当前 OAuth 供应商，OMP 从一份脱敏报告建立索引。Android 禁止用工具汇总回填会话，通知按优先级展示会话标题和动作。

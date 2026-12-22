@@ -1200,6 +1200,7 @@ fn desktop_preview_signals_round_trip() -> TResult {
     for body in [
         FrameBody::DesktopPreview(DesktopPreviewRequest {
             token: "preview-1".into(),
+            ice: vec!["candidate:1 1 UDP 1 192.0.2.1 1234 typ host".into()],
             video_profile: 3,
             source_index: 2,
             choose_again: true,
@@ -1208,6 +1209,7 @@ fn desktop_preview_signals_round_trip() -> TResult {
             answer: "v=0".into(),
         }),
         FrameBody::DesktopPreviewResp(DesktopPreviewResponse {
+            ice: vec!["candidate:2 1 UDP 1 192.0.2.2 1234 typ host".into()],
             state: "offer".into(),
             offer: "v=0".into(),
             source_count: 3,
