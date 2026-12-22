@@ -90,6 +90,8 @@ message Frame {
     ClearAgentDefaultRequest clear_agent_default = 89;
     AgentMaintenanceRequest agent_maintenance = 90;
     AgentMaintenanceResponse agent_maintenance_resp = 91;
+    DesktopPreviewRequest desktop_preview = 92;
+    DesktopPreviewResponse desktop_preview_resp = 93;
   }
 }
 
@@ -1089,4 +1091,22 @@ message AgentMaintenanceResponse {
   string latest_version = 2;
   bool update_available = 3;
   Session session = 4;
+}
+
+// Connection-local desktop, read-only unless explicitly started with interact. Only signaling traverses the paired channel.
+message DesktopPreviewRequest {
+  string token = 1;
+  string action = 2; // start, interact (video, pointer, keyboard and optional clipboard), poll, answer, stop, forget
+  string answer = 3;
+  bool h264 = 4; // Receiver supports H.264 constrained baseline, packetization mode 1.
+  uint32 source_index = 5; // poll: 1-based authorized source, 0 keeps the current source.
+  bool choose_again = 6; // start/interact: discard remembered selections.
+  uint32 video_profile = 7; // live poll only: 0 unchanged, 1 full, 2 balanced, 3 small, 4 thermal.
+}
+
+message DesktopPreviewResponse {
+  string state = 1; // busy, waiting, offer, connecting, live, stopped
+  string offer = 2;
+  uint32 source_count = 3;
+  bool remembered = 4;
 }

@@ -1112,6 +1112,10 @@ pub enum FrameBody {
     AgentMaintenance(AgentMaintenanceRequest),
     /// 字段 `agent_maintenance_resp`（91）。
     AgentMaintenanceResp(AgentMaintenanceResponse),
+    /// 字段 `desktop_preview`（92）。
+    DesktopPreview(DesktopPreviewRequest),
+    /// 字段 `desktop_preview_resp`（93）。
+    DesktopPreviewResp(DesktopPreviewResponse),
 }
 
 impl FrameBody {
@@ -1177,6 +1181,8 @@ impl FrameBody {
             Self::ClearAgentDefault(_) => 89,
             Self::AgentMaintenance(_) => 90,
             Self::AgentMaintenanceResp(_) => 91,
+            Self::DesktopPreview(_) => 92,
+            Self::DesktopPreviewResp(_) => 93,
         }
     }
 }
@@ -1299,6 +1305,10 @@ impl Frame {
                 FrameBody::AgentMaintenanceResp(value) => {
                     out.nested(91, |child| value.encode_to(child))
                 }
+                FrameBody::DesktopPreview(value) => out.nested(92, |child| value.encode_to(child)),
+                FrameBody::DesktopPreviewResp(value) => {
+                    out.nested(93, |child| value.encode_to(child))
+                }
             }
         }
     }
@@ -1311,7 +1321,7 @@ impl Frame {
         let mut out = Self::default();
         decode_fields(bytes, |field_number, value| {
             if out.body.is_some()
-                && matches!(field_number, 10..=12 | 20..=25 | 30..=32 | 40..=44 | 50..=91)
+                && matches!(field_number, 10..=12 | 20..=25 | 30..=32 | 40..=44 | 50..=93)
             {
                 return Err(CodecError::DuplicateChoice);
             }
@@ -1733,6 +1743,22 @@ impl Frame {
                         ))
                     }
                     _ => return Err(wrong_wire_type(91, 2, value)),
+                },
+                92 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.body = Some(FrameBody::DesktopPreview(DesktopPreviewRequest::decode(
+                            bytes,
+                        )?))
+                    }
+                    _ => return Err(wrong_wire_type(92, 2, value)),
+                },
+                93 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.body = Some(FrameBody::DesktopPreviewResp(
+                            DesktopPreviewResponse::decode(bytes)?,
+                        ))
+                    }
+                    _ => return Err(wrong_wire_type(93, 2, value)),
                 },
                 _ => {}
             }
@@ -9598,6 +9624,187 @@ impl AgentMaintenanceResponse {
                 4 => match value {
                     FieldValue::Len(bytes) => out.session = Some(Box::new(Session::decode(bytes)?)),
                     _ => return Err(wrong_wire_type(4, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `DesktopPreviewRequest`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DesktopPreviewRequest {
+    /// 字段 `token`（1）。
+    pub token: String,
+    /// 字段 `action`（2）。
+    pub action: String,
+    /// 字段 `answer`（3）。
+    pub answer: String,
+    /// 字段 `h264`（4）。
+    pub h264: bool,
+    /// 字段 `source_index`（5）。
+    pub source_index: u32,
+    /// 字段 `choose_again`（6）。
+    pub choose_again: bool,
+    /// 字段 `video_profile`（7）。
+    pub video_profile: u32,
+}
+
+impl DesktopPreviewRequest {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        if !self.token.is_empty() {
+            put_len_field(out, 1, self.token.as_bytes());
+        }
+        if !self.action.is_empty() {
+            put_len_field(out, 2, self.action.as_bytes());
+        }
+        if !self.answer.is_empty() {
+            put_len_field(out, 3, self.answer.as_bytes());
+        }
+        if self.h264 {
+            encode_tag(out, 4, 0);
+            encode_varint(out, u64::from(self.h264));
+        }
+        if self.source_index != 0 {
+            encode_tag(out, 5, 0);
+            encode_varint(out, u64::from(self.source_index));
+        }
+        if self.choose_again {
+            encode_tag(out, 6, 0);
+            encode_varint(out, u64::from(self.choose_again));
+        }
+        if self.video_profile != 0 {
+            encode_tag(out, 7, 0);
+            encode_varint(out, u64::from(self.video_profile));
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.token = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.action = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Len(bytes) => out.answer = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(3, 2, value)),
+                },
+                4 => match value {
+                    FieldValue::Varint(raw) => out.h264 = raw != 0,
+                    _ => return Err(wrong_wire_type(4, 0, value)),
+                },
+                5 => match value {
+                    FieldValue::Varint(raw) => out.source_index = raw as u32,
+                    _ => return Err(wrong_wire_type(5, 0, value)),
+                },
+                6 => match value {
+                    FieldValue::Varint(raw) => out.choose_again = raw != 0,
+                    _ => return Err(wrong_wire_type(6, 0, value)),
+                },
+                7 => match value {
+                    FieldValue::Varint(raw) => out.video_profile = raw as u32,
+                    _ => return Err(wrong_wire_type(7, 0, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `DesktopPreviewResponse`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DesktopPreviewResponse {
+    /// 字段 `state`（1）。
+    pub state: String,
+    /// 字段 `offer`（2）。
+    pub offer: String,
+    /// 字段 `source_count`（3）。
+    pub source_count: u32,
+    /// 字段 `remembered`（4）。
+    pub remembered: bool,
+}
+
+impl DesktopPreviewResponse {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        if !self.state.is_empty() {
+            put_len_field(out, 1, self.state.as_bytes());
+        }
+        if !self.offer.is_empty() {
+            put_len_field(out, 2, self.offer.as_bytes());
+        }
+        if self.source_count != 0 {
+            encode_tag(out, 3, 0);
+            encode_varint(out, u64::from(self.source_count));
+        }
+        if self.remembered {
+            encode_tag(out, 4, 0);
+            encode_varint(out, u64::from(self.remembered));
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.state = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.offer = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Varint(raw) => out.source_count = raw as u32,
+                    _ => return Err(wrong_wire_type(3, 0, value)),
+                },
+                4 => match value {
+                    FieldValue::Varint(raw) => out.remembered = raw != 0,
+                    _ => return Err(wrong_wire_type(4, 0, value)),
                 },
                 _ => {}
             }

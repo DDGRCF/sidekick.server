@@ -173,32 +173,60 @@ impl PiDriver {
             Some("assistant") => {}
             _ => return Vec::new(),
         }
-        if let Some(error) = message
-            .get("errorMessage")
-            .and_then(Value::as_str)
-            .filter(|error| !error.trim().is_empty())
-        {
-            return vec![
-                DriverEvent::Draft(self.draft(false)),
-                DriverEvent::Error(format!("[Pi 错误] {}", error.trim())),
-            ];
-        }
+        let error = message["errorMessage"].as_str().unwrap_or_default().trim();
+        let reason = message["stopReason"].as_str().unwrap_or_default();
+        let aborted = reason == "aborted" || error.eq_ignore_ascii_case("aborted");
+        let failed = aborted || reason == "error" || !error.is_empty();
         let mut parts = parse_parts(message.get("content"));
-        crate::pi_text::normalize(&mut parts);
-        if parts.is_empty() {
-            return vec![DriverEvent::Draft(self.draft(false))];
+        if failed && parts.is_empty() && !self.text.trim().is_empty() {
+            parts.push(Part::Text(TextPart {
+                text: std::mem::take(&mut self.text),
+            }));
         }
-        let id = message.get("id").and_then(Value::as_str).unwrap_or("");
-        vec![
-            DriverEvent::Draft(self.draft(false)),
-            DriverEvent::Message(Box::new(Message {
-                id: id.to_owned(),
+        crate::pi_text::normalize(&mut parts);
+        let mut events = vec![DriverEvent::Draft(self.draft(false))];
+        if !parts.is_empty() {
+            events.push(DriverEvent::Message(Box::new(Message {
+                id: message["id"].as_str().unwrap_or_default().to_owned(),
                 role: Role::Assistant,
                 parts,
                 model: self.model.clone(),
                 ..Default::default()
-            })),
-        ]
+            })));
+        }
+        // Pi 仍可自动重试，整轮忙闲由 agent_end 决定。Error 会终止读循环。
+        if failed {
+            events.push(Self::turn_notice(aborted, error));
+        }
+        events
+    }
+
+    fn turn_notice(aborted: bool, error: &str) -> DriverEvent {
+        let notice = crate::frames::SystemEventPart {
+            kind: if aborted {
+                "turn_aborted"
+            } else {
+                "turn_error"
+            }
+            .into(),
+            title: if aborted {
+                "本轮已中止"
+            } else {
+                "本次请求失败"
+            }
+            .into(),
+            detail: if aborted {
+                String::new()
+            } else {
+                error.chars().take(512).collect()
+            },
+            is_error: !aborted,
+        };
+        DriverEvent::Message(Box::new(Message {
+            role: Role::System,
+            parts: vec![Part::SystemEvent(notice)],
+            ..Default::default()
+        }))
     }
 
     fn on_ui(&mut self, line: &Value, now_ms: i64) -> Vec<DriverEvent> {
@@ -394,7 +422,7 @@ impl Driver for PiDriver {
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown error");
-                vec![DriverEvent::Error(format!("[Pi 错误] {error}"))]
+                vec![Self::turn_notice(false, error)]
             }
             _ => Vec::new(),
         }

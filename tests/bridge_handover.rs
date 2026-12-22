@@ -63,7 +63,7 @@ fn request(source: &str, target_tool: &str) -> HandoverSessionRequest {
         target_session_id: String::new(),
         cwd: String::new(),
         handover_note: "继续这个任务".to_owned(),
-        include_context: true,
+        include_context: false,
     }
 }
 
@@ -125,4 +125,43 @@ fn handover_rejects_disabled_target_tool() -> TResult {
     }
     let _ = std::fs::remove_dir_all(&fixture.base);
     Ok(())
+}
+
+#[test]
+fn empty_handover_is_rejected_before_starting_a_target() -> TResult {
+    let fixture = fixture()?;
+    // 即使选择未启用的工具，也应先发现无内容，不能先启动一个空会话。
+    let mut empty = request(&fixture.sid, "devin");
+    empty.handover_note.clear();
+    empty.include_context = false;
+    match fixture.service.handover_session(&empty) {
+        Err(error) => assert_eq!(error.code(), ErrorCode::InvalidArgument),
+        Ok(_) => return Err("空交接不能创建新会话".into()),
+    }
+    std::fs::remove_dir_all(&fixture.base)?;
+    Ok(())
+}
+
+#[test]
+fn recent_context_keeps_newest_text_within_budget() {
+    use sidekick_core::bridge::handover::{
+        MAX_HANDOVER_CONTEXT_BYTES, collect_context_from_messages,
+    };
+    use sidekick_core::frames::{Message, Part, Role, TextPart};
+    let mut messages: Vec<_> = (0..6)
+        .map(|i| Message {
+            role: Role::User,
+            parts: vec![Part::Text(TextPart {
+                text: format!("turn-{i} {}", "进度".repeat(150)),
+            })],
+            ..Default::default()
+        })
+        .collect();
+    messages.extend(vec![Message::default(); 6]);
+    let context = collect_context_from_messages(&messages);
+    assert!(
+        context.contains("turn-5"),
+        "末尾无正文的事件不应挤掉最新消息"
+    );
+    assert!(context.len() <= MAX_HANDOVER_CONTEXT_BYTES);
 }

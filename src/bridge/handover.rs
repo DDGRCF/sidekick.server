@@ -167,33 +167,47 @@ pub fn write_agent_reference(
 
 /// 从结构化消息里收集最近几轮上下文（空返回空串）。
 pub fn collect_context_from_messages(messages: &[Message]) -> String {
-    let start = messages.len().saturating_sub(MAX_HANDOVER_TURNS);
-    let mut turns: Vec<String> = Vec::new();
-    for message in &messages[start..] {
-        let mut texts: Vec<&str> = Vec::new();
+    let mut turns = Vec::new();
+    let mut remaining = MAX_HANDOVER_CONTEXT_BYTES;
+    for message in messages.iter().rev() {
+        let role = match message.role {
+            Role::User => "USER",
+            Role::Assistant => "ASSISTANT",
+            _ => continue,
+        };
+        let mut body = String::new();
         for part in &message.parts {
             if let Part::Text(text) = part {
-                let trimmed = text.text.trim();
-                if !trimmed.is_empty() {
-                    texts.push(trimmed);
+                let text = text.text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                let room = MAX_HANDOVER_TURN_BYTES.saturating_sub(body.len());
+                body.push_str(&text[..text.floor_char_boundary(room.min(text.len()))]);
+                if text.len() > room || body.len() >= MAX_HANDOVER_TURN_BYTES {
+                    break;
                 }
             }
         }
-        if texts.is_empty() {
+        if body.is_empty() {
             continue;
         }
-        let role = if message.role == Role::User {
-            "USER"
-        } else {
-            "ASSISTANT"
-        };
-        let body = truncate_utf8(&texts.join("\n"), MAX_HANDOVER_TURN_BYTES);
-        turns.push(format!("[{role}] {body}"));
+        let turn = format!("[{role}] {body}");
+        let cost = turn.len() + if turns.is_empty() { 0 } else { 2 };
+        if cost > remaining {
+            break;
+        }
+        turns.push(turn);
+        remaining -= cost;
+        if turns.len() == MAX_HANDOVER_TURNS {
+            break;
+        }
     }
-    if turns.is_empty() {
-        return String::new();
-    }
-    truncate_utf8(&turns.join("\n\n"), MAX_HANDOVER_CONTEXT_BYTES)
+    turns.reverse();
+    turns.join("\n\n")
 }
 
 /// 从终端捕获里收集上下文：剥 ANSI、去空行、保留最后 20 行、按上限截尾。
@@ -214,7 +228,7 @@ pub fn collect_context_from_capture(capture: &str) -> String {
     }
     let joined = lines.join("\n");
     if joined.len() > MAX_HANDOVER_CONTEXT_BYTES {
-        return tail_utf8(&joined, MAX_HANDOVER_CONTEXT_BYTES);
+        return tail_utf8(&joined, MAX_HANDOVER_CONTEXT_BYTES - "…\n".len());
     }
     joined
 }

@@ -671,3 +671,36 @@ fn switch_to_terminal_frame_reaches_backend() -> TResult {
     assert!(calls.iter().any(|call| call == "switch_terminal:s1"));
     Ok(())
 }
+
+#[test]
+fn desktop_poll_requires_hello_and_never_restarts_a_capture() -> TResult {
+    let handler = Arc::new(RemoteHandler::new(
+        "test",
+        Arc::new(RuntimeBackend::default()),
+    ));
+    let mut conn = RemoteConnection::new(handler.clone(), "peer");
+    let poll = |id| {
+        frame(
+            id,
+            FrameBody::DesktopPreview(sidekick_core::frames::DesktopPreviewRequest {
+                token: "stale".into(),
+                action: "poll".into(),
+                ..Default::default()
+            }),
+        )
+    };
+    let FrameBody::Error(before) = body_of(conn.process_request(poll(1)))? else {
+        return Err("未握手应拒绝".into());
+    };
+    assert_eq!(
+        before.code,
+        sidekick_core::frames::ErrorCode::InvalidArgument
+    );
+    let mut next = RemoteConnection::new(handler, "peer");
+    assert!(next.process_request(hello()).is_some());
+    let FrameBody::Error(after) = body_of(next.process_request(poll(2)))? else {
+        return Err("重连后不得恢复预览".into());
+    };
+    assert_eq!(after.code, sidekick_core::frames::ErrorCode::Unavailable);
+    Ok(())
+}

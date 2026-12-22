@@ -9,6 +9,11 @@ impl CodexDriver {
         events: &mut Vec<DriverEvent>,
     ) {
         let item = params.get("item").unwrap_or(&Value::Null);
+        // 手动压缩已由会话系统事件展示，只有匹配的回合终态能结束它。
+        // 自动压缩没有这条分隔线，保留原生进度。
+        if self.compacting && item["type"] == "contextCompaction" {
+            return;
+        }
         if item["type"] == "subAgentActivity" {
             // These are snapshots of a child, not a new main-thread tool execution.
             if method == "item/completed" {

@@ -496,6 +496,16 @@ fn compact_command_waits_for_native_completion() -> TResult {
     };
     session.send_prompt("one")?;
     notify("turn/started", "thr-new", "c");
+    for method in ["item/started", "item/completed"] {
+        let item = serde_json::json!({"method":method,"params":{
+            "threadId":"thr-new","turnId":"c","item":{"type":"contextCompaction","id":"native-c"}
+        }});
+        let events = agent.with_driver(|d| d.on_json(item, 0));
+        assert!(
+            events.is_empty(),
+            "手动压缩已有进度行，不能再产生工具或草稿"
+        );
+    }
     notify("thread/compacted", "thr-new", "c");
     notify("turn/completed", "other", "c");
     notify("turn/completed", "thr-new", "stale");
@@ -523,6 +533,18 @@ fn compact_command_waits_for_native_completion() -> TResult {
     assert_eq!(agent.session().messages(0, 0).len(), 3);
     session.close("done");
     Ok(())
+}
+
+#[test]
+fn automatic_compaction_remains_visible_without_manual_progress() {
+    let mut driver = driver();
+    let start = serde_json::json!({"method":"item/started","params":{
+        "threadId":"thr-1","item":{"type":"contextCompaction","id":"auto"}
+    }});
+    let events = driver.on_json(start, 0);
+    assert!(events.iter().any(|event| matches!(event,
+        DriverEvent::Message(msg) if matches!(&msg.parts[0], Part::ToolCall(call) if call.name == "contextCompaction")
+    )));
 }
 
 #[test]

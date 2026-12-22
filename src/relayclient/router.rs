@@ -70,8 +70,11 @@ impl Router {
                 if outcome.event == SessionEvent::Connected {
                     let reply = outcome.reply.ok_or_else(invalid)?;
                     write(ws, Message::Binary([prefix, &reply].concat().into())).await?;
-                    self.active
-                        .insert(id.clone(), RemoteConnection::new(self.handler.clone(), id));
+                    let mut connection = RemoteConnection::new(self.handler.clone(), id.clone());
+                    if let (Some(path), Some(pin)) = (self.peers.path(), self.peers.get(&id)) {
+                        connection.bind_preview(path, &id, &pin);
+                    }
+                    self.active.insert(id, connection);
                 }
             }
             Some(PACKET_TRANSPORT) => match self.manager.handle_transport(&id, packet) {

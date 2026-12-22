@@ -604,3 +604,53 @@ fn delegated_tools_wait_for_execution_end() {
     );
     assert!(end.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(&m.parts[..],[Part::ToolResult(r)] if r.call_id=="a"&&r.is_error))));
 }
+
+#[test]
+fn pi_turn_errors_keep_reader_alive_until_eof() -> TResult {
+    use sidekick_core::frames::Part;
+    let (reader, mut writer) = std::io::pipe()?;
+    let (sender, _rx) = std::sync::mpsc::channel();
+    let session = PiSession::start(
+        launch(),
+        Box::new(ChannelChild { sender }),
+        Box::new(std::io::BufReader::new(reader)),
+        Duration::from_millis(50),
+    );
+    let state = session.agent().session();
+    for line in [
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","stopReason":"aborted","errorMessage":"Aborted","content":[{"type":"text","text":"partial"}]}}"#,
+        r#"{"type":"agent_end"}"#,
+        r#"{"type":"response","command":"prompt","success":false,"error":"busy"}"#,
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","errorMessage":"timeout"}}"#,
+        r#"{"type":"agent_end"}"#,
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"next"}]}}"#,
+        r#"{"type":"agent_end"}"#,
+    ] {
+        writeln!(writer, "{line}")?;
+    }
+    assert!(wait_for(|| state.is_closed()
+        || state.messages(0, 10).iter().any(
+            |m| matches!(&m.parts[..], [Part::Text(t)] if t.text == "next")
+        )));
+    assert!(!state.is_closed(), "单轮错误不应关闭 Pi 会话");
+    assert!(wait_for(|| !state.config().is_running));
+    let messages = state.messages(0, 10);
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(&m.parts[..], [Part::Text(t)] if t.text == "partial"))
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| matches!(&m.parts[..], [Part::SystemEvent(e)] if e.is_error))
+            .count(),
+        2
+    );
+    drop(writer);
+    assert!(wait_for(|| state.is_closed()), "真实 EOF 应关闭会话");
+    Ok(())
+}

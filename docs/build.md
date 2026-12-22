@@ -66,3 +66,11 @@ wait "$job"
 - `make docs` 因此不进入 systemd-run guard，只保留 `MemAvailable >= 3 GiB` 的前置检查。文档构建不执行项目代码，也不影响产物。
 - 其余阶段（fmt/check/lint/test/生成器）继续受 `MemoryHigh=1G`、`MemoryMax=1536M`、`CPUQuota=100%` 约束。
 - 这是已知技术债：拆分 `src/frames.rs`（约 8600 行生成代码）到独立 crate 可降低单次 rustdoc 峰值，届时可让 docs 回到 guard 内。拆 crate 前不要提高 scope 上限，也不要跳过文档阶段。
+
+## Linux 桌面预览（可选）
+
+在 Fedora 上编译时需要 glib2-devel、gstreamer1-devel、gstreamer1-plugins-base-devel、gstreamer1-plugins-bad-free-devel。运行时需要用户图形会话中的 XDG Desktop Portal 与 ScreenCast 后端、PipeWire、pipewire-gstreamer、gstreamer1-plugins-base、gstreamer1-plugins-good、gstreamer1-plugins-bad-free 和 libnice-gstreamer1。使用包含 gstreamer1-plugins-bad-free-libs 的新版 deploy/Dockerfile.tests 镜像做隔离验证。
+
+在 server 目录执行 `DESKTOP_PREVIEW=1 make verify`，根目录执行 `DESKTOP_PREVIEW=1 ./scripts/update bridge --build-only`。未设变量时保留无图形库的原构建。启用后只有 sidekick-bridge 使用媒体库，不需要第二个守护进程。编译功能不会自动共享。键鼠控制另需桌面环境提供 RemoteDesktop 的 KEYBOARD、POINTER 权限、嵌入指针的 ScreenCast 模式和 GStreamer sctpenc、sctpdec。首次在电脑上选择 1 到 4 个共享来源。桌面环境决定可选数量及是否允许记住授权。仅测试时可以手动运行 `target/debug/sidekick-bridge desktop-preview-worker --test-pattern`，保持标准输入打开，读取一行 JSON 字符串 offer，再写入一行 JSON 字符串 answer。关闭输入终止。
+
+手机支持 H.264 且 GStreamer 能用 nvh264enc 完成实际编码时优先使用 NVENC。若系统提供 cudaupload、cudaconvertscale 和可用的 CUDA 运行库，将先实测合成帧的显存缩放、转色和编码。失败时改用 CPU 缩放搭配 NVENC。可用 `gst-inspect-1.0 nvh264enc` 查看本机插件，缺少插件时自动走 VP8，不要求安装 NVIDIA 驱动。调试命令在 --test-pattern 后加 --h264 可探测并验证硬编。

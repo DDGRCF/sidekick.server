@@ -1194,3 +1194,28 @@ fn history_relationship_fields_roundtrip() -> TResult {
     }
     Ok(())
 }
+
+#[test]
+fn desktop_preview_signals_round_trip() -> TResult {
+    for body in [
+        FrameBody::DesktopPreview(DesktopPreviewRequest {
+            token: "preview-1".into(),
+            video_profile: 3,
+            source_index: 2,
+            choose_again: true,
+            h264: true,
+            action: "answer".into(),
+            answer: "v=0".into(),
+        }),
+        FrameBody::DesktopPreviewResp(DesktopPreviewResponse {
+            state: "offer".into(),
+            offer: "v=0".into(),
+            source_count: 3,
+            remembered: true,
+        }),
+    ] {
+        let original = frame(body);
+        assert_eq!(Frame::decode(&original.encode())?, original);
+    }
+    Ok(())
+}

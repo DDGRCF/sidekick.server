@@ -111,3 +111,14 @@ ICU、litemap、potential_utf、tinystr、writeable、yoke、zerofrom、zerotrie
 ### 2026-12-17 管道与控制连接
 
 rustix 1.1.6 启用 event，复用现有 Linux 后端的 PollFd、Timespec 和 poll。用途是等待非阻塞管道可写及探测本地 watch 断开。沿用已有 rustix 许可与底层系统调用边界，调用方只借用受所有权保护的文件描述符，不引入手写 unsafe、过程宏或额外构建脚本。标准输入整行最多等待 5 秒，写失败关闭协议管道并回收子进程。普通 Unix 控制连接读空闲 30 秒、单次阻塞写 10 秒。长订阅继续按事件输出，不额外启动断开监听线程。
+
+## 2026-12-21　Linux 预览依赖边界
+
+新增 25 个锁定包，仅 desktop-preview 使用。工作区继续禁止 unsafe，第三方绑定和系统插件含原生代码。调试构建在单任务限制下额外编译约 40 秒，实测峰值约 1 GiB。按 Cargo 清单、源文件和构建脚本检查如下。
+
+- gio、glib（MIT）负责 D-Bus、Variant 和文件描述符。gio-sys、glib-sys、gobject-sys（MIT）构建时探测系统库，内部存在原生指针与回调。
+- gstreamer、gstreamer-sdp、gstreamer-webrtc（MIT 或 Apache-2.0）负责管线、会话描述和视频连接。对应三个 -sys 包（MIT）探测动态库。绑定内有 unsafe，插件、系统 GLib、GStreamer、libnice、PipeWire 在系统包信任边界内。媒体组件在子进程初始化，不向管线拼入外部文本。
+- system-deps、cfg-expr（MIT 或 Apache-2.0）、target-lexicon（Apache-2.0 WITH LLVM-exception）和 version-compare（MIT）用于构建期目标与系统版本检查。system-deps 和 target-lexicon 有构建脚本。
+- glib-macros（MIT）、futures-macro、pastey（后两者 MIT 或 Apache-2.0）为过程宏，前两者含内部 unsafe 或对应生成代码。itertools、kstring、static_assertions（MIT 或 Apache-2.0）用于迭代、字符串和静态检查，含 unsafe 相关实现或宏。muldiv（MIT）、num-integer、num-rational、option-operations（后三者 MIT 或 Apache-2.0）用于时钟、帧率及可选值运算。
+
+屏幕预览传输优化未新增 Rust 依赖。H.264 通过系统 GStreamer 的 cudaupload、cudaconvertscale 处理可用的显存路径，使用 nvh264enc 和 rtph264pay，编码器与 NVIDIA 驱动由主机提供，不随 Bridge 分发。接收端不支持时使用 VP8。桌面进程通过现有 rustix 进程 API 在关闭超时后终止自身。

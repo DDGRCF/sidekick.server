@@ -55,6 +55,7 @@ pub fn frame_route_name(body: &FrameBody) -> &'static str {
         FrameBody::StartSession(_) => "start_session",
         FrameBody::StopSession(_) => "stop_session",
         FrameBody::Presence(_) => "presence",
+        FrameBody::DesktopPreview(_) => "desktop_preview",
         FrameBody::GetMedia(_) => "get_media",
         FrameBody::UploadMedia(_) => "upload_media",
         FrameBody::HandoverSession(_) => "handover_session",

@@ -1,8 +1,7 @@
 //! PTY 资源和终端模式切换。
 use super::{
-    Arc, Backend, BridgeService, HashMap, LocalError, ManagedAgent, Mutex, SessionBackend,
-    TerminalBackend, binary_for_tool, executable_available, live_session, lock,
-    random_instance_hex, state,
+    Arc, Backend, BridgeService, LocalError, SessionBackend, TerminalBackend, binary_for_tool,
+    executable_available, lock, random_instance_hex, state,
 };
 
 pub(super) fn pty_write(service: &BridgeService, id: &str, data: &[u8]) -> Result<(), LocalError> {
@@ -160,7 +159,7 @@ pub(super) fn handover_session(
     service: &BridgeService,
     request: &crate::frames::HandoverSessionRequest,
 ) -> Result<crate::frames::HandoverSessionResponse, LocalError> {
-    const MAX_NOTE_BYTES: usize = 32 * 1024;
+    use crate::bridge::handover;
     let source_sid = request.source_session_id.trim();
     if source_sid.is_empty() {
         return Err(LocalError::invalid("source_session_id is required"));
@@ -171,7 +170,7 @@ pub(super) fn handover_session(
         ));
     }
     let note = request.handover_note.trim();
-    if note.len() > MAX_NOTE_BYTES {
+    if !handover::note_within_limit(note) {
         return Err(LocalError::invalid("handover note too large"));
     }
     if !request.target_session_id.trim().is_empty()
@@ -182,53 +181,82 @@ pub(super) fn handover_session(
         ));
     }
 
-    let (source_tool, source_conv, source_cwd) =
-        resolve_handover_source(&service.agents, &service.state_dir, source_sid)?;
+    let source = service
+        .live_agent(source_sid)
+        .map(|agent| agent.agent().session());
+    let (source_tool, source_cwd) = if let Some(session) = &source {
+        (session.tool(), session.cwd())
+    } else {
+        let record = state::read(&service.state_dir, source_sid)
+            .ok_or_else(|| LocalError::not_found("source session workspace not found"))?;
+        (record.tool, record.cwd)
+    };
     let home = crate::home_from_env();
     let workspace = service
         .resolve_workspace(&source_cwd, &home)
         .map_err(|_| LocalError::forbidden("source workspace is not allowlisted"))?;
 
-    // 目标：指向现有会话时必须存在；否则按 target_tool 启动新会话。
-    let target = if !request.target_session_id.trim().is_empty() {
-        let target_id = request.target_session_id.trim();
-        let agent = service.live_agent(target_id);
-        match agent {
-            Some(agent) => agent.agent().session().proto_session(),
-            None => return Err(LocalError::not_found("target session not found")),
-        }
-    } else {
-        service.start_session(
-            request.target_tool.trim(),
-            &workspace.to_string_lossy(),
-            "",
-            "",
-        )?
-    };
-
-    let mut prompt = note.to_owned();
-    if request.include_context {
-        let context = {
-            let agents = lock(&service.agents);
-            live_session(&agents, &source_tool, &source_conv)
-                .map(|session| {
-                    crate::bridge::handover::collect_context_from_messages(
-                        &session.messages(0, 200),
-                    )
-                })
+    // 只读指定 SID 的尾窗。新会话可能还没有原生对话 ID，不能按空 ID 回查其他会话。
+    let context = if !request.include_context {
+        String::new()
+    } else if let Some(session) = source {
+        let messages = if session.history_only() {
+            service
+                .history
+                .get_messages_page(&source_tool, &session.conversation_id(), 0, 0, 200)
+                .map(|page| page.0)
                 .unwrap_or_default()
+        } else {
+            session.messages_page(0, 0, 200).0
         };
-        if !context.trim().is_empty() {
-            if !prompt.is_empty() {
-                prompt.push_str("\n\n");
-            }
-            prompt.push_str(&context);
-        }
+        handover::collect_context_from_messages(&messages)
+    } else {
+        service
+            .capture(source_sid, handover::MAX_CAPTURE_LINES as i64)
+            .map(|(text, _, _)| handover::collect_context_from_capture(&text))
+            .unwrap_or_default()
+    };
+    if note.is_empty() && context.is_empty() {
+        return Err(LocalError::invalid(
+            "没有可移交的内容，请填写移交指令或等待来源会话产生正文",
+        ));
     }
-    if prompt.is_empty() {
-        return Err(LocalError::invalid("handover note or context is required"));
+    let mut prompt = format!(
+        "[Sidekick Handover]\nsource_agent: {source_tool}\nsource_session_id: {source_sid}\nsource_workspace: {}",
+        workspace.display()
+    );
+    if !context.is_empty() {
+        prompt.push_str("\n\n[最近上下文，仅供参考]\n");
+        prompt.push_str(&context);
     }
-    service.input(&target.id, &prompt, true)?;
+    if !note.is_empty() {
+        prompt.push_str("\n\n[移交指令]\n");
+        prompt.push_str(note);
+    }
+    if prompt.len() > service.max_input_bytes() {
+        return Err(LocalError::invalid("移交内容超出输入长度限制，请缩短指令"));
+    }
+
+    // 目标：指向现有会话时必须存在；否则按 target_tool 启动新会话。
+    let target_id = if !request.target_session_id.trim().is_empty() {
+        request.target_session_id.trim().to_owned()
+    } else {
+        service
+            .start_session(
+                request.target_tool.trim(),
+                &workspace.to_string_lossy(),
+                "",
+                &random_instance_hex(),
+            )?
+            .id
+    };
+    let agent = service
+        .live_agent(&target_id)
+        .ok_or_else(|| LocalError::not_found("target session not found"))?;
+    agent
+        .send_prompt(&prompt)
+        .map_err(BridgeService::map_runtime_error)?;
+    let target = BridgeService::runtime_session(&agent);
     Ok(crate::frames::HandoverSessionResponse {
         target_session: Some(Box::new(target)),
         handed_over_prompt: prompt,
@@ -373,23 +401,6 @@ pub(super) fn switch_to_terminal(
     })
 }
 
-fn resolve_handover_source(
-    agents: &Mutex<HashMap<String, ManagedAgent>>,
-    state_dir: &std::path::Path,
-    source_sid: &str,
-) -> Result<(String, String, String), LocalError> {
-    let agent = { lock(agents).get(source_sid).cloned() };
-    if let Some(agent) = agent {
-        let session = agent.agent().session();
-        return Ok((session.tool(), session.conversation_id(), session.cwd()));
-    }
-    let record = crate::state::list(state_dir)
-        .ok()
-        .and_then(|records| records.into_iter().find(|record| record.key == source_sid))
-        .ok_or_else(|| LocalError::not_found("source session workspace not found"))?;
-    Ok((record.tool, String::new(), record.cwd))
-}
-
 fn wait_writer_lock_released(state_dir: &std::path::Path, tool: &str, conversation: &str) {
     std::thread::sleep(std::time::Duration::from_millis(250));
     if tool.trim().is_empty() || conversation.trim().is_empty() || state_dir.as_os_str().is_empty()
@@ -459,5 +470,100 @@ mod tests {
             assert_eq!(args, [flag, "thread-42"], "工具 {tool} 必须恢复原会话");
             assert_eq!(terminal_command(tool, ""), (binary.to_owned(), Vec::new()));
         }
+    }
+}
+
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+    use crate::bridge::service::{BridgeConfig, LaunchSpec, ManagedAgent, RuntimeError};
+    use crate::frames::{HandoverSessionRequest, Message, Part, Role, TextPart};
+
+    struct PromptSink(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::runtime::ChildProcess for PromptSink {
+        fn write_line(&mut self, line: &str) -> Result<(), RuntimeError> {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+                && value["type"] == "prompt"
+                && let Some(text) = value["message"].as_str()
+            {
+                lock(&self.0).push(text.to_owned());
+            }
+            Ok(())
+        }
+
+        fn kill(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn handover_delivers_source_and_only_requested_recent_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("sk-handover-pi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let cwd = dir.to_string_lossy().into_owned();
+        let service = BridgeService::new(BridgeConfig {
+            workspaces: vec![cwd.clone()],
+            tools: vec!["pi".into()],
+            state_dir: cwd.clone(),
+            ..Default::default()
+        })?;
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writers = Vec::new();
+        for sid in ["source", "target"] {
+            let (reader, writer) = std::io::pipe()?;
+            writers.push(writer);
+            let pi = crate::runtime::pi::PiSession::start(
+                LaunchSpec {
+                    sid: sid.into(),
+                    tool: "pi".into(),
+                    cwd: cwd.clone(),
+                    instance_id: String::new(),
+                    resume_conversation: sid.into(),
+                    initial_messages: vec![],
+                    now_ms: 1,
+                },
+                Box::new(PromptSink(prompts.clone())),
+                Box::new(std::io::BufReader::new(reader)),
+                std::time::Duration::ZERO,
+            );
+            if sid == "source" {
+                pi.agent().session().seed_messages(
+                    (1..=210)
+                        .map(|i| Message {
+                            role: Role::User,
+                            parts: vec![Part::Text(TextPart {
+                                text: format!("msg-{i}"),
+                            })],
+                            ..Default::default()
+                        })
+                        .collect(),
+                    1,
+                );
+            }
+            lock(&service.agents).insert(sid.into(), ManagedAgent::Pi(pi));
+        }
+        for include_context in [false, true] {
+            let result = service.handover_session(&HandoverSessionRequest {
+                source_session_id: "source".into(),
+                target_session_id: "target".into(),
+                handover_note: "继续测试".into(),
+                include_context,
+                ..Default::default()
+            })?;
+            let prompt = result.handed_over_prompt;
+            assert_eq!(*lock(&prompts), vec![prompt.clone()]);
+            lock(&prompts).clear();
+            assert!(prompt.contains("source_agent: pi"));
+            assert!(prompt.contains("source_session_id: source"));
+            assert!(prompt.contains(&format!("source_workspace: {cwd}")));
+            assert!(prompt.contains("继续测试"));
+            assert_eq!(prompt.contains("msg-210"), include_context);
+            assert!(!prompt.contains("msg-200"));
+        }
+        drop(writers);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

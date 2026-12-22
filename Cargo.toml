@@ -78,3 +78,12 @@ codegen-units = 16
 debug = 0
 lto = false
 codegen-units = 1
+
+[features]
+desktop-preview = ["dep:gio", "dep:gst", "dep:gst-sdp", "dep:gst-webrtc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = { version = "=0.22.11", optional = true }
+gst = { package = "gstreamer", version = "=0.25.4", optional = true }
+gst-sdp = { package = "gstreamer-sdp", version = "=0.25.3", optional = true }
+gst-webrtc = { package = "gstreamer-webrtc", version = "=0.25.4", optional = true, features = ["v1_22"] }

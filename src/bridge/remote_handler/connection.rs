@@ -42,6 +42,7 @@ pub struct RemoteConnection {
     /// 异步慢请求的已完成响应（读循环转成写帧）。
     outbox: VecDeque<Frame>,
     last_request: u64,
+    preview: super::preview::Preview,
 }
 
 impl RemoteConnection {
@@ -60,7 +61,13 @@ impl RemoteConnection {
             ptys: VecDeque::new(),
             outbox: VecDeque::new(),
             last_request: 0,
+            preview: super::preview::Preview::default(),
         }
+    }
+
+    // 仅在固定公钥验证通过后绑定，旧设备被重新配对时不继承共享授权。
+    pub(crate) fn bind_preview(&mut self, path: &std::path::Path, id: &str, pin: &[u8]) {
+        self.preview.bind(path, id, pin);
     }
 
     /// 处理一条请求；Subscribe 在此连接内安装，Unsubscribe 在此连接内释放。
@@ -88,6 +95,18 @@ impl RemoteConnection {
             ));
         }
         match body {
+            FrameBody::DesktopPreview(req) => Some(
+                match self.preview.request(req, &self.handler.preview_busy) {
+                    Ok(res) => super::reply_frame(
+                        request.id,
+                        self.handler.next_event_id(),
+                        FrameBody::DesktopPreviewResp(res),
+                    ),
+                    Err(reason) => self
+                        .handler
+                        .error(request.id, ErrorCode::Unavailable, reason),
+                },
+            ),
             FrameBody::Subscribe(subscribe) => {
                 let reply_to = request.id;
                 let plan = crate::bridge::remote_logic::plan_subscribe(&subscribe.streams);

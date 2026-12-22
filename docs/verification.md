@@ -4,6 +4,7 @@
 
 启用 desktop-preview 执行 make verify。模拟 Pi 四种响应，检查重置时间、使用比例、账号指纹、过期和不支持的登录。检查 OMP 同一快照服务不同会话、同名多账号、缺少用量的账号、未知供应商及迟到响应。Android 全量测试覆盖工具汇总与模型额度隔离、通知隐私和排序。所有样例均为合成数据。
 
+
 ## 2026-12-18　模型切换
 
 验证 ACP 两种切换接口、拒绝和不匹配、窗口与用量分批到达，以及切回原模型只恢复容量。Pi 区分空会话和统计暂缺。
@@ -344,3 +345,25 @@ Android 344 项测试通过，签名包为 0.3.11（22）。Rust 本机 682 项�
 基线 dc1e19b 加工作树。先执行 make test 指定 runtime_acp，复现缺少首次窗口和 ACP turn in progress。再运行仓库根目录的 ./scripts/update bridge --build-only。使用模拟 ACP 双向管道验证首个窗口、分批计数、结果内用量、三次输入、重复回包、队列容量和取消。history_devin 使用临时 SQLite 及偏离主链的影子节点。历史索引覆盖一万条记录的分页、重开和失效。原始日志保存在本机 /tmp/oms-tree-2350 下的 oc-red、oc-green、oc-rust-slow 和 oc-rust。
 
 开发模式单个 LLVM 单元约 5 分钟内 CPU 仅累计 22 秒，持续触发 MemoryHigh，主动终止本次编译。换用 16 个单元后，完整受限构建中测试编译阶段 48.23 秒，测试阶段内存峰值 1076183040 字节。两轮缓存状态不同，该观察只用于定位编译限速。最终本机 713 项、Docker 704 项和发布镜像启动检查通过，Bridge SHA-256 为 b2cdad9f39376dcccaeb325507c91b033133a0b0439deed7f6ad842b4a62b3e0。未重启运行中的服务，未使用真实会话和手机测量首屏延迟、内存和耗电。
+
+## Linux 屏幕预览
+
+用 `DESKTOP_PREVIEW=1 make verify` 验证授权参数、未握手拒绝、陈旧信令、连接归属、单次应答与停止释放。帧 92、93 除覆盖表外在 desktop_preview_signals_round_trip 独立往返。Android 全量测试包含 desktopPreviewOnlyOpensOnExplicitTrayTap。
+
+媒体冒烟测试使用 build.md 中的 --test-pattern，禁止使用真实桌面或配对连接。用本地 WebRTC 测试接收端将解码后的 offer 设置为远端描述，创建并设置本地 answer，等待 ICE 收集完成后返回本地 SDP。检查 offer 只有 sendonly 视频，收到 live 后视频尺寸为 1280 × 720，播放时钟递增。关闭标准输入后工作进程须退出。模拟缺插件和不可用的会话总线分别检查 missing 与 portal。测试机的真实桌面选择、Android 原生 WebRTC 硬件解码和跨网可达性需要另外验收。
+
+在启用 desktop-preview 的调试构建中，给上面的 --test-pattern 命令设置 SIDEKICK_TEST_LOSS=1，分别带和不带 --h264 测试。开播 3 到 8 秒之间在打包后、WebRTC 发送前随机丢弃约 10% 的 RTP 包，真实桌面与发布构建均不启用。查看播放器的 inbound-rtp 统计，确认 packetsLost 增长，观察合成画面专用的目标码率输出下降并恢复。该测试用于检查接收反馈及调速，丢失发生在重传缓存之前，不能证明真实 VPN 上的重传成功率。
+
+仅在 --test-pattern 下增加 --pointer，使用本机 WebRTC 接收端检查唯一的 input-7 数据通道，依次发送 m 3 -4、l、r、s 1、d、u、k 1 99、t 你好、k 0 65293、p example，确认合成源仅记录十次事件且不连接桌面。只读模式不得出现数据通道。控制模式需安装 GStreamer 的 sctpenc 和 sctpdec。
+
+用运动合成源分别测试 H.264 和 VP8。连接后向标准输入发单字节 C 和 A，各等待两秒左右。检查同一连接下 1280×720 降至 640×360 后直接恢复。另测 D 温控档、B 中间档。弱网可进一步降档。屏幕和鼠标的组合授权恢复需要在桌面另行验收。
+
+多屏测试使用调试版合成源，设置 SIDEKICK_TEST_MULTI=1 和 SIDEKICK_TEST_SCENE=motion。收到 live 2 false 后，向工作进程标准输入先后写单字节 2、1，分别等待视频尺寸变为 720×1280 和 1280×720。确认使用同一条 WebRTC 连接，关闭标准输入后进程退出。工作进程仅在测试模式打印编码路径，不记录画面和授权信息。
+
+开播测试分别用 H.264 与 VP8 合成运动画面，从首次收到媒体开始，每 50 ms 采集一次 inbound-rtp 的 bytesReceived、framesDecoded、keyFramesDecoded 和 packetsLost，持续至少 5 秒。比较首秒流量与首个 100 ms 内的关键帧数，同时用视频帧回调检查帧间隔。延迟提交应答时仍须能解码首帧。静态图必须能在连接后显示并刷新。回环结果不能替代真机弱网测量。
+
+对比传输负载时，在 --test-pattern --h264 前分别设置 SIDEKICK_TEST_SCENE=still 与 SIDEKICK_TEST_SCENE=motion，使用相同的 2560 × 1440、30 帧每秒 BGRx 合成源。等播放器收到画面，读取 5 秒内工作进程的用户及内核 CPU 时间差，按单核百分比换算，并记录 VmRSS、浏览器解码帧数、丢包和 bytesReceived 差值。CPU 包含合成源生成开销，VmRSS 包含显卡库映射，不代表真实桌面空闲功耗或 GPU 显存。无单独参考帧时的第一次采样变化不能用于判定静帧。
+
+连接建立的回归测试覆盖协商时只放行一个原始帧、协商期间不保留判重引用、首个实时帧不被判重丢弃。横向比较时对每个场景固定同一组 CPU，按新、旧、旧、新顺序运行相同的测试源。记录工作进程启动到视频可播放的时间及连接成功到可播放的时间。前者包含 GPU 初始化，合成输入不包含 Portal 的用户选择时间，不能外推真实手机首帧延迟。
+
+在调试版使用 SIDEKICK_TEST_SCENE=settle 和 SIDEKICK_TEST_LOSS=1 运行 --test-pattern，分别测 H.264 和 VP8。合成画面在播放 11 秒后从动态彩条切换到静止彩条。记录浏览器 video 的 resize 事件、播放时钟和接收丢包计数。持续丢包时检查运动画面是否在目标码率持续低于门限后降档，停止运动后应在原连接恢复 720p。随机丢包每轮不同，是否降档以实际码率和运动判定为准。
