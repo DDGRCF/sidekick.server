@@ -173,7 +173,7 @@ pub fn data_dirs(tool: &str, home: &Path) -> Vec<PathBuf> {
 }
 
 /// CLI 使用量查询有独立时限和输出上限，不传入聊天内容。
-pub(crate) fn cli_quota(tool: &str, model: &str, now: i64) -> Option<QuotaInfo> {
+pub(crate) fn cli_usage(tool: &str) -> Option<Vec<u8>> {
     use crate::runtime::usage;
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -194,6 +194,7 @@ pub(crate) fn cli_quota(tool: &str, model: &str, now: i64) -> Option<QuotaInfo> 
             "usage",
             "--json",
         ])
+        .args((binary == "omp").then_some("--redact"))
         .current_dir(default_home())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -206,8 +207,5 @@ pub(crate) fn cli_quota(tool: &str, model: &str, now: i64) -> Option<QuotaInfo> 
     if !child.wait().ok()?.success() || read.ok()? as u64 > MAX {
         return None;
     }
-    match tool {
-        "omp" => usage::parse_omp_usage_json(&raw, model, now),
-        _ => usage::parse_antigravity_usage_json(&raw, model, now),
-    }
+    Some(raw)
 }

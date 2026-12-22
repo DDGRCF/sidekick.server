@@ -207,7 +207,7 @@ fn omp_usage_reports_and_plan_guard() -> TResult {
         {"provider":"openai","metadata":{"planType":"plus"},
          "limits":[{"id":"b1","label":"Weekly","amount":{"remainingFraction":0.4}}]}
     ]}"#;
-    // 活动模型是 anthropic：Anthropic 报告排前且套餐取它。
+    // 活动模型是 anthropic：只显示 Anthropic 自己的窗口。
     let quota =
         parse_omp_usage_json(payload, "anthropic/claude-sonnet-5-5", 0).ok_or("应解析出额度")?;
     assert_eq!(quota.plan, "max");
@@ -215,8 +215,16 @@ fn omp_usage_reports_and_plan_guard() -> TResult {
     assert_eq!(quota.windows[0].label, "Claude h");
     assert_eq!(quota.windows[0].used_percent, 25);
     assert_eq!(quota.windows[1].label, "Claude day");
-    assert_eq!(quota.windows[2].label, "Codex Weekly");
-    assert_eq!(quota.windows[2].used_percent, 60);
+    assert_eq!(quota.windows.len(), 2);
+    let other = parse_omp_usage_json(payload, "openai/model", 0).ok_or("OpenAI")?;
+    assert_eq!(other.windows.len(), 1);
+    assert_eq!(other.windows[0].used_percent, 60);
+    assert!(parse_omp_usage_json(payload, "openai-codex/model", 0).is_none());
+    let ambiguous = br#"{"reports":[{"provider":"p","metadata":{"planType":"one"}},{"provider":"p","metadata":{"planType":"two"}}]}"#;
+    assert!(parse_omp_usage_json(ambiguous, "p/model", 0).is_none());
+    let partial = br#"{"reports":[{"provider":"p","metadata":{"planType":"one"}}],"accountsWithoutUsage":[{"provider":"p"}]}"#;
+    assert!(parse_omp_usage_json(partial, "p/model", 0).is_none());
+    assert!(parse_omp_usage_json(payload, "/model", 0).is_none());
 
     // 全局选择器（无模型）且有多份报告：不敢宣称套餐名。
     let quota = parse_omp_usage_json(payload, "", 0).ok_or("应解析出额度")?;

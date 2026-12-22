@@ -377,7 +377,7 @@ fn reset_unix(value: &Value) -> i64 {
     }
 }
 
-fn usage_request(token: &str) -> HttpRequest {
+pub(crate) fn usage_request(token: &str) -> HttpRequest {
     HttpRequest {
         method: "GET".to_owned(),
         url: USAGE_URL.to_owned(),

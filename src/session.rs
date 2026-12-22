@@ -251,6 +251,9 @@ impl Inner {
                 })
             });
         }
+        if matches!(self.tool.as_str(), "pi" | "omp") {
+            cfg.quota = None;
+        }
         cfg.model = model.into();
         for item in &mut cfg.available_models {
             item.current = item.id == model;
@@ -710,6 +713,20 @@ impl SingleSession {
         lock(&self.inner).closed
     }
 
+    /// 多供应商快照整份替换，不继承旧套餐。与模型切换共用锁，拒绝迟到的请求。
+    pub(crate) fn replace_model_quota(&self, model: &str, quota: Option<crate::frames::QuotaInfo>) {
+        let mut inner = lock(&self.inner);
+        if inner.closed
+            || inner.config.model != model
+            || inner.config.quota.as_deref() == quota.as_ref()
+        {
+            return;
+        }
+        inner.config.quota = quota.map(Box::new);
+        let snapshot = inner.config.clone();
+        emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
+    }
+
     /// 记录额度快照：只有更新的观测才覆盖，并广播配置事件。
     ///
     /// 迟到的旧快照（`updated_unix_ms` 更小）会被丢弃，避免面板被改回旧值。
@@ -981,8 +998,11 @@ impl SingleSession {
     }
 
     /// 整体替换配置并向订阅者广播 Config 事件。
-    pub fn update_config(&self, config: SessionConfig, now_ms: i64) {
+    pub fn update_config(&self, mut config: SessionConfig, now_ms: i64) {
         let mut inner = lock(&self.inner);
+        if matches!(inner.tool.as_str(), "pi" | "omp") && inner.config.model != config.model {
+            config.quota = None;
+        }
         inner.config = config;
         inner.last_activity_ms = now_ms;
         let snapshot = inner.config.clone();
@@ -1222,4 +1242,29 @@ fn switching_back_restores_only_this_models_window() -> Result<(), &'static str>
         (1000, 0, -1)
     );
     Ok(())
+}
+
+#[test]
+fn switching_provider_discards_previous_quota() {
+    for tool in ["omp", "pi"] {
+        let session = SingleSession::new(
+            SessionSpec {
+                tool: tool.into(),
+                ..Default::default()
+            },
+            1,
+        );
+        session.configure("anthropic/a", "", 2);
+        session.set_quota(crate::frames::QuotaInfo {
+            plan: "max".into(),
+            updated_unix_ms: 3,
+            ..Default::default()
+        });
+        assert!(
+            session.configure("openai-codex/b", "", 4).quota.is_none(),
+            "{tool} kept the old plan"
+        );
+        session.replace_model_quota("anthropic/a", Some(crate::frames::QuotaInfo::default()));
+        assert!(session.config().quota.is_none());
+    }
 }

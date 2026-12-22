@@ -69,7 +69,9 @@ impl CurlTransport {
             "-X".to_owned(),
             request.method.to_uppercase(),
         ];
-        if request.body.is_none() {
+        if authenticated_body(request) {
+            args.extend(["--config".to_owned(), "-".to_owned()]);
+        } else if request.body.is_none() {
             args.extend(["--header".to_owned(), "@-".to_owned()]);
         } else {
             for (name, value) in &request.headers {
@@ -82,6 +84,32 @@ impl CurlTransport {
         args.push(request.url.clone());
         args
     }
+}
+
+fn authenticated_body(request: &HttpRequest) -> bool {
+    request.body.is_some()
+        && request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+}
+
+// 带鉴权的 JSON POST 将头和正文一起经 stdin 传递，不在进程参数中暴露令牌。
+fn post_config(request: &HttpRequest, body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut config = Vec::new();
+    let mut option = |key: &str, value: &str| {
+        if value.chars().any(char::is_control) {
+            return Err("invalid HTTP option".to_owned());
+        }
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        writeln!(&mut config, "{key} = \"{escaped}\"").map_err(|e| e.to_string())
+    };
+    for (name, value) in &request.headers {
+        option("header", &format!("{name}: {value}"))?;
+    }
+    let json = std::str::from_utf8(body).map_err(|e| e.to_string())?;
+    option("data-raw", json)?;
+    Ok(config)
 }
 
 impl HttpTransport for CurlTransport {
@@ -98,7 +126,11 @@ impl HttpTransport for CurlTransport {
             .stderr(Stdio::piped());
         // GET 的授权头与 POST 的凭据正文只经 stdin 传递。
         let payload = if let Some(body) = &request.body {
-            body.clone()
+            if authenticated_body(request) {
+                post_config(request, body)?
+            } else {
+                body.clone()
+            }
         } else {
             let mut headers = Vec::new();
             for (name, value) in &request.headers {
@@ -144,5 +176,31 @@ impl HttpTransport for CurlTransport {
             body.truncate(request.max_body_bytes);
         }
         Ok(HttpResponse { status, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authenticated_json_keeps_headers_and_body_off_command_line() -> Result<(), String> {
+        let body = br#"{"project":"fixture-project"}"#;
+        let mut request = HttpRequest {
+            method: "POST".into(),
+            url: "https://example.invalid/usage".into(),
+            headers: vec![("Authorization".into(), "Bearer fixture-token".into())],
+            body: Some(body.to_vec()),
+            ..Default::default()
+        };
+        let args = CurlTransport::args(&request).join(" ");
+        assert!(!args.contains("fixture-"));
+        assert!(args.contains("--config -"));
+        let payload = String::from_utf8(post_config(&request, body)?).map_err(|e| e.to_string())?;
+        assert!(payload.contains("Bearer fixture-token"));
+        assert!(payload.contains(r#"data-raw = "{\"project\":\"fixture-project\"}""#));
+        request.headers.push(("other".into(), "value\nnext".into()));
+        assert!(post_config(&request, body).is_err());
+        Ok(())
     }
 }

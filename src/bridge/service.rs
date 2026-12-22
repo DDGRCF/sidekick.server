@@ -140,6 +140,7 @@ pub struct BridgeService {
     config: BridgeConfig,
     history: Registry,
     quotas: crate::runtime::quota_providers::ProviderQuotas,
+    scoped_quotas: quotas::scoped::Scoped,
     agy_catalog: Arc<crate::runtime::acp::agy_catalog::Catalog>,
     mux: Tmux,
     state_dir: PathBuf,
@@ -181,6 +182,7 @@ impl BridgeService {
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
             config,
             history: Registry::new(tool_configs).with_state_dir(state_dir),
+            scoped_quotas: Default::default(),
             quotas: crate::runtime::quota_providers::ProviderQuotas::new(Arc::new(Self::now_ms)),
             agy_catalog: Default::default(),
             agents: Arc::default(),
@@ -627,9 +629,13 @@ impl AgentBackend for BridgeService {
         if let ManagedAgent::Pi(pi) = &agent
             && (!model.trim().is_empty() || !thinking.trim().is_empty())
         {
-            return pi
+            let config = pi
                 .configure(model.trim(), thinking.trim())
-                .map_err(Self::map_runtime_error);
+                .map_err(Self::map_runtime_error)?;
+            if !model.trim().is_empty() {
+                self.refresh_quota(&agent.agent());
+            }
+            return Ok(config);
         }
         if let ManagedAgent::Acp(acp) = &agent
             && (!model.trim().is_empty() || !thinking.trim().is_empty())

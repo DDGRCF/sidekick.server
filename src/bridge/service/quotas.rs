@@ -1,4 +1,5 @@
 //! 新建面板按已安装的工具刷新账户指标，聊天只刷新当前运行时。配置查询和列表不等待外部 I/O。
+pub(super) mod scoped;
 use super::{AgentSession, Arc, BridgeService, lock};
 use crate::frames::QuotaInfo;
 use crate::runtime::local_thinking::canonical_tool;
@@ -19,6 +20,9 @@ impl BridgeService {
             }
             let session = agent.session();
             let tool = canonical_tool(&session.tool());
+            if matches!(tool.as_str(), "pi" | "omp") {
+                continue;
+            }
             let config = session.config();
             merge_newer(&mut out, &tool, config.quota.as_deref());
             if refresh && active.insert(tool) {
@@ -27,6 +31,13 @@ impl BridgeService {
         }
         for name in &self.config.tools {
             let tool = canonical_tool(name);
+            if tool == "omp" {
+                let quota = self
+                    .scoped_quotas
+                    .picker(refresh && super::executable_available("omp"));
+                merge_newer(&mut out, &tool, quota.as_ref());
+                continue;
+            }
             merge_newer(&mut out, &tool, self.quotas.peek(&tool).as_ref());
             if refresh
                 && !active.contains(&tool)
@@ -42,6 +53,10 @@ impl BridgeService {
     pub(super) fn refresh_quota(&self, agent: &Arc<AgentSession>) {
         let session = agent.session();
         let tool = canonical_tool(&session.tool());
+        if matches!(tool.as_str(), "pi" | "omp") {
+            self.scoped_quotas.refresh(&tool, &session);
+            return;
+        }
         if let Some(quota) = self.request_quota(tool, Some(agent)) {
             session.set_quota(quota);
         }
@@ -93,11 +108,15 @@ fn fetch(tool: &str, agent: Option<&AgentSession>, now: i64) -> Option<QuotaInfo
     match tool {
         "codex" => crate::runtime::codex::read_account_quota(agent?, now),
         "claude" => crate::runtime::quota_claude::observe(&http, &providers::default_home(), now),
-        "omp" | "antigravity" => {
+        "antigravity" => {
             let model = agent
                 .map(|a| a.session().config().model)
                 .unwrap_or_default();
-            providers::cli_quota(tool, &model, now)
+            crate::runtime::usage::parse_antigravity_usage_json(
+                &providers::cli_usage(tool)?,
+                &model,
+                now,
+            )
         }
         "grok" if agent.is_none() => None,
         _ => providers::fetch_for_tool(

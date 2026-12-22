@@ -46,6 +46,7 @@ pub mod quota_acp;
 pub mod quota_claude;
 pub mod quota_devin;
 pub mod quota_opencode;
+pub(crate) mod quota_pi;
 pub mod quota_providers;
 pub(crate) mod response;
 pub mod standard;

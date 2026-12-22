@@ -2,61 +2,50 @@
 use super::*;
 /// OMP 的 Provider 显示名。
 pub fn omp_provider_label(provider: &str) -> String {
-    let lowered = provider.trim().to_lowercase();
-    if lowered.contains("codex") || lowered.contains("openai") {
-        return "Codex".to_owned();
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openai-codex" | "codex" => "Codex",
+        "openai" => "OpenAI",
+        "anthropic" | "claude" => "Claude",
+        "google" | "google-gemini" | "google-gemini-cli" | "gemini" => "Gemini",
+        "github-copilot" | "copilot" => "Copilot",
+        _ => provider.trim(),
     }
-    if lowered.contains("anthropic") || lowered.contains("claude") {
-        return "Claude".to_owned();
-    }
-    if lowered.contains("google") || lowered.contains("gemini") {
-        return "Gemini".to_owned();
-    }
-    if lowered.contains("copilot") {
-        return "Copilot".to_owned();
-    }
-    if lowered.is_empty() {
-        return String::new();
-    }
-    provider.trim().to_owned()
+    .to_owned()
 }
 
-/// 解析 OMP 的 `usage --json`。
-///
-/// 活动模型（`provider/model` 前缀）对应的报告排前面；没有模型时只有唯一报告
-/// 才敢宣称套餐名，避免把别的订阅当成当前套餐。
+/// 模型额度只认精确的供应商编号。空模型用于无会话的工具选择页。
 pub fn parse_omp_usage_json(
     raw: &[u8],
     active_model: &str,
     updated_unix_ms: i64,
 ) -> Option<QuotaInfo> {
-    if raw.is_empty() {
+    let mut index = omp_index(raw, updated_unix_ms)?;
+    if active_model.is_empty() {
+        return index.remove("");
+    }
+    let (provider, model) = active_model.split_once('/')?;
+    if provider.is_empty() || model.is_empty() {
         return None;
     }
+    index.remove(&provider.to_ascii_lowercase())
+}
+
+/// 一次解析所有报告。空键只给选择页使用，多个账户同名时不猜测当前账户。
+pub(crate) fn omp_index(
+    raw: &[u8],
+    updated_unix_ms: i64,
+) -> Option<std::collections::BTreeMap<String, QuotaInfo>> {
     let parsed: Value = serde_json::from_slice(raw).ok()?;
-    let reports = parsed
-        .get("reports")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if reports.is_empty() {
-        return None;
-    }
-
-    let trimmed_model = active_model.trim();
-    let active_prefix = trimmed_model
-        .find('/')
-        .filter(|index| *index > 0)
-        .map(|index| trimmed_model[..index].trim().to_lowercase())
-        .unwrap_or_default();
-    let active_label = omp_provider_label(&active_prefix).to_lowercase();
-
-    struct ReportGroup {
-        preferred: bool,
-        plan: String,
-        windows: Vec<QuotaWindow>,
-    }
-    let mut groups: Vec<ReportGroup> = Vec::new();
+    let reports = parsed.get("reports")?.as_array()?;
+    let mut groups = std::collections::BTreeMap::new();
+    // 同一供应商若还有没有用量的账号，即使收到唯一报告也不能断定它属于当前会话。
+    let mut seen: std::collections::BTreeSet<_> = parsed["accountsWithoutUsage"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["provider"].as_str())
+        .map(|id| id.trim().to_ascii_lowercase())
+        .collect();
     let mut latest_ts = parsed
         .get("generatedAt")
         .and_then(Value::as_i64)
@@ -70,16 +59,15 @@ pub fn parse_omp_usage_json(
             latest_ts = fetched;
         }
         let preferred_label = omp_provider_label(&provider);
-        let provider_lower = provider.to_lowercase();
-        let preferred = !active_prefix.is_empty()
-            && !provider_lower.is_empty()
-            && (provider_lower == active_prefix
-                || (!active_label.is_empty() && preferred_label.to_lowercase() == active_label));
-
+        let key = provider.trim().to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            groups.remove(&key);
+            continue;
+        }
         let limits = report
             .get("limits")
             .and_then(Value::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let mut entries: Vec<(i64, QuotaWindow)> = Vec::new();
         for limit in limits {
@@ -99,7 +87,9 @@ pub fn parse_omp_usage_json(
             {
                 round_to_percent((1.0 - fraction) * 100.0)
             } else {
-                let used = amount.get("used").and_then(Value::as_f64).unwrap_or(0.0);
+                let Some(used) = amount.get("used").and_then(Value::as_f64) else {
+                    continue;
+                };
                 let cap = amount.get("limit").and_then(Value::as_f64).unwrap_or(0.0);
                 if cap > 0.0 {
                     round_to_percent(used * 100.0 / cap)
@@ -167,39 +157,35 @@ pub fn parse_omp_usage_json(
         if windows.is_empty() && plan.is_empty() {
             continue;
         }
-        groups.push(ReportGroup {
-            preferred,
-            plan,
-            windows,
-        });
+        groups.insert(
+            key,
+            QuotaInfo {
+                plan,
+                windows,
+                ..Default::default()
+            },
+        );
     }
-    if groups.is_empty() {
-        return None;
-    }
-
-    groups.sort_by_key(|group| !group.preferred);
-    let mut updated = updated_unix_ms;
-    if updated == 0 {
-        updated = latest_ts;
-    }
-    if updated == 0 {
-        updated = unix_ms_now();
-    }
-    let mut quota = QuotaInfo {
+    let updated = if updated_unix_ms > 0 {
+        updated_unix_ms
+    } else if latest_ts > 0 {
+        latest_ts
+    } else {
+        unix_ms_now()
+    };
+    let mut picker = QuotaInfo {
         updated_unix_ms: updated,
         ..Default::default()
     };
-    if groups[0].preferred || (active_prefix.is_empty() && groups.len() == 1) {
-        quota.plan = groups[0].plan.clone();
-    }
-    for group in &groups {
-        if group.preferred && group.plan != quota.plan {
-            quota.plan.clear();
+    for quota in groups.values_mut() {
+        quota.updated_unix_ms = updated;
+        picker.windows.extend_from_slice(&quota.windows);
+        if reports.len() == 1 {
+            picker.plan.clone_from(&quota.plan);
         }
-        quota.windows.extend(group.windows.iter().cloned());
     }
-    if quota.plan.is_empty() && quota.windows.is_empty() {
-        return None;
+    if !picker.windows.is_empty() || !picker.plan.is_empty() {
+        groups.insert(String::new(), picker);
     }
-    Some(quota)
+    Some(groups)
 }

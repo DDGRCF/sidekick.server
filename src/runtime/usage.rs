@@ -165,6 +165,7 @@ pub use codex::{parse_codex_rollout_rate_limits, read_latest_codex_rollout_quota
 mod antigravity;
 pub use antigravity::parse_antigravity_usage_json;
 mod omp;
+pub(crate) use omp::omp_index;
 pub use omp::{omp_provider_label, parse_omp_usage_json};
 mod transcript;
 pub use transcript::{
