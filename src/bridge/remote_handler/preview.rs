@@ -121,7 +121,7 @@ impl Preview {
         }
         let resume = matches!(req.action.as_str(), "resume" | "resume_interact");
         if resume || matches!(req.action.as_str(), "start" | "interact") {
-            if !cfg!(all(target_os = "linux", feature = "desktop-preview")) {
+            if !crate::platform::DESKTOP_PREVIEW {
                 return Err("请使用支持屏幕预览的 Linux Bridge");
             }
             if self
@@ -317,8 +317,8 @@ impl Capture {
                 if let Some(value) = line.strip_prefix("path ") {
                     path = match value.split_once(':') {
                         Some((
-                            "va" | "nvidia" | "unknown",
-                            "cuda" | "nvenc" | "va" | "valp" | "vp8",
+                            "amd" | "intel" | "nvidia" | "unknown",
+                            "cuda" | "nvenc" | "va" | "valp" | "va-system" | "vp8",
                         )) => Some(value.to_owned()),
                         _ => None,
                     };
@@ -527,11 +527,11 @@ mod tests {
     fn live_stop_extends_only_existing_verified_paths() {
         let first = Instant::now();
         let end = first + Duration::from_secs(600);
-        let mut entry = Some((first, String::from("va:cuda")));
+        let mut entry = Some((first, String::from("intel:cuda")));
         refresh_on_stop(&mut entry, false, end);
         assert_eq!(cached_path(entry.as_ref(), end), None);
         refresh_on_stop(&mut entry, true, end);
-        assert_eq!(cached_path(entry.as_ref(), end), Some("va:cuda"));
+        assert_eq!(cached_path(entry.as_ref(), end), Some("intel:cuda"));
         assert_eq!(
             cached_path(entry.as_ref(), end + Duration::from_secs(300)),
             None
@@ -700,8 +700,8 @@ mod tests {
     #[test]
     fn preview_rejects_stale_signals_and_bounds_offers() {
         let now = Instant::now();
-        let entry = (now, String::from("va:va"));
-        assert_eq!(cached_path(Some(&entry), now), Some("va:va"));
+        let entry = (now, String::from("amd:va"));
+        assert_eq!(cached_path(Some(&entry), now), Some("amd:va"));
         assert_eq!(
             cached_path(Some(&entry), now + Duration::from_secs(300)),
             None

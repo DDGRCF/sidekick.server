@@ -267,7 +267,7 @@ pub(super) fn status() -> Result<()> {
         label(screensaver_active()),
         display_power(),
         label(portal),
-        transport::display_gpu(std::path::Path::new("/sys/class/drm")).name()
+        encoder::display_gpu(std::path::Path::new("/sys/class/drm")).name()
     )?;
     Ok(())
 }
@@ -402,6 +402,8 @@ fn send(value: &str) -> Result<()> {
     Ok(out.flush()?)
 }
 
+#[path = "desktop_encoder.rs"]
+mod encoder;
 #[path = "desktop_transport.rs"]
 mod transport;
 
@@ -450,12 +452,12 @@ fn stream(
     remembered: bool,
     pointer: Option<pointer::Target>,
     answer: mpsc::Receiver<String>,
-    path: transport::VideoPath,
+    path: encoder::VideoPath,
     pattern: bool,
 ) -> Result<()> {
-    let hardware = path != transport::VideoPath::Vp8;
+    let hardware = path != encoder::VideoPath::Vp8;
     let processing = path.processing(sources.len() > 1);
-    let codec = transport::encoding(path);
+    let codec = encoder::encoding(path);
     let trickle = std::env::args().any(|arg| arg == "--trickle");
     if pattern {
         eprintln!("test path {path:?}");
@@ -810,7 +812,7 @@ pub(super) fn run(pattern: bool, h264: bool) -> Result<()> {
         return send("locked");
     }
     let (selection, (path, gpu)) = std::thread::scope(|scope| {
-        let probe = h264.then(|| scope.spawn(transport::hardware_path));
+        let probe = h264.then(|| scope.spawn(encoder::hardware_path));
         let selection = if pattern {
             Ok(None)
         } else {
@@ -839,7 +841,7 @@ pub(super) fn run(pattern: bool, h264: bool) -> Result<()> {
         }
         Err(_) => return send("portal"),
     };
-    if path == transport::VideoPath::Vp8 && !software {
+    if path == encoder::VideoPath::Vp8 && !software {
         return send("missing");
     }
     let remembered = capture.as_ref().is_some_and(|s| s.remembered);

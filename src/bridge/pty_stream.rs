@@ -7,18 +7,52 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::fd::AsFd;
-use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
 
 use crate::frames::ErrorCode;
+
+#[cfg(target_os = "linux")]
+#[path = "pty_linux.rs"]
+mod backend;
+
+#[cfg(not(target_os = "linux"))]
+mod backend {
+    //! 尚未提供控制终端的系统仍可运行原生会话。
+    use super::{Child, ErrorCode, Path, PtyError};
+
+    pub(super) fn spawn(
+        _program: &str,
+        _args: &[String],
+        _cwd: &Path,
+        _env: &[(String, String)],
+        _cols: u32,
+        _rows: u32,
+    ) -> Result<(std::fs::File, Child, String), PtyError> {
+        Err(PtyError::new(
+            ErrorCode::Unavailable,
+            "当前平台暂不支持终端流",
+        ))
+    }
+}
+
+pub(super) fn available(executable: impl Fn(&str) -> bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        executable(backend::LAUNCHER)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = executable;
+        false
+    }
+}
 
 /// 最小列数。
 pub const MIN_PTY_COLS: u32 = 20;
@@ -330,60 +364,9 @@ impl PtyAttachment {
         cols: u32,
         rows: u32,
     ) -> Result<Self, PtyError> {
-        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-            .map_err(|error| PtyError::new(ErrorCode::Internal, &format!("open pty: {error}")))?;
-        grantpt(&master)
-            .map_err(|error| PtyError::new(ErrorCode::Internal, &format!("grant pty: {error}")))?;
-        unlockpt(&master)
-            .map_err(|error| PtyError::new(ErrorCode::Internal, &format!("unlock pty: {error}")))?;
-        let slave_path = ptsname(&master, Vec::new())
-            .map_err(|error| PtyError::new(ErrorCode::Internal, &format!("pty name: {error}")))?;
-        let slave_text = slave_path.to_string_lossy().to_string();
-        // Docker 中 Bridge 可能是会话首进程。打开 slave 时禁止它抢先取得
-        // 控制终端，否则随后 setsid -c 的 TIOCSCTTY 会被内核拒绝。
-        let slave = std::fs::OpenOptions::new()
-            .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
-            .read(true)
-            .write(true)
-            .open(&slave_text)
-            .map_err(|error| {
-                PtyError::new(ErrorCode::Internal, &format!("open pty slave: {error}"))
-            })?;
         let (clamped_cols, clamped_rows) = clamp_pty_dimensions(cols, rows);
-        let _ = tcsetwinsize(
-            slave.as_fd(),
-            Winsize {
-                ws_col: clamped_cols as u16,
-                ws_row: clamped_rows as u16,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            },
-        );
-
-        let stdin = Stdio::from(slave.try_clone().map_err(|error| {
-            PtyError::new(ErrorCode::Internal, &format!("clone pty slave: {error}"))
-        })?);
-        let stdout = Stdio::from(slave.try_clone().map_err(|error| {
-            PtyError::new(ErrorCode::Internal, &format!("clone pty slave: {error}"))
-        })?);
-        let stderr = Stdio::from(slave);
-
-        let mut command = Command::new("setsid");
-        command
-            .arg("-c")
-            .arg("--wait")
-            .arg(program)
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env.iter().map(|(key, value)| (key.clone(), value.clone())))
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr);
-        let child = command.spawn().map_err(|error| {
-            PtyError::new(ErrorCode::Internal, &format!("spawn pty child: {error}"))
-        })?;
-        let master_file = std::fs::File::from(master);
+        let (master_file, child, slave_text) =
+            backend::spawn(program, args, cwd, env, clamped_cols, clamped_rows)?;
         Ok(Self {
             master: Mutex::new(Some(master_file)),
             child: Mutex::new(Some(child)),

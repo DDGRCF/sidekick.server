@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Bridge 隔离 Linux 终端与主机能力，加入 Ubuntu 基础容器检查，区分 AMD 和 Intel 输出缓存并支持系统内存转 VA 硬编。
 - 手机上传路径统一为 `.docklet/attachments/`，不再识别旧路径。
 - Bridge 独立保存会话绑定和终端目录，避免重复恢复活动终端，默认停用 Neovim 探测与打开操作。
 - Linux 投屏检测显示输出并按输出类型隔离硬件编码缓存。

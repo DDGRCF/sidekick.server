@@ -4,8 +4,8 @@
 //! 描述符会指向 Provider 的原生会话文件；扫一遍 `/proc/<pid>/fd` 比全量历史
 //! 索引便宜得多。
 
+use crate::platform::process_dir;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 
 /// 最多遍历的进程数。
 pub const MAX_DESCENDANTS: usize = 16;
@@ -16,7 +16,10 @@ pub fn resolve_conv_id_from_pid(tool: &str, root_pid: i32) -> String {
         return String::new();
     }
     for pid in collect_descendant_pids(root_pid, MAX_DESCENDANTS) {
-        let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+        let Some(dir) = process_dir(pid.into()) else {
+            break;
+        };
+        let fd_dir = dir.join("fd");
         let Ok(entries) = std::fs::read_dir(&fd_dir) else {
             continue;
         };
@@ -44,7 +47,10 @@ pub fn collect_descendant_pids(root_pid: i32, max_count: usize) -> Vec<i32> {
     while index < queue.len() && queue.len() < max_count {
         let pid = queue[index];
         index += 1;
-        let task_dir = PathBuf::from(format!("/proc/{pid}/task"));
+        let Some(dir) = process_dir(pid.into()) else {
+            break;
+        };
+        let task_dir = dir.join("task");
         let Ok(tasks) = std::fs::read_dir(&task_dir) else {
             continue;
         };
@@ -176,5 +182,5 @@ pub fn is_safe_conv_token(id: &str) -> bool {
 
 /// 便于测试：判断路径是否存在（`/proc` 只读探测）。
 pub fn proc_path_exists(pid: i32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    process_dir(pid.into()).is_some_and(|dir| dir.exists())
 }

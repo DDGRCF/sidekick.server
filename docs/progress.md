@@ -1,5 +1,9 @@
 # 进度与交接
 
+## 2026-12-23　Bridge 平台与编码器拆分
+
+基线 03429ef。先用 amd_output_has_its_own_cache_key 复现 AMD 只返回 va 的失败。分离平台、Linux PTY 和编码管线，AMD 与 Intel 独立缓存，补充 va-system。启用 desktop-preview 的 make verify 通过 790 项，Fedora 的 Intel VA-API 合成帧编码、va-system 与 VP8 工作进程生成 offer 均通过。默认 make lab-build 后通过 Ubuntu 22.04、24.04 基础容器测试和本机独立会话恢复、主仓库检查。22.04 运行 Fedora 构建产物时有 GLIBC_2.39 弱符号警告（pidfd_spawnp 和 pidfd_getpid），正式分发前需在最低目标系统构建并验证。未验证 Ubuntu 桌面或 AMD 真机。macOS 尚需原生工具链验证、构建资源限制适配、终端与投屏后端。未部署。
+
 ## 2026-12-23　Docklet 附件目录
 
 基线 51abc29。旧实现对新路径只返回文本，已用 uploaded_references_keep_text_and_hide_digest_in_card 复现。上传、实时和历史卡片只使用 `.docklet/attachments/`，旧文件保留在原处。默认 make verify 通过 758 项，未新增依赖。启用投屏后通过 787 项本机测试、容器复测和正式版冒烟测试。本机 Bridge 已切换并通过健康检查。Android 0.3.63 起使用新路径，iOS 修改尚待构建验证。

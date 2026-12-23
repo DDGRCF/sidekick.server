@@ -1,5 +1,9 @@
 # Rust 后端技术栈
 
+## 2026-12-23　Unix 主机名
+
+启用已锁定 rustix 1.1.6 的 system 功能，仅读取 uname 的 nodename。沿用 MIT 或 Apache-2.0 许可。Linux 使用 linux-raw-sys 的 system 定义，Apple 走 libc 封装。底层系统调用和初始化涉及依赖内部的 unsafe，项目代码只用安全接口。重编 rustix 与 linux-raw-sys，未增加包、过程宏、构建脚本或原生库。
+
 2026-12-14 选型快照。工作区固定 [Rust 1.100.1](https://blog.rust-lang.org/releases/)、Edition 2024、Cargo 和同版 rustfmt、Clippy、rustdoc。P0 和 P1.1 只用标准库，P1.2 起按本表引入首批依赖（见进度记录的功能与安全审查）。下表是按阶段验证的候选版本，实际引入以 Cargo.lock 和功能树为准。禁止一次性添加整张表。
 
 | 阶段 | 选择 | 采用条件 |

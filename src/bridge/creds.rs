@@ -501,7 +501,7 @@ impl<'a> AuthClient<'a> {
 
         let identity = load_or_create_identity(&self.config_dir.join("identity.key"))?;
         let name = if device_name.trim().is_empty() {
-            hostname().unwrap_or_else(|| "sidekick-bridge".to_owned())
+            crate::platform::hostname().unwrap_or_else(|| "sidekick-bridge".to_owned())
         } else {
             device_name.trim().to_owned()
         };
@@ -639,11 +639,4 @@ impl<'a> AuthClient<'a> {
         let _ = std::fs::remove_file(self.config_dir.join("credentials.json"));
         Ok(())
     }
-}
-
-fn hostname() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|raw| raw.trim().to_owned())
-        .filter(|name| !name.is_empty())
 }

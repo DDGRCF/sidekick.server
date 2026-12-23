@@ -645,10 +645,10 @@ fn parse_nvim_socket_pid(name: &str) -> i64 {
 
 /// 读取 `/proc/<pid>/cwd` 并词法清理；失败或 pid ≤ 0 时为空串。
 fn proc_cwd(pid: i64) -> String {
-    if pid <= 0 {
+    let Some(dir) = crate::platform::process_dir(pid) else {
         return String::new();
-    }
-    match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+    };
+    match std::fs::read_link(dir.join("cwd")) {
         Ok(target) => {
             let s = target.to_string_lossy();
             if s.trim().is_empty() {

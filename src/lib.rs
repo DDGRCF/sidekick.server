@@ -38,6 +38,7 @@ pub mod mux;
 pub mod net;
 /// L2 Noise 传输（XXpsk3/KK、分块、对端固定），对照基线 `internal/noise`。
 pub mod noise;
+mod platform;
 /// 离线推送：端点校验、限流与 ntfy 文案。
 pub mod push;
 /// Relay 服务骨架（HTTP 监听与 WS 升级）。

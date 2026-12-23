@@ -357,10 +357,12 @@ impl SessionBackend for BridgeService {
         if self.editor_available() {
             capabilities.push("open_in_nvim".to_owned());
         }
-        if cfg!(all(target_os = "linux", feature = "desktop-preview")) {
+        if crate::platform::DESKTOP_PREVIEW {
             capabilities.push("desktop_preview_v5".into());
         }
-        if executable_available(self.mux.binary_path()) && executable_available("setsid") {
+        if executable_available(self.mux.binary_path())
+            && crate::bridge::pty_stream::available(executable_available)
+        {
             capabilities.push(crate::bridge::service_flow::NATIVE_PTY_CAPABILITY.to_owned());
             capabilities.push("pi_terminal_return_v1".into());
         }
