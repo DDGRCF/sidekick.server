@@ -282,6 +282,65 @@ mod tests {
         }
     }
     #[test]
+    fn agy_form_is_answered_once_without_a_new_prompt() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::runtime::acp::{AcpDriver, AcpSpec};
+        let (read, write) = std::io::pipe()?;
+        let (tx, rx) = mpsc::channel();
+        let mut driver = AcpDriver::new(AcpSpec::ANTIGRAVITY);
+        driver.set_session_id("test");
+        let agent = AgentSession::start(
+            LaunchSpec {
+                sid: "agy test 12345678".into(),
+                tool: "antigravity".into(),
+                cwd: "/tmp".into(),
+                instance_id: "12345678".into(),
+                resume_conversation: "test".into(),
+                initial_messages: vec![],
+                now_ms: 1,
+            },
+            Box::new(driver),
+            Box::new(Pipe(write, tx)),
+            Box::new(std::io::BufReader::new(read)),
+        );
+        let form = json!({"method":"elicitation/create","id":"ask-1","params":{
+            "sessionId":"test","mode":"form","message":"Select a client",
+            "requestedSchema":{"type":"object","properties":{"q1":{"type":"string","enum":["A","B"]}}}
+        }});
+        agent.apply(agent.with_driver(|d| d.on_json(form, 2)), 2);
+        let pending = agent.session().pending_requests();
+        let [request] = pending.as_slice() else {
+            return Err("expected one pending question".into());
+        };
+        let answer = |value: &str| {
+            Reply::Answers(RuntimeAnswers {
+                items: vec![RuntimeAnswer {
+                    question_id: "q1".into(),
+                    selected_values: vec![value.into()],
+                    ..Default::default()
+                }],
+            })
+        };
+        let id = &request.request_id;
+        assert!(matches!(
+            agent.respond_once(id, &answer("bad"), 3),
+            Err(ResponseError::Invalid)
+        ));
+        assert!(agent.respond_once(id, &answer("A"), 4).is_ok());
+        assert!(agent.session().pending_requests().is_empty());
+        assert!(matches!(
+            agent.respond_once(id, &answer("B"), 5),
+            Err(ResponseError::Missing)
+        ));
+        assert_eq!(
+            rx.try_recv()?,
+            json!({"jsonrpc":"2.0","id":"ask-1","result":{"action":"accept","content":{"q1":"A"}}})
+        );
+        assert!(rx.try_recv().is_err());
+        agent.close("test finished");
+        Ok(())
+    }
+
+    #[test]
     fn codex_answers_keep_the_question_anchor() -> Result<(), Box<dyn std::error::Error>> {
         let (read, write) = std::io::pipe()?;
         let (tx, rx) = mpsc::channel();

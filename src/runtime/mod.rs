@@ -172,6 +172,10 @@ pub enum DriverEvent {
     Quota(Box<crate::frames::QuotaInfo>),
     /// 驱动只报告当前模型和运行状态。
     Config(Box<SessionConfig>),
+    /// 无法安全展示的 ACP 表单需显式拒绝，避免工具一直等待。
+    DeclineElicitation(serde_json::Value),
+    /// 正在取消时拒绝迟到的 ACP 权限请求。
+    CancelPermission(serde_json::Value),
     /// 阻塞式运行时请求（审批/提问）。
     Request(Box<RuntimeRequest>),
     /// 会话元数据（对话 id、状态文本等）。
@@ -416,6 +420,19 @@ impl AgentSession {
                     self.inner
                         .update_activity(config.is_running, &config.model, now_ms);
                 }
+                DriverEvent::CancelPermission(id) => {
+                    let reply = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}});
+                    if self.write_raw(&reply.to_string()).is_err() {
+                        self.close_with_reason("无法取消 ACP 权限请求", now_ms);
+                    }
+                }
+                DriverEvent::DeclineElicitation(id) => {
+                    let reply =
+                        serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"action":"decline"}});
+                    if self.write_raw(&reply.to_string()).is_err() {
+                        self.close_with_reason("无法拒绝不支持的 ACP 表单", now_ms);
+                    }
+                }
                 DriverEvent::Request(request) => {
                     if request.resolved {
                         self.inner.resolve_request(&request.request_id, now_ms);
@@ -586,7 +603,7 @@ impl AgentSession {
                 .finish_compact(&self.inner.config().model, "会话已关闭", 0);
             self.report_batch(&batch, "未发送");
         }
-        if self.inner.tool() == "opencode" {
+        if acp::AcpSpec::for_tool(&self.inner.tool()).is_some() {
             self.drain_acp(now_ms);
         }
         self.inner.close(reason, now_ms);

@@ -14,6 +14,7 @@
 pub(crate) mod agy_catalog;
 mod catalog;
 pub(super) mod context;
+mod elicitation;
 mod followups;
 mod options;
 
@@ -124,6 +125,8 @@ pub struct AcpDriver {
     task_calls: std::collections::HashSet<String>,
     /// 运行时请求 id → 待回复权限。
     permissions: std::collections::HashMap<String, PendingPermission>,
+    forms: std::collections::HashMap<String, Value>,
+    form_seq: u64,
     /// 上下文用量（used, size）。
     usage: Option<(u64, u64)>,
 }
@@ -201,6 +204,8 @@ impl AcpDriver {
             tool_messages: std::collections::HashSet::new(),
             task_calls: std::collections::HashSet::new(),
             permissions: std::collections::HashMap::new(),
+            forms: Default::default(),
+            form_seq: 0,
             usage: None,
         }
     }
@@ -249,6 +254,7 @@ impl AcpDriver {
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
                     "terminal": false,
+                    "elicitation": {"form": {}},
                 },
                 "clientInfo": {"name": "sidekick", "version": "0.1.0"},
             },
@@ -389,6 +395,16 @@ impl AcpDriver {
             .get("sessionUpdate")
             .and_then(Value::as_str)
             .unwrap_or("");
+        // agy 的展示标题含 Run 前缀。统一工具名后手机可把原始问题放进问答记录。
+        let title = update["title"].as_str().map(|title| {
+            if self.spec == AcpSpec::ANTIGRAVITY
+                && title.trim().eq_ignore_ascii_case("run ask_question")
+            {
+                "ask_question"
+            } else {
+                title
+            }
+        });
         // session/load 会回放已从 Provider 装入的正文与工具，不能再次提交。
         if self.loading_history
             && !matches!(
@@ -441,8 +457,7 @@ impl AcpDriver {
                     }
                     task
                 } else {
-                    update["title"]
-                        .as_str()
+                    title
                         .filter(|s| !s.is_empty())
                         .or_else(|| update["kind"].as_str())
                         .unwrap_or("tool")
@@ -504,8 +519,7 @@ impl AcpDriver {
                 let name = if known {
                     ""
                 } else {
-                    task.or_else(|| update["title"].as_str())
-                        .unwrap_or_default()
+                    task.or(title).unwrap_or_default()
                 };
                 if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
                     self.task_calls.remove(call_id);
@@ -860,16 +874,7 @@ impl AcpSession {
     /// # Errors
     /// 会话已关闭或写入失败时返回错误。
     pub fn interrupt(&self) -> Result<(), crate::runtime::RuntimeError> {
-        let _gate = super::lock(&self.agent.input_gate);
-        let (line, cancelled) = self
-            .agent
-            .with_driver(|driver| {
-                let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
-                Some((driver.cancel_line(), driver.stop_followups()))
-            })
-            .ok_or(super::RuntimeError::Closed)?;
-        self.agent.note_cancelled(cancelled, 0);
-        self.agent.write_raw(&line)
+        self.cancel_active_turn()
     }
 
     /// 回复权限请求。
@@ -925,6 +930,9 @@ impl Driver for AcpDriver {
     ) -> Option<String> {
         use crate::frames::RespondRuntimeRequestResponse as Reply;
 
+        if pending.kind == RuntimeRequestKind::UserInput {
+            return self.form_response(pending, reply);
+        }
         match reply {
             Reply::Approval(a) if a.feedback.is_empty() => {
                 self.permission_response_line(&pending.request_id, &a.decision)
@@ -934,6 +942,7 @@ impl Driver for AcpDriver {
         }
     }
     fn finish_response(&mut self, id: &str) {
+        self.forms.remove(id);
         self.forget_permission(id);
     }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -975,7 +984,19 @@ impl Driver for AcpDriver {
             {
                 self.accept_input(&mut events);
                 self.commit_segment(&mut events);
-                if value.get("error").is_some() {
+                for request_id in self
+                    .forms
+                    .drain()
+                    .map(|(id, _)| id)
+                    .chain(self.permissions.drain().map(|(id, _)| id))
+                {
+                    events.push(DriverEvent::Request(Box::new(RuntimeRequest {
+                        request_id,
+                        resolved: true,
+                        ..Default::default()
+                    })));
+                }
+                if value.get("error").is_some() && !self.followups.cancelling {
                     events.push(DriverEvent::Message(Box::new(super::text_message(
                         "",
                         Role::System,
@@ -985,7 +1006,8 @@ impl Driver for AcpDriver {
                     ))));
                 }
                 self.observe_usage(&value["result"]["usage"], &mut events);
-                if value.get("error").is_none()
+                if !self.followups.cancelling
+                    && value.get("error").is_none()
                     && value["result"]["stopReason"] != "cancelled"
                     && !self.usage_seen
                     && matches!(
@@ -1007,19 +1029,41 @@ impl Driver for AcpDriver {
             }
             return events;
         };
-        if matches!(method, "session/update" | "session/request_permission") {
-            if let Some(sid) = value["params"]["sessionId"].as_str()
-                && !self.session_id.is_empty()
-                && sid != self.session_id
-            {
-                return events;
+        if matches!(
+            method,
+            "session/update" | "session/request_permission" | "elicitation/create"
+        ) && let Some(sid) = value["params"]["sessionId"].as_str()
+            && !self.session_id.is_empty()
+            && sid != self.session_id
+        {
+            return events;
+        }
+        if self.followups.cancelling
+            && matches!(
+                method,
+                "session/update" | "session/request_permission" | "elicitation/create"
+            )
+        {
+            if let Some(id) = value.get("id") {
+                if method == "elicitation/create" {
+                    events.push(DriverEvent::DeclineElicitation(id.clone()));
+                } else if method == "session/request_permission" {
+                    events.push(DriverEvent::CancelPermission(id.clone()));
+                }
             }
-            if !matches!(
+            return events;
+        }
+        if method == "elicitation/create" {
+            self.handle_form(&value, &mut events);
+            return events;
+        }
+        if matches!(method, "session/update" | "session/request_permission")
+            && !matches!(
                 value["params"]["update"]["sessionUpdate"].as_str(),
                 Some("config_option_update" | "available_commands_update" | "usage_update")
-            ) {
-                self.accept_input(&mut events);
-            }
+            )
+        {
+            self.accept_input(&mut events);
         }
         if value.get("id").is_some() {
             if method == "session/request_permission" {

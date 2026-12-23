@@ -9,7 +9,8 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(super) struct Followups {
     pending: VecDeque<String>,
-    cancelling: bool,
+    pub(super) cancelling: bool,
+    cancel_guard: Option<std::sync::mpsc::Sender<()>>,
     awaiting_delivery: bool,
 }
 
@@ -46,6 +47,52 @@ impl AcpDriver {
 }
 
 impl AcpSession {
+    pub(super) fn cancel_active_turn(&self) -> Result<(), RuntimeError> {
+        let agent = &self.agent;
+        let _gate = lock(&agent.input_gate);
+        let plan = agent
+            .with_driver(|driver| {
+                let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
+                if driver.followups.cancelling {
+                    return Some(None);
+                }
+                let turn = driver.active_prompt.as_ref().map(|p| p.id.clone());
+                let pending = driver.stop_followups();
+                Some(Some((driver.cancel_line(), pending, turn)))
+            })
+            .ok_or(RuntimeError::Closed)?;
+        let Some((line, cancelled, turn)) = plan else {
+            return Ok(());
+        };
+        let now = crate::runtime::usage::unix_ms_now();
+        agent.note_cancelled(cancelled, now);
+        if let Some(turn) = turn {
+            agent.arm_cancel_deadline(turn)?;
+        }
+        agent
+            .write_raw(&line)
+            .inspect_err(|_| agent.close("ACP cancel write failed"))?;
+        // 有些工具会等到提问或审批返回后才处理取消。按原 id 撤销，不发送用户输入。
+        for req in agent.session().pending_requests() {
+            match agent.respond_once(
+                &req.request_id,
+                &crate::frames::RespondRuntimeRequestResponse::Cancel(Default::default()),
+                now,
+            ) {
+                Ok(())
+                | Err(
+                    crate::runtime::response::ResponseError::Missing
+                    | crate::runtime::response::ResponseError::Unsupported,
+                ) => {}
+                Err(crate::runtime::response::ResponseError::Write(e)) => return Err(e),
+                Err(crate::runtime::response::ResponseError::Invalid) => {
+                    return Err(RuntimeError::Unsupported("invalid ACP cancellation".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 只等待管道写入或进入有界队列，读取线程继续处理审批和流式更新。
     ///
     /// # Errors
@@ -82,6 +129,45 @@ impl AcpSession {
 }
 
 impl AgentSession {
+    // 每轮至多一个看门狗。正常结束时丢弃发送端，立即唤醒并释放等待线程。
+    fn arm_cancel_deadline(self: &std::sync::Arc<Self>, turn: String) -> Result<(), RuntimeError> {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        let (tx, rx) = mpsc::channel();
+        self.with_driver(|d| {
+            if let Some(driver) = d.as_any_mut().and_then(|d| d.downcast_mut::<AcpDriver>()) {
+                driver.followups.cancel_guard = Some(tx);
+            }
+        });
+        let weak = std::sync::Arc::downgrade(self);
+        let started = std::time::Instant::now();
+        std::thread::Builder::new()
+            .name("acp-cancel".into())
+            .spawn(move || {
+                let wait = std::time::Duration::from_secs(2).saturating_sub(started.elapsed());
+                if rx.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+                let Some(agent) = weak.upgrade() else {
+                    return;
+                };
+                let _gate = lock(&agent.input_gate);
+                let stuck = agent.with_driver(|d| {
+                    d.as_any_mut()
+                        .and_then(|d| d.downcast_mut::<AcpDriver>())
+                        .is_some_and(|d| {
+                            d.followups.cancelling
+                                && !d.between_prompts
+                                && d.active_prompt.as_ref().is_some_and(|p| p.id == turn)
+                        })
+                });
+                if stuck && !agent.is_closed() {
+                    agent.close("ACP cancel timed out");
+                }
+            })
+            .inspect_err(|_| self.close("ACP cancel timer unavailable"))?;
+        Ok(())
+    }
+
     fn write_acp_prompt(&self, line: &str) -> Result<(), RuntimeError> {
         self.write_raw(line)
             .inspect_err(|_| self.close("ACP prompt write failed"))
@@ -99,6 +185,7 @@ impl AgentSession {
             driver.active_prompt = None;
             driver.followups.awaiting_delivery = false;
             driver.followups.cancelling = false;
+            driver.followups.cancel_guard = None;
             if !success {
                 return (None, driver.stop_followups());
             }

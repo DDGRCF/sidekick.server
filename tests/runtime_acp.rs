@@ -687,6 +687,12 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
     for (method, result) in handshake {
         let request = read()?;
         assert_eq!(request["method"], method);
+        if method == "initialize" {
+            assert_eq!(
+                request["params"]["clientCapabilities"]["elicitation"],
+                serde_json::json!({"form":{}})
+            );
+        }
         if method == "initialized" {
             assert!(request.get("id").is_none());
             continue;
@@ -813,9 +819,30 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
             _ => return Err("new prompt did not stream".into()),
         }
     }
+    let form = serde_json::json!({"method":"elicitation/create","id":"active-form","params":{
+        "sessionId":"test","message":"Pick","requestedSchema":{"type":"object","properties":{
+            "answer":{"type":"string","enum":["one","two"]}
+        }}
+    }});
+    writeln!(writer, "{form}")?;
+    loop {
+        match replay.recv_timeout(timeout) {
+            SubscriptionRecv::Event(Event::Request(req)) if !req.resolved => break,
+            SubscriptionRecv::Event(_) => {}
+            _ => return Err("missing form before cancel".into()),
+        }
+    }
+    session.interrupt()?;
     session.interrupt()?;
     assert_eq!(read()?["method"], "session/cancel");
+    assert_eq!(
+        read()?,
+        serde_json::json!({"jsonrpc":"2.0","id":"active-form","result":{"action":"cancel"}})
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(state.pending_requests().is_empty());
     assert!(state.config().is_running, "停止回执前不能假定已结束");
+    while let SubscriptionRecv::Event(_) = replay.try_recv() {}
     let cancelled = serde_json::json!({"id":next["id"],"result":{"stopReason":"cancelled"}});
     writeln!(writer, "{cancelled}")?;
     writeln!(writer, "{chunk}")?;
@@ -830,7 +857,9 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
                 assert!(!cfg.is_running);
                 break;
             }
-            SubscriptionRecv::Event(Event::Draft(draft)) => assert!(!draft.active),
+            SubscriptionRecv::Event(Event::Draft(draft)) => {
+                assert!(!draft.active)
+            }
             SubscriptionRecv::Event(_) => {}
             _ => return Err("missing usage update after cancellation".into()),
         }
@@ -883,6 +912,12 @@ fn agy_restore_keeps_last_model_when_load_only_returns_effort() -> TResult {
                 .map_err(|e| e.to_string())?;
             let req: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
             assert_eq!(req["method"], method);
+            if method == "initialize" {
+                assert_eq!(
+                    req["params"]["clientCapabilities"]["elicitation"],
+                    serde_json::json!({"form":{}})
+                );
+            }
             if method == "initialized" {
                 continue;
             }
@@ -939,4 +974,203 @@ fn task_metadata_survives_descriptive_titles_for_acp_agents() {
         let end=driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"x","title":"Done","status":"completed","rawOutput":{"metadata":{"sessionId":"kid","secret":"hidden"}}}}}"#);
         assert!(end.iter().any(|e|matches!(e,DriverEvent::Message(m) if matches!(&m.parts[..],[Part::ToolResult(r)] if r.output==r#"{"sessionId":"kid"}"#))));
     }
+}
+
+#[test]
+fn agy_answers_form_using_original_rpc_id() -> TResult {
+    use serde_json::json;
+    use sidekick_core::frames::{
+        RespondRuntimeRequestResponse as Reply, RuntimeAnswer, RuntimeAnswers, RuntimeRequestKind,
+    };
+    let mut agy = AcpDriver::new(AcpSpec::ANTIGRAVITY);
+    agy.set_session_id("ses_1");
+    let form = json!({
+        "jsonrpc":"2.0", "id":42, "method":"elicitation/create",
+        "params":{"sessionId":"ses_1","mode":"form","message":"Choose",
+            "requestedSchema":{"type":"object","properties":{
+                "q1":{"type":"string","title":"Platform","oneOf":[
+                    {"const":"1","title":"Android"},{"const":"2","title":"iOS"}]},
+                "q1_other":{"type":"string","title":"Other"},
+                "q2":{"type":"array","title":"Topics","items":{"anyOf":[
+                    {"const":"a","title":"Style"},{"const":"b","title":"Layout"}]}},
+                "q3":{"type":"string","title":"Comments"}
+            }}
+        }
+    });
+    let events = agy.on_line(&form.to_string());
+    let req = events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::Request(request) => Some(request),
+            _ => None,
+        })
+        .ok_or("missing Antigravity question card")?;
+    assert_eq!(req.kind, RuntimeRequestKind::UserInput);
+    assert_eq!(req.questions.len(), 3);
+    assert_eq!(req.questions[0].options[0].label, "Android");
+    assert!(req.questions[0].allow_custom_answer);
+    assert!(req.questions[1].multi_select);
+    let answers = Reply::Answers(RuntimeAnswers {
+        items: vec![
+            RuntimeAnswer {
+                question_id: "q1".into(),
+                selected_values: vec!["1".into()],
+                ..Default::default()
+            },
+            RuntimeAnswer {
+                question_id: "q2".into(),
+                selected_values: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+            RuntimeAnswer {
+                question_id: "q3".into(),
+                custom_text: "OK".into(),
+                ..Default::default()
+            },
+        ],
+    });
+    let line = agy
+        .encode_response(req, &answers)
+        .ok_or("missing response")?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line)?,
+        json!({
+            "jsonrpc":"2.0","id":42,"result":{"action":"accept","content":{"q1":"1","q2":["a","b"],"q3":"OK"}}
+        })
+    );
+    agy.finish_response(&req.request_id);
+    assert!(agy.encode_response(req, &answers).is_none());
+    Ok(())
+}
+
+#[test]
+fn agy_form_negotiation_freetext_and_cancel() -> TResult {
+    use serde_json::{Value, json};
+    use sidekick_core::frames::{
+        RespondRuntimeRequestResponse as Reply, RuntimeAnswer, RuntimeAnswers,
+    };
+    let init: Value = serde_json::from_str(&AcpDriver::initialize_line("1"))?;
+    assert_eq!(
+        init["params"]["clientCapabilities"]["elicitation"],
+        json!({"form":{}})
+    );
+    let mut agy = AcpDriver::new(AcpSpec::ANTIGRAVITY);
+    agy.set_session_id("current");
+    let mut form = json!({"id":"7","method":"elicitation/create",
+    "params":{"sessionId":"other","mode":"form","message":"Pick","requestedSchema":{
+        "type":"object","properties":{"q1":{"type":"string","enum":["one","two"]},"q1_other":{"type":"string"}}
+    }}});
+    assert!(agy.on_line(&form.to_string()).is_empty());
+    form["params"]["sessionId"] = json!("current");
+    let events = agy.on_line(&form.to_string());
+    let [DriverEvent::Request(req)] = events.as_slice() else {
+        return Err("expected only a question".into());
+    };
+    let custom = Reply::Answers(RuntimeAnswers {
+        items: vec![RuntimeAnswer {
+            question_id: "q1".to_owned(),
+            custom_text: "custom".to_owned(),
+            ..Default::default()
+        }],
+    });
+    let line = agy.encode_response(req, &custom).ok_or("custom")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&line)?,
+        json!({"jsonrpc":"2.0","id":"7","result":{"action":"accept","content":{"q1_other":"custom"}}})
+    );
+    let line = agy
+        .encode_response(req, &Reply::Cancel(Default::default()))
+        .ok_or("cancel")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&line)?,
+        json!({"jsonrpc":"2.0","id":"7","result":{"action":"cancel"}})
+    );
+    agy.finish_response(&req.request_id);
+    form["params"]["mode"] = json!("url");
+    assert!(matches!(
+        agy.on_line(&form.to_string()).as_slice(),
+        [DriverEvent::DeclineElicitation(_)]
+    ));
+    Ok(())
+}
+
+#[test]
+fn agy_question_title_is_not_an_ordinary_command() {
+    let mut agy = AcpDriver::new(AcpSpec::ANTIGRAVITY);
+    for kind in ["tool_call", "tool_call_update"] {
+        let events = agy.on_line(&serde_json::json!({"method":"session/update","params":{"update":{
+            "sessionUpdate":kind,"toolCallId":"t","title":"Run ask_question","status":"in_progress",
+            "rawInput":{"questions":[{"question":"Pick","options":["A","B"]}]}
+        }}}).to_string());
+        assert!(events.iter().any(|event| matches!(event,DriverEvent::Message(msg)
+            if matches!(msg.parts.first(), Some(Part::ToolCall(call)) if call.name=="ask_question" && call.input_json.contains("options")))));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DriverEvent::Request(_)))
+        );
+    }
+}
+
+#[test]
+fn all_acp_agents_handle_choice_forms_separately_from_permissions() -> TResult {
+    use serde_json::{Value, json};
+    use sidekick_core::frames::{
+        RespondRuntimeRequestResponse as Reply, RuntimeAnswer, RuntimeAnswers,
+    };
+    for spec in [
+        AcpSpec::OPENCODE,
+        AcpSpec::ANTIGRAVITY,
+        AcpSpec::DEVIN,
+        AcpSpec::GROK,
+    ] {
+        let mut acp = AcpDriver::new(spec);
+        acp.set_session_id("chat");
+        let form = json!({"method":"elicitation/create","id":8,"params":{
+            "sessionId":"chat","message":"Pick","requestedSchema":{"type":"object","properties":{
+                "answer":{"type":"string","enum":["first","second"],"enumNames":["A","B"]}
+            }}
+        }});
+        let events = acp.on_line(&form.to_string());
+        let [DriverEvent::Request(req)] = events.as_slice() else {
+            return Err(format!("{}: no question", spec.tool).into());
+        };
+        assert_eq!(req.questions[0].options[1].label, "B");
+        assert!(acp.pending_permissions().is_empty());
+        let answers = Reply::Answers(RuntimeAnswers {
+            items: vec![RuntimeAnswer {
+                question_id: "answer".into(),
+                selected_values: vec!["second".into()],
+                ..Default::default()
+            }],
+        });
+        let line = acp.encode_response(req, &answers).ok_or("no answer")?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&line)?,
+            json!({"jsonrpc":"2.0","id":8,"result":{"action":"accept","content":{"answer":"second"}}})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn acp_unresponsive_cancel_cannot_stay_running() -> TResult {
+    use sidekick_core::session::{Event, SubscriptionRecv};
+    use std::time::Duration;
+    let (session, responder) = boot_acp_quiet(Duration::from_secs(2))?;
+    let state = session.agent().session();
+    let events = state.subscribe_window(0, 0, false);
+    session.submit_prompt("active")?;
+    session.interrupt()?;
+    loop {
+        match events.recv_timeout(Duration::from_secs(4)) {
+            SubscriptionRecv::Event(Event::Closed(_)) => break,
+            SubscriptionRecv::Event(_) => {}
+            _ => return Err("ACP ignored cancel and stayed running".into()),
+        }
+    }
+    assert!(!state.config().is_running);
+    assert!(state.pending_requests().is_empty());
+    responder.join().map_err(|_| "mock agent panicked")??;
+    Ok(())
 }
