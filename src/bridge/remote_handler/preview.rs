@@ -1,3 +1,4 @@
+//! 2026-12-22 成功连接与正常结束后刷新编码路径有效期。
 //! 配对连接独占屏幕预览。子进程经标准流交换 SDP 和屏幕序号，不开放新的监听服务。
 use crate::frames::{DesktopPreviewRequest as Request, DesktopPreviewResponse as Reply};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,7 +40,15 @@ impl Drop for Lease {
     }
 }
 
+/// 只在已确认连通、使用硬编协商且正常停止时刷新，避免长会话结束后重新探测。
+fn refresh_on_stop(entry: &mut Option<(Instant, String)>, live_h264: bool, now: Instant) {
+    if live_h264 && let Some((verified, _)) = entry {
+        *verified = now;
+    }
+}
+
 struct Capture {
+    requested_h264: bool,
     token: String,
     heartbeat: mpsc::SyncSender<()>,
     answer: mpsc::SyncSender<String>,
@@ -93,6 +102,7 @@ impl Preview {
         Ok(())
     }
 
+    /// 处理同一令牌的预览命令，只有正常停止才延长最近成功路径的有效期。
     pub(super) fn request(&mut self, req: &Request, busy: &Arc<AtomicBool>) -> Result<Reply> {
         if req.token.is_empty()
             || req.token.len() > 64
@@ -169,6 +179,14 @@ impl Preview {
                         return Err(EXPIRED);
                     }
                     self.forget()?;
+                } else if let Ok(mut entry) = VIDEO_PATH.lock() {
+                    refresh_on_stop(
+                        &mut entry,
+                        c.requested_h264
+                            && c.current.state == "live"
+                            && !c.done.load(Ordering::Acquire),
+                        Instant::now(),
+                    );
                 }
                 self.0 = None;
                 return Ok(Reply {
@@ -224,6 +242,7 @@ impl Preview {
 }
 
 impl Capture {
+    /// 记录协商模式，成功进入直播即更新缓存时间。
     fn launch(
         req: &Request,
         grant: Option<&Path>,
@@ -262,7 +281,7 @@ impl Capture {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "无法启动屏幕预览")?;
-        let (send, updates) = mpsc::sync_channel(MAX_ICE + 4);
+        let (send, updates) = mpsc::sync_channel(MAX_ICE + 5);
         let (answer, rx) = mpsc::sync_channel::<String>(4);
         let (heartbeat, beats) = mpsc::sync_channel(1);
         let Some((mut input, output)) = child.stdin.take().zip(child.stdout.take()) else {
@@ -292,7 +311,7 @@ impl Capture {
             let mut path = None;
             for line in lines
                 .by_ref()
-                .take(MAX_ICE + 5)
+                .take(MAX_ICE + 6)
                 .map_while(std::result::Result::ok)
             {
                 if let Some(value) = line.strip_prefix("path ") {
@@ -307,9 +326,7 @@ impl Capture {
                 }
                 if h264 && let Ok(mut cache) = VIDEO_PATH.lock() {
                     if line.starts_with("live ") {
-                        if let Some(value) = path.take()
-                            && cached_path(cache.as_ref(), Instant::now()) != Some(value.as_str())
-                        {
+                        if let Some(value) = path.take() {
                             *cache = Some((Instant::now(), value));
                         }
                     } else if line == "failed" {
@@ -349,6 +366,7 @@ impl Capture {
             }
         });
         Ok(Self {
+            requested_h264: h264,
             token: req.token.clone(),
             heartbeat,
             answer,
@@ -400,6 +418,18 @@ fn parse_update(line: &str) -> Result<Reply> {
         return Ok(Reply {
             state: "ice".into(),
             ice: vec![value.into()],
+            ..Default::default()
+        });
+    }
+    // 保持等待状态直至 offer 就绪，已授权来源数让手机区分授权和采集启动。
+    if let Some(count) = line.strip_prefix("preparing ") {
+        return Ok(Reply {
+            state: "waiting".into(),
+            source_count: count
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=4).contains(n))
+                .ok_or(EXPIRED)?,
             ..Default::default()
         });
     }
@@ -492,6 +522,25 @@ mod tests {
         );
     }
 
+    /// 短暂回连可复用长期运行的路径，启动取消和失败后不恢复过期值。
+    #[test]
+    fn live_stop_extends_only_existing_verified_paths() {
+        let first = Instant::now();
+        let end = first + Duration::from_secs(600);
+        let mut entry = Some((first, String::from("va:cuda")));
+        refresh_on_stop(&mut entry, false, end);
+        assert_eq!(cached_path(entry.as_ref(), end), None);
+        refresh_on_stop(&mut entry, true, end);
+        assert_eq!(cached_path(entry.as_ref(), end), Some("va:cuda"));
+        assert_eq!(
+            cached_path(entry.as_ref(), end + Duration::from_secs(300)),
+            None
+        );
+        entry = None;
+        refresh_on_stop(&mut entry, true, end);
+        assert!(entry.is_none());
+    }
+
     #[test]
     fn preview_answer_is_single_use_and_stop_releases_owner() -> Result<()> {
         let (heartbeat, beats) = mpsc::sync_channel(1);
@@ -499,6 +548,7 @@ mod tests {
         let (tx, updates) = mpsc::sync_channel(4);
         let mut preview = Preview(
             Some(Capture {
+                requested_h264: false,
                 token: "owner".into(),
                 heartbeat,
                 answer,
@@ -523,6 +573,12 @@ mod tests {
         assert!(preview.request(&req, &busy).is_err());
         req.token = "owner".into();
         req.action = "poll".into();
+        assert!(parse_update("preparing 0").is_err());
+        assert!(parse_update("preparing 5").is_err());
+        tx.send(parse_update("preparing 2")).map_err(|_| EXPIRED)?;
+        let progress = preview.request(&req, &busy)?;
+        assert_eq!(progress.state, "waiting");
+        assert_eq!(progress.source_count, 2);
         tx.send(parse_update(
             "ice candidate:1 1 UDP 1 192.0.2.1 1234 typ host",
         ))

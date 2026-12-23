@@ -1,8 +1,20 @@
 # 验证手册
 
+## 2026-12-22　降低投屏开销
+
+检查核显及软件缓存不遮挡 NVIDIA，核对 5 分钟边界和正常结束刷新。固定 1080p 120 Hz 双屏输入核对 VA 缩放前限帧。VP8 使用运动彩条和移动球分别比较相同帧数的进程 CPU 时间。所有路径都要验证首帧、控制通道、单像素变化、关闭输入退出。
+
+## 2026-12-22　编码器预热
+
+DESKTOP_PREVIEW=1 make verify 覆盖多帧预热、格式就绪后暂停、连接后恢复。用独立工作进程的 --test-pattern --trickle --pointer 分别测试 H.264 与 VP8 的 offer，确认无应答前不报告 live。合成画面不能代替真实桌面延迟验证。
+
+## 2026-12-22　投屏授权和画面准备
+
+用隔离会话总线模拟 Portal 拒绝重复请求路径，验证四个授权步骤的标识互异。模拟 Start 返回一个来源后让 OpenPipeWireRemote 失败，确认依次收到 preparing 1 与 portal。DESKTOP_PREVIEW=1 make verify 检查来源数量边界和提前到达的 ICE。另用 --test-pattern --trickle --pointer 验证视频协商和退出，不连接真实桌面。
+
 ## 2026-12-22　投屏显卡选择
 
-启用 desktop-preview 运行 make verify。对照 /sys/class/drm 下连接器 status、enabled 和所属 card 的 device/vendor，核对 desktop-status 的 display_gpu。使用 --test-pattern --trickle --h264 在本机回环验证选择路径，再通过 SIDEKICK_VIDEO_CACHE 注入其他输出类型的缓存，确认旧缓存失效。禁止记录协商正文。
+启用 desktop-preview 运行 make verify。对照 /sys/class/drm 下连接器 status、enabled 和所属 card 的 device/vendor，核对 desktop-status 的 display_gpu。使用 --test-pattern --trickle --h264 在本机回环验证选择路径，再通过 SIDEKICK_VIDEO_CACHE 注入其他输出类型的缓存，确认旧缓存失效。输出为 va 时注入 va:vp8 和 va:va，若 NVIDIA 可用，两次均应选 CUDA 或 NVENC。禁止记录协商正文。
 
 ## 2026-12-22　核显多屏验证
 

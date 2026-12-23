@@ -1,3 +1,5 @@
+//! 2026-12-22 优化上传前判重、多屏 VA 导入和 VP8 实时编码。
+//! 2026-12-22 依据 RTP 格式就绪状态结束预热，兼容多帧启动的编码器，优先 NVIDIA 硬编。
 //! 单向视频调度。接收端 RTCP 反馈控制码率，画面变化和可用码率共同决定分辨率。
 use super::{Pipeline, Result};
 use gst::prelude::*;
@@ -131,6 +133,15 @@ impl Drop for PendingReport {
 
 // 1440p BGRx 可直接比较。超限时仅比较缩放后的可读帧，绝不为判重回读显存。
 const MAX_REFERENCE: usize = 16 * 1024 * 1024;
+/// 从开始采集到直连成功，预热和暂停都不保留判重帧。
+#[derive(Clone, Copy, Default)]
+enum VideoPhase {
+    Warming,
+    Negotiating,
+    #[default]
+    Live,
+}
+
 #[derive(Default)]
 struct Frames {
     last: Option<gst::Buffer>,
@@ -139,8 +150,7 @@ struct Frames {
     sample: Option<[u8; 256]>,
     hot: usize,
     motion_frames: u16,
-    waiting: bool,
-    primed: bool,
+    phase: VideoPhase,
 }
 
 impl Frames {
@@ -148,13 +158,12 @@ impl Frames {
         mem.is_type("SystemMemory") || (mem.is_type("fd") && !mem.is_type("dmabuf"))
     }
 
+    /// 返回是否丢弃此帧。硬编可能需要多帧才能公布 RTP 格式。
     fn inspect(&mut self, buffer: &gst::Buffer, rate: u32, scaled: bool) -> bool {
-        // 协商只需要首帧确定编码参数。接收端尚未就绪时不积压原始帧。
-        if self.waiting {
-            if scaled {
-                return false;
-            }
-            return std::mem::replace(&mut self.primed, true);
+        match self.phase {
+            VideoPhase::Warming => return false,
+            VideoPhase::Negotiating => return true,
+            VideoPhase::Live => {}
         }
         // 两个探针之间只有同步缩放、转色，按相同顺序一进一出。
         if !scaled {
@@ -176,6 +185,7 @@ impl Frames {
 
     // 采样只用于快速证明两帧不同。连续变化时不持有桌面缓冲区。
     // 只有完整像素相同或共享同一只读内存时才允许按静帧跳过。
+    /// 先查热点，再按大块比较，变化时只细分命中的块。
     fn duplicate(&mut self, buffer: &gst::Buffer) -> bool {
         if buffer.n_memory() != 1 || buffer.size() > MAX_REFERENCE {
             self.last = None;
@@ -229,16 +239,19 @@ impl Frames {
                 let start = self.hot.min(raw.len());
                 let end = (start + 4096).min(raw.len());
                 if old[start..end] == raw[start..end] {
-                    // 单次扫描，不为定位变化位置再从头比较整帧。
+                    const BLOCK: usize = 32 * 1024;
                     let changed = old
-                        .chunks(4096)
-                        .zip(raw.chunks(4096))
+                        .chunks(BLOCK)
+                        .zip(raw.chunks(BLOCK))
                         .enumerate()
-                        .find(|(index, (a, b))| index * 4096 != start && a != b);
-                    let Some((index, _)) = changed else {
+                        .find(|(_, (a, b))| a != b);
+                    let Some((index, (a, b))) = changed else {
                         return true;
                     };
-                    self.hot = index * 4096;
+                    if let Some(page) = a.chunks(4096).zip(b.chunks(4096)).position(|(x, y)| x != y)
+                    {
+                        self.hot = index * BLOCK + page * 4096;
+                    }
                 }
             }
         }
@@ -349,7 +362,7 @@ impl Transport {
         let encoder = pipeline.by_name("encoder").ok_or("encoder")?;
         let rate = Arc::new(AtomicU32::new(START));
         let frames = Arc::new(Mutex::new(Frames {
-            waiting: true,
+            phase: VideoPhase::Warming,
             ..Default::default()
         }));
         let gate = pipeline.by_name("gate").ok_or("frame gate")?;
@@ -391,6 +404,12 @@ impl Transport {
             quality: Quality::default(),
             ceiling: (Size::Full, MAX),
         })
+    }
+
+    /// RTP 格式已就绪，暂停后续输入直到连接成功。
+    pub(super) fn format_ready(&self) -> Result<()> {
+        self.frames.lock().map_err(|_| "frame gate")?.phase = VideoPhase::Negotiating;
+        Ok(())
     }
 
     pub(super) fn connected(&self) -> Result<()> {
@@ -505,8 +524,7 @@ impl Transport {
             self.geometry.set_property("caps", caps);
             if let Ok(mut state) = self.frames.lock() {
                 *state = Frames {
-                    waiting: state.waiting,
-                    primed: state.primed,
+                    phase: state.phase,
                     ..Frames::default()
                 };
             }
@@ -515,6 +533,7 @@ impl Transport {
     }
 }
 
+/// VP8 采用面向桌面共享的静态阈值，减少小画面线程同步。
 pub(super) fn encoding(path: VideoPath) -> String {
     if path != VideoPath::Vp8 {
         let encoder = if matches!(path, VideoPath::Va | VideoPath::VaLp) {
@@ -532,7 +551,7 @@ pub(super) fn encoding(path: VideoPath) -> String {
         )
     } else {
         format!(
-            "vp8enc name=encoder deadline=1 cpu-used=8 threads=2 lag-in-frames=0 end-usage=cbr buffer-size=300 buffer-initial-size=100 buffer-optimal-size=200 keyframe-max-dist=60 target-bitrate={START}000 \
+            "vp8enc name=encoder deadline=1 cpu-used=8 threads=1 static-threshold=100 lag-in-frames=0 end-usage=cbr buffer-size=300 buffer-initial-size=100 buffer-optimal-size=200 keyframe-max-dist=60 target-bitrate={START}000 \
           ! rtpvp8pay mtu=1150 pt=96 ! application/x-rtp,media=video,encoding-name=VP8,payload=96,clock-rate=90000"
         )
     }
@@ -584,9 +603,13 @@ impl VideoPath {
     const VA_PROCESS: &'static str = r#"capsfilter caps="video/x-raw(memory:DMABuf),format=DMA_DRM;video/x-raw(memory:DMABuf);video/x-raw(memory:VAMemory);video/x-raw" ! vapostproc add-borders=true"#;
     // 每个来源使用独立的 VA 导入池，避免复用另一屏的帧尺寸和步幅。
     // 只用于多屏，单屏仍在同一个处理器内完成导入、缩放和转色。
+    /// 多屏 VA 在缩放前丢弃超出输出上限的帧，保持每屏独立导入。
     pub(super) fn source_import(self) -> String {
         match self {
-            Self::Va | Self::VaLp => format!(" ! {}", Self::VA_PROCESS),
+            Self::Va | Self::VaLp => format!(
+                " ! videorate drop-only=true max-rate=30 ! {}",
+                Self::VA_PROCESS
+            ),
             _ => String::new(),
         }
     }
@@ -631,20 +654,13 @@ impl DisplayGpu {
         }
     }
 
-    fn paths(self) -> [VideoPath; 4] {
-        use VideoPath::{Cuda, Nvenc, Va, VaLp};
-        match self {
-            Self::Nvidia => [Cuda, Nvenc, Va, VaLp],
-            Self::Va | Self::Unknown => [Va, VaLp, Cuda, Nvenc],
-        }
-    }
-
+    /// 缓存只对相同输出类型生效，不能改变编码器优先级。
     fn cached(self, value: &str) -> Option<VideoPath> {
         let (owner, path) = value.split_once(':')?;
         if owner != self.name() {
             return None;
         }
-        self.paths()
+        HARDWARE_ORDER
             .into_iter()
             .chain([VideoPath::Vp8])
             .find(|p| p.name() == path)
@@ -688,28 +704,41 @@ pub(super) fn display_gpu(root: &std::path::Path) -> DisplayGpu {
     }))
 }
 
-// 驱动和插件注册表可能不同步。只用合成画面实测缩放、转色、编码和打包。
+/// 即使显示器接在核显上，也先尝试独显缩放和编码。
+const HARDWARE_ORDER: [VideoPath; 4] = [
+    VideoPath::Cuda,
+    VideoPath::Nvenc,
+    VideoPath::Va,
+    VideoPath::VaLp,
+];
+
+/// 仅跳过已验证且仍可用的同一路径的探测。
+fn choose_encoder(
+    cached: Option<VideoPath>,
+    available: impl Fn(VideoPath) -> bool,
+    test: impl Fn(VideoPath) -> bool,
+) -> VideoPath {
+    HARDWARE_ORDER
+        .into_iter()
+        .find(|&path| available(path) && (Some(path) == cached || test(path)))
+        .unwrap_or_default()
+}
+
+/// 驱动和插件注册表可能不同步。只用合成画面实测缩放、转色、编码和打包。
 pub(super) fn hardware_path() -> (VideoPath, DisplayGpu) {
     let gpu = display_gpu(std::path::Path::new("/sys/class/drm"));
-    let paths = gpu.paths();
     if let Ok(name) = std::env::var("SIDEKICK_VIDEO_PATH")
-        && let Some(path) = paths
+        && let Some(path) = HARDWARE_ORDER
             .into_iter()
             .chain([VideoPath::Vp8])
             .find(|p| p.name() == name && p.available())
     {
         return (path, gpu);
     }
-    if let Ok(value) = std::env::var("SIDEKICK_VIDEO_CACHE")
-        && let Some(path) = gpu.cached(&value)
-        && (path == VideoPath::Vp8 || path.available())
-    {
-        return (path, gpu);
-    }
-    let path = paths
-        .into_iter()
-        .find(|p| p.available() && probe(*p))
-        .unwrap_or_default();
+    let cached = std::env::var("SIDEKICK_VIDEO_CACHE")
+        .ok()
+        .and_then(|value| gpu.cached(&value));
+    let path = choose_encoder(cached, VideoPath::available, probe);
     (path, gpu)
 }
 
@@ -740,8 +769,9 @@ fn probe(path: VideoPath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 输出类型只决定缓存归属。
     #[test]
-    fn output_owner_controls_encoder_order() {
+    fn output_owner_tracks_enabled_displays() {
         use DisplayGpu::{Nvidia, Unknown, Va};
         for (outputs, expected) in [
             (vec![], Unknown),
@@ -754,17 +784,20 @@ mod tests {
         ] {
             assert_eq!(output_owner(outputs), expected);
         }
-        assert_eq!(
-            Nvidia.paths(),
-            [
-                VideoPath::Cuda,
-                VideoPath::Nvenc,
-                VideoPath::Va,
-                VideoPath::VaLp
-            ]
-        );
-        assert_eq!(Va.paths()[0], VideoPath::Va);
-        assert_eq!(Unknown.paths(), Va.paths());
+    }
+
+    /// 低优先级缓存不能遮蔽独显，插件消失或探测失败时按顺序降级。
+    #[test]
+    fn discrete_gpu_precedes_va_and_software_even_with_cache() {
+        use VideoPath::{Cuda, Nvenc, Va, VaLp, Vp8};
+        for cached in [None, Some(Va), Some(Vp8)] {
+            assert_eq!(choose_encoder(cached, |_| true, |_| true), Cuda);
+        }
+        assert_eq!(choose_encoder(Some(Va), |_| true, |p| p != Cuda), Nvenc);
+        assert_eq!(choose_encoder(Some(Cuda), |p| p == Va, |_| true), Va);
+        assert_eq!(choose_encoder(Some(Va), |_| true, |_| false), Va);
+        assert_eq!(choose_encoder(None, |_| true, |p| p == VaLp), VaLp);
+        assert_eq!(choose_encoder(None, |_| true, |_| false), Vp8);
     }
 
     #[test]
@@ -775,6 +808,18 @@ mod tests {
         assert_eq!(Nvidia.cached("va:vp8"), None);
         assert_eq!(Unknown.cached("unknown:vp8"), Some(VideoPath::Vp8));
         assert_eq!(Unknown.cached("unknown:invalid"), None);
+    }
+
+    /// 多屏先限帧再启动 VA，软件路径保持实时单线程。
+    #[test]
+    fn limit_before_va_and_avoid_vp8_thread_sync() {
+        for path in [VideoPath::Va, VideoPath::VaLp] {
+            assert!(
+                path.source_import()
+                    .starts_with(" ! videorate drop-only=true max-rate=30 ! ")
+            );
+        }
+        assert!(encoding(VideoPath::Vp8).contains("threads=1 static-threshold=100"));
     }
 
     #[test]
@@ -939,18 +984,23 @@ mod tests {
         Ok(frame)
     }
 
+    /// 编码器预热可能跨越多帧，暂停期的在途帧也必须丢弃。
     #[test]
-    fn handshake_passes_one_frame_without_retaining_pixels() -> Result<()> {
+    fn handshake_warms_until_format_then_pauses_until_connected() -> Result<()> {
         gst::init()?;
         let mut frames = Frames {
-            waiting: true,
+            phase: VideoPhase::Warming,
             ..Default::default()
         };
         let mut first = raw_frame(&[1; 128])?;
         first.make_mut().set_pts(gst::ClockTime::ZERO);
-        assert!(!frames.inspect(&first, START, false));
-        assert!(!frames.inspect(&first, START, true));
+        for _ in 0..6 {
+            assert!(!frames.inspect(&first, START, false));
+            assert!(!frames.inspect(&first, START, true));
+        }
+        frames.phase = VideoPhase::Negotiating;
         assert!(frames.inspect(&first, START, false));
+        assert!(frames.inspect(&first, START, true));
         assert!(frames.last.is_none() && frames.sample.is_none() && frames.pts.is_none());
         frames = Frames::default();
         assert!(!frames.inspect(&first, START, false));
@@ -977,6 +1027,20 @@ mod tests {
         let large = gst::Buffer::with_size(MAX_REFERENCE + 1)?;
         assert!(!frames.inspect(&large, START, false));
         assert!(frames.scaled && frames.last.is_none());
+        Ok(())
+    }
+
+    /// 最后不足一页的像素也需要精确判断。
+    #[test]
+    fn upload_detects_changes_in_partial_last_block() -> Result<()> {
+        gst::init()?;
+        let mut frames = Frames::default();
+        let mut data = vec![0; 65537];
+        assert!(!frames.duplicate(&raw_frame(&data)?));
+        data[65536] = 1;
+        assert!(!frames.duplicate(&raw_frame(&data)?));
+        assert_eq!(frames.hot, 65536);
+        assert!(frames.duplicate(&raw_frame(&data)?));
         Ok(())
     }
 

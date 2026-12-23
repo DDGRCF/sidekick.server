@@ -1,3 +1,4 @@
+//! 2026-12-22 以实际 RTP 格式为编码器预热完成条件。
 //! Bridge 内置的屏幕预览子进程。每次由 Portal 验证当前设备的共享许可。
 use gio::{
     glib::{
@@ -33,6 +34,14 @@ mod clipboard;
 mod keyboard;
 #[path = "desktop_pointer.rs"]
 mod pointer;
+
+// GNOME 在同一 D-Bus 连接上按 handle_token 导出请求对象。
+// 前一个请求已经返回时，后端仍可能保留它，不能复用默认路径 /t。
+fn request_options() -> Options {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Options::from([("handle_token".into(), format!("sidekick_{id}").to_variant())])
+}
 
 fn request(
     bus: &gio::DBusConnection,
@@ -92,7 +101,8 @@ struct Screen {
 }
 
 fn selection(session: &ObjectPath, persist: bool, restore: Option<&str>) -> Variant {
-    let mut opts = Options::from([
+    let mut opts = request_options();
+    opts.extend([
         ("types".into(), 3u32.to_variant()),
         ("multiple".into(), true.to_variant()),
         ("cursor_mode".into(), 2u32.to_variant()),
@@ -107,7 +117,8 @@ fn selection(session: &ObjectPath, persist: bool, restore: Option<&str>) -> Vari
 }
 
 fn devices(session: &ObjectPath, persist: bool, restore: Option<&str>) -> Variant {
-    let mut opts = Options::from([("types".into(), 3u32.to_variant())]);
+    let mut opts = request_options();
+    opts.insert("types".into(), 3u32.to_variant());
     if persist {
         opts.insert("persist_mode".into(), 2u32.to_variant());
         if let Some(token) = restore {
@@ -267,16 +278,9 @@ fn screen(control: bool) -> Result<Screen> {
     let grant = std::env::var_os("SIDEKICK_PORTAL_GRANT").map(std::path::PathBuf::from);
     let reset = std::env::args().any(|s| s == "--choose-again");
     let persist = grant.is_some() && persistent_portal(&bus, interface);
-    let created = request(
-        &bus,
-        interface,
-        "CreateSession",
-        (Options::from([(
-            "session_handle_token".into(),
-            "sidekick".to_variant(),
-        )]),)
-            .to_variant(),
-    )?;
+    let mut create = request_options();
+    create.insert("session_handle_token".into(), "sidekick".to_variant());
+    let created = request(&bus, interface, "CreateSession", (create,).to_variant())?;
     let session = ObjectPath::try_from(
         created
             .get("session_handle")
@@ -312,7 +316,7 @@ fn screen(control: bool) -> Result<Screen> {
         &bus,
         interface,
         "Start",
-        (&session, "", Options::new()).to_variant(),
+        (&session, "", request_options()).to_variant(),
     )?;
     // Start 已轮换单次授权。后续 PipeWire 打开失败也必须保留下一次恢复机会。
     let remembered = persist
@@ -339,6 +343,9 @@ fn screen(control: bool) -> Result<Screen> {
         .ok_or("no streams")?;
     if !(1..=4).contains(&streams.len()) {
         return Err("select one to four sources".into());
+    }
+    if std::env::args().any(|arg| arg == "--trickle") {
+        send(&format!("preparing {}", streams.len()))?;
     }
     let sources = streams
         .into_iter()
@@ -420,7 +427,8 @@ impl DisconnectGrace {
 // 不阻止注销、切换用户或手动锁屏，系统拒绝时继续播放。
 fn inhibit_stream() -> Option<gio::DBusConnection> {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
-    let options = Options::from([("reason".into(), "Sidekick 屏幕共享中".to_variant())]);
+    let mut options = request_options();
+    options.insert("reason".into(), "Sidekick 屏幕共享中".to_variant());
     bus.call_sync(
         Some(DEST),
         PATH,
@@ -436,6 +444,7 @@ fn inhibit_stream() -> Option<gio::DBusConnection> {
     Some(bus)
 }
 
+/// 启动采集并在获得 RTP 格式后暂停输入，直连完成再恢复。
 fn stream(
     sources: &[String],
     remembered: bool,
@@ -537,6 +546,7 @@ fn stream(
         }
         tick(&bus, 8)?;
     }
+    transport.format_ready()?;
     let channel = pointer.map(|target| target.attach(&rtc)).transpose()?;
     let promise = gst::Promise::new();
     rtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
@@ -911,7 +921,10 @@ mod tests {
             .get::<(ObjectPath, Options)>()
             .ok_or("invalid selection")?;
         assert_eq!(session, path);
-        assert_eq!(options.len(), 3);
+        let device_handle = control.get("handle_token").and_then(Variant::str);
+        let source_handle = options.get("handle_token").and_then(Variant::str);
+        assert!(device_handle.is_some() && source_handle.is_some());
+        assert_ne!(device_handle, source_handle);
         assert_eq!(options.get("types").and_then(Variant::get::<u32>), Some(3));
         assert_eq!(
             options.get("cursor_mode").and_then(Variant::get::<u32>),
