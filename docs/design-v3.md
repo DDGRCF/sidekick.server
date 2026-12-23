@@ -1,5 +1,9 @@
 # Rust Bridge 与 App 的 V3 设计
 
+## 2026-12-23　macOS 投屏开发预览
+
+Linux 继续使用内置工作进程。macOS 将应用包 Contents/MacOS/sidekick-bridge 同目录的 Docklet 作为工作进程，仅在固定路径存在可执行文件且非符号链接时公布投屏能力。握手和启动共用路径解析，不从 PATH 搜索。复用已有匿名管道、独占租约、心跳和子进程退出机制。每次在本机确认，live 返回 remembered=false。未授予控制时，对请求控制的手机打开 input-0 通道，丢弃所有输入。
+
 ## 2026-12-23　Bridge 平台边界
 
 Relay 仅面向 Linux。Bridge 的主机名、进程元数据和终端后端从 `src/platform/mod.rs` 选择。Linux 通过 `linux/process.rs` 读取工作目录、后代进程和打开文件，调用方只按文件名匹配会话。终端启动在 `linux/terminal.rs`，流量、窗口尺寸和关闭逻辑留在 pty_stream。握手和实际请求使用相同的能力判断。其他 Unix 平台缺少后端时不声明终端流或投屏，不主动查询 Linux 进程目录。

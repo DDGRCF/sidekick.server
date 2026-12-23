@@ -1,6 +1,6 @@
 # One cgroup per run. A second invocation fails instead of doubling the budget.
 .NOTPARALLEL:
-.PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames release-build lab-build docker-prepare docker-test
+.PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames release-build macos-bridge lab-build docker-prepare docker-test
 .DEFAULT_GOAL := check
 
 guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
@@ -14,6 +14,8 @@ fmt = cargo fmt --all -- --check
 fmt-fix = cargo fmt --all
 # 实验程序和容器测试二进制仍使用同一受限构建队列。
 release-build = CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release --bin sidekick-bridge --bin sidekick-relay $(preview_flags) --frozen
+# 仅在受限 Linux 构建机使用预配置的 Apple 交叉工具链，不构建 Relay。
+macos-bridge = { test -d "$$SDKROOT/System/Library/Frameworks" && test -n "$$CC_aarch64_apple_darwin" && test -n "$$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"; } || { echo "需要 macOS SDK、Apple arm64 交叉编译器和链接器" >&2; exit 2; }; MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release --target aarch64-apple-darwin --bin sidekick-bridge --frozen
 lab-build = cargo build --bins --example oms_lab --example oms_pi $(preview_flags) --frozen
 docker-prepare = cargo test --workspace --tests --lib --bins --no-run $(preview_flags) --frozen --message-format=json >target/docker-tests.jsonl
 gen-frames = cargo run --frozen --example gen_frames && cargo fmt --all
@@ -27,7 +29,7 @@ fetch = cargo fetch --locked
 tree = cargo tree --workspace --frozen -e features
 verify = $(fmt) && $(check) && $(lint) && $(test)
 
-check fetch lock lock-update test fmt fmt-fix lint tree gen-frames release-build lab-build docker-prepare:
+check fetch lock lock-update test fmt fmt-fix lint tree gen-frames release-build macos-bridge lab-build docker-prepare:
 	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\

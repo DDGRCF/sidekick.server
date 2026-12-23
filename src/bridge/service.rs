@@ -357,7 +357,7 @@ impl SessionBackend for BridgeService {
         if self.editor_available() {
             capabilities.push("open_in_nvim".to_owned());
         }
-        if crate::platform::DESKTOP_PREVIEW {
+        if crate::platform::preview_worker().is_some() {
             capabilities.push("desktop_preview_v5".into());
         }
         if executable_available(self.mux.binary_path())

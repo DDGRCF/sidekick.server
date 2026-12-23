@@ -121,9 +121,9 @@ impl Preview {
         }
         let resume = matches!(req.action.as_str(), "resume" | "resume_interact");
         if resume || matches!(req.action.as_str(), "start" | "interact") {
-            if !crate::platform::DESKTOP_PREVIEW {
+            let Some(worker) = crate::platform::preview_worker() else {
                 return Err("当前 Bridge 未启用屏幕预览");
-            }
+            };
             if self
                 .0
                 .as_ref()
@@ -153,6 +153,7 @@ impl Preview {
                     return Err("没有可恢复的共享授权");
                 }
                 self.0 = Some(Capture::launch(
+                    &worker,
                     req,
                     grant.as_deref(),
                     busy,
@@ -244,6 +245,7 @@ impl Preview {
 impl Capture {
     /// 记录协商模式，成功进入直播即更新缓存时间。
     fn launch(
+        worker: &Path,
         req: &Request,
         grant: Option<&Path>,
         busy: &Arc<AtomicBool>,
@@ -252,7 +254,7 @@ impl Capture {
         busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "已有屏幕预览，请稍后重试")?;
         let lease = Lease(Arc::clone(busy));
-        let mut command = Command::new(std::env::current_exe().map_err(|_| EXPIRED)?);
+        let mut command = Command::new(worker);
         command
             .env_remove("SIDEKICK_PORTAL_GRANT")
             .env_remove("SIDEKICK_VIDEO_PATH")

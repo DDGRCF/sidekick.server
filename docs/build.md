@@ -1,5 +1,9 @@
 # 低内存构建与故障处理
 
+## macOS Bridge 交叉构建
+
+在具备下述工具的 Linux 构建机运行 `make macos-bridge`。沿用现有 cgroup、单任务和离线锁文件限制，只构建 sidekick-bridge。需要 1.100.1 工具链的 aarch64-apple-darwin 标准库、可用的 macOS SDK 和 Apple 交叉工具链。SDKROOT 指向 SDK 根目录，CC_aarch64_apple_darwin 和 CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER 指向已配置 SDK 和目标架构的 C 编译器及链接器，另按工具链设置 AR_aarch64_apple_darwin。目标系统 14.0。未准备 SDK 时明确失败。不会运行 macOS 二进制或部署服务。
+
 ## 唯一日常入口
 
 在 Linux 仓库根目录使用 GNU Make、systemd 用户管理器和 cgroup v2。Rust 1.100.1、rustfmt、Clippy 需预先就绪。先运行 `rustup component list --toolchain 1.100.1 --installed` 查看组件。禁用编辑器后台全工作区检查和保存时自动构建。CI 也要设置同等限制，缺少隔离能力时停止。

@@ -1,5 +1,9 @@
 # 进度与交接
 
+## 2026-12-23　Mac 应用包工作进程
+
+基线 6c6b07b 缺少 Mac 路由，原实现固定启动当前程序。新增工作进程定位和 Apple arm64 交叉构建入口。启用投屏 make verify 通过 795 项，Linux 合成投屏六组和独立会话恢复通过。Swift 6.1 容器复现 CRLF 被误判，按换行字符分隔后协议检查通过。当前构建机缺少 macOS SDK、Apple arm64 标准库和交叉链接器，make macos-bridge 在预检阶段阻塞。未完成 Xcode 编译和真机验收，未部署。
+
 ## 2026-12-23　Bridge 平台隔离和投屏回退
 
 基线 a50723e。新增边界检查先复现 proc_conv 和 state 直接解析 procfs 的问题。进程和 PTY 启动迁入 platform/linux，通用后端无能力时明确拒绝。投屏拆分授权采集、编码器选择、预热、协商和传输。AMD 输出先试 VA，预热失败在协商前最多回退一次 VP8。Relay 仅支持 Linux，未修改 Relay 实现。

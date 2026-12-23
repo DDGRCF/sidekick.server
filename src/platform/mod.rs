@@ -9,8 +9,28 @@ mod portable;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use portable::{process, terminal};
 
-pub(crate) const DESKTOP_PREVIEW: bool =
-    cfg!(all(target_os = "linux", feature = "desktop-preview"));
+/// Linux 内置工作进程。macOS 只接受同一应用包内、固定名称的可执行文件。
+pub(crate) fn preview_worker() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if cfg!(all(target_os = "linux", feature = "desktop-preview")) {
+        return Some(exe);
+    }
+    if cfg!(target_os = "macos") {
+        return mac_worker(&exe).filter(|worker| crate::runtime::is_executable(worker));
+    }
+    None
+}
+
+fn mac_worker(bridge: &std::path::Path) -> Option<std::path::PathBuf> {
+    let directory = bridge.parent()?;
+    if !bridge.ends_with("Contents/MacOS/sidekick-bridge")
+        || directory.parent()?.parent()?.extension()? != "app"
+    {
+        return None;
+    }
+    let worker = directory.join("Docklet");
+    (!worker.is_symlink()).then_some(worker)
+}
 
 pub(crate) fn hostname() -> Option<String> {
     let info = rustix::system::uname();
@@ -31,6 +51,19 @@ pub(crate) fn video_cache_key(value: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mac_preview_requires_bundled_program() {
+        use std::path::Path;
+        let worker = |name: &str| super::mac_worker(Path::new(name));
+        assert_eq!(
+            worker("/Mock.app/Contents/MacOS/sidekick-bridge").as_deref(),
+            Some(Path::new("/Mock.app/Contents/MacOS/Docklet"))
+        );
+        assert!(worker("/tmp/sidekick-bridge").is_none());
+        assert!(worker("/foo/Contents/MacOS/sidekick-bridge").is_none());
+        assert!(worker("/Mock.app/Contents/MacOS/other").is_none());
+    }
+
     #[test]
     fn cache_keys_are_bounded_and_not_paths() {
         for value in [

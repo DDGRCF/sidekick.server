@@ -1,5 +1,9 @@
 # 验证手册
 
+## 2026-12-23　macOS 工作进程
+
+检查普通目录不声明投屏，应用包内的固定工作进程可被发现。测试仅查看、交互降级、锁屏和父进程退出。Swift 协议测试与真实投屏验收分开记录，Linux 的测试不能代替 Mac 构建。
+
 ## 2026-12-23　Ubuntu 与 AMD 回归
 
 在已有 ubuntu:22.04 和 ubuntu:24.04 本地镜像的 Linux 构建机运行 `make lab-build`（关闭 DESKTOP_PREVIEW），再运行 `deploy/test-ubuntu.sh`。隔离容器仅挂载复制的调试程序，检查启动、状态、空会话列表查询和停止。此项不验证桌面、systemd 或显卡。
