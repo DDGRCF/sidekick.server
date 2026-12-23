@@ -455,6 +455,16 @@ impl Driver for CodexDriver {
                 return events;
             }
             match method {
+                "thread/name/updated"
+                    if !self.thread_id.is_empty() && params["threadId"] == self.thread_id =>
+                {
+                    if let Some(name) = params["threadName"]
+                        .as_str()
+                        .or_else(|| params["name"].as_str())
+                    {
+                        events.push(DriverEvent::NativeTitle(name.into()));
+                    }
+                }
                 "thread/settings/updated"
                     if !self.thread_id.is_empty() && params["threadId"] == self.thread_id =>
                 {

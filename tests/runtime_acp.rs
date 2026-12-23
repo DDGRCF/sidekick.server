@@ -1174,3 +1174,18 @@ fn acp_unresponsive_cancel_cannot_stay_running() -> TResult {
     responder.join().map_err(|_| "mock agent panicked")??;
     Ok(())
 }
+
+#[test]
+fn native_title_is_scoped_to_acp_session() -> TResult {
+    let (session, _responder) = boot_acp("")?;
+    let mut d = driver();
+    for (id, title) in [("ses_1", "修复预览"), ("other", "其他"), ("ses_1", " ")] {
+        let event = serde_json::json!({"method":"session/update","params":{
+            "sessionId":id,"update":{"sessionUpdate":"session_info_update","title":title}
+        }});
+        session.agent().apply(d.on_json(event, 1), 1);
+    }
+    assert_eq!(session.agent().session().proto_session().title, "修复预览");
+    session.close("done");
+    Ok(())
+}

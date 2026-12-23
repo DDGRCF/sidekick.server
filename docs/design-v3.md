@@ -1,5 +1,9 @@
 # Rust Bridge 与 App 的 V3 设计
 
+## 原生标题与回复预览
+
+已指定的会话标题优先。Codex 读取启动或恢复响应中的 thread.name 和 thread/name/updated，ACP 使用 session_info_update。缺少名称时采用首条有效用户请求。Claude 历史依次使用自定义标题、自动标题、summary 和用户请求。Codex 的 commentary 留在时间线，回复预览使用非过程回复。没有阶段标记的 Agent 仍按已提交的助手文本预览。无需新增协议字段或模型请求。
+
 ## 2026-12-23　macOS 投屏开发预览
 
 Linux 继续使用内置工作进程。macOS 将应用包 Contents/MacOS/sidekick-bridge 同目录的 Docklet 作为工作进程，仅在固定路径存在可执行文件且非符号链接时公布投屏能力。握手和启动共用路径解析，不从 PATH 搜索。复用已有匿名管道、独占租约、心跳和子进程退出机制。每次在本机确认，live 返回 remembered=false。未授予控制时，对请求控制的手机打开 input-0 通道，丢弃所有输入。

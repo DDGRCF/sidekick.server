@@ -152,6 +152,10 @@ pub trait ChildProcess: Send {
 /// 一条会话事件（驱动事件落到状态机之前的形态）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum DriverEvent {
+    /// Agent 主动提供的会话名称。
+    NativeTitle(String),
+    /// 保留过程消息，不用它覆盖列表里的最终回复。
+    Commentary(Box<Message>),
     /// 原生压缩回合结束，通知等待任务。
     CompactFinished(bool),
     /// ACP 响应已匹配并提交，推进等待中的输入。
@@ -400,6 +404,10 @@ impl AgentSession {
                 DriverEvent::AcpTurnEnded(ok) => self.advance_acp(ok, now_ms),
                 DriverEvent::CompactFinished(ok) => self.compact_done(ok),
                 DriverEvent::Running(running) => self.inner.set_running(running, now_ms),
+                DriverEvent::NativeTitle(title) => self.inner.set_native_title(&title),
+                DriverEvent::Commentary(message) => {
+                    self.inner.apply_message(*message, now_ms, false)
+                }
                 DriverEvent::Message(message) => self.inner.apply_runtime_message(*message, now_ms),
                 DriverEvent::Draft(draft) => {
                     self.inner.publish_draft(*draft, now_ms);

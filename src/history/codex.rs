@@ -21,7 +21,7 @@ use crate::history::media::build_data_media_part;
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, env_or, expand_home,
-    json_string, last_preview, parse_timestamp, preview, truncate_output,
+    json_string, last_preview, parse_timestamp, truncate_output,
 };
 
 /// 超过该大小改用头/尾摘要而不是整份解析。
@@ -52,6 +52,8 @@ pub struct CodexParsed {
     pub title: String,
     /// 归一化后的消息序列。
     pub msgs: Vec<Message>,
+    /// 最近一条非过程回复的位置，正文仍完整保留。
+    pub reply_index: Option<usize>,
 }
 
 /// 逐行消费状态（对照 `codexIncrementalState`）。
@@ -132,10 +134,19 @@ impl CodexState {
                         if let Part::Text(text) = part
                             && !text.text.trim().is_empty()
                         {
-                            self.parsed.title = preview(&text.text);
+                            self.parsed.title = super::request_title(&text.text);
                             break;
                         }
                     }
+                }
+                if message.role == Role::Assistant
+                    && payload["phase"] != "commentary"
+                    && message
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, Part::Text(text) if !text.text.trim().is_empty()))
+                {
+                    self.parsed.reply_index = Some(self.parsed.msgs.len());
                 }
                 self.parsed.msgs.push(message);
             }
@@ -332,7 +343,7 @@ fn parse_codex_summary(
     meta: &FileMeta,
     cache: &SummaryCache,
 ) -> Result<Option<(HistoryEntry, String, String)>, HistoryError> {
-    let key = format!("codex\u{0}{}", meta.path.display());
+    let key = format!("codex-v2\u{0}{}", meta.path.display());
     if let Some(cached) = cache.get(&key, meta.size, meta.mod_nano) {
         return Ok(cached
             .entry
@@ -356,7 +367,11 @@ fn parse_codex_summary(
                 parsed.created_ms,
                 parsed.updated_ms,
                 parsed.msgs.len() as u32,
-                last_preview(&parsed.msgs),
+                parsed
+                    .reply_index
+                    .and_then(|i| parsed.msgs.get(i))
+                    .map(|m| last_preview(std::slice::from_ref(m)))
+                    .unwrap_or_else(|| parsed.title.clone()),
             ));
         }
     } else {
@@ -418,9 +433,11 @@ fn parse_codex_summary(
                             && let Some(Part::Text(text)) = message.parts.first()
                             && !text.text.trim().is_empty()
                         {
-                            title = preview(&text.text);
+                            title = super::request_title(&text.text);
                         }
-                        out.push(message);
+                        if message.role == Role::Assistant && payload["phase"] != "commentary" {
+                            out.push(message);
+                        }
                     }
                     _ => {}
                 }
@@ -565,7 +582,7 @@ impl Parser for CodexParser {
             }
         }
         for meta in &files {
-            let key = format!("codex\u{0}{}", meta.path.display());
+            let key = format!("codex-v2\u{0}{}", meta.path.display());
             if let Some(cached) = cache.get(&key, meta.size, meta.mod_nano) {
                 if cached.id == conv_id {
                     return Ok(make_handle(

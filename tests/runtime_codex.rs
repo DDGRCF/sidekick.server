@@ -798,3 +798,23 @@ fn child_state_is_separate_from_parent_tool_lifetime() {
     );
     assert!(matches!(events.as_slice(), [DriverEvent::Message(_)]));
 }
+
+#[test]
+fn native_title_and_final_answer_survive_progress_messages() -> TResult {
+    let (session, _responder) = boot("")?;
+    let agent = session.agent();
+    let mut d = driver();
+    for line in [
+        r#"{"method":"thread/name/updated","params":{"threadId":"thr-1","threadName":"原生标题"}}"#,
+        r#"{"method":"thread/name/updated","params":{"threadId":"other","threadName":"错误标题"}}"#,
+        r#"{"method":"item/completed","params":{"item":{"id":"1","type":"agentMessage","phase":"final_answer","text":"已修复"}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"id":"2","type":"agentMessage","phase":"commentary","text":"正在验证"}}}"#,
+    ] {
+        agent.apply(d.on_line(line), 1);
+    }
+    let row = agent.session().proto_session();
+    assert_eq!(row.title, "原生标题");
+    assert_eq!(row.last_reply_preview, "已修复");
+    session.close("done");
+    Ok(())
+}

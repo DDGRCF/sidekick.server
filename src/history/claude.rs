@@ -2,7 +2,7 @@
 //!
 //! 与 Codex 的差别：tool_result 块在 Claude 里挂在 `role="user"` 记录上，
 //! 只含 tool_result 的记录要归为 `ROLE_TOOL`，否则多步助手回合会被拆开、
-//! 工具调用无法与结果配对。标题优先取 `summary` 记录，缺失时回落到首条用户文本。
+//! 工具调用无法与结果配对。标题依次取自手动命名、自动标题、摘要和首条有效请求。
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ use crate::history::media::build_data_media_part;
 use crate::history::tool_status::reconcile_tool_call_statuses;
 use crate::history::{
     Handle, HistoryError, Parser, SummaryCache, ToolCfg, clean_user_prompt, expand_home,
-    flatten_tool_result, json_string, last_preview, parse_timestamp, preview, truncate_output,
+    flatten_tool_result, json_string, last_preview, parse_timestamp, truncate_output,
 };
 
 const FULL_PARSE_LIMIT: i64 = 256 * 1024;
@@ -41,7 +41,7 @@ pub struct ClaudeParsed {
     pub id: String,
     /// 会话工作目录（首条带 `cwd` 的记录）。
     pub cwd: String,
-    /// 标题（`summary` 记录或首条用户文本）。
+    /// 用于会话列表的原生标题或首条有效请求。
     pub title: String,
     /// 首条事件时间（Unix 毫秒）。
     pub created_ms: i64,
@@ -58,6 +58,25 @@ pub struct ClaudeState {
     pub parsed: ClaudeParsed,
     /// 已分配的最大序号。
     pub seq: u64,
+    title_priority: u8,
+}
+
+fn read_title(raw: &Value, title: &mut String, priority: &mut u8) {
+    let (field, rank) = match raw["type"].as_str() {
+        Some("custom-title") => ("customTitle", 3),
+        Some("ai-title") => ("aiTitle", 2),
+        Some("summary") => ("summary", 1),
+        _ => return,
+    };
+    if rank >= *priority
+        && let Some(value) = raw[field].as_str()
+    {
+        let name = super::preview(value);
+        if !name.is_empty() {
+            *title = name;
+            *priority = rank;
+        }
+    }
 }
 
 impl ClaudeState {
@@ -95,12 +114,8 @@ impl ClaudeState {
 
         let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
-            "summary" => {
-                if let Some(summary) = raw.get("summary").and_then(Value::as_str)
-                    && !summary.is_empty()
-                {
-                    self.parsed.title = summary.to_owned();
-                }
+            "summary" | "ai-title" | "custom-title" => {
+                read_title(&raw, &mut self.parsed.title, &mut self.title_priority);
             }
             "user" | "assistant" => {
                 let message = raw.get("message").unwrap_or(&Value::Null);
@@ -303,8 +318,10 @@ pub fn parse_claude_file(path: &Path) -> Result<ClaudeParsed, HistoryError> {
                 if let Part::Text(text) = part
                     && !text.text.trim().is_empty()
                 {
-                    parsed.title = preview(&text.text);
-                    break 'outer;
+                    parsed.title = super::request_title(&text.text);
+                    if !parsed.title.is_empty() {
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -351,7 +368,7 @@ fn parse_claude_summary(
     meta: &FileMeta,
     cache: &SummaryCache,
 ) -> Result<Option<(HistoryEntry, String, String)>, HistoryError> {
-    let key = format!("claude\u{0}{}", meta.path.display());
+    let key = format!("claude-v2\u{0}{}", meta.path.display());
     if let Some(cached) = cache.get(&key, meta.size, meta.mod_nano) {
         return Ok(cached
             .entry
@@ -384,6 +401,7 @@ fn parse_claude_summary(
             SUMMARY_TAIL_BYTES,
         )?;
         let mut title = String::new();
+        let mut title_priority = 0;
         let mut created_ms = 0i64;
         let mut updated_ms = 0i64;
         let mut preview_msgs: Vec<Message> = Vec::new();
@@ -419,14 +437,7 @@ fn parse_claude_summary(
                     }
                 }
                 let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
-                if event_type == "summary" {
-                    if let Some(summary) = raw.get("summary").and_then(Value::as_str)
-                        && !summary.is_empty()
-                    {
-                        title = summary.to_owned();
-                    }
-                    continue;
-                }
+                read_title(&raw, &mut title, &mut title_priority);
                 if event_type != "user" && event_type != "assistant" {
                     continue;
                 }
@@ -465,7 +476,7 @@ fn parse_claude_summary(
                     && let Some(Part::Text(text)) = parts.first()
                     && !text.text.is_empty()
                 {
-                    title = preview(&text.text);
+                    title = super::request_title(&text.text);
                 }
                 out.push(Message {
                     role,

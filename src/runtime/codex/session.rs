@@ -105,6 +105,9 @@ impl CodexSession {
         });
         let bound = handshake.bind(applied, &resume)?;
         agent.session().set_conversation_id(&bound, 0);
+        if let Some(name) = response["result"]["thread"]["name"].as_str() {
+            agent.session().set_native_title(name);
+        }
         if let Some(mut messages) = inherited.take() {
             let first = messages.first().map_or(1, |m| m.seq.max(1));
             for message in &mut messages {

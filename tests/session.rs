@@ -957,3 +957,25 @@ fn agy_idle_snapshot_never_replays_an_active_draft() {
         assert!(matches!(sub.try_recv(), SubscriptionRecv::Timeout));
     }
 }
+
+#[test]
+fn request_title_does_not_replace_manual_title_or_survive_rebinding() {
+    let session = new_session();
+    append_text(&session, Role::User, "1", "继续");
+    append_text(&session, Role::User, "2", "检查登录");
+    append_text(&session, Role::User, "3", "其他任务");
+    assert_eq!(session.proto_session().title, "检查登录");
+    session.set_conversation_id("bound", 0);
+    session.set_conversation_id("another", 0);
+    assert_ne!(session.proto_session().title, "检查登录");
+
+    let manual = SingleSession::new(
+        SessionSpec {
+            title: "手动".into(),
+            ..spec()
+        },
+        0,
+    );
+    append_text(&manual, Role::User, "4", "检查登录");
+    assert_eq!(manual.proto_session().title, "手动");
+}

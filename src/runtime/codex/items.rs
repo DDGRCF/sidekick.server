@@ -106,6 +106,8 @@ impl CodexDriver {
                                 title: "等待你的回答".into(),
                                 ..crate::runtime::response::describe(&input, true, false)
                             })));
+                        } else if item["phase"] == "commentary" {
+                            events.push(DriverEvent::Commentary(Box::new(message)));
                         } else {
                             events.push(DriverEvent::Message(Box::new(message)));
                         }

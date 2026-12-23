@@ -451,3 +451,24 @@ fn codex_delegation_is_read_only_but_fork_is_independent() -> TResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn history_preserves_commentary_but_previews_answer() -> TResult {
+    let root = temp_dir("native")?;
+    let path = root.join("rollout-20261126-native.jsonl");
+    let lines = [
+        r#"{"type":"session_meta","payload":{"id":"native","cwd":"/repo"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"继续"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"检查登录"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":"登录正常"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"检查中"}}"#,
+    ];
+    write(&path, &format!("{}\n", lines.join("\n")))?;
+    let entries = CodexParser.list(&root, &SummaryCache::new())?;
+    let entry = entries.first().ok_or("missing history")?;
+    assert_eq!(entry.title, "检查登录");
+    assert_eq!(entry.preview, "登录正常");
+    assert_eq!(parse_codex_file(&path)?.msgs.len(), 4);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

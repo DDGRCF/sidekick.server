@@ -188,3 +188,14 @@ fn claude_child_log_does_not_shadow_parent_session_id() -> TResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn explicit_claude_title_wins_over_automatic_title_and_summary() {
+    let mut state = sidekick_core::history::claude::ClaudeState::default();
+    state.consume(r#"{"type":"ai-title","aiTitle":"自动标题"}"#);
+    assert_eq!(state.parsed.title, "自动标题");
+    state.consume(r#"{"type":"custom-title","customTitle":"我的标题"}"#);
+    state.consume(r#"{"type":"summary","summary":"旧摘要"}"#);
+    state.consume(r#"{"type":"ai-title","aiTitle":"新标题"}"#);
+    assert_eq!(state.parsed.title, "我的标题");
+}

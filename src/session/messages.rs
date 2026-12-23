@@ -38,6 +38,7 @@ impl SingleSession {
             }
         }
         for message in &seed {
+            super::first_request(&mut inner, message);
             let preview = message_reply_preview(message, 180);
             if !preview.is_empty() {
                 inner.last_reply_preview = preview;
@@ -64,11 +65,16 @@ impl SingleSession {
         if inner.closed {
             return None;
         }
-        append_locked(&mut inner, role, id, model, parts, now_ms)
+        append_locked(&mut inner, role, id, model, parts, now_ms, true)
     }
 
     /// Agent 单工具快照按当前轮次合并。只在同一会话锁下查找和更新。
     pub(crate) fn apply_runtime_message(&self, message: Message, now_ms: i64) {
+        self.apply_message(message, now_ms, true);
+    }
+
+    /// 按提供方的消息阶段决定是否刷新列表预览。
+    pub(crate) fn apply_message(&self, message: Message, now_ms: i64, include_preview: bool) {
         let mut inner = lock(&self.inner);
         if inner.closed || message.parts.is_empty() {
             return;
@@ -145,6 +151,7 @@ impl SingleSession {
             &message.model,
             message.parts,
             now_ms,
+            include_preview,
         )
         .is_none()
         {
@@ -170,7 +177,7 @@ impl SingleSession {
         let index = inner.messages.binary_search_by_key(&seq, |m| m.seq).ok()?;
         let current = &inner.messages[index];
         if !id.is_empty() && !current.id.is_empty() && current.id != id {
-            return append_locked(&mut inner, role, id, model, parts, now_ms);
+            return append_locked(&mut inner, role, id, model, parts, now_ms, true);
         }
         let mut current = with_parts(current, parts);
         if !id.is_empty() {

@@ -1038,6 +1038,15 @@ impl Driver for AcpDriver {
         {
             return events;
         }
+        // 元数据不是输入确认，加载历史时也允许接收标题。
+        if method == "session/update"
+            && value["params"]["update"]["sessionUpdate"] == "session_info_update"
+        {
+            if let Some(title) = value["params"]["update"]["title"].as_str() {
+                events.push(DriverEvent::NativeTitle(title.into()));
+            }
+            return events;
+        }
         if self.followups.cancelling
             && matches!(
                 method,

@@ -268,6 +268,7 @@ struct Inner {
     instance_id: String,
     conversation_id: String,
     title: String,
+    explicit_title: bool,
     state_dir: Option<PathBuf>,
     closed: bool,
     stopping: bool,
@@ -546,6 +547,24 @@ fn replace_locked(
     Some(updated)
 }
 
+fn first_request(inner: &mut Inner, message: &Message) {
+    if message.role != Role::User
+        || inner.explicit_title
+        || inner.title != default_title(&inner.tool, &inner.cwd)
+    {
+        return;
+    }
+    for part in &message.parts {
+        if let Part::Text(text) = part {
+            let title = crate::history::request_title(&text.text);
+            if !title.is_empty() {
+                inner.title = title;
+                return;
+            }
+        }
+    }
+}
+
 fn append_locked(
     inner: &mut Inner,
     role: Role,
@@ -553,6 +572,7 @@ fn append_locked(
     model: &str,
     parts: Vec<Part>,
     now_ms: i64,
+    include_preview: bool,
 ) -> Option<Message> {
     if inner.history_cursor.is_some() || parts.is_empty() {
         return None;
@@ -579,9 +599,12 @@ fn append_locked(
     {
         return None;
     }
-    let preview = message_reply_preview(&message, 180);
-    if !preview.is_empty() {
-        inner.last_reply_preview = preview;
+    first_request(inner, &message);
+    if include_preview {
+        let preview = message_reply_preview(&message, 180);
+        if !preview.is_empty() {
+            inner.last_reply_preview = preview;
+        }
     }
     inner.message_bytes = inner.message_bytes.saturating_add(bytes);
     inner.messages.push(message.clone());
@@ -610,7 +633,7 @@ fn normalize_session_limit(limit: u32) -> u32 {
 impl SingleSession {
     /// 按规格新建会话。`now_ms` 为注入时钟的当前毫秒（仅用于初始活动时间）。
     pub fn new(spec: SessionSpec, now_ms: i64) -> Self {
-        let title = if spec.title.is_empty() {
+        let title = if spec.title.trim().is_empty() {
             default_title(&spec.tool, &spec.cwd)
         } else {
             spec.title.clone()
@@ -631,6 +654,7 @@ impl SingleSession {
                 instance_id: spec.instance_id,
                 conversation_id: spec.conversation_id,
                 title,
+                explicit_title: !spec.title.trim().is_empty(),
                 state_dir: spec.state_dir,
                 closed: false,
                 stopping: false,
@@ -1066,6 +1090,31 @@ impl SingleSession {
         Ok(())
     }
 
+    /// 只采纳本会话的原生标题，保留用户在启动时指定的名称。
+    pub(crate) fn set_native_title(&self, name: &str) {
+        let name = crate::history::preview(name);
+        let mut inner = lock(&self.inner);
+        if inner.closed || inner.explicit_title || name.is_empty() || name == inner.title {
+            return;
+        }
+        inner.title = name;
+        // 只改当前绑定的标题，保留已保存的分支来源等字段。
+        if let Some(dir) = &inner.state_dir
+            && let Some(mut record) = state::read(dir, &inner.sid)
+            && record
+                .conversation
+                .as_ref()
+                .is_some_and(|c| c.id == inner.conversation_id)
+        {
+            record.title.clone_from(&inner.title);
+            if state::save(dir, &record).is_err() {
+                eprintln!("[session] could not persist native title");
+            }
+        }
+        let updated = proto_session_locked(&inner);
+        emit_locked(&mut inner, Event::Updated(Box::new(updated)));
+    }
+
     /// 绑定/切换 conversation id；空白或未变化不生效。变化时持久化并广播 Updated。
     pub fn set_conversation_id(&self, conversation_id: &str, _now_ms: i64) {
         if trim_is_blank(conversation_id) {
@@ -1074,6 +1123,12 @@ impl SingleSession {
         let mut inner = lock(&self.inner);
         if inner.conversation_id == conversation_id {
             return;
+        }
+        if !inner.conversation_id.is_empty() {
+            if !inner.explicit_title {
+                inner.title = default_title(&inner.tool, &inner.cwd);
+            }
+            inner.last_reply_preview.clear();
         }
         inner.conversation_id = conversation_id.to_owned();
         if persist_locked(&inner).is_err() {

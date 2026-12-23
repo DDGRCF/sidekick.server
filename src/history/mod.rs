@@ -631,6 +631,24 @@ fn read_open_tag(text: &str, start: usize) -> Option<(String, usize)> {
     Some((name_raw.to_owned(), start + close + 1))
 }
 
+/// 用第一条有效请求作标题，跳过纯确认、控制命令和注入信封。
+pub(crate) fn request_title(raw: &str) -> String {
+    let clean = clean_user_prompt(raw);
+    let title = preview(&clean);
+    if matches!(
+        title
+            .trim_end_matches(['。', '！', '!', '.'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "继续" | "好的" | "好" | "可以" | "嗯" | "ok" | "yes" | "continue" | "/compact" | "/clear"
+    ) || clean.starts_with("{\"answers\":")
+        || clean.starts_with("# AGENTS.md instructions")
+    {
+        return String::new();
+    }
+    title
+}
+
 /// 清洗用户提示：剥掉 harness 注入的信封，只留真实提问。
 ///
 /// 整条消息都是注入元数据时返回空串（对照基线 `CleanUserPrompt`）。
