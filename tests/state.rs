@@ -16,8 +16,7 @@ use std::os::unix::net::UnixListener;
 
 use sidekick_core::sid::generate_sid;
 use sidekick_core::state::{
-    Conversation, ForkInfo, Record, default_dir_with, list, list_nvim_servers_with_runtime, read,
-    save,
+    Conversation, ForkInfo, Record, list, list_nvim_servers_with_runtime, nvim_dir_with, read, save,
 };
 
 fn fixture_dir() -> PathBuf {
@@ -360,21 +359,21 @@ fn same_cwd_two_instances_restart_bind_by_instance_not_recency()
 }
 
 #[test]
-fn default_dir_resolution() -> Result<(), Box<dyn std::error::Error>> {
+fn nvim_registry_dir_resolution() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
-        default_dir_with("nvim", "/xdg/state", "/home/r")?.to_string_lossy(),
+        nvim_dir_with("nvim", "/xdg/state", "/home/r")?.to_string_lossy(),
         "/xdg/state/nvim/sidekick"
     );
     assert_eq!(
-        default_dir_with("", "", "/home/r")?.to_string_lossy(),
+        nvim_dir_with("", "", "/home/r")?.to_string_lossy(),
         "/home/r/.local/state/nvim/sidekick"
     );
     assert_eq!(
-        default_dir_with("myapp", "/xdg/state/", "/home/r")?.to_string_lossy(),
+        nvim_dir_with("myapp", "/xdg/state/", "/home/r")?.to_string_lossy(),
         "/xdg/state/myapp/sidekick"
     );
     assert!(
-        default_dir_with("", "", "").is_err(),
+        nvim_dir_with("", "", "").is_err(),
         "无 XDG 且无 home 应报错"
     );
     Ok(())

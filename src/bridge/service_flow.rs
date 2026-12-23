@@ -21,7 +21,6 @@ pub const BASE_CAPABILITIES: &[&str] = &[
     "agent_defaults",
     "runtime_requests",
     "workspace_context",
-    "open_in_nvim",
     "agent_references",
     "workspace_manage",
     CHAT_IDENTITY_CAP,

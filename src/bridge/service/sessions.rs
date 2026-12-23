@@ -46,6 +46,7 @@ pub(super) fn start_remote(
                 "",
                 &super::random_instance_hex(),
                 Some(&source.conversation_id),
+                None,
             )
         }
         Target::Native(_) => service.start_session(tool, &cwd, resume, ""),
@@ -94,15 +95,15 @@ pub(super) fn start_remote(
                     "终端工具未安装或不在工作站 PATH 中",
                 ));
             }
-            let instance = (tool == "shell").then(super::random_instance_hex);
-            let sid = crate::sid::generate_sid(tool, &cwd, &home, &cwd, instance.as_deref())
+            let instance = super::random_instance_hex();
+            let sid = crate::sid::generate_sid(tool, &cwd, &home, &cwd, Some(&instance))
                 .map_err(|_| LocalError::invalid("invalid session identity"))?;
             let _guard = service.reserve_start(&sid, tool, "", false)?;
             let mux = service
                 .mux
                 .start(&crate::mux::StartSpec {
-                    sid,
-                    cwd,
+                    sid: sid.clone(),
+                    cwd: cwd.clone(),
                     cmd: vec![program],
                     env: super::terminal::terminal_env(),
                     cols: size.cols,
@@ -110,6 +111,20 @@ pub(super) fn start_remote(
                     ..Default::default()
                 })
                 .map_err(BridgeService::map_mux_error)?;
+            let record = crate::state::Record {
+                key: sid,
+                tool: tool.clone(),
+                cwd,
+                instance_id: instance,
+                ..Default::default()
+            };
+            if crate::state::save(&service.state_dir, &record).is_err() {
+                service
+                    .mux
+                    .stop(&mux.id)
+                    .map_err(BridgeService::map_mux_error)?;
+                return Err(LocalError::internal("无法保存终端工作目录"));
+            }
             Ok(Session {
                 id: mux.id,
                 tool: mux.tool,
@@ -130,16 +145,17 @@ pub(super) fn start_session(
     resume: &str,
     instance: &str,
 ) -> Result<Session, LocalError> {
-    start_native(service, tool, cwd, resume, instance, None)
+    start_native(service, tool, cwd, resume, instance, None, None)
 }
 
-fn start_native(
+pub(super) fn start_native(
     service: &BridgeService,
     tool: &str,
     cwd: &str,
     resume: &str,
     instance: &str,
     fork: Option<&str>,
+    source_terminal: Option<&str>,
 ) -> Result<Session, LocalError> {
     if !service.validate_tool(tool) {
         return Err(LocalError::forbidden("tool is not enabled"));
@@ -160,6 +176,19 @@ fn start_native(
     )
     .map_err(|_| LocalError::invalid("could not create session id"))?;
     let _start_guard = service.reserve_start(&sid, &tool, resume, true)?;
+    if !resume.is_empty() {
+        // Pi 接管只豁免已经核对过进程和快照的来源，其他活跃终端仍然排他。
+        let mut terminals = service.mux_sessions()?;
+        terminals.retain(|t| Some(t.id.as_str()) != source_terminal);
+        let records = service.mux_records(&terminals);
+        if crate::bridge::leases::find_mux_conversation_owner(&tool, resume, &records, &terminals)
+            .is_some()
+        {
+            return Err(LocalError::unavailable(
+                "此对话已在终端运行，请连接现有会话",
+            ));
+        }
+    }
     let mode = crate::runtime::local_mode::resolve_local_default_runtime_mode(
         &tool,
         &workspace,

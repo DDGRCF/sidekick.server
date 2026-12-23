@@ -1,8 +1,6 @@
-//! sidekick.nvim 持久化会话状态的探测、解析与原子保存（P1.3）。
+//! Bridge 会话状态的探测、解析与原子保存。
 //!
-//! 对照 Go 基线 `internal/state/state.go`。状态目录中每个键对应一个
-//! `<key>.json` 文件（键为 SID），写入方是 Neovim 插件的
-//! `Util.set_state`（临时文件重命名 + `.bak` 备份）。本模块的边界：
+//! 每个 SID 对应一份 JSON。兼容原有插件记录，编辑器注册表只用于可选接入。
 //!
 //! - [`crate::state::list`] / [`crate::state::read`] 只做有界读取与逐项校验：非 `.json`、解析失败、
 //!   工具/目录为空、键与内容生成的 SID 不一致、会话 id 空白的文件静默
@@ -143,26 +141,26 @@ fn expected_key(tool: &str, cwd: &str, instance_id: &str) -> Result<String, Stat
     Ok(generate_sid(tool, cwd, &home, &current, Some(instance_id))?)
 }
 
-/// 默认状态目录：`$XDG_STATE_HOME/<appname>/sidekick`，否则
+/// 可选 Neovim 插件的注册目录：`$XDG_STATE_HOME/<appname>/sidekick`，否则
 /// `~/.local/state/<appname>/sidekick`；`appname` 为 `$NVIM_APPNAME` 或 `nvim`。
 ///
 /// # Errors
 ///
 /// 无 XDG 且无 home 时返回 [`StateError::NoHome`]。
-pub fn default_dir() -> Result<PathBuf, StateError> {
-    default_dir_with(
+pub(crate) fn nvim_dir() -> Result<PathBuf, StateError> {
+    nvim_dir_with(
         &crate::env_str("NVIM_APPNAME"),
         &crate::env_str("XDG_STATE_HOME"),
         &crate::home_from_env(),
     )
 }
 
-/// [`default_dir`] 的注入版本，供测试使用虚拟环境（空 appname 视为 `nvim`）。
+/// 编辑器注册目录的注入版本，供测试使用虚拟环境（空 appname 视为 `nvim`）。
 ///
 /// # Errors
 ///
 /// 无 XDG 且 home 为空时返回 [`StateError::NoHome`]。
-pub fn default_dir_with(
+pub fn nvim_dir_with(
     nvim_appname: &str,
     xdg_state_home: &str,
     home: &str,

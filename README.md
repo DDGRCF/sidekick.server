@@ -1,8 +1,10 @@
-# Sidekick Server · Rust
+# Docklet Server · Rust
 
-主仓库、Android 与服务端以 `rust` 分支和 V3 协议为准。Go 已冻结。开发前先读[协议与模块设计](docs/design-v3.md)和[当前进度](docs/progress.md)。
+Docklet 主仓库使用 `main`，Android 与服务端使用 `rust` 分支和 V3 协议。Go 已冻结。开发前先读[协议与模块设计](docs/design-v3.md)和[当前进度](docs/progress.md)。
 
 下一位 Agent 请从[剩余任务与接手顺序](docs/agent-handoff.md)开始，先核对工作树。
+
+Bridge 默认独立管理会话，不需要 Neovim。需要编辑器联动时在 Bridge 配置顶层设置 `nvim_enabled = true`，并确保服务能找到 nvim。
 
 ## 实验连接
 

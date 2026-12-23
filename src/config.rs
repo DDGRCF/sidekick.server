@@ -3,7 +3,7 @@
 //! 对照 Go 基线 `internal/config/config.go`（go-toml v2）。
 //! 加载语义：先取硬编码默认，再以文件字段整体覆盖（未知键忽略），
 //! 限额字段 ≤ 0 时回落默认，路径字段按 `~` 展开（仅基线列明的
-//! workspaces/state_dir/audit_log/nvim_repo 与配置路径本身）。
+//! workspaces/state_dir/audit_log 与配置路径本身）。
 //! Relay 额外应用 `RELAY_*` 环境覆盖（非空才生效，布尔仅认 `1`/`true`）。
 //!
 //! 保存工作区时以通用 TOML 表读入现有文件、仅替换 `workspaces` 一项
@@ -102,8 +102,8 @@ pub struct BridgeConfig {
     pub state_dir: String,
     /// 审计日志路径（`audit_log`），加载时展开 `~`。
     pub audit_log: String,
-    /// Neovim 仓库路径（`nvim_repo`），加载时展开 `~`。
-    pub nvim_repo: String,
+    /// 仅在显式启用时探测 Neovim 注册表和本机套接字。
+    pub nvim_enabled: bool,
     /// tmux socket 名（`tmux_socket`），不做 `~` 展开。
     pub tmux_socket: String,
     /// 屏幕空闲阈值毫秒（`screen_idle_ms`），≤ 0 时回落默认。
@@ -349,8 +349,8 @@ fn apply_bridge_table(cfg: &mut BridgeConfig, table: &toml::Table) -> Result<(),
     if let Some(v) = table_string(table, "audit_log")? {
         cfg.audit_log = v;
     }
-    if let Some(v) = table_string(table, "nvim_repo")? {
-        cfg.nvim_repo = v;
+    if let Some(v) = table_bool(table, "nvim_enabled")? {
+        cfg.nvim_enabled = v;
     }
     if let Some(v) = table_string(table, "tmux_socket")? {
         cfg.tmux_socket = v;
@@ -489,9 +489,6 @@ pub fn load_bridge_with_home(path: Option<&Path>, home: &str) -> Result<BridgeCo
     }
     if !cfg.audit_log.is_empty() {
         cfg.audit_log = expand_home(&cfg.audit_log, home)?;
-    }
-    if !cfg.nvim_repo.is_empty() {
-        cfg.nvim_repo = expand_home(&cfg.nvim_repo, home)?;
     }
     Ok(cfg)
 }

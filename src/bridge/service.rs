@@ -2,6 +2,7 @@
 //!
 //! LocalBackend 负责请求分派。启动、终端、工作区和历史读取各自持有具体操作。
 
+mod editor;
 mod launch;
 mod sessions;
 mod terminal;
@@ -230,10 +231,26 @@ impl BridgeService {
             .collect()
     }
 
+    fn mux_sessions(&self) -> Result<Vec<crate::mux::Session>, LocalError> {
+        if !executable_available(self.mux.binary_path()) {
+            return Ok(Vec::new());
+        }
+        self.mux.list().map_err(Self::map_mux_error)
+    }
+
+    fn mux_records(&self, sessions: &[crate::mux::Session]) -> Vec<state::Record> {
+        sessions
+            .iter()
+            .filter_map(|session| state::read(&self.state_dir, &session.id))
+            .collect()
+    }
+
     fn raw_sessions(&self) -> Result<Vec<Session>, LocalError> {
-        let mux_sessions = self.mux.list().map_err(Self::map_mux_error)?;
-        let state_records = state::list(&self.state_dir)
-            .map_err(|_| LocalError::internal("session state could not be read"))?;
+        let mux_sessions = self.mux_sessions()?;
+        if mux_sessions.is_empty() {
+            return Ok(self.runtime_sessions());
+        }
+        let state_records = self.mux_records(&mux_sessions);
         let attach_count = |id: &str| i64::from(lock(&self.ptys).contains_key(id));
         let no_conversation = |_tool: &str, _pid: i64| String::new();
         let no_remembered_conversation = |_id: &str| String::new();
@@ -330,12 +347,16 @@ impl SessionBackend for BridgeService {
             .collect();
         let mut capabilities = vec![
             "history".to_owned(),
+            "workspace_context".to_owned(),
             "rpc_runtime".to_owned(),
             "session_config".to_owned(),
             "native_access_v1".to_owned(),
             "agent_maintenance".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
+        if self.editor_available() {
+            capabilities.push("open_in_nvim".to_owned());
+        }
         if cfg!(all(target_os = "linux", feature = "desktop-preview")) {
             capabilities.push("desktop_preview_v5".into());
         }
@@ -868,7 +889,7 @@ impl WorkspaceBackend for BridgeService {
         &self,
         request: &crate::frames::OpenInNvimRequest,
     ) -> Result<crate::frames::OpenInNvimResponse, LocalError> {
-        workspace::open_in_nvim(self, request)
+        editor::open_in_nvim(self, request)
     }
     fn add_workspace(
         &self,
@@ -886,7 +907,11 @@ fn resolve_session_cwd(
     if let Some(agent) = { lock(agents).get(sid).cloned() } {
         return Some(agent.agent().session().cwd());
     }
-    crate::state::read(state_dir, sid).map(|record| record.cwd)
+    saved_session(state_dir, sid).map(|record| record.cwd)
+}
+
+fn saved_session(state_dir: &std::path::Path, sid: &str) -> Option<state::Record> {
+    state::read(state_dir, sid).or_else(|| state::read(&state_dir.join("runtime"), sid))
 }
 
 fn map_manage_error(error: crate::bridge::workspace_manage::ManageError) -> LocalError {
@@ -993,6 +1018,37 @@ mod session_start_tests {
         assert!(service.session_config(sid).is_err());
         assert!(service.runtime_sessions().is_empty());
         assert_eq!(pi.agent().session().conversation_id(), "history");
+        Ok(())
+    }
+
+    #[test]
+    fn native_binding_survives_close_without_becoming_a_mux_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("docklet-bind-{}", std::process::id()));
+        let cwd = "/tmp/workspace";
+        let sid = crate::sid::generate_sid("pi", cwd, "", cwd, None)?;
+        let session = crate::session::SingleSession::new(
+            crate::session::SessionSpec {
+                sid: sid.clone(),
+                tool: "pi".into(),
+                cwd: cwd.into(),
+                conversation_id: "resumed".into(),
+                ..Default::default()
+            },
+            0,
+        );
+        session.bind_storage(dir.join("runtime"))?;
+        let bound = || saved_session(&dir, &sid).and_then(|record| record.conversation);
+        assert_eq!(bound().ok_or("未写入已恢复会话")?.id, "resumed");
+        session.set_conversation_id("confirmed", 1);
+        session.close("test", 2);
+        assert_eq!(bound().ok_or("关闭后丢失绑定")?.id, "confirmed");
+        assert!(state::list(&dir)?.is_empty());
+        assert_eq!(
+            resolve_session_cwd(&Mutex::default(), &dir, &sid).as_deref(),
+            Some(cwd)
+        );
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 

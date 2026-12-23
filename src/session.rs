@@ -311,13 +311,10 @@ fn trim_is_blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 
-fn persist_locked(inner: &Inner) {
+fn persist_locked(inner: &Inner) -> Result<(), state::StateError> {
     let Some(dir) = &inner.state_dir else {
-        return;
+        return Ok(());
     };
-    if inner.sid.is_empty() || inner.tool.is_empty() || inner.cwd.is_empty() {
-        return;
-    }
     let conversation = if inner.conversation_id.is_empty() {
         None
     } else {
@@ -338,7 +335,7 @@ fn persist_locked(inner: &Inner) {
         runtime_pid: 0,
         ..Default::default()
     };
-    let _ = state::save(dir, &record);
+    state::save(dir, &record)
 }
 
 fn activity_locked(inner: &Inner) -> (crate::frames::SessionActivity, String, i64) {
@@ -1055,6 +1052,20 @@ impl SingleSession {
         emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
     }
 
+    /// 驱动握手完成后才接入磁盘，立即保存握手阶段已经确认的会话编号。
+    pub(crate) fn bind_storage(&self, dir: PathBuf) -> Result<(), state::StateError> {
+        let mut inner = lock(&self.inner);
+        if inner.closed {
+            return Err(state::StateError::Invalid("session already closed"));
+        }
+        inner.state_dir = Some(dir);
+        if let Err(error) = persist_locked(&inner) {
+            inner.state_dir = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// 绑定/切换 conversation id；空白或未变化不生效。变化时持久化并广播 Updated。
     pub fn set_conversation_id(&self, conversation_id: &str, _now_ms: i64) {
         if trim_is_blank(conversation_id) {
@@ -1065,7 +1076,9 @@ impl SingleSession {
             return;
         }
         inner.conversation_id = conversation_id.to_owned();
-        persist_locked(&inner);
+        if persist_locked(&inner).is_err() {
+            eprintln!("[session] could not persist session binding");
+        }
         let updated = proto_session_locked(&inner);
         emit_locked(&mut inner, Event::Updated(Box::new(updated)));
     }
@@ -1215,7 +1228,9 @@ impl SingleSession {
             sub.close();
         }
         inner.subscribers.clear();
-        persist_locked(&inner);
+        if persist_locked(&inner).is_err() {
+            eprintln!("[session] could not persist session binding");
+        }
     }
 }
 

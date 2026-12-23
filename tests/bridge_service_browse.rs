@@ -341,6 +341,28 @@ fn browse_host_dirs_lists_children_and_rejects_outside() -> TResult {
 }
 
 #[test]
+fn standalone_ignores_editor_registry() -> TResult {
+    let workspace = workspace()?;
+    let cwd = workspace.dir.to_string_lossy().into_owned();
+    let registry = serde_json::json!([{"server": workspace.dir.join("hello.txt"), "cwd": cwd}]);
+    std::fs::write(
+        workspace.state_dir.join("nvim-servers.json"),
+        registry.to_string(),
+    )?;
+    let context = workspace
+        .service
+        .get_workspace_context(&GetWorkspaceContextRequest {
+            cwd: cwd.clone(),
+            ..Default::default()
+        })?;
+    assert_eq!(context.cwd, cwd);
+    assert!(!context.nvim_connected);
+    assert!(context.nvim_server.is_empty());
+    std::fs::remove_dir_all(workspace.state_dir.parent().ok_or("缺少测试目录")?)?;
+    Ok(())
+}
+
+#[test]
 fn open_in_nvim_without_server_reports_not_opened() -> TResult {
     let workspace = workspace()?;
     let cwd = workspace.dir.to_string_lossy().into_owned();

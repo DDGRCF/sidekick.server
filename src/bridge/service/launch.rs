@@ -222,6 +222,16 @@ impl BridgeService {
         if managed.agent().is_closed() {
             return Err(LocalError::unavailable("Agent exited during startup"));
         }
+        // 原生记录独立存放，避免将退出的 RPC 会话误认为同 SID 的终端。
+        if managed
+            .agent()
+            .session()
+            .bind_storage(self.state_dir.join("runtime"))
+            .is_err()
+        {
+            managed.close("session storage unavailable");
+            return Err(LocalError::internal("无法保存原生会话绑定"));
+        }
         if tool == "omp" {
             // OMP 仅支持启动参数，不宣称可以在会话中切换。
             use crate::frames::RuntimeMode;

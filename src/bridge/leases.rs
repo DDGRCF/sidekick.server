@@ -1,7 +1,7 @@
 //! 会话归属解析（对照基线 `leases.go`）。
 //!
 //! 归属是决策时的实时推导，不存租约表：先看原生 RPC 会话，再看复用器会话
-//! （只通过 nvim 持久化的会话绑定匹配，绝不靠最近活动猜测）。
+//! （只通过 SID 精确匹配持久化的会话绑定，绝不靠最近活动猜测）。
 
 use crate::frames::{Backend, Conversation, Session};
 use crate::mux::Session as MuxSession;

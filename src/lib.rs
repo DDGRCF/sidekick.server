@@ -52,7 +52,7 @@ pub mod runtime;
 pub mod session;
 /// 会话身份 SID 的路径规整、生成与解析。
 pub mod sid;
-/// sidekick.nvim 持久化会话状态与原生事件活动。
+/// Bridge 持久化会话状态与原生事件活动。
 pub mod state;
 /// Relay 的 SQLite 存储与迁移，对照基线 `internal/store`。
 pub mod store;

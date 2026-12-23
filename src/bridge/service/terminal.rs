@@ -187,7 +187,7 @@ pub(super) fn handover_session(
     let (source_tool, source_cwd) = if let Some(session) = &source {
         (session.tool(), session.cwd())
     } else {
-        let record = state::read(&service.state_dir, source_sid)
+        let record = super::saved_session(&service.state_dir, source_sid)
             .ok_or_else(|| LocalError::not_found("source session workspace not found"))?;
         (record.tool, record.cwd)
     };
@@ -331,17 +331,31 @@ pub(super) fn switch_to_terminal(
         service.prepare_pi_terminal(&instance, &mut cmd, &mut env)?;
     }
     // 热切换是进程接力：先停掉 RPC 进程，等写锁释放，再用新实例启动终端会话。
-    {
+    let _transfer = {
         let mut agents = lock(&service.agents);
-        if !agents
-            .get(sid)
-            .is_some_and(|a| Arc::ptr_eq(&a.agent(), &agent.agent()))
+        let mut starting = lock(&service.starting);
+        if starting.contains_key(sid)
+            || !agents
+                .get(sid)
+                .is_some_and(|a| Arc::ptr_eq(&a.agent(), &agent.agent()))
             || session.config().is_running
         {
             return Err(LocalError::unavailable("会话状态已变化，请重试"));
         }
+        // RPC 退出到终端状态落盘之间，恢复请求也必须看到该对话已被占用。
+        starting.insert(
+            sid.to_owned(),
+            (!conversation.is_empty()).then(|| super::ResumeKey {
+                tool: tool.clone(),
+                conversation: conversation.clone(),
+            }),
+        );
         agents.remove(sid);
-    }
+        super::StartGuard {
+            starting: &service.starting,
+            sid: sid.to_owned(),
+        }
+    };
     agent.close("switched to terminal");
     wait_writer_lock_released(&service.state_dir, &tool, &conversation);
     let cwd = workspace.to_string_lossy().into_owned();

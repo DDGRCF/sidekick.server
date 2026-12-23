@@ -93,6 +93,24 @@ fn switch_to_terminal_returns_existing_terminal_session() -> TResult {
         ])
         .status()?;
     assert!(status.success(), "tmux new-session 应成功");
+    sidekick_core::state::save(
+        &base.join("state"),
+        &sidekick_core::state::Record {
+            key: sid.clone(),
+            tool: "codex".into(),
+            cwd: cwd.clone(),
+            instance_id: "a1b2c3d4".into(),
+            conversation: Some(sidekick_core::state::Conversation {
+                id: "existing".into(),
+                provider: "codex".into(),
+                resumable: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )?;
+    let resume = service.start_session("codex", &cwd, "existing", "");
+    assert!(matches!(resume, Err(ref e) if e.code() == ErrorCode::Unavailable));
     let result = service.switch_to_terminal(&SwitchToTerminalRequest {
         session_id: sid.clone(),
         cols: 80,
@@ -203,6 +221,11 @@ fn standalone_shell_is_builtin_and_creates_distinct_terminals() -> TResult {
             return Err("独立终端必须存活且编号不同".into());
         }
         for terminal in [first, second] {
+            let record = sidekick_core::state::read(&base.join("state"), &terminal.id)
+                .ok_or("未保存独立终端的工作目录")?;
+            assert_eq!(record.cwd, cwd);
+            assert_eq!(record.instance_id, terminal.instance_id);
+            assert!(record.conversation.is_none());
             restricted
                 .open_pty(&terminal.id)
                 .map_err(|e| e.message().to_owned())?;

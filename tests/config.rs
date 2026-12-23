@@ -92,6 +92,11 @@ fn load_bridge_missing_file_zero_limits_and_home_expansion()
         cfg.audit_log, "/home/tester/.local/state/sidekick-bridge/audit.jsonl",
         "默认审计路径应展开 ~"
     );
+    assert!(!cfg.nvim_enabled);
+    let legacy = tmp.write("old.toml", "nvim_repo = 'unused'")?;
+    assert!(!load_bridge_with_home(Some(&legacy), HOME)?.nvim_enabled);
+    let enabled = tmp.write("editor.toml", "nvim_enabled = true")?;
+    assert!(load_bridge_with_home(Some(&enabled), HOME)?.nvim_enabled);
     assert_eq!(cfg.log_level, "info");
     assert_eq!(cfg.log_format, "text");
 

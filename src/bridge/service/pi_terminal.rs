@@ -103,7 +103,15 @@ impl BridgeService {
         } else {
             ""
         };
-        let rpc = self.start_session("pi", cwd, resume, &random_instance_hex())?;
+        let rpc = super::sessions::start_native(
+            self,
+            "pi",
+            cwd,
+            resume,
+            &random_instance_hex(),
+            None,
+            Some(sid),
+        )?;
         let finish = || {
             let actual = rpc
                 .conversation

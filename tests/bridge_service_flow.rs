@@ -62,7 +62,7 @@ fn hello_lists_tools_workspaces_and_capabilities() -> TResult {
     let workspaces = vec!["/home/me/proj".to_owned(), "/srv/app/".to_owned()];
     let hello = build_hello("bridge-1", &tools, &quotas, &workspaces, true);
     assert_eq!(hello.agent, "bridge-1");
-    // 能力含基础 14 项 + native_pty_v1。
+    assert!(!hello.capabilities.iter().any(|cap| cap == "open_in_nvim"));
     assert_eq!(hello.capabilities.len(), BASE_CAPABILITIES.len() + 1);
     assert!(
         hello
