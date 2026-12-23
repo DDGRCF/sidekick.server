@@ -13,7 +13,7 @@ use sidekick_core::config::{default_bridge_config_path, default_bridge_socket_pa
 use sidekick_core::local_rpc::{ControlRequest, SocketServer, call_socket};
 
 #[cfg(all(target_os = "linux", feature = "desktop-preview"))]
-#[path = "../bridge/desktop.rs"]
+#[path = "../desktop/mod.rs"]
 mod desktop;
 
 fn main() {
@@ -26,15 +26,16 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(all(target_os = "linux", feature = "desktop-preview"))]
-    if args.as_slice() == ["desktop-status"] {
-        return desktop::status();
-    }
-    #[cfg(all(target_os = "linux", feature = "desktop-preview"))]
-    if args.first().is_some_and(|s| s == "desktop-preview-worker") {
-        return desktop::run(
-            args.iter().any(|s| s == "--test-pattern"),
-            args.iter().any(|s| s == "--h264"),
-        );
+    {
+        if args.as_slice() == ["desktop-status"] {
+            return desktop::status();
+        }
+        if args.first().is_some_and(|s| s == "desktop-preview-worker") {
+            return desktop::run(
+                args.iter().any(|s| s == "--test-pattern"),
+                args.iter().any(|s| s == "--h264"),
+            );
+        }
     }
     match parse_bridge_command(&args) {
         BridgeCommand::Version => {

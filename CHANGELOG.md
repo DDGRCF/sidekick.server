@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Bridge 拆分进程、终端和投屏模块，AMD 输出优先 VA-API，协商前预热失败可在同一授权内回退一次 VP8。
 - Bridge 隔离 Linux 终端与主机能力，加入 Ubuntu 基础容器检查，区分 AMD 和 Intel 输出缓存并支持系统内存转 VA 硬编。
 - 手机上传路径统一为 `.docklet/attachments/`，不再识别旧路径。
 - Bridge 独立保存会话绑定和终端目录，避免重复恢复活动终端，默认停用 Neovim 探测与打开操作。

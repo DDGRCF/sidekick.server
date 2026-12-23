@@ -361,7 +361,7 @@ impl SessionBackend for BridgeService {
             capabilities.push("desktop_preview_v5".into());
         }
         if executable_available(self.mux.binary_path())
-            && crate::bridge::pty_stream::available(executable_available)
+            && crate::platform::terminal::available(executable_available)
         {
             capabilities.push(crate::bridge::service_flow::NATIVE_PTY_CAPABILITY.to_owned());
             capabilities.push("pi_terminal_return_v1".into());

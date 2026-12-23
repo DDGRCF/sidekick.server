@@ -3,7 +3,7 @@
 //! 手机端连的是真正的 VT100 PTY：为每个订阅者开一对 master/slave，把 tmux 的
 //! `attach` 客户端挂到 slave 上，再把 master 的字节流转发给手机。这里实现尺寸
 //! 夹取、环境整理、会话计数、写入合并与「桌面端优先」的 resize 决策；PTY 的
-//! 打开/挂载/关闭用 `rustix::pty` + `setsid -c`（避免 `unsafe` 的 `pre_exec`）。
+//! 启动方式由平台后端提供。
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -18,41 +18,7 @@ use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
 
 use crate::frames::ErrorCode;
 
-#[cfg(target_os = "linux")]
-#[path = "pty_linux.rs"]
-mod backend;
-
-#[cfg(not(target_os = "linux"))]
-mod backend {
-    //! 尚未提供控制终端的系统仍可运行原生会话。
-    use super::{Child, ErrorCode, Path, PtyError};
-
-    pub(super) fn spawn(
-        _program: &str,
-        _args: &[String],
-        _cwd: &Path,
-        _env: &[(String, String)],
-        _cols: u32,
-        _rows: u32,
-    ) -> Result<(std::fs::File, Child, String), PtyError> {
-        Err(PtyError::new(
-            ErrorCode::Unavailable,
-            "当前平台暂不支持终端流",
-        ))
-    }
-}
-
-pub(super) fn available(executable: impl Fn(&str) -> bool) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        executable(backend::LAUNCHER)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = executable;
-        false
-    }
-}
+use crate::platform::terminal;
 
 /// 最小列数。
 pub const MIN_PTY_COLS: u32 = 20;
@@ -351,9 +317,6 @@ pub struct PtyAttachment {
 impl PtyAttachment {
     /// 打开一对 PTY 并在 slave 上启动命令。
     ///
-    /// 命令通过 `setsid -c` 启动，因此有控制终端（等价基线 `pty.Start` 的
-    /// `Setsid` 行为），同时避免使用 `unsafe` 的 `pre_exec`。
-    ///
     /// # Errors
     /// PTY 打开失败、命令启动失败时返回内部错误。
     pub fn open(
@@ -366,7 +329,15 @@ impl PtyAttachment {
     ) -> Result<Self, PtyError> {
         let (clamped_cols, clamped_rows) = clamp_pty_dimensions(cols, rows);
         let (master_file, child, slave_text) =
-            backend::spawn(program, args, cwd, env, clamped_cols, clamped_rows)?;
+            terminal::spawn(program, args, cwd, env, clamped_cols, clamped_rows).map_err(
+                |error| {
+                    if error.kind() == std::io::ErrorKind::Unsupported {
+                        PtyError::new(ErrorCode::Unavailable, "当前平台暂不支持终端流")
+                    } else {
+                        PtyError::new(ErrorCode::Internal, &format!("open pty: {error}"))
+                    }
+                },
+            )?;
         Ok(Self {
             master: Mutex::new(Some(master_file)),
             child: Mutex::new(Some(child)),

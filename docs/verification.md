@@ -4,7 +4,7 @@
 
 在已有 ubuntu:22.04 和 ubuntu:24.04 本地镜像的 Linux 构建机运行 `make lab-build`（关闭 DESKTOP_PREVIEW），再运行 `deploy/test-ubuntu.sh`。隔离容器仅挂载复制的调试程序，检查启动、状态、空会话列表查询和停止。此项不验证桌面、systemd 或显卡。
 
-另在具备桌面依赖的机器执行 `DESKTOP_PREVIEW=1 make verify` 和 `DESKTOP_PREVIEW=1 make lab-build`。在仅 AMD 输出的机器上核对 `target/debug/sidekick-bridge desktop-status` 返回 display_gpu=amd。使用合成源测试默认选择及 SIDEKICK_VIDEO_PATH=va-system，确认工作进程输出路径与 H.264 offer。再用隔离桌面检查授权、首帧、切屏、退出和 VP8 回退。区分 DRM 输出与实际编码设备，不能以输出名称代替硬编验证。
+另在具备桌面依赖的机器执行 `DESKTOP_PREVIEW=1 make verify` 和 `DESKTOP_PREVIEW=1 make lab-build`。运行 `python3 deploy/test-preview.py` 验证合成单屏、双屏、VP8 及自动选择的协商和退出。有 VA 设备时加跑 `python3 deploy/test-preview.py va-system`。测试不读取实际桌面，不构造接收端。在仅 AMD 输出的机器上核对 `target/debug/sidekick-bridge desktop-status` 返回 display_gpu=amd。使用合成源测试默认选择及 SIDEKICK_VIDEO_PATH=va-system，确认工作进程输出路径与 H.264 offer。再用隔离桌面检查授权、首帧、切屏、退出和 VP8 回退。区分 DRM 输出与实际编码设备，不能以输出名称代替硬编验证。
 
 ## 2026-12-23　独立运行
 

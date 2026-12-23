@@ -1,5 +1,11 @@
 # 进度与交接
 
+## 2026-12-23　Bridge 平台隔离和投屏回退
+
+基线 a50723e。新增边界检查先复现 proc_conv 和 state 直接解析 procfs 的问题。进程和 PTY 启动迁入 platform/linux，通用后端无能力时明确拒绝。投屏拆分授权采集、编码器选择、预热、协商和传输。AMD 输出先试 VA，预热失败在协商前最多回退一次 VP8。Relay 仅支持 Linux，未修改 Relay 实现。
+
+开启投屏后 make verify 通过 794 项，Docker 复测 785 项，正式构建与隔离冒烟通过。合成单屏和双屏的 VP8、va-system、自动选择共六组通过。关闭投屏后 Ubuntu 22.04、24.04 容器及独立会话恢复通过，22.04 仍有 GLIBC_2.39 弱符号警告。已验证模拟 AMD 选择与失败回退逻辑，尚需实际 AMD 设备、Portal 连接重开和端到端画面验证。macOS 尚未编译或实现原生后端。未部署。
+
 ## 2026-12-23　Bridge 平台与编码器拆分
 
 基线 03429ef。先用 amd_output_has_its_own_cache_key 复现 AMD 只返回 va 的失败。分离平台、Linux PTY 和编码管线，AMD 与 Intel 独立缓存，补充 va-system。启用 desktop-preview 的 make verify 通过 790 项，Fedora 的 Intel VA-API 合成帧编码、va-system 与 VP8 工作进程生成 offer 均通过。默认 make lab-build 后通过 Ubuntu 22.04、24.04 基础容器测试和本机独立会话恢复、主仓库检查。22.04 运行 Fedora 构建产物时有 GLIBC_2.39 弱符号警告（pidfd_spawnp 和 pidfd_getpid），正式分发前需在最低目标系统构建并验证。未验证 Ubuntu 桌面或 AMD 真机。macOS 尚需原生工具链验证、构建资源限制适配、终端与投屏后端。未部署。

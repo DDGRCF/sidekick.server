@@ -1,11 +1,5 @@
-//! 从进程文件描述符反查对话 id（对照基线 `proc_conv.go`）。
-//!
-//! 续接（resume）或未绑定的 mux 会话没有结构化元数据可读，但它打开的文件
-//! 描述符会指向 Provider 的原生会话文件；扫一遍 `/proc/<pid>/fd` 比全量历史
-//! 索引便宜得多。
-
-use crate::platform::process_dir;
-use std::collections::BTreeSet;
+//! 根据平台提供的打开文件列表匹配会话，不解析平台目录。
+use crate::platform::process;
 
 /// 最多遍历的进程数。
 pub const MAX_DESCENDANTS: usize = 16;
@@ -16,17 +10,7 @@ pub fn resolve_conv_id_from_pid(tool: &str, root_pid: i32) -> String {
         return String::new();
     }
     for pid in collect_descendant_pids(root_pid, MAX_DESCENDANTS) {
-        let Some(dir) = process_dir(pid.into()) else {
-            break;
-        };
-        let fd_dir = dir.join("fd");
-        let Ok(entries) = std::fs::read_dir(&fd_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(target) = std::fs::read_link(entry.path()) else {
-                continue;
-            };
+        for target in process::open_files(pid) {
             let id = extract_conv_id_from_fd_path(tool, &target.to_string_lossy());
             if !id.is_empty() {
                 return id;
@@ -38,43 +22,7 @@ pub fn resolve_conv_id_from_pid(tool: &str, root_pid: i32) -> String {
 
 /// 广度优先收集 root 的后代 pid（含自身，最多 `max_count` 个）。
 pub fn collect_descendant_pids(root_pid: i32, max_count: usize) -> Vec<i32> {
-    if root_pid <= 0 || max_count == 0 {
-        return Vec::new();
-    }
-    let mut seen: BTreeSet<i32> = BTreeSet::from([root_pid]);
-    let mut queue: Vec<i32> = vec![root_pid];
-    let mut index = 0;
-    while index < queue.len() && queue.len() < max_count {
-        let pid = queue[index];
-        index += 1;
-        let Some(dir) = process_dir(pid.into()) else {
-            break;
-        };
-        let task_dir = dir.join("task");
-        let Ok(tasks) = std::fs::read_dir(&task_dir) else {
-            continue;
-        };
-        for task in tasks.flatten() {
-            let children_path = task_dir.join(task.file_name()).join("children");
-            let Ok(raw) = std::fs::read_to_string(&children_path) else {
-                continue;
-            };
-            for field in raw.split_whitespace() {
-                let Ok(child) = field.parse::<i32>() else {
-                    continue;
-                };
-                if child <= 0 || seen.contains(&child) {
-                    continue;
-                }
-                seen.insert(child);
-                queue.push(child);
-                if queue.len() >= max_count {
-                    return queue;
-                }
-            }
-        }
-    }
-    queue
+    process::descendants(root_pid, max_count)
 }
 
 /// 从文件描述符目标路径推出对话 id。
@@ -180,7 +128,7 @@ pub fn is_safe_conv_token(id: &str) -> bool {
     !id.contains('/') && !id.contains('\\') && !id.contains(' ')
 }
 
-/// 便于测试：判断路径是否存在（`/proc` 只读探测）。
+/// 平台能否提供指定进程的元数据。
 pub fn proc_path_exists(pid: i32) -> bool {
-    process_dir(pid.into()).is_some_and(|dir| dir.exists())
+    process::exists(pid)
 }

@@ -122,7 +122,7 @@ impl Preview {
         let resume = matches!(req.action.as_str(), "resume" | "resume_interact");
         if resume || matches!(req.action.as_str(), "start" | "interact") {
             if !crate::platform::DESKTOP_PREVIEW {
-                return Err("请使用支持屏幕预览的 Linux Bridge");
+                return Err("当前 Bridge 未启用屏幕预览");
             }
             if self
                 .0
@@ -315,13 +315,7 @@ impl Capture {
                 .map_while(std::result::Result::ok)
             {
                 if let Some(value) = line.strip_prefix("path ") {
-                    path = match value.split_once(':') {
-                        Some((
-                            "amd" | "intel" | "nvidia" | "unknown",
-                            "cuda" | "nvenc" | "va" | "valp" | "va-system" | "vp8",
-                        )) => Some(value.to_owned()),
-                        _ => None,
-                    };
+                    path = crate::platform::video_cache_key(value).map(str::to_owned);
                     continue;
                 }
                 if h264 && let Ok(mut cache) = VIDEO_PATH.lock() {
@@ -454,8 +448,8 @@ fn parse_update(line: &str) -> Result<Reply> {
         "no-grant" => Err("没有可恢复的共享授权"),
         "locked" => Err("电脑已锁屏，请解锁后重新连接"),
         "denied" => Err("电脑端已取消共享"),
-        "missing" => Err("电脑端缺少 GStreamer 组件，请检查 libnice、WebRTC 和 VP8 编码器"),
-        "portal" => Err("电脑端无法共享屏幕，请检查图形会话与 PipeWire"),
+        "missing" => Err("电脑端缺少投屏组件，请检查视频编码器和 WebRTC 支持"),
+        "portal" => Err("电脑端无法共享屏幕，请检查桌面会话和录屏权限"),
         "failed" => Err("无法建立视频连接，请检查编码器及局域网或 VPN"),
         _ => {
             let offer: String = serde_json::from_str(line).map_err(|_| EXPIRED)?;

@@ -475,7 +475,7 @@ fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 pub struct NvimServerRecord {
     /// socket 路径。
     pub server: String,
-    /// 服务器工作目录；注册表为空且 pid 已知时由 `/proc/<pid>/cwd` 补全。
+    /// 服务器工作目录；注册表为空且 pid 已知时由平台补全。
     pub cwd: String,
     /// 服务器进程 pid；运行时发现项从 socket 文件名解析，未知时为 0。
     pub pid: i64,
@@ -643,20 +643,10 @@ fn parse_nvim_socket_pid(name: &str) -> i64 {
     }
 }
 
-/// 读取 `/proc/<pid>/cwd` 并词法清理；失败或 pid ≤ 0 时为空串。
+/// 平台未提供工作目录时保留空值。
 fn proc_cwd(pid: i64) -> String {
-    let Some(dir) = crate::platform::process_dir(pid) else {
-        return String::new();
-    };
-    match std::fs::read_link(dir.join("cwd")) {
-        Ok(target) => {
-            let s = target.to_string_lossy();
-            if s.trim().is_empty() {
-                String::new()
-            } else {
-                crate::clean_path(&s)
-            }
-        }
-        Err(_) => String::new(),
-    }
+    crate::platform::process::cwd(pid)
+        .filter(|path| !path.to_string_lossy().trim().is_empty())
+        .map(|path| crate::clean_path(&path.to_string_lossy()))
+        .unwrap_or_default()
 }

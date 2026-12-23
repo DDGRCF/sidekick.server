@@ -299,7 +299,7 @@ pub(super) fn switch_to_terminal(
         .resolve_workspace(&session.cwd(), &home)
         .map_err(|error| LocalError::forbidden(error.to_string()))?;
     if !executable_available(service.mux.binary_path())
-        || !crate::bridge::pty_stream::available(executable_available)
+        || !crate::platform::terminal::available(executable_available)
         || !executable_available(&binary_for_tool(&tool))
     {
         return Err(LocalError::unavailable("终端启动程序不可用"));
