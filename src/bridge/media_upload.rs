@@ -2,7 +2,7 @@
 //!
 //! 校验顺序刻意与基线一致：帧字段 → 大小/块上限 → 工作区解析（软链接）→
 //! 上传会话（偏移、总大小、并发）→ 暂存文件写入 → eof 时的 SHA-256 校验 →
-//! 原子改名到 `<cwd>/.sidekick/attachments/<sha12>_<safeName>`。附件目录必须
+//! 原子改名到 `<cwd>/.docklet/attachments/<sha24>_<safeName>`。附件目录必须
 //! 留在工作区内，并自带 `.gitignore`。
 
 use std::collections::HashMap;
@@ -217,7 +217,7 @@ impl MediaStore {
         let key = format!("{peer_id}:{upload_id}");
         let safe_name =
             sanitize_upload_filename(&request.filename, &request.mime_type, request.kind);
-        let attach_dir = resolved_cwd.join(".sidekick").join("attachments");
+        let attach_dir = resolved_cwd.join(".docklet").join("attachments");
 
         // 取出或创建会话。
         let session = {
@@ -397,7 +397,7 @@ fn write_and_maybe_commit(
 
     let cwd = lock(session).cwd.clone();
     let resolved_cwd = PathBuf::from(&cwd);
-    let attach_dir = resolved_cwd.join(".sidekick").join("attachments");
+    let attach_dir = resolved_cwd.join(".docklet").join("attachments");
     if let Err(error) = ensure_attachments_dir(&resolved_cwd, &attach_dir) {
         store.upload_staging().abort(key);
         return Err(error);
@@ -440,7 +440,7 @@ fn write_and_maybe_commit(
         upload_id: request.upload_id.trim().to_owned(),
         next_offset: written,
         committed: true,
-        rel_path: format!(".sidekick/attachments/{final_name}"),
+        rel_path: format!(".docklet/attachments/{final_name}"),
         sha256_plain: sum,
     })
 }
@@ -449,13 +449,12 @@ fn write_and_maybe_commit(
 fn ensure_attachments_dir(resolved_cwd: &Path, attach_dir: &Path) -> Result<(), UploadError> {
     std::fs::create_dir_all(attach_dir)
         .map_err(|error| UploadError::Internal(format!("create attachments dir: {error}")))?;
-    let sidekick_dir = resolved_cwd.join(".sidekick");
-    let resolved_sidekick = std::fs::canonicalize(&sidekick_dir)
-        .map_err(|_| UploadError::Forbidden("resolve .sidekick dir".to_owned()))?;
+    let docklet_dir = resolved_cwd.join(".docklet");
+    let resolved_docklet = std::fs::canonicalize(&docklet_dir)
+        .map_err(|_| UploadError::Forbidden("resolve .docklet dir".to_owned()))?;
     let resolved_attach = std::fs::canonicalize(attach_dir)
         .map_err(|_| UploadError::Forbidden("resolve attachments dir".to_owned()))?;
-    if !is_subpath(resolved_cwd, &resolved_sidekick) || !is_subpath(resolved_cwd, &resolved_attach)
-    {
+    if !is_subpath(resolved_cwd, &resolved_docklet) || !is_subpath(resolved_cwd, &resolved_attach) {
         return Err(UploadError::Forbidden(
             "attachments dir escapes workspace".to_owned(),
         ));

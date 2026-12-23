@@ -436,10 +436,13 @@ fn uploaded_references_keep_text_and_hide_digest_in_card() -> TResult {
     use sidekick_core::frames::{Message, Part, Role, TextPart};
     let root = temp_root("user-cards");
     let store = MediaStore::new("");
-    let file = ".sidekick/attachments/0123456789abcdef01234567_截图 1.jpg";
+    let file = ".docklet/attachments/0123456789abcdef01234567_截图 1.jpg";
     write_file(&root.join(file), b"image")?;
+    let old = file.replace(".docklet", ".sidekick");
+    write_file(&root.join(&old), b"image")?;
     for (text, count) in [
         (format!("看看\n\n@{file}"), 2),
+        (format!("@{old}"), 1),
         (format!("例子 @{file}"), 1),
         (format!("@{file}\n尾文"), 1),
         (format!("@{file}/../x"), 1),

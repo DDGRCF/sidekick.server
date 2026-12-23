@@ -99,7 +99,7 @@ fn upload_chunks_commit_into_workspace() -> TResult {
         .upload_media("peer-1", &upload(&fixture.sid, 4, 10, b"o-file", &sum))?;
     assert!(second.committed);
     assert_eq!(second.next_offset, 10);
-    assert!(second.rel_path.starts_with(".sidekick/attachments/"));
+    assert!(second.rel_path.starts_with(".docklet/attachments/"));
     assert!(
         second.rel_path.ends_with("_note.txt"),
         "同名文件应带哈希前缀避免覆盖: {}",

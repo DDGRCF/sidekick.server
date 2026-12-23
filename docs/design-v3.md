@@ -291,7 +291,7 @@ Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout �
 复现：`GetMedia`/`UploadMedia` 之前落到 `_ => unsupported`，App 上传附件与取回媒体没有调用路径。
 
 - **契约**：`LocalBackend` 增加 `get_media` / `upload_media`（默认 `UNSUPPORTED`），`BridgeService` 覆盖；`RemoteHandler` 回 `Media`/`UploadMediaResp` 或类型化错误。
-- **上传**：`upload_media` 从 `session_id` 解析会话 cwd（live Agent 优先，其次状态目录记录），再用 `validate_workspace` 校验；分块、总大小、偏移、并发块与 sha256 校验全部由 `UploadStaging::receive_upload_chunk` 负责，提交到 `.sidekick/attachments/` 且同名文件带哈希前缀避免覆盖。
+- **上传**：`upload_media` 从 `session_id` 解析会话 cwd（live Agent 优先，其次状态目录记录），再用 `validate_workspace` 校验；分块、总大小、偏移、并发块与 sha256 校验全部由 `UploadStaging::receive_upload_chunk` 负责，提交到 `.docklet/attachments/` 且同名文件带哈希前缀避免覆盖。
 - **读取**：`get_media` 走 `MediaStore::get_chunk`（按偏移分块），未知 id 返回 `NOT_FOUND`。
 - **文件索引**：`ListFiles` 先校验 cwd，再走 `workspace_index::scan_workspace_files`（git 可用时 `git ls-files`，否则目录遍历，最多 4000 条），查询用 `filter_and_rank_files` 过滤排序，`limit` 默认 200、上限 1000。
 - **工作区上下文**：`GetWorkspaceContext` 校验 cwd 后跑 `git status --porcelain=v1 -z --branch`、`git diff [--cached] --numstat -z` 与（按需）两段 diff，经 `merge_git_workspace` 合并未跟踪文件预览；nvim 服务器按 `state_dir` 匹配，未连接时 `nvim_connected=false`。
@@ -536,7 +536,7 @@ Relay 与三个历史库改用 SQLx 0.9 的 bundled SQLite 驱动。Relay 保留
 
 ### 用户上传附件回放
 
-实时与历史出站副本都只识别用户正文末尾独立成段的上传引用。路径必须在原会话目录的 .sidekick/attachments 下，带 12 或 24 位十六进制前缀，不接受符号链接及子目录。卡片沿用媒体数量、大小限制及文件版本标识。保留正文、序号和消息 ID，文件缺失时仍能从原始引用识别文件名。
+实时与历史出站副本都只识别用户正文末尾独立成段的上传引用。路径必须在原会话目录的 .docklet/attachments 下，带 12 或 24 位十六进制前缀，不接受符号链接及子目录。卡片沿用媒体数量、大小限制及文件版本标识。保留正文、序号和消息 ID，文件缺失时仍能从原始引用识别文件名。
 
 ## 原生会话权限
 

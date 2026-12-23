@@ -58,7 +58,7 @@ fn upload_candidates(text: &str) -> Vec<super::MediaCandidate> {
     let block = text.rsplit_once("\n\n").map_or(text, |(_, tail)| tail);
     let mut files = Vec::new();
     for line in block.lines() {
-        let Some(file) = line.strip_prefix("@.sidekick/attachments/") else {
+        let Some(file) = line.strip_prefix("@.docklet/attachments/") else {
             return Vec::new();
         };
         let Some((hash, name)) = file.split_once('_') else {
