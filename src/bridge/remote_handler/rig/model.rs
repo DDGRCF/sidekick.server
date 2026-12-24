@@ -89,6 +89,25 @@ pub(super) fn infer(
     }
 }
 
+// 压缩和反思绝不进入派工路径。拒绝混合答案、空输出和过长摘要。
+pub(super) fn auxiliary(
+    bin: &str,
+    dir: &str,
+    input: &serde_json::Value,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    let answer = infer(bin, dir, &input.to_string(), timeout, cancelled)?;
+    let text = answer.reply.trim();
+    (answer.tool_call.is_none()
+        && answer.tasks.is_empty()
+        && answer.suggestions.is_empty()
+        && answer.memory.is_empty()
+        && !text.is_empty()
+        && text.len() <= 4096)
+        .then(|| text.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

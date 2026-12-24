@@ -1,5 +1,9 @@
 # Rust 后端技术栈
 
+## 2026-12-24　Rig 工作记忆算法
+
+在 `src/bridge/remote_handler/rig/context/compaction.rs` 移植 [rig-memory 0.47.2 的文本压缩逻辑](https://github.com/0xPlaygrounds/rig/blob/v0.47.2/crates/rig-memory/src/compaction/pi.rs)，源提交 681638ff4d5d9dc84b115568947da9396a055a5c，保留 Playgrounds 和 Pi 的 MIT 许可。针对预分组的工作区 JSON 简化切分点检测，并增加多字节文本修正。直接依赖 rig-memory 与 rig-core 的方案即使关闭默认功能也新增 35 个包版本，测试编译持续触发 1 GiB 的软限制。最终只保留移植后的策略，Cargo.toml 与 Cargo.lock 未改动。Hindsight 风格的长期记忆也只使用现有 Rust 依赖。未新增过程宏、构建脚本、原生代码或 unsafe。
+
 ## 2026-12-23　Unix 主机名
 
 启用已锁定 rustix 1.1.6 的 system 功能，仅读取 uname 的 nodename。沿用 MIT 或 Apache-2.0 许可。Linux 使用 linux-raw-sys 的 system 定义，Apple 走 libc 封装。底层系统调用和初始化涉及依赖内部的 unsafe，项目代码只用安全接口。重编 rustix 与 linux-raw-sys，未增加包、过程宏、构建脚本或原生库。

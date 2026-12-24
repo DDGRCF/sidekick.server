@@ -196,8 +196,8 @@ fn promote_live_call_and_recall_after_reconnect() -> Result<(), Box<dyn std::err
     let recovered = fresh.handle(&backend, req.clone())?;
     assert_eq!(recovered.memories, ["synthetic-preference"]);
     assert!(recovered.lines.is_empty());
-    let bank = Bank::load(&memory::path(&fake.root, "test"))?;
-    assert_eq!(bank.transfers().len(), 1);
+    let restored = fresh.room("test", &fake.root, backend.as_ref())?;
+    assert_eq!(lock(&restored).state.transfers.0.len(), 1);
     req.action = "forget".into();
     assert!(fresh.handle(&backend, req.clone())?.memories.is_empty());
 
@@ -311,7 +311,7 @@ fn reads_scoped_artifacts_and_delegates_again() -> Result<(), Box<dyn std::error
         dir: String::new(),
     };
     let mut catalog = tools::Catalog::new(&lock(&worker.room));
-    let epoch = lock(&worker.room).epoch;
+    let epoch = lock(&worker.room).state.epoch;
     let query = tools::Query::ReadMessage {
         agent: 0,
         seq: 1,
@@ -545,7 +545,7 @@ fn follow_up_requires_live_approval_and_new_evidence() -> Result<(), Box<dyn std
             let mut r = lock(&room);
             r.data.turn_id = "follow-test".into();
             r.data.phase = "thinking".into();
-            r.data.calls.push(RigCall {
+            r.state.calls.push(RigCall {
                 turn_id: "previous-turn".into(),
                 session_id: "sid-pi".into(),
                 conversation_id: "conv-pi".into(),
@@ -608,5 +608,144 @@ fn follow_up_requires_live_approval_and_new_evidence() -> Result<(), Box<dyn std
             assert_eq!(fake.sends.load(Ordering::Relaxed), 1);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn compacted_dialogue_and_tool_pairs_preserve_control_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let backend: Arc<dyn LocalBackend> = fake.clone();
+    let (dir, bin) = backend.rig_config().ok_or("no config")?;
+    let manager = Manager::default();
+    let room = manager.room("test", &dir, backend.as_ref())?;
+    let worker = Worker {
+        backend,
+        room: room.clone(),
+        cwd: "test".into(),
+        dir: dir.to_string_lossy().into_owned(),
+        bin,
+    };
+    let mut input = {
+        let mut r = lock(&room);
+        r.context.window = 8192;
+        r.context.summary = "prior-note".into();
+        r.state.record(RigCall {
+            turn_id: "0".into(),
+            status: "done".into(),
+            tool: "pi".into(),
+            ..Default::default()
+        });
+        for i in 0..18 {
+            r.data.turn_id = i.to_string();
+            r.line("user", format!("goal-{i}"));
+            r.line("assistant", "accepted".into());
+        }
+        r.data.turn_id = "last".into();
+        r.line("user", "latest".into());
+        r.input("plan", false, "")
+    };
+    let mut obs = context::Observations::default();
+    for i in 0..4 {
+        obs.recent
+            .push(json!({"tool_call":{"name":"read","path":i},"result":{"text":"x".repeat(7900)}}));
+    }
+    assert!(worker.prepare_context(0, 0, &mut input, &mut obs));
+    assert_eq!(input["summary"], "updated note");
+    assert_eq!(input["tool_summary"], "synthetic summary");
+    assert_eq!(
+        obs.recent.last().ok_or("lost latest")?["tool_call"]["path"],
+        3
+    );
+    assert!(obs.recent.len() < 4);
+    assert!(input["dialogue"].to_string().contains("latest"));
+    assert!(!input["dialogue"].to_string().contains("goal-0"));
+    assert_eq!(lock(&room).snapshot().calls.len(), 1);
+    assert_eq!(fake.sends.load(Ordering::Relaxed), 0);
+    let mut input = {
+        let mut r = lock(&room);
+        r.context.summary = "bad-summary".into();
+        for i in 20..38 {
+            r.data.turn_id = i.to_string();
+            r.line("user", format!("goal-{i}"));
+        }
+        r.input("plan", false, "")
+    };
+    assert!(worker.prepare_context(0, 0, &mut input, &mut context::Observations::default()));
+    assert_ne!(input["summary"], "untrusted");
+    assert_eq!(fake.sends.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let backend: Arc<dyn LocalBackend> = fake.clone();
+    let (dir, bin) = backend.rig_config().ok_or("no config")?;
+    let path = memory::path(&dir, "test");
+    std::fs::write(
+        &path,
+        br#"{"facts":["Rust preference"],"transfers":["old"]}"#,
+    )?;
+    let manager = Manager::default();
+    let room = manager.room("test", &dir, backend.as_ref())?;
+    let worker = Worker {
+        backend: backend.clone(),
+        room: room.clone(),
+        cwd: "test".into(),
+        dir: dir.to_string_lossy().into_owned(),
+        bin,
+    };
+    let result = worker.reflect_memory("Rust", 0)?;
+    assert_eq!(result["reflection"], "grounded in synthetic evidence");
+    assert_eq!(result["evidence"][0]["text"], "Rust preference");
+    assert_eq!(lock(&room).bank.facts().len(), 1);
+    let mut req = RigRequest {
+        cwd: "test".into(),
+        action: "remember".into(),
+        text: "Rust builds".into(),
+        ..Default::default()
+    };
+    lock(&room).context.experiences.insert(req.text.clone());
+    manager.handle(&backend, req.clone())?;
+    let loaded = Bank::load(&path)?;
+    assert_eq!(loaded.transfers(), ["old"]);
+    assert_eq!(loaded.evidence("Rust builds")[0]["kind"], "experience");
+    req.action = "forget".into();
+    manager.handle(&backend, req.clone())?;
+    assert!(
+        worker.reflect_memory("builds", 2)?["evidence"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    std::fs::write(&path, "corrupt")?;
+    let fresh = Manager::default();
+    req.action = "state".into();
+    assert!(fresh.handle(&backend, req.clone())?.memories.is_empty());
+    req.action = "remember".into();
+    assert!(fresh.handle(&backend, req).is_err());
+    let offline = fresh.room("test", &dir, backend.as_ref())?;
+    lock(&offline).state.record(RigCall {
+        tool: "pi".into(),
+        session_id: "sid-pi".into(),
+        conversation_id: "conv-pi".into(),
+        turn_id: "demo-turn".into(),
+        status: "working".into(),
+        ..Default::default()
+    });
+    let promote = RigRequest {
+        action: "promote".into(),
+        cwd: "test".into(),
+        session_id: "sid-pi".into(),
+        conversation_id: "conv-pi".into(),
+        turn_id: "demo-turn".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        fresh.handle(&backend, promote)?.calls[0].status,
+        "independent"
+    );
+    assert_eq!(agent_state::Transfers::load(&path, &[])?.0.len(), 1);
+    assert_eq!(std::fs::read_to_string(path)?, "corrupt");
     Ok(())
 }

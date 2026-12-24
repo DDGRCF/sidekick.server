@@ -65,6 +65,9 @@ pub(super) enum Query {
         text: String,
     },
     ListAgents {},
+    ReflectMemory {
+        query: String,
+    },
     RecallMemory {
         query: String,
     },
@@ -172,7 +175,7 @@ pub(super) fn text(message: &Message, offset: usize, limit: usize) -> Value {
 impl Catalog {
     pub(super) fn new(room: &Room) -> Self {
         let calls = room
-            .data
+            .state
             .calls
             .iter()
             .filter(|c| {
@@ -202,7 +205,7 @@ impl Catalog {
 
     fn authorized(worker: &Worker, call: &RigCall, epoch: u64) -> bool {
         let room = lock(&worker.room);
-        if room.epoch != epoch || !room.data.calls.contains(call) {
+        if room.state.epoch != epoch || !room.state.calls.contains(call) {
             return false;
         }
         let Some(handle) = worker.backend.rpc_session(&call.session_id) else {

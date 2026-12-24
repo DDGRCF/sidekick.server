@@ -58,7 +58,7 @@ impl Worker {
         self.approve(epoch, format!("{server} · {method}\n{path}\n\n{params}"))?;
         let child = {
             let room = lock(&self.room);
-            if room.epoch != epoch || room.stopped {
+            if room.state.epoch != epoch || room.state.stopped {
                 return Err("cancelled");
             }
             StdChild::spawn(
@@ -73,7 +73,9 @@ impl Worker {
             )
             .map_err(|_| FAILED)?
         };
-        exchange(child, method, params, || lock(&self.room).epoch != epoch)
+        exchange(child, method, params, || {
+            lock(&self.room).state.epoch != epoch
+        })
     }
 }
 

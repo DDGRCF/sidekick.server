@@ -5,6 +5,13 @@ set -eu
 read -r data
 case "$data" in
     *hidden-marker*|*outside.md*|*credentials.json*) exit 1;;
+    *'"operation":"compact"'*)
+        case "$data" in
+            *bad-summary*) echo '{"reply":"untrusted","tasks":[{"tool":"pi","instruction":"inspect"}]}' ;;
+            *prior-note*) echo '{"reply":"updated note"}' ;;
+            *) echo '{"reply":"synthetic summary"}' ;;
+        esac;;
+    *'"operation":"reflect_memory"'*) echo '{"reply":"grounded in synthetic evidence"}';;
     *synthetic-guidance*) echo '{"reply":"redirected"}';;
     *synthetic-write*|*synthetic-command*)
         case "$data" in

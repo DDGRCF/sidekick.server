@@ -50,7 +50,7 @@ impl Worker {
         let args: Vec<_> = args.into_iter().map(String::from).collect();
         let mut child = {
             let room = lock(&self.room);
-            if room.epoch != epoch || room.stopped {
+            if room.state.epoch != epoch || room.state.stopped {
                 return Err("cancelled");
             }
             StdChild::spawn("/usr/bin/env", &args, &self.cwd, &[]).map_err(|_| "spawn failed")?
@@ -70,7 +70,7 @@ impl Worker {
             .map_err(|_| "worker busy")?;
         let until = Instant::now() + Duration::from_secs(60);
         loop {
-            if lock(&self.room).epoch != epoch || Instant::now() >= until {
+            if lock(&self.room).state.epoch != epoch || Instant::now() >= until {
                 return Err("command stopped or timed out; check effects before continuing");
             }
             if let Some(status) = child.try_exit().map_err(|_| "wait failed")? {

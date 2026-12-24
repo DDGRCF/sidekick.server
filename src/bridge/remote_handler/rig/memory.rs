@@ -1,4 +1,5 @@
-//! 本机工作区记忆库。只留用户确认的事实与独立移交标识，正文和工具输出不入库。
+//! 本机工作区记忆库。只留用户确认的事实与旧版移交标识，正文和工具输出不入库。
+use super::hindsight::{self, Stamp};
 use crate::local_rpc::LocalError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,7 +11,12 @@ use std::{
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Bank {
     facts: Vec<String>,
+    #[serde(default)]
     transfers: Vec<String>,
+    #[serde(default)]
+    stamps: Vec<Stamp>,
+    #[serde(skip)]
+    offline: bool,
 }
 
 pub(super) fn path(root: &Path, cwd: &str) -> PathBuf {
@@ -37,20 +43,34 @@ impl Bank {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(_) => return Err(unavailable()),
         }
-        serde_json::from_slice(&data).map_err(|_| unavailable())
+        let mut bank: Self = serde_json::from_slice(&data).map_err(|_| unavailable())?;
+        if bank.facts.len() > 64
+            || bank.facts.iter().any(|s| s.is_empty() || s.len() > 768)
+            || bank.transfers.len() > 64
+        {
+            return Err(unavailable());
+        }
+        bank.stamps.resize_with(bank.facts.len(), Stamp::default);
+        Ok(bank)
+    }
+    pub(super) fn offline() -> Self {
+        Self {
+            offline: true,
+            ..Self::default()
+        }
+    }
+    pub(super) fn evidence(&self, query: &str) -> Vec<serde_json::Value> {
+        hindsight::evidence(&self.facts, &self.stamps, query)
     }
     pub(super) fn save(&self, file: &Path) -> Result<(), LocalError> {
+        if self.offline {
+            return Err(unavailable());
+        }
         let data = serde_json::to_vec(self).map_err(|_| unavailable())?;
         if data.len() > 256 * 1024 {
             return Err(unavailable());
         }
         crate::atomic::replace(file, &data).map_err(|_| unavailable())
-    }
-    pub(super) fn transfer(&mut self, key: String) {
-        self.transfers.push(key);
-        if self.transfers.len() > 64 {
-            self.transfers.remove(0);
-        }
     }
     pub(super) fn transfers(&self) -> &[String] {
         &self.transfers
@@ -58,31 +78,34 @@ impl Bank {
     pub(super) fn facts(&self) -> &[String] {
         &self.facts
     }
-    pub(super) fn edit(&mut self, action: &str, text: &str) -> Result<(), LocalError> {
+    pub(super) fn edit(
+        &mut self,
+        action: &str,
+        text: &str,
+        experience: bool,
+    ) -> Result<(), LocalError> {
         let text = text.trim();
         if text.is_empty() || text.len() > 768 {
             return Err(LocalError::invalid("invalid memory length"));
         }
-        self.facts.retain(|f| f != text);
+        if let Some(i) = self.facts.iter().position(|f| f == text) {
+            self.facts.remove(i);
+            self.stamps.remove(i);
+        }
         if action == "remember" {
             if self.facts.len() >= 64 {
                 return Err(LocalError::invalid("Rig memory is full"));
             }
             self.facts.push(text.into());
+            self.stamps.push(Stamp::confirmed(experience));
         }
         Ok(())
     }
-    // 中英文二元组重叠排序，同分优先最近确认的事实。
     pub(super) fn recall(&self, query: &str) -> Vec<&str> {
-        let chars: Vec<char> = query.to_lowercase().chars().take(256).collect();
-        let pairs: Vec<String> = chars.windows(2).map(|w| w.iter().collect()).collect();
-        let mut ranked: Vec<_> = self.facts.iter().rev().map(String::as_str).collect();
-        ranked.sort_by_cached_key(|f| {
-            let fact = f.to_lowercase();
-            std::cmp::Reverse(pairs.iter().filter(|w| fact.contains(w.as_str())).count())
-        });
-        ranked.truncate(8);
-        ranked
+        hindsight::rank(&self.facts, query)
+            .into_iter()
+            .map(|i| self.facts[i].as_str())
+            .collect()
     }
 }
 #[cfg(test)]
@@ -91,11 +114,15 @@ mod tests {
     #[test]
     fn recall_is_scoped_and_deletable() -> Result<(), Box<dyn std::error::Error>> {
         let mut bank = Bank::default();
-        bank.edit("remember", "安卓用中文")?;
-        bank.edit("remember", "iOS")?;
+        bank.edit("remember", "安卓用中文", false)?;
+        bank.edit("remember", "iOS", false)?;
         assert_eq!(bank.recall("安卓开发")[0], "安卓用中文");
+        assert!(
+            bank.recall("火星天气").is_empty(),
+            "unrelated facts must not enter the prompt"
+        );
         assert_ne!(path(Path::new("/tmp"), "a"), path(Path::new("/tmp"), "b"));
-        bank.edit("forget", "安卓用中文")?;
+        bank.edit("forget", "安卓用中文", false)?;
         assert_eq!(bank.facts(), ["iOS"]);
         Ok(())
     }
