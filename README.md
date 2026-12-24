@@ -37,6 +37,7 @@ Docklet 的公开入口是主仓库的 `scripts/docklet`，直接调用本程序
 | `src/writerlock.rs` | 跨进程单写者锁（flock） |
 | `src/frames.rs` | V3 帧类型与 protobuf wire 编解码（**生成文件**，生成区禁止手改） |
 | `src/frames/validation.rs` | 手写版本与消息身份校验 |
+| `src/bridge/remote_handler/rig/` | 协调器模型输出、受管会话及产物工具、工作区记忆和离线测试 |
 | `src/bridge/remote_handler/` | 连接状态、订阅、通知唤醒、慢请求队列与取消 |
 | `src/runtime/response.rs` | 运行时问题、选项和答复校验 |
 | `src/relayclient/transport.rs`、`router.rs` | 出站连接、心跳和设备密文分流 |

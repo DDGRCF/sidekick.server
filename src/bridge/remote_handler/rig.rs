@@ -1,7 +1,8 @@
-//! 受信任手机的工作区协调器。推理无工具权限，委派只创建新的原生会话。
+//! 受信任手机的工作区协调器。由 Bridge 执行有界只读工具，委派只创建新的原生会话。
 //! 每个工作区同一时刻一轮，后台所有者与网络连接分离。转出与控制在同一把锁内线性化。
 mod memory;
 mod model;
+mod tools;
 use super::lock;
 use crate::frames::{RigCall, RigLine, RigRequest, RigResponse, SessionActivity};
 use crate::local_rpc::{LocalBackend, LocalError};
@@ -60,7 +61,7 @@ impl Room {
         data.memories = self.bank.facts().to_owned();
         data
     }
-    fn input(&self, operation: &str, solo: bool, language: &str) -> String {
+    fn input(&self, operation: &str, solo: bool, language: &str) -> serde_json::Value {
         let d = &self.data;
         let history: Vec<_> = d
             .lines
@@ -92,7 +93,7 @@ impl Room {
                 "Only suggest 1-3 relevant short follow-up prompts the user can send, in their language. Return {\"suggestions\":[\"...\"]}. No tasks."
             }
             "reflect" => {
-                "Synthesize the available results. Report gaps, pending or transferred work accurately. Do not issue tasks. Return {\"reply\":\"...\"}."
+                "Inspect results as needed. If the user’s original goal requires a follow-up and tasks_left permits, return {\"reply\":\"...\",\"tasks\":[{\"tool\":\"name\",\"instruction\":\"...\"}]}. Otherwise synthesize results and report gaps, pending or transferred work accurately. Return {\"reply\":\"...\"}."
             }
             _ if solo => "Answer directly without delegating. Return {\"reply\":\"...\"}.",
             _ => {
@@ -110,7 +111,7 @@ impl Room {
             "ui_language": language,
             "tools": d.tools, "dialogue": history, "calls": calls,
             "transferred": self.bank.transfers(), "remembered": self.bank.recall(query)
-        }).to_string()
+        })
     }
     fn modify(&mut self, req: &RigRequest, backend: &dyn LocalBackend) -> Result<(), LocalError> {
         let mut next = self.bank.clone();
@@ -248,13 +249,20 @@ impl Manager {
                 let input = r.input("suggest", true, language);
                 let epoch = r.epoch;
                 drop(r);
-                let out = model::infer(&bin, &root.to_string_lossy(), &input, 22, || {
-                    lock(&room).epoch != epoch
-                })
+                let out = model::infer(
+                    &bin,
+                    &root.to_string_lossy(),
+                    &input.to_string(),
+                    Duration::from_secs(22),
+                    || lock(&room).epoch != epoch,
+                )
                 .ok_or_else(failed)?;
                 let r = lock(&room);
                 if r.epoch != epoch {
                     return Err(stale());
+                }
+                if out.tool_call.is_some() || !out.tasks.is_empty() {
+                    return Err(failed());
                 }
                 let mut data = r.snapshot();
                 for q in out.suggestions {
@@ -332,47 +340,118 @@ impl Worker {
         r.data.phase = "idle".into();
         r.epoch += 1;
     }
-    fn run(self, solo: bool) {
-        let (input, epoch) = {
-            let r = lock(&self.room);
-            (r.input("plan", solo, ""), r.epoch)
-        };
-        let Some(answer) = model::infer(&self.bin, &self.dir, &input, 90, || {
-            lock(&self.room).epoch != epoch
-        }) else {
-            return self.fail();
-        };
-        {
-            let mut r = lock(&self.room);
-            if r.epoch != epoch
-                || answer.reply.trim().is_empty()
-                || (solo && !answer.tasks.is_empty())
-                || answer.tasks.iter().any(|t| !r.data.tools.contains(&t.tool))
-            {
-                drop(r);
-                return self.fail();
+    // 每次决策单独分配工具编号和上下文。移交使 epoch 失效，整段在途观察随之作废。
+    fn decide(
+        &self,
+        solo: bool,
+        remaining: usize,
+        reads: &mut usize,
+    ) -> Option<(model::Answer, u64)> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let operation = if remaining == 3 { "plan" } else { "reflect" };
+        let available = if solo { 0 } else { remaining };
+        for _ in 0..4 {
+            let (mut input, epoch, mut catalog) = {
+                let room = lock(&self.room);
+                (
+                    room.input(operation, solo, ""),
+                    room.epoch,
+                    tools::Catalog::new(&room),
+                )
+            };
+            let mut results = Vec::new();
+            loop {
+                if !solo {
+                    input["tool_contract"] = json!(tools::CONTRACT);
+                    input["reads_left"] = json!(*reads);
+                    input["tasks_left"] = json!(available);
+                    input["observations"] = json!(results);
+                }
+                let answer = model::infer(
+                    &self.bin,
+                    &self.dir,
+                    &input.to_string(),
+                    deadline.checked_duration_since(Instant::now())?,
+                    || lock(&self.room).epoch != epoch,
+                );
+                if lock(&self.room).epoch != epoch {
+                    break;
+                }
+                let answer = answer?;
+                let Some(query) = answer.tool_call else {
+                    if answer.reply.trim().is_empty() || answer.tasks.len() > available {
+                        return None;
+                    }
+                    return Some((answer, epoch));
+                };
+                if solo || *reads == 0 {
+                    return None;
+                }
+                *reads -= 1;
+                let request = json!(query);
+                let name = request["name"].as_str()?;
+                let value = catalog.query(self, epoch, &query);
+                let mut room = lock(&self.room);
+                if room.epoch != epoch {
+                    break;
+                }
+                let role = if value.is_some() {
+                    "tool"
+                } else {
+                    "tool_error"
+                };
+                room.line(role, name.into());
+                results.push(json!({"tool_call":request,"result":value.unwrap_or_else(||json!({"error":"unavailable or outside delegated scope"}))}));
             }
-            r.line("assistant", answer.reply);
-            let fact = answer.memory.trim();
-            if !fact.is_empty()
-                && fact.len() <= 768
-                && !r.bank.facts().iter().any(|f| f == fact)
-                && !r
-                    .data
-                    .lines
-                    .iter()
-                    .any(|l| l.role == "memory_candidate" && l.text == fact)
-            {
-                r.line("memory_candidate", fact.to_owned());
-            }
-            r.epoch += 1;
-            if answer.tasks.is_empty() {
-                r.data.phase = "idle".into();
-                return;
-            }
-            r.data.phase = "working".into();
         }
-        for task in answer.tasks {
+        None
+    }
+
+    fn run(self, solo: bool) {
+        let mut remaining = 3;
+        let mut reads = 8;
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        loop {
+            let Some((answer, epoch)) = self.decide(solo, remaining, &mut reads) else {
+                return self.fail();
+            };
+            {
+                let mut r = lock(&self.room);
+                if r.epoch != epoch
+                    || answer.tasks.iter().any(|t| !r.data.tools.contains(&t.tool))
+                    || (!answer.tasks.is_empty() && Instant::now() >= deadline)
+                {
+                    drop(r);
+                    return self.fail();
+                }
+                r.line("assistant", answer.reply);
+                let fact = answer.memory.trim();
+                if remaining == 3
+                    && !fact.is_empty()
+                    && fact.len() <= 768
+                    && !r.bank.facts().iter().any(|f| f == fact)
+                    && !r
+                        .data
+                        .lines
+                        .iter()
+                        .any(|l| l.role == "memory_candidate" && l.text == fact)
+                {
+                    r.line("memory_candidate", fact.to_owned());
+                }
+                r.epoch += 1;
+                if answer.tasks.is_empty() {
+                    r.data.phase = "idle".into();
+                    return;
+                }
+                r.data.phase = "working".into();
+            }
+            remaining -= answer.tasks.len();
+            self.execute(answer.tasks, deadline);
+        }
+    }
+
+    fn execute(&self, tasks: Vec<model::Task>, deadline: Instant) {
+        for task in tasks {
             let mut c = RigCall {
                 tool: task.tool,
                 instruction: task.instruction,
@@ -389,7 +468,6 @@ impl Worker {
                 r.data.calls.remove(0);
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
             {
                 let mut r = lock(&self.room);
@@ -412,28 +490,6 @@ impl Worker {
             }
             std::thread::sleep(Duration::from_millis(550));
         }
-        // 移交期间在途的旧汇总不能覆盖新归属。
-        for _ in 0..4 {
-            let (input, epoch) = {
-                let r = lock(&self.room);
-                (r.input("reflect", true, ""), r.epoch)
-            };
-            let out = model::infer(&self.bin, &self.dir, &input, 90, || {
-                lock(&self.room).epoch != epoch
-            });
-            let mut r = lock(&self.room);
-            if r.epoch != epoch {
-                continue;
-            }
-            if let Some(a) = out.filter(|a| !a.reply.trim().is_empty() && a.tasks.is_empty()) {
-                r.line("assistant", a.reply);
-                r.data.phase = "idle".into();
-                r.epoch += 1;
-                return;
-            }
-            break;
-        }
-        self.fail()
     }
     fn launch(&self, c: &mut RigCall) -> Result<(), LocalError> {
         let instance = crate::bridge::service::random_instance_hex();

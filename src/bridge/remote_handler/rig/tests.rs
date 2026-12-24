@@ -1,6 +1,9 @@
 //! 通过隔离的假模型和内存会话核对委派、重连、转出与召回。
 use super::*;
 use crate::frames::{Frame, FrameBody, Hello, ProtocolVersion, Session, ToolInfo, Workspace};
+use crate::frames::{
+    GetMediaRequest, GetMediaResponse, MediaPart, Message, Part, Role, TextPart, ThinkingPart,
+};
 use crate::local_rpc::{
     AgentBackend, HistoryBackend, RpcSessionHandle, SessionBackend, SessionRpcHandle,
     TerminalBackend, WorkspaceBackend,
@@ -18,10 +21,34 @@ impl Drop for Fake {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
-impl HistoryBackend for Fake {}
+impl HistoryBackend for Fake {
+    fn get_messages_page(
+        &self,
+        tool: &str,
+        conv: &str,
+        after: u64,
+        before: u64,
+        limit: u32,
+    ) -> Result<(Vec<Message>, bool, u64), LocalError> {
+        assert_eq!((tool, conv), ("pi", "conv-pi"));
+        Ok(self.session.messages_page(after, before, limit))
+    }
+}
 impl AgentBackend for Fake {}
 impl TerminalBackend for Fake {}
-impl WorkspaceBackend for Fake {}
+impl WorkspaceBackend for Fake {
+    fn get_media(&self, req: &GetMediaRequest) -> Result<GetMediaResponse, LocalError> {
+        assert_eq!(req.media_id, "report-card");
+        assert_eq!(req.limit, 4096);
+        Ok(GetMediaResponse {
+            media_id: req.media_id.clone(),
+            data: b"report-evidence".to_vec(),
+            total_size: 15,
+            eof: true,
+            ..Default::default()
+        })
+    }
+}
 impl SessionBackend for Fake {
     fn rig_config(&self) -> Option<(PathBuf, String)> {
         Some((
@@ -83,24 +110,7 @@ fn until<F: FnMut() -> Result<RigResponse, LocalError>>(
 }
 #[test]
 fn promote_live_call_and_recall_after_reconnect() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::temp_dir().join(format!(
-        "rig-test-{}",
-        crate::bridge::service::random_instance_hex()
-    ));
-    std::fs::create_dir(&root)?;
-    let fake = Arc::new(Fake {
-        root,
-        session: Arc::new(SingleSession::new(
-            SessionSpec {
-                sid: "sid-pi".into(),
-                conversation_id: "conv-pi".into(),
-                tool: "pi".into(),
-                ..Default::default()
-            },
-            1,
-        )),
-        sends: AtomicUsize::default(),
-    });
+    let fake = setup()?;
     let backend: Arc<dyn LocalBackend> = fake.clone();
     let manager = Manager::default();
     let mut req = RigRequest {
@@ -181,5 +191,145 @@ fn promote_live_call_and_recall_after_reconnect() -> Result<(), Box<dyn std::err
     let solo = until(get, |d| d.phase == "idle")?;
     assert_eq!(solo.notice, "inference_failed");
     assert_eq!(fake.sends.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+fn setup() -> std::io::Result<Arc<Fake>> {
+    let root = std::env::temp_dir().join(format!(
+        "rig-test-{}",
+        crate::bridge::service::random_instance_hex()
+    ));
+    std::fs::create_dir(&root)?;
+    Ok(Arc::new(Fake {
+        root,
+        session: Arc::new(SingleSession::new(
+            SessionSpec {
+                sid: "sid-pi".into(),
+                conversation_id: "conv-pi".into(),
+                tool: "pi".into(),
+                cwd: "test".into(),
+                ..Default::default()
+            },
+            1,
+        )),
+        sends: AtomicUsize::default(),
+    }))
+}
+
+#[test]
+fn reads_scoped_artifacts_and_delegates_again() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let media = |name: &str, dir: &str| {
+        Part::Media(MediaPart {
+            filename: name.into(),
+            path: format!("{dir}/{name}"),
+            media_id: "report-card".into(),
+            size_bytes: 15,
+            ..Default::default()
+        })
+    };
+    fake.session.seed_messages(
+        vec![Message {
+            role: Role::Assistant,
+            parts: vec![
+                Part::Text(TextPart {
+                    text: "summary".into(),
+                }),
+                Part::Thinking(ThinkingPart {
+                    text: "hidden-marker".into(),
+                }),
+                media("report.md", "test"),
+                media("outside.md", "other"),
+                media("credentials.json", "test"),
+            ],
+            ..Default::default()
+        }],
+        2,
+    );
+    let backend: Arc<dyn LocalBackend> = fake.clone();
+    let manager = Manager::default();
+    let mut req = RigRequest {
+        action: "send".into(),
+        mode: "auto".into(),
+        cwd: "test".into(),
+        text: "synthetic-loop".into(),
+        turn_id: "tool-loop".into(),
+        ..Default::default()
+    };
+    manager.handle(&backend, req.clone())?;
+    req.action = "state".into();
+    let response = until(
+        || manager.handle(&backend, req.clone()),
+        |d| d.phase == "idle",
+    )?;
+    assert_eq!(response.notice, "");
+    assert_eq!(
+        response.lines.last().map(|m| m.text.as_str()),
+        Some("已补查")
+    );
+    assert_eq!(fake.sends.load(Ordering::Relaxed), 2);
+    let traces: Vec<_> = response
+        .lines
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(
+        traces,
+        ["list_agents", "read_conversation", "read_artifact"]
+    );
+    assert!(
+        !response
+            .lines
+            .iter()
+            .any(|l| l.text.contains("report-evidence"))
+    );
+    let worker = Worker {
+        room: manager.room("test", &fake.root, backend.as_ref())?,
+        backend: backend.clone(),
+        cwd: "test".into(),
+        bin: String::new(),
+        dir: String::new(),
+    };
+    let mut catalog = tools::Catalog::new(&lock(&worker.room));
+    let epoch = lock(&worker.room).epoch;
+    let query = tools::Query::ReadMessage {
+        agent: 0,
+        seq: 1,
+        offset: 0,
+    };
+    assert!(catalog.query(&worker, epoch, &query).is_some());
+    req.action = "promote".into();
+    req.session_id = "sid-pi".into();
+    req.conversation_id = "conv-pi".into();
+    manager.handle(&backend, req)?;
+    assert!(catalog.query(&worker, epoch, &query).is_none());
+    Ok(())
+}
+
+#[test]
+fn tool_budget_and_solo_are_enforced() -> Result<(), Box<dyn std::error::Error>> {
+    for (mode, expected) in [("solo", 0), ("auto", 8)] {
+        let backend: Arc<dyn LocalBackend> = setup()?;
+        let manager = Manager::default();
+        let mut req = RigRequest {
+            action: "send".into(),
+            mode: mode.into(),
+            cwd: "test".into(),
+            text: "synthetic-spin".into(),
+            turn_id: "spin-test".into(),
+            ..Default::default()
+        };
+        manager.handle(&backend, req.clone())?;
+        req.action = "state".into();
+        let response = until(
+            || manager.handle(&backend, req.clone()),
+            |d| d.phase == "idle",
+        )?;
+        assert_eq!(response.notice, "inference_failed");
+        let calls = response.lines.iter().filter(|l| l.role == "tool").count();
+        assert_eq!(calls, expected);
+        assert!(response.calls.is_empty());
+    }
     Ok(())
 }

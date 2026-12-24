@@ -4,6 +4,16 @@ set -eu
 [ "$1" = "--tools" ] && [ -z "$2" ] && [ "$3" = "-p" ] && [ "$#" = 4 ] || exit 2
 read -r data
 case "$data" in
+    *hidden-marker*|*outside.md*|*credentials.json*) exit 1;;
+    *synthetic-spin*) echo '{"tool_call":{"name":"list_agents"}}';;
+    *synthetic-loop*'"operation":"reflect"'*)
+        case "$data" in
+            *'"tasks_left":1'*) echo '{"reply":"已补查"}';;
+            *report-evidence*) echo '{"reply":"已核对产物，补查遗漏","tasks":[{"tool":"pi","instruction":"inspect"}]}';;
+            *'"artifact":0'*report.md*) echo '{"tool_call":{"name":"read_artifact","artifact":0}}';;
+            *'"name":"list_agents"'*) echo '{"tool_call":{"name":"read_conversation","agent":0}}';;
+            *) echo '{"tool_call":{"name":"list_agents"}}';;
+        esac;;
     *'"operation":"suggest"'*) echo '{"suggestions":["检查结果？","检查结果？"," "]}';;
     *'"operation":"reflect"'*)
         case "$data" in *synthetic-preference*) exit 1;; *'independent'*'sid-pi'*) echo '{"reply":"已独立"}';; *) exit 1;; esac;;
