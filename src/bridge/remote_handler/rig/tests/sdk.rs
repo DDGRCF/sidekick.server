@@ -169,7 +169,7 @@ fn a_length_or_item_limit_that_is_not_a_count_is_ignored() {
 }
 
 #[test]
-fn sdk_tool_schema_reaches_pi_without_host_annotations() -> Result<(), &'static str> {
+fn sdk_tool_schema_roundtrip_without_host_annotations() -> Result<(), &'static str> {
     use rig_core::{completion::ToolDefinition, message::ToolName};
     let input = json!({"reads_left":3,"tool_policy":"read","tasks_left":0});
     let tools = super::super::registry::definitions(&input).ok_or("registry unavailable")?;

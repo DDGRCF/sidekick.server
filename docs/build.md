@@ -16,11 +16,11 @@
 | 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |
 | 测试 | `make test` | 串行测试与 doctest |
-| Rig 工具校验 | `make test` | 正式依赖 rig-core 0.47.2，默认执行官方接口和 Pi 批次回归，无需额外功能开关。 |
-| Pi 实测程序 | `make lab-build` | 随其他实验程序构建 [rig_pi 示例](verification.md#rig-工具循环)。构建和常规测试均不调用真实模型。 |
+| Rig 定向回归 | `make rig-test` | 运行服务商回环、工具批次、工作记忆和协调器单元测试。需要 /usr/bin/curl，常规 make test 也会执行。 |
+| Rig 实测程序 | `make lab-build` | 随其他实验程序构建 [rig_provider 示例](verification.md#rig-工具循环)。构建和常规测试均不调用真实模型。 |
 | 记忆评测 | `make rig-eval` | 单独运行 [docklet-hindsight](../crates/hindsight/README.md) 库测试与内置小型语料检查。主仓 `./scripts/rig-eval` 准备临时数据、执行三档召回并汇总分数 |
 | BGE 资源 | 主仓运行 `./scripts/rig-model` | 首次测试、隔离测试或运行 Bridge 前准备[固定资源](../crates/hindsight/assets/README.md)，约 128 MiB。已缓存时可加 `--offline`。受限 Make 任务不下载模型 |
-| 文档 | `make docs` | 构建本项目文档，不生成依赖文档；与其他阶段共用硬上限，单独免除软阈值（见下） |
+| 文档 | `make docs` | 构建项目文档，跳过依赖文档。与其他阶段共用 2 GiB 软阈值和 3 GiB 硬上限 |
 | 交接 | `make verify` | 依次检查格式、编译、Clippy、测试和文档，首个失败即停止 |
 | 依赖 | `make lock`、`make fetch` | 仅在有意改依赖时离线生成锁并审查差异，再按锁下载 |
 | 定向锁更新 | `make lock-update` | 仅当本地索引缺新包时，在同一 scope 内定向更新 `sidekick-core` 并刷新索引，禁止无差别升级已有依赖 |

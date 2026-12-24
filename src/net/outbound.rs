@@ -95,7 +95,7 @@ fn authenticated_body(request: &HttpRequest) -> bool {
 }
 
 // 带鉴权的 JSON POST 将头和正文一起经 stdin 传递，不在进程参数中暴露令牌。
-fn post_config(request: &HttpRequest, body: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn post_config(request: &HttpRequest, body: &[u8]) -> Result<Vec<u8>, String> {
     let mut config = Vec::new();
     let mut option = |key: &str, value: &str| {
         if value.chars().any(char::is_control) {

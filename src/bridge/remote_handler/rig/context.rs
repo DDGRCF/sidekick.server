@@ -1,8 +1,9 @@
 //! Rig 工作记忆。以完整轮次和一批调用及其全部返回值作为切分单元，摘要没有控制权限。
-use super::{Worker, lock, model};
+use super::{Worker, lock, native};
 mod compaction;
-use compaction::{settings, split, summary_input, units};
-use rig_core::message::Message;
+use crate::bridge::rig_provider::{Exchange, Prompt, Receipt, exchange};
+use compaction::{settings, split, summary_prompt, units};
+use rig_core::message::{Message, ToolCall, ToolFunction, ToolResult, ToolResultContent};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -62,9 +63,9 @@ impl WorkingMemory {
     pub(super) fn dialogue(&self) -> Vec<&Value> {
         self.turns.iter().flat_map(|t| t.messages.iter()).collect()
     }
-    fn plan(&self, input: &Value) -> Option<(usize, Value)> {
+    fn plan(&self, input: &Value, tool_tokens: u64) -> Option<(usize, Value)> {
         let limit = settings(self.window);
-        let used = units(input);
+        let used = units(input) + tool_tokens;
         if self.turns.len() < 2
             || (self.turns.len() < TURN_LIMIT && !limit.should_compact(used, self.window))
         {
@@ -83,7 +84,7 @@ impl WorkingMemory {
 
 #[derive(Default)]
 pub(super) struct Observations {
-    pub(super) recent: Vec<Value>,
+    recent: Vec<Exchange>,
     summary: String,
 }
 
@@ -97,44 +98,75 @@ fn excerpt(value: &Value, limit: usize) -> String {
     raw
 }
 // 一个模型消息的调用与回执是同一切分单元，不能只保留最后一个工具的编号。
-fn preview(row: &Value, limit: usize) -> Value {
-    if let Some(batch) = row.as_array() {
-        let each = limit / batch.len().max(1);
-        return Value::Array(batch.iter().map(|v| preview(v, each)).collect());
+impl Observations {
+    pub(super) fn record(&mut self, rows: Vec<Receipt>) {
+        if !rows.is_empty() {
+            self.recent.push(exchange(rows));
+        }
     }
-    json!({"call_id":row["call_id"],"error":row["error"],"tool_call":{"name":row["tool_call"]["name"]},
-        "result":{"truncated":true,"preview":excerpt(&row["result"],limit)}})
 }
-fn statuses(row: &Value) -> Value {
-    if let Some(batch) = row.as_array() {
-        return Value::Array(batch.iter().map(statuses).collect());
-    }
-    json!({"name":row["tool_call"]["name"],"error":row["error"]==true ||row["result"].get("error").is_some(),"success":row["result"]["success"]})
+
+fn results(batch: &Exchange) -> impl Iterator<Item = &ToolResult> {
+    let parts = match batch[1].as_ref() {
+        Message::User { content } => content.as_slice(),
+        _ => &[],
+    };
+    parts.iter().filter_map(|item| item.as_tool_result())
+}
+
+fn preview(batch: &Exchange, limit: usize) -> Exchange {
+    let each = limit / results(batch).count().max(1);
+    exchange(
+        results(batch)
+            .map(|row| {
+                let call = ToolCall::new(
+                    row.call.clone(),
+                    ToolFunction::new(row.name.clone(), Value::Null),
+                );
+                let value = match row.content.first() {
+                    Some(ToolResultContent::Json { value }) => value,
+                    _ => &Value::Null,
+                };
+                Receipt {
+                    call,
+                    error: row.is_error,
+                    result: json!({"truncated":true,"preview":excerpt(value,each)}),
+                }
+            })
+            .collect(),
+    )
+}
+
+fn statuses(batch: &Exchange) -> Vec<Value> {
+    results(batch)
+        .map(|row| json!({"name":row.name.as_str(),"error":row.is_error}))
+        .collect()
 }
 
 impl Worker {
     fn summarize(&self, epoch: u64, guidance: u8, window: u64, source: &Value) -> Option<String> {
         let max = (window as usize * 2).min(96 * 1024);
         // 先给上一份摘要保留空间，所有待折叠单元均分剩余预算，避免长文件挤掉后续结论。
-        let rows = source["dialogue"]
-            .as_array()
-            .or_else(|| source["observations"].as_array())?;
+        let rows = source["dialogue"].as_array()?;
         let each = max.saturating_sub(4096) / rows.len().max(1);
-        let history = rows
+        let history: Vec<_> = rows
             .iter()
             .map(|row| Message::user(excerpt(row, each)))
             .collect();
-        let input = summary_input(source["previous"].as_str()?, history)?;
-        model::auxiliary(
-            &self.bin,
-            &self.dir,
-            &input,
-            Duration::from_secs(20),
-            || {
-                let r = lock(&self.room);
-                r.state.epoch != epoch || r.state.guidance != guidance
-            },
-        )
+        self.summarize_history(epoch, guidance, source["previous"].as_str()?, &history)
+    }
+    fn summarize_history(
+        &self,
+        epoch: u64,
+        guidance: u8,
+        previous: &str,
+        history: &[impl std::borrow::Borrow<Message>],
+    ) -> Option<String> {
+        let input = summary_prompt(previous, history)?;
+        native::compact(&input, Duration::from_secs(20), || {
+            let r = lock(&self.room);
+            r.state.epoch != epoch || r.state.guidance != guidance
+        })
     }
 
     // 锁内只取快照和提交结果。移交、停止或新指令使摘要失效。
@@ -142,9 +174,11 @@ impl Worker {
         &self,
         epoch: u64,
         guidance: u8,
-        input: &mut Value,
+        prompt: &mut Prompt,
         obs: &mut Observations,
     ) -> bool {
+        let input = &mut prompt.input;
+        let tool_tokens = units(&prompt.tools) + units(&prompt.system);
         let (window, plan) = {
             let r = lock(&self.room);
             (
@@ -152,7 +186,7 @@ impl Worker {
                 if r.isolated() {
                     None
                 } else {
-                    r.context.plan(input)
+                    r.context.plan(input, tool_tokens)
                 },
             )
         };
@@ -173,13 +207,22 @@ impl Worker {
             return true;
         }
         let limit = settings(window);
-        let used = units(input) + units(&json!(obs.summary));
+        let used = units(input) + tool_tokens + units(&obs.summary);
         let budget = window.saturating_sub(limit.reserve_tokens + used);
-        let size = units(&json!(obs.recent));
+        let size = rig_memory::estimate_tokens(obs.recent.as_flattened());
         if limit.should_compact(used + size, window) && obs.recent.len() > 1 {
-            let cut = split(&obs.recent, budget, limit);
-            let source = json!({"previous":obs.summary,"observations":&obs.recent[..cut]});
-            let summary = self.summarize(epoch, guidance, window, &source);
+            let cut = compaction::cut(obs.recent.as_flattened(), 2, budget, limit);
+            let history = &obs.recent[..cut];
+            let max = (window as usize * 2).min(96 * 1024).saturating_sub(4096);
+            let summary = if rig_memory::estimate_tokens(history.as_flattened()) > max as u64 / 4 {
+                let short: Vec<_> = history
+                    .iter()
+                    .map(|pair| preview(pair, max / cut))
+                    .collect();
+                self.summarize_history(epoch, guidance, &obs.summary, short.as_flattened())
+            } else {
+                self.summarize_history(epoch, guidance, &obs.summary, history.as_flattened())
+            };
             let r = lock(&self.room);
             if r.state.epoch != epoch || r.state.guidance != guidance {
                 return false;
@@ -193,12 +236,13 @@ impl Worker {
         }
         input["tool_summary"] = json!(obs.summary);
         // 仅缩短超大结果的模型视图，保留原观察供后续摘要使用。
-        let available = window.saturating_sub(limit.reserve_tokens + units(input));
-        input["observations"] = json!(obs.recent);
-        if units(&input["observations"]) > available
+        let available = window.saturating_sub(limit.reserve_tokens + units(input) + tool_tokens);
+        if rig_memory::estimate_tokens(obs.recent.as_flattened()) > available
             && let Some(last) = obs.recent.last()
         {
-            input["observations"] = json!([preview(last, (available as usize * 2).max(256))]);
+            prompt.history = preview(last, (available as usize * 2).max(256)).to_vec();
+        } else {
+            prompt.history = obs.recent.as_flattened().to_vec();
         }
         true
     }
@@ -224,17 +268,12 @@ mod tests {
     #[test]
     fn rig_builds_first_and_incremental_prompts() -> Result<(), &'static str> {
         for previous in ["", "prior-note"] {
-            let input = summary_input(previous, vec![Message::user("sample history")])
+            let input = summary_prompt(previous, &[Message::user("sample history")])
                 .ok_or("missing request")?;
-            assert_eq!(
-                input["instructions"],
-                rig_memory::SUMMARIZATION_SYSTEM_PROMPT
-            );
-            let prompt = input["prompt"].as_str().ok_or("missing prompt")?;
+            let prompt = input;
             assert!(prompt.contains("sample history"));
             assert_eq!(prompt.contains("<previous-summary>"), !previous.is_empty());
             assert_eq!(prompt.contains("prior-note"), !previous.is_empty());
-            assert!(input.get("tools").is_none());
         }
         Ok(())
     }
@@ -260,21 +299,41 @@ mod tests {
         for i in 0..18 {
             ctx.push(&i.to_string(), "user", "short");
         }
-        assert!(ctx.plan(&json!({"dialogue":ctx.dialogue()})).is_none());
+        assert!(ctx.plan(&json!({"dialogue":ctx.dialogue()}), 0).is_none());
     }
     #[test]
-    fn compacted_batch_keeps_every_call_and_error() {
-        let batch = json!([
-        {"call_id":"a","tool_call":{"name":"read","path":"sample"},"error":false,"result":{"text":"x".repeat(1024)}},
-        {"call_id":"b","tool_call":{"name":"write"},"error":true,"result":{"error":"denied"}}
-        ]);
+    fn compacted_batch_keeps_every_call_and_error() -> Result<(), Box<dyn std::error::Error>> {
+        use rig_core::message::{ToolCall, ToolFunction, ToolName};
+        let batch = vec![
+            Receipt {
+                call: ToolCall::from_wire(
+                    "a",
+                    ToolFunction::new(ToolName::new("read")?, json!({"path":"sample"})),
+                ),
+                error: false,
+                result: json!({"text":"x".repeat(1024)}),
+            },
+            Receipt {
+                call: ToolCall::from_wire(
+                    "b",
+                    ToolFunction::new(ToolName::new("write")?, json!({})),
+                ),
+                error: true,
+                result: json!({"error":"denied"}),
+            },
+        ];
+        let batch = exchange(batch);
         let short = preview(&batch, 256);
-        assert_eq!(short[0]["call_id"], "a");
-        assert_eq!(short[1]["call_id"], "b");
-        assert_eq!(short[1]["error"], true);
-        assert_eq!(short[0]["result"]["truncated"], true);
+        let rows: Vec<_> = results(&short).collect();
+        assert_eq!(rows[0].call.wire(), "a");
+        assert_eq!(rows[1].call.wire(), "b");
+        assert!(rows[1].is_error);
+        assert!(
+            matches!(&rows[0].content[0],ToolResultContent::Json{value} if value["truncated"]==true)
+        );
         assert_eq!(statuses(&batch)[1]["error"], true);
-        assert!(short.to_string().len() < batch.to_string().len());
+        assert!(rig_memory::estimate_tokens(&short) < rig_memory::estimate_tokens(&batch));
+        Ok(())
     }
     #[test]
     fn cuts_atomic_turns_and_pins_newest() -> Result<(), &'static str> {
@@ -288,7 +347,7 @@ mod tests {
             ctx.push(&i.to_string(), "memory_candidate", "hidden");
         }
         let input = json!({"dialogue":ctx.dialogue()});
-        let (cut, source) = ctx.plan(&input).ok_or("must compact")?;
+        let (cut, source) = ctx.plan(&input, 0).ok_or("must compact")?;
         assert!(cut > 0 && cut < 5);
         assert_eq!(source["dialogue"][0][1][1], "answer");
         assert!(!input.to_string().contains("hidden"));

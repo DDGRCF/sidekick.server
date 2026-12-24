@@ -21,7 +21,11 @@ pub(super) fn definitions(input: &Value) -> Option<Vec<ToolDefinition>> {
     let path = json!({"type":"string","description":"Workspace-relative path"});
     let n = json!({"type":"integer","minimum":0});
     let remaining = input["reads_left"].as_u64().unwrap_or_default();
-    let policy = input["tool_policy"].as_str().unwrap_or_default();
+    let policy = match input["tool_policy"].as_str() {
+        None if remaining == 0 && input.get("tasks_left").is_none() => return Some(tools),
+        Some(policy @ ("read" | "review" | "edit")) => policy,
+        _ => return None,
+    };
     if remaining > 0 {
         add(
             "list_agents",
@@ -61,56 +65,54 @@ pub(super) fn definitions(input: &Value) -> Option<Vec<ToolDefinition>> {
             "temporal_window":object(json!({"start":text,"end":text}),&["start","end"])}),
             &["query"],
         )?;
-        if !policy.is_empty() {
+        add(
+            "reflect_memory",
+            "Reason about project memory and optional sources.",
+            json!({"query":text,"since":n,"until":n,"include_facts":{"type":"boolean"}}),
+            &["query"],
+        )?;
+        add(
+            "list_dir",
+            "List directory entries.",
+            json!({"path":path}),
+            &[],
+        )?;
+        add(
+            "find",
+            "Find files by literal name fragment.",
+            json!({"path":path,"query":text}),
+            &["query"],
+        )?;
+        add(
+            "grep",
+            "Find literal text in project files.",
+            json!({"path":path,"query":text}),
+            &["query"],
+        )?;
+        add(
+            "read",
+            "Read a text file. Follow next_offset in bytes.",
+            json!({"path":path,"offset":n}),
+            &["path"],
+        )?;
+        add("list_skills", "List project workflows.", json!({}), &[])?;
+        add(
+            "read_skill",
+            "Read a project workflow by name and byte offset.",
+            json!({"skill":text,"offset":n}),
+            &["skill"],
+        )?;
+        if remaining >= 2 {
+            let item = object(
+                json!({"name":{"type":"string","enum":["list_dir","find","grep","read","list_skills","read_skill"]},"path":path,"query":text,"skill":text,"offset":n}),
+                &["name"],
+            );
             add(
-                "reflect_memory",
-                "Reason about project memory and optional sources.",
-                json!({"query":text,"since":n,"until":n,"include_facts":{"type":"boolean"}}),
-                &["query"],
+                "parallel",
+                "Batch independent local reads. Use the same fields as the individual tools beside name.",
+                json!({"calls":{"type":"array","items":item,"minItems":1,"maxItems":remaining.min(super::runtime::READ_CONCURRENCY as u64)}}),
+                &["calls"],
             )?;
-            add(
-                "list_dir",
-                "List directory entries.",
-                json!({"path":path}),
-                &[],
-            )?;
-            add(
-                "find",
-                "Find files by literal name fragment.",
-                json!({"path":path,"query":text}),
-                &["query"],
-            )?;
-            add(
-                "grep",
-                "Find literal text in project files.",
-                json!({"path":path,"query":text}),
-                &["query"],
-            )?;
-            add(
-                "read",
-                "Read a text file. Follow next_offset in bytes.",
-                json!({"path":path,"offset":n}),
-                &["path"],
-            )?;
-            add("list_skills", "List project workflows.", json!({}), &[])?;
-            add(
-                "read_skill",
-                "Read a project workflow by name and byte offset.",
-                json!({"skill":text,"offset":n}),
-                &["skill"],
-            )?;
-            if remaining >= 2 {
-                let item = object(
-                    json!({"name":{"type":"string","enum":["list_dir","find","grep","read","list_skills","read_skill"]},"path":path,"query":text,"skill":text,"offset":n}),
-                    &["name"],
-                );
-                add(
-                    "parallel",
-                    "Batch independent local reads. Use the same fields as the individual tools beside name.",
-                    json!({"calls":{"type":"array","items":item,"minItems":1,"maxItems":remaining.min(super::runtime::READ_CONCURRENCY as u64)}}),
-                    &["calls"],
-                )?;
-            }
         }
         if matches!(policy, "edit" | "review") {
             add(

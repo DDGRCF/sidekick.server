@@ -2,13 +2,15 @@
 
 ## rig-memory 0.47.2 工作记忆
 
-直接使用 [Rig 移植的 Pi 压缩模块](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-memory/src/compaction/pi.rs)。新增一个 MIT 包，关闭默认特性，未启用 fs 和 test-utils。make tree 核对 rig-core、base64、memchr、serde、serde_json、thiserror 均复用已审查的锁定版本。检查包清单和源文件，未引入新的过程宏、build.rs、原生库或 unsafe 块。只在构建中额外编译该库，未启用会话文件写入。ModelSpec 仅用于构造摘要请求，认证和推理沿用原通道。长期记忆由 docklet-hindsight 独立管理。
+直接使用 [Rig 移植的 Pi 压缩模块](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-memory/src/compaction/pi.rs)。新增一个 MIT 包，关闭默认特性，未启用 fs 和 test-utils。make tree 核对 rig-core、base64、memchr、serde、serde_json、thiserror 均复用已审查的锁定版本。检查包清单和源文件，未引入新的过程宏、build.rs、原生库或 unsafe 块。只在构建中额外编译该库，未启用会话文件写入。ModelSpec 仅用于构造摘要请求，认证和推理由下述 Rig 服务商模块负责。长期记忆由 docklet-hindsight 独立管理。
 
 ## Rig SDK 0.47.2 原生工具
 
-Pi 的 ModelRuntime 由工作站提供。Bridge 嵌入一段无第三方安装步骤的 Node 适配代码，只导入 npm 安装的 Pi SDK，通过标准输入收取临时消息，使用其已有认证。验证版本为 @earendil-works/pi-coding-agent 1.10.0。Bridge 不读取 Pi 的认证文件，不启动代理会话。Pi 模型服务能够看到模型请求，需使用工作站信任的 PATH 和服务商。
+模型调用直接使用官方注册表 ProviderId、ProviderConfig 和 CompletionResponse。只开放四个内置服务商的 HTTPS 端点。Bridge 账户通过私有文件传入 API 密钥。工作站 /usr/bin/curl 提供 TLS，禁用用户配置和重定向，清空子进程环境并通过标准输入传递地址、认证头和正文。Bridge 的当前线程运行时按需读取响应，取消和超时丢弃子进程。外部程序和系统 CA 属于工作站信任边界。
 
-生产与测试统一依赖 [rig-core 0.47.2](https://github.com/0xPlaygrounds/rig/tree/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core)。工具目录直接使用 ToolName 和 ToolDefinition，校验交给 tool::validate::validate，随后仍由 Bridge 检查具体参数类型、权限和预算。关闭默认特性，未启用 Rig 的派生宏、TLS 和可选 HTTP 客户端。Pi 负责模型调用，协调循环、审批及长期记忆沿用现有实现。升级时需运行工具定义往返和 JSON Schema 回归。
+本轮 make tree 与 Cargo.lock 核对没有新增包版本、过程宏和原生链接库。httparse 1.10.1 为既有 HTTP 依赖，提升为直接依赖以解析响应头，MIT 或 Apache-2.0，build.rs 探测编译器与 SIMD 支持，第三方 unsafe 涉及字节解析与 SIMD。tokio 1.54.2 使用 MIT，增加 process 和 io-util，复用既有运行时，需重新编译其下游。Linux 进程管理启用已锁定的 signal-hook-registry 1.4.9，MIT 或 Apache-2.0，额外编译一个小型库。两者无 build.rs，第三方 unsafe 涉及 Unix 文件描述符、缓冲区和信号处理。
+
+生产与测试统一依赖 [rig-core 0.47.2](https://github.com/0xPlaygrounds/rig/tree/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core)。工具目录直接使用 ToolName 和 ToolDefinition，校验交给 tool::validate::validate，随后仍由 Bridge 检查具体参数类型、权限和预算。关闭默认特性，未启用 Rig 的派生宏、TLS 和可选 HTTP 客户端。协调循环、审批及长期记忆由 Bridge 管理。升级时需运行工具定义往返和 JSON Schema 回归。
 
 make tree 已审查以下依赖。引入可选 SDK 时锁定的 25 个包版本沿用至今，改为正式依赖未改变锁文件。均可使用 MIT 许可。没有新增原生库。
 

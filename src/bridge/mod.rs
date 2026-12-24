@@ -23,6 +23,7 @@ pub mod qr;
 pub mod remote_frames;
 pub mod remote_handler;
 pub mod remote_logic;
+mod rig_provider;
 pub mod rpc_socket;
 pub mod runtime_bridge;
 pub mod service;

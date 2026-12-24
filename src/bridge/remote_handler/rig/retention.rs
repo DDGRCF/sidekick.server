@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 const MAX_PROPOSALS: usize = 3;
 
-pub(super) const CONTRACT: &str = r#"Optionally return up to 3 facts alongside the final reply, each as {"text":"...","fact_type":"world"} in a facts array. On plan, quote a durable preference verbatim from the latest user message. On reflect, use fact_type "experience" only for verified lessons from completed work. To consolidate confirmed sources, use {"text":"...","fact_type":"observation","source_fact_ids":["...","..."]} with 2 or more distinct non-null memory_source_ids. These IDs correspond in order to remembered. Never count an observation as a source. Exclude secrets, raw output, one-off tasks, transferred work and speculation. These are proposals for the user, not writes. Omit facts on tool calls."#;
+pub(super) const CONTRACT: &str = r#"Use propose_memory to submit up to 3 facts alongside the final reply, each as {"text":"...","fact_type":"world"} in a facts array. On plan, quote a durable preference verbatim from the latest user message. On reflect, use fact_type "experience" only for verified lessons from completed work. To consolidate confirmed sources, use {"text":"...","fact_type":"observation","source_fact_ids":["...","..."]} with 2 or more distinct non-null memory_source_ids. These IDs correspond in order to remembered. Never count an observation as a source. Exclude secrets, raw output, one-off tasks, transferred work and speculation. These are proposals for the user, not writes. Submit this proposal separately from other tools."#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,18 +73,7 @@ impl View {
         answer: &model::Answer,
         after_work: bool,
     ) -> Vec<(String, Origin)> {
-        // 兼容早期单条 memory。扩展字段解析失败只放弃对应候选，不影响主要回复。
         let mut out = Vec::new();
-        if !answer.memory.trim().is_empty() {
-            out.push((
-                answer.memory.trim().into(),
-                if after_work {
-                    Origin::Experience
-                } else {
-                    Origin::World
-                },
-            ));
-        }
         for raw in answer.facts.iter().take(MAX_PROPOSALS) {
             let Ok(p) = serde_json::from_value::<Proposal>(raw.clone()) else {
                 continue;

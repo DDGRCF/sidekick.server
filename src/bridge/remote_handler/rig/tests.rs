@@ -1,5 +1,6 @@
 //! 通过隔离的假模型和内存会话核对委派、重连、转出与召回。
 mod batches;
+pub(super) mod fixture;
 mod sdk;
 use super::*;
 use crate::frames::{Frame, FrameBody, Hello, ProtocolVersion, Session, ToolInfo, Workspace};
@@ -11,12 +12,14 @@ use crate::local_rpc::{
     TerminalBackend, WorkspaceBackend,
 };
 use crate::session::{SessionSpec, SingleSession};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 struct Fake {
     root: PathBuf,
     session: Arc<SingleSession>,
     sends: AtomicUsize,
+    offline: AtomicBool,
 }
 impl Drop for Fake {
     fn drop(&mut self) {
@@ -52,11 +55,8 @@ impl WorkspaceBackend for Fake {
     }
 }
 impl SessionBackend for Fake {
-    fn rig_config(&self) -> Option<(PathBuf, String)> {
-        Some((
-            self.root.clone(),
-            concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/bridge/rig-test.sh").into(),
-        ))
+    fn rig_dir(&self) -> Option<PathBuf> {
+        (!self.offline.load(Ordering::Relaxed)).then(|| self.root.clone())
     }
     fn hello_info(&self, _: &str) -> Hello {
         Hello {
@@ -138,6 +138,7 @@ fn promote_live_call_and_recall_after_reconnect() -> Result<(), Box<dyn std::err
         action: "send".into(),
         mode: "auto".into(),
         text: "synthetic".into(),
+        tool_policy: "review".into(),
         turn_id: "test-turn".into(),
         ..Default::default()
     };
@@ -179,6 +180,12 @@ fn promote_live_call_and_recall_after_reconnect() -> Result<(), Box<dyn std::err
     assert_eq!(d.lines.last().map(|l| l.text.as_str()), Some("已独立"));
     assert!(!fake.session.is_closed());
     assert!(d.memories.is_empty());
+    // 记忆提案与派工是独立的结束决策。确认单独一轮的明确偏好。
+    req.action = "send".into();
+    req.turn_id = "preference-turn".into();
+    req.text = "synthetic-preference".into();
+    manager.handle(&backend, req.clone())?;
+    let d = until(get, |r| r.phase == "idle")?;
     assert!(
         d.lines
             .iter()
@@ -234,6 +241,7 @@ fn setup() -> std::io::Result<Arc<Fake>> {
             1,
         )),
         sends: AtomicUsize::default(),
+        offline: AtomicBool::default(),
     }))
 }
 
@@ -274,6 +282,7 @@ fn reads_scoped_artifacts_and_delegates_again() -> Result<(), Box<dyn std::error
         mode: "auto".into(),
         cwd: "test".into(),
         text: "synthetic-loop".into(),
+        tool_policy: "review".into(),
         turn_id: "tool-loop".into(),
         ..Default::default()
     };
@@ -309,8 +318,6 @@ fn reads_scoped_artifacts_and_delegates_again() -> Result<(), Box<dyn std::error
         room: manager.room("test", &fake.root, backend.as_ref())?,
         backend: backend.clone(),
         cwd: "test".into(),
-        bin: String::new(),
-        dir: String::new(),
     };
     let mut catalog = tools::Catalog::new(&lock(&worker.room));
     let epoch = lock(&worker.room).state.epoch;
@@ -329,8 +336,55 @@ fn reads_scoped_artifacts_and_delegates_again() -> Result<(), Box<dyn std::error
 }
 
 #[test]
+fn native_stream_reads_once_and_replays_one_result() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    std::fs::write(fake.root.join("sample.txt"), "local-evidence-71")?;
+    let backend: Arc<dyn LocalBackend> = fake.clone();
+    let manager = Manager::default();
+    let mut req = RigRequest {
+        action: "send".into(),
+        mode: "auto".into(),
+        cwd: fake.root.to_string_lossy().into_owned(),
+        text: "synthetic-loopback".into(),
+        turn_id: "loopback-test".into(),
+        ..Default::default()
+    };
+    for policy in ["", "unknown"] {
+        req.tool_policy = policy.into();
+        assert!(manager.handle(&backend, req.clone()).is_err());
+    }
+    req.tool_policy = "read".into();
+    manager.handle(&backend, req.clone())?;
+    req.action = "state".into();
+    let state = until(
+        || manager.handle(&backend, req.clone()),
+        |r| r.phase == "idle",
+    )?;
+    assert_eq!(
+        state
+            .lines
+            .iter()
+            .filter(|line| line.role == "tool" && line.text == "read")
+            .count(),
+        1
+    );
+    assert_eq!(
+        state.lines.last().ok_or("no reply")?.text,
+        "checked locally"
+    );
+    assert!(
+        !state
+            .lines
+            .iter()
+            .any(|line| line.text.contains("local-evidence-71"))
+    );
+    assert_eq!(fake.sends.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
 fn tool_budget_and_solo_are_enforced() -> Result<(), Box<dyn std::error::Error>> {
-    for (mode, expected) in [("solo", 0), ("auto", 8)] {
+    for (mode, expected) in [("solo", 0), ("auto", batch::MAX_CALLS)] {
         let backend: Arc<dyn LocalBackend> = setup()?;
         let manager = Manager::default();
         let mut req = RigRequest {
@@ -338,6 +392,7 @@ fn tool_budget_and_solo_are_enforced() -> Result<(), Box<dyn std::error::Error>>
             mode: mode.into(),
             cwd: "test".into(),
             text: "synthetic-spin".into(),
+            tool_policy: "review".into(),
             turn_id: "spin-test".into(),
             ..Default::default()
         };
@@ -385,6 +440,49 @@ fn scoped_edits_and_reads() -> Result<(), Box<dyn std::error::Error>> {
     }
     fs::hard_link(fake.root.join("a.md"), fake.root.join("link"))?;
     assert!(workspace::read(root, "link", 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn losing_model_access_does_not_lock_an_active_approval() -> Result<(), Box<dyn std::error::Error>>
+{
+    for action in ["stop", "reject"] {
+        let fake = setup()?;
+        let backend: Arc<dyn LocalBackend> = fake.clone();
+        let manager = Manager::default();
+        let mut req = RigRequest {
+            cwd: fake.root.to_string_lossy().into_owned(),
+            action: "send".into(),
+            turn_id: "offline-control".into(),
+            mode: "auto".into(),
+            tool_policy: "review".into(),
+            text: "synthetic-write".into(),
+            ..Default::default()
+        };
+        manager.handle(&backend, req.clone())?;
+        req.action = "state".into();
+        let waiting = until(
+            || manager.handle(&backend, req.clone()),
+            |r| r.phase == "approval",
+        )?;
+        fake.offline.store(true, Ordering::Relaxed);
+        let current = manager.handle(&backend, req.clone())?;
+        assert_eq!(current.approval_id, waiting.approval_id);
+        req.approval_id = current.approval_id;
+        req.action = "approve".into();
+        assert!(manager.handle(&backend, req.clone()).is_err());
+        req.action = action.into();
+        manager.handle(&backend, req.clone())?;
+        req.action = "state".into();
+        until(
+            || manager.handle(&backend, req.clone()),
+            |r| r.phase == "idle",
+        )?;
+        assert!(!fake.root.join("note.md").exists());
+        req.action = "send".into();
+        req.turn_id = "next-offline".into();
+        assert!(manager.handle(&backend, req).is_err());
+    }
     Ok(())
 }
 
@@ -620,13 +718,7 @@ fn parallel_reads_keep_order_and_never_mutate() -> Result<(), Box<dyn std::error
     let room = manager.room(&cwd, &fake.root, backend.as_ref())?;
     std::fs::create_dir_all(fake.root.join("skills/example"))?;
     std::fs::write(fake.root.join("skills/example/SKILL.md"), "synthetic skill")?;
-    let worker = Worker {
-        cwd,
-        backend,
-        room,
-        bin: String::new(),
-        dir: String::new(),
-    };
+    let worker = Worker { cwd, backend, room };
     let mut catalog = tools::Catalog::new(&lock(&worker.room));
     let query = tools::Query::Parallel {
         calls: vec![
@@ -720,8 +812,6 @@ fn follow_up_requires_live_approval_and_new_evidence() -> Result<(), Box<dyn std
             cwd: "test".into(),
             backend: backend.clone(),
             room,
-            bin: String::new(),
-            dir: String::new(),
         };
         let mut catalog = tools::Catalog::new(&lock(&worker.room));
         let job = std::thread::spawn(move || {
@@ -778,17 +868,15 @@ fn compacted_dialogue_and_tool_pairs_preserve_control_state()
 -> Result<(), Box<dyn std::error::Error>> {
     let fake = setup()?;
     let backend: Arc<dyn LocalBackend> = fake.clone();
-    let (dir, bin) = backend.rig_config().ok_or("no config")?;
+    let dir = backend.rig_dir().ok_or("no config")?;
     let manager = Manager::default();
     let room = manager.room("test", &dir, backend.as_ref())?;
     let worker = Worker {
         backend,
         room: room.clone(),
         cwd: "test".into(),
-        dir: dir.to_string_lossy().into_owned(),
-        bin,
     };
-    let mut input = {
+    let input = {
         let mut r = lock(&room);
         r.context.window = 8192;
         r.context.summary = "prior-note".into();
@@ -808,23 +896,34 @@ fn compacted_dialogue_and_tool_pairs_preserve_control_state()
         r.input("plan", false, "")
     };
     let mut obs = context::Observations::default();
+    use rig_core::message::{ToolCall, ToolFunction, ToolName};
     for i in 0..4 {
-        obs.recent
-            .push(json!({"tool_call":{"name":"read","path":i},"result":{"text":"x".repeat(7900)}}));
+        obs.record(vec![crate::bridge::rig_provider::Receipt {
+            call: ToolCall::from_wire(
+                i.to_string(),
+                ToolFunction::new(ToolName::new("read")?, json!({"path":i})),
+            ),
+            result: json!({"text":"x".repeat(7900)}),
+            error: false,
+        }]);
     }
-    assert!(worker.prepare_context(0, 0, &mut input, &mut obs));
-    assert_eq!(input["summary"], "updated note");
-    assert_eq!(input["tool_summary"], "synthetic summary");
-    assert_eq!(
-        obs.recent.last().ok_or("lost latest")?["tool_call"]["path"],
-        3
-    );
-    assert!(obs.recent.len() < 4);
+    let mut prompt = native::prepare(input).ok_or("missing prompt")?;
+    assert!(worker.prepare_context(0, 0, &mut prompt, &mut obs));
+    let input = prompt.input;
+    assert_eq!(input["summary"], "## Goal\nupdated note");
+    assert_eq!(input["tool_summary"], "## Goal\nsynthetic summary");
+    assert!(!prompt.history.is_empty() && prompt.history.len() < 8);
+    let rig_core::message::Message::Assistant(msg) =
+        prompt.history[prompt.history.len() - 2].as_ref()
+    else {
+        return Err("lost tool batch".into());
+    };
+    assert_eq!(msg.tool_calls().next().ok_or("lost latest")?.id.wire(), "3");
     assert!(input["dialogue"].to_string().contains("latest"));
     assert!(!input["dialogue"].to_string().contains("goal-0"));
     assert_eq!(lock(&room).snapshot().calls.len(), 1);
     assert_eq!(fake.sends.load(Ordering::Relaxed), 0);
-    let mut input = {
+    let input = {
         let mut r = lock(&room);
         r.context.summary = "bad-summary".into();
         for i in 20..38 {
@@ -833,7 +932,9 @@ fn compacted_dialogue_and_tool_pairs_preserve_control_state()
         }
         r.input("plan", false, "")
     };
-    assert!(worker.prepare_context(0, 0, &mut input, &mut context::Observations::default()));
+    let mut prompt = native::prepare(input).ok_or("missing prompt")?;
+    assert!(worker.prepare_context(0, 0, &mut prompt, &mut context::Observations::default()));
+    let input = prompt.input;
     assert!(
         input["summary"]
             .as_str()
@@ -847,7 +948,7 @@ fn compacted_dialogue_and_tool_pairs_preserve_control_state()
 fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error::Error>> {
     let fake = setup()?;
     let backend: Arc<dyn LocalBackend> = fake.clone();
-    let (dir, bin) = backend.rig_config().ok_or("no config")?;
+    let dir = backend.rig_dir().ok_or("no config")?;
     let path = memory::path(&dir, "test");
     std::fs::write(
         &path,
@@ -859,8 +960,6 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
         backend: backend.clone(),
         room: room.clone(),
         cwd: "test".into(),
-        dir: dir.to_string_lossy().into_owned(),
-        bin,
     };
     let result = worker.reflect_memory("Rust", 0, Default::default(), false)?;
     assert_eq!(result["reflection"], "grounded in synthetic evidence");
@@ -958,15 +1057,13 @@ fn semantic_recall_survives_reload_and_forget() -> Result<(), Box<dyn std::error
 #[test]
 fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>> {
     let backend: Arc<dyn LocalBackend> = setup()?;
-    let (dir, bin) = backend.rig_config().ok_or("no config")?;
+    let dir = backend.rig_dir().ok_or("no config")?;
     let manager = Manager::default();
     let room = manager.room("test", &dir, backend.as_ref())?;
     let worker = Worker {
         backend,
         room: room.clone(),
         cwd: "test".into(),
-        dir: dir.to_string_lossy().into_owned(),
-        bin,
     };
     let mut catalog = tools::Catalog::new(&lock(&room));
     let mut run =
@@ -1100,7 +1197,7 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
 #[test]
 fn retention_review_and_forgetting_survive_reconnect() -> Result<(), Box<dyn std::error::Error>> {
     let backend: Arc<dyn LocalBackend> = setup()?;
-    let (dir, _) = backend.rig_config().ok_or("no config")?;
+    let dir = backend.rig_dir().ok_or("no config")?;
     let manager = Manager::default();
     let act = |action: &str, text: &str| {
         manager.handle(
@@ -1108,6 +1205,7 @@ fn retention_review_and_forgetting_survive_reconnect() -> Result<(), Box<dyn std
             RigRequest {
                 action: action.into(),
                 text: text.into(),
+                tool_policy: "review".into(),
                 turn_id: "retain-01".into(),
                 cwd: "test".into(),
                 mode: "auto".into(),
@@ -1152,7 +1250,7 @@ fn retention_review_and_forgetting_survive_reconnect() -> Result<(), Box<dyn std
 fn proposed_memories_are_bound_to_visible_sources_and_turn()
 -> Result<(), Box<dyn std::error::Error>> {
     let backend: Arc<dyn LocalBackend> = setup()?;
-    let (dir, _) = backend.rig_config().ok_or("no config")?;
+    let dir = backend.rig_dir().ok_or("no config")?;
     let manager = Manager::default();
     let room = manager.room("test", &dir, backend.as_ref())?;
     let mut r = lock(&room);

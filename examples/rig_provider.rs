@@ -1,4 +1,4 @@
-//! 可选的 Pi 模型实测。单独运行，只有合成工作区，后端不提供真实会话或终端。
+//! 可选的 Rig Provider 实测。单独运行，只有合成工作区，后端不提供真实会话或终端。
 #![forbid(unsafe_code)]
 use sidekick_core::{
     bridge::remote_handler::{RemoteConnection, RemoteHandler},
@@ -25,8 +25,8 @@ impl HistoryBackend for Lab {}
 impl TerminalBackend for Lab {}
 impl WorkspaceBackend for Lab {}
 impl SessionBackend for Lab {
-    fn rig_config(&self) -> Option<(PathBuf, String)> {
-        Some((self.0.join("state"), "pi".into()))
+    fn rig_dir(&self) -> Option<PathBuf> {
+        Some(self.0.join("state"))
     }
     fn hello_info(&self, _: &str) -> Hello {
         Hello {
@@ -40,10 +40,11 @@ impl SessionBackend for Lab {
 }
 
 fn main() -> Result<()> {
-    if std::env::var("DOCKLET_RIG_PI_MODEL").is_err()
+    if std::env::var("DOCKLET_RIG_MODEL").is_err()
+        || std::env::var_os("DOCKLET_RIG_API_KEY_FILE").is_none()
         || std::env::var_os("DOCKLET_RIG_MCP").is_some()
     {
-        return Err("请指定 DOCKLET_RIG_PI_MODEL，并移除测试环境的 DOCKLET_RIG_MCP".into());
+        return Err("请指定 DOCKLET_RIG_MODEL 和 DOCKLET_RIG_API_KEY_FILE，并移除测试环境的 DOCKLET_RIG_MCP".into());
     }
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| "缺少随机源")?;

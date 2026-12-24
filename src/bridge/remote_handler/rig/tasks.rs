@@ -476,7 +476,7 @@ impl Manager {
         }
         // 仅在当前仍登记的任务簿中找已卸载的记录，不从通知中接受路径。
         if key.len() == 32
-            && let Some((root, _)) = backend.rig_config()
+            && let Some(root) = backend.rig_dir()
         {
             for w in allowed {
                 let path = memory::path(&root, &w.cwd).with_extension("tasks.pb");
@@ -500,7 +500,7 @@ impl Manager {
     // 唯一调度线程按墙钟检查；网络连接的关闭不影响计划。只对已登记目录恢复。
     pub(crate) fn tick(&self, backend: &Arc<dyn LocalBackend>, at: i64, restore: bool) {
         if restore {
-            let Some((root, _)) = backend.rig_config() else {
+            let Some(root) = backend.rig_dir() else {
                 return;
             };
             for w in backend.hello_info("rig").workspaces {

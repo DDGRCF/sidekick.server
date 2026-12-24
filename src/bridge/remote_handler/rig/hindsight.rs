@@ -1,5 +1,5 @@
 //! Bridge 只负责核对会话、运行模型和传回证据，记忆规则在 docklet-hindsight。
-use super::{Worker, lock, model};
+use super::{Worker, lock, native};
 pub(super) use docklet_hindsight::{Recall, Window};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -29,9 +29,7 @@ impl Worker {
             .memory()
             .reflect_with(query, window, include_facts, |input| {
                 let cancelled = || Instant::now() >= deadline || stale();
-                let raw = model::reflect(
-                    &self.bin,
-                    &self.dir,
+                let raw = native::auxiliary(
                     input,
                     deadline.checked_duration_since(Instant::now())?,
                     cancelled,

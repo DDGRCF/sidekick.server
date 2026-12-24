@@ -26,8 +26,9 @@ docklet-hindsight = { path = "crates/hindsight" }
 rig-core = { version = "=0.47.2", default-features = false }
 rig-memory = { version = "=0.47.2", default-features = false }
 jiff = { version = "=0.2.38", default-features = false, features = ["std", "tzdb-zoneinfo"] }
-tokio = { version = "=1.54.2", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+tokio = { version = "=1.54.2", default-features = false, features = ["rt", "net", "time", "sync", "macros", "process", "io-util"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "ws"] }
+httparse = "=1.10.1"
 hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio", "service"] }
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }

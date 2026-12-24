@@ -342,20 +342,8 @@ impl BridgeService {
 }
 
 impl SessionBackend for BridgeService {
-    fn rig_config(&self) -> Option<(PathBuf, String)> {
-        if let Ok(model) = std::env::var("DOCKLET_RIG_PI_MODEL") {
-            let (provider, id) = model.split_once('/')?;
-            return (!provider.is_empty()
-                && !id.is_empty()
-                && executable_available("node")
-                && executable_available("pi"))
-            .then(|| (self.state_dir.join("rig"), "pi".into()));
-        }
-        let bin = std::env::var("DOCKLET_RIG_BIN").unwrap_or_else(|_| "rig".into());
-        if bin != "rig" && !std::path::Path::new(&bin).is_absolute() {
-            return None;
-        }
-        executable_available(&bin).then(|| (self.state_dir.join("rig"), bin))
+    fn rig_dir(&self) -> Option<PathBuf> {
+        super::rig_provider::configured().then(|| self.state_dir.join("rig"))
     }
 
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
@@ -386,7 +374,7 @@ impl SessionBackend for BridgeService {
             "agent_maintenance".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
-        if self.rig_config().is_some() {
+        if self.rig_dir().is_some() {
             capabilities.push("rig_v1".into());
         }
         if self.editor_available() {

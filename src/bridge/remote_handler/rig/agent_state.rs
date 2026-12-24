@@ -51,6 +51,7 @@ pub(super) struct AgentState {
     pub(super) decision: Option<bool>,
     pub(super) denied: bool,
     pub(super) guidance: u8,
+    pub(super) draft: Option<(u64, u8, String)>,
     pub(super) seen: VecDeque<String>,
 }
 impl AgentState {

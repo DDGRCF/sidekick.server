@@ -2,17 +2,21 @@
 
 ## Rig 工具循环
 
-pi_compaction_accepts_only_bounded_summary_text 检查 Pi 摘要不会接纳空输出、超长文本、工具请求或 JSON 派工。context::tests 用中文、表情和嵌套 JSON 对照 rig-memory 的消息估算，核对官方阈值、短对话、恰好满预算、临界组超限、首份摘要和增量摘要。compacted_dialogue_and_tool_pairs_preserve_control_state 在 8192 Token 窗口下使用长合成消息触发压缩，要求旧摘要随请求传入、保留最新轮次和工具回执、错误派工转成受限摘录且无执行副作用。
+使用 make rig-test 运行定向回归。rig_provider::tests 通过本地回环和合成密钥检查四种原生流式响应。DeepSeek 路径还核对工具声明、编号、消息顺序、分片、未完成的流、取消和 401。测试只在回环端口使用明文 HTTP，不覆盖公网 TLS 或真实认证。
+
+native_stream_reads_once_and_replays_one_result 从 RigRequest 进入工作线程，在两次真实 SDK 请求之间读取临时项目文件。第二次请求核对 read 回执的原编号和合成内容，提示词不得重复包含结果。空策略和未知策略必须在发送前拒绝，手机只得到一次读取记录和最终回复。losing_model_access_does_not_lock_an_active_approval 模拟运行中撤下模型配置，已打开的工作区应能查看进度、拒绝审批和停止，不能批准新写入或发送下一轮。
+
+compaction_accepts_only_bounded_summary_text 检查 Rig 摘要不会接纳空输出、超长文本、工具请求或 JSON 派工。context::tests 用中文、表情和嵌套 JSON 对照 rig-memory 的消息估算，核对官方阈值、短对话、恰好满预算、临界组超限、首份摘要和增量摘要。compacted_dialogue_and_tool_pairs_preserve_control_state 在 8192 Token 窗口下使用长合成消息触发压缩，要求旧摘要随请求传入、保留最新轮次和工具回执、错误派工转成受限摘录且无执行副作用。
 
 原生工具回归用模拟的模型响应，覆盖只读筛选、并行夹带写入、参数嵌套、多余字段、调用编号、纠错上限、派工与 MCP 白名单和失败回执。tests::sdk 直接调用 rig-core 的公开 validate 运行五组上游校验用例，并对实际 read 定义做 JSON 往返、合法参数和多余字段检查。私有 compare_literals 的任意精度字面量用例留在上游。测试不需要 Pi、真实账户或外部网络。
 
-批次回归对照 [Pi 1.10.0](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656)。pi_three_reads_do_not_trigger_a_format_retry 要求三项读取只触发一次推理。tests::batches 通过实际工作线程和临时目录验证读写顺序、失败项不打乱编号、截断时无副作用、重复编号拒绝、预算耗尽、审批不可复用、拒绝后只读、停止与追加指令。compacted_batch_keeps_every_call_and_error 检查超大结果裁剪后仍保留每项编号与成败。
+批次回归对照 [Pi 1.10.0](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656)。three_reads_do_not_trigger_a_format_retry 要求三项读取只触发一次推理。tests::batches 通过实际工作线程和临时目录验证读写顺序、失败项不打乱编号、截断时无副作用、重复编号拒绝、预算耗尽、审批不可复用、拒绝后只读、停止与追加指令。compacted_batch_keeps_every_call_and_error 检查超大结果裁剪后仍保留每项编号与成败。
 
-可选实测会使用指定 Pi 服务商的额度。只在已获授权时运行，测试用例以临时工作区、随机构建编号和临时文件检查读取、拒绝和批准，校验旧审批已失效。通过 RemoteConnection 调用真实处理器，不读生产会话，不启动 Relay。授权样本仅允许编辑 flag.txt 的单处文字，其他审批会中止测试。
+可选实测需要预设 DOCKLET_RIG_MODEL 和 DOCKLET_RIG_API_KEY_FILE，会使用指定服务商的额度。只在已获授权时运行，测试用例以临时工作区、随机构建编号和临时文件检查读取、拒绝和批准，校验旧审批已失效。通过 RemoteConnection 调用真实处理器，不读生产会话，不启动 Relay。授权样本仅允许编辑 flag.txt 的单处文字，其他审批会中止测试。
 
 ```sh
 make -C server lab-build
-env -u DOCKLET_RIG_MCP DOCKLET_RIG_PI_MODEL=commandcode/deepseek/deepseek-v4.1-flash server/target/debug/examples/rig_pi
+env -u DOCKLET_RIG_MCP server/target/debug/examples/rig_provider
 ```
 
 read 应为 checked，reject 应为 failed，approve 应为 done，三项均应显示 verified=true。
@@ -49,7 +53,7 @@ read 应为 checked，reject 应为 failed，approve 应为 done，三项均应�
 
 长期记忆测试使用合成事实和固定修订的 BGE。先在主仓库运行 `./scripts/rig-model`。核对 10 组 SentenceTransformers 参考数据的 384 维分量和 100 个相似度，最大绝对误差均须低于 1e-5。核对无字面交集的中英文语义命中、未命中、目录隔离、重载和忘记。中英文关系链要能追溯两跳并带回原文，忘记中间记录或把它排除在查询时间窗外时路径应断开。检查事件日优先于确认时间、闰日、UTC 日期边界和时间范围左闭右开。复现权重时按[模型说明](../crates/hindsight/assets/README.md)核对输出摘要。
 
-运行 `make verify`，核对合成 Pi 测试从列举受管任务、读取对话、查询文本附件到补派和最终回复的顺序。模拟模型拒收隐藏思考、跨目录附件和凭据文件名。移交后旧工具编号失效，未知参数与同时请求工具和最终回答的输出应被拒绝。旧客户端反复申请同一工具时自动协作只允许八次查询，独立回答不执行查询。只使用隔离的模拟模型和内存会话。
+运行 `make verify`，核对合成 Pi 测试从列举受管任务、读取对话、查询文本附件到补派和最终回复的顺序。模拟模型拒收隐藏思考、跨目录附件和凭据文件名。移交后旧工具编号失效，未知参数和与其他请求混发的派工应被拒绝。自动协作反复申请同一工具时每轮最多二十次调用，独立回答不执行查询。只使用隔离的模拟模型和内存会话。
 
 工作区测试使用临时目录。核对只读拒写、逐次批准、拒绝、错轮次、旧令牌重放、命令在自动编辑下仍需审批、停止与追加指令、审批期间源文件变化、符号链接、硬链接以及并行读中混入写请求。MCP 测试仅与临时模拟 stdio 子进程握手和列出合成工具，无需配置外部服务。通过主仓库 `./scripts/update bridge --build-only` 验证隔离容器和本地构建。
 

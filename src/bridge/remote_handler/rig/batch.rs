@@ -4,13 +4,14 @@ use super::{
     Room, Worker, agent_state, lock, runtime,
     tools::{Catalog, Query},
 };
+use crate::bridge::rig_provider::Receipt;
+use rig_core::message::ToolCall;
 use serde_json::{Value, json};
 
 pub(super) const MAX_CALLS: usize = 20;
 
 pub(super) struct Call {
-    pub(super) id: Option<String>,
-    pub(super) name: String,
+    pub(super) call: ToolCall,
     pub(super) query: Result<Query, &'static str>,
 }
 
@@ -39,8 +40,8 @@ impl Call {
         *left = left.saturating_sub(cost);
     }
 
-    fn receipt(&self, room: &mut Room, result: Result<Value, &'static str>) -> Option<Value> {
-        let name = self.name.as_str();
+    fn receipt(mut self, room: &mut Room, result: Result<Value, &'static str>) -> Option<Receipt> {
+        let name = self.call.function.name.as_str();
         let ok = result
             .as_ref()
             .is_ok_and(|v| agent_state::successful(name, v));
@@ -48,20 +49,19 @@ impl Call {
             room.operation(name, Some(ok)).ok()?;
         }
         room.state.outcome.record(name, ok);
-        room.line(if ok { "tool" } else { "tool_error" }, self.name.clone());
+        room.line(if ok { "tool" } else { "tool_error" }, name.to_owned());
         // 拒绝的提案与有副作用的参数均不进入模型历史。
-        let request = match &self.query {
-            Ok(q) if !matches!(name, "edit" | "write" | "shell" | "send_agent" | "mcp_call") => {
-                json!(q)
-            }
-            _ => json!({"name":name}),
-        };
-        let mut row = json!({"tool_call":request,"result":result.unwrap_or_else(|error|json!({"error":error}))});
-        if let Some(id) = &self.id {
-            row["call_id"] = json!(id);
-            row["error"] = json!(!ok);
+        if self.query.is_err()
+            || matches!(name, "edit" | "write" | "shell" | "send_agent" | "mcp_call")
+        {
+            self.call.function.arguments.clear();
+            self.call.function.invalid_arguments = None;
         }
-        Some(row)
+        Some(Receipt {
+            call: self.call,
+            result: result.unwrap_or_else(|error| json!({"error":error})),
+            error: !ok,
+        })
     }
 }
 
@@ -78,20 +78,22 @@ impl Worker {
         turn: Turn<'_>,
         mut batch: Vec<Call>,
         reads: &mut usize,
-    ) -> Option<Value> {
-        let native = batch.first()?.id.is_some();
+    ) -> Option<Vec<Receipt>> {
+        batch.first()?;
         for call in &mut batch {
             call.charge(reads);
         }
-        let parallel =
-            !turn.policy.is_empty() && batch.len() > 1 && batch.iter().all(Call::parallel_safe);
+        let parallel = batch.len() > 1 && batch.iter().all(Call::parallel_safe);
         let mut rows = Vec::with_capacity(batch.len());
         let width = if parallel {
             runtime::READ_CONCURRENCY
         } else {
             1
         };
-        for group in batch.chunks(width) {
+        let count = batch.len();
+        let mut pending = batch.into_iter();
+        while pending.len() > 0 {
+            let group: Vec<_> = pending.by_ref().take(width).collect();
             let (policy, steered) = {
                 let mut r = lock(&self.room);
                 if r.state.epoch != turn.epoch || r.state.stopped {
@@ -102,8 +104,9 @@ impl Worker {
                     if parallel {
                         r.data.active_tool = "parallel".into();
                     } else if group[0].query.is_ok() {
-                        r.operation(&group[0].name, None).ok()?;
-                        r.data.active_tool.clone_from(&group[0].name);
+                        r.operation(group[0].call.function.name.as_str(), None)
+                            .ok()?;
+                        r.data.active_tool = group[0].call.function.name.as_str().to_owned();
                     }
                 }
                 // 同一批中前一项被拒绝后，后续项也要重新套用只读权限。
@@ -139,13 +142,9 @@ impl Worker {
             }
         }
         // epoch 改变时外层决策会丢弃本次观察，不能将部分批次发给模型。
-        if rows.len() != batch.len() {
-            return Some(Value::Null);
+        if rows.len() != count {
+            return Some(Vec::new());
         }
-        if native {
-            Some(Value::Array(rows))
-        } else {
-            rows.pop()
-        }
+        Some(rows)
     }
 }
