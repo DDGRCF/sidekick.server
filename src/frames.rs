@@ -1811,6 +1811,10 @@ pub struct RigRequest {
     pub approval_id: String,
     /// 字段 `skill`（10）。
     pub skill: String,
+    /// 字段 `plan`（11）。
+    pub plan: Option<Box<RigPlan>>,
+    /// 字段 `task_key`（12）。
+    pub task_key: String,
 }
 
 impl RigRequest {
@@ -1857,6 +1861,12 @@ impl RigRequest {
         }
         if !self.skill.is_empty() {
             put_len_field(out, 10, self.skill.as_bytes());
+        }
+        if let Some(item) = &self.plan {
+            out.nested(11, |child| item.encode_to(child));
+        }
+        if !self.task_key.is_empty() {
+            put_len_field(out, 12, self.task_key.as_bytes());
         }
     }
 
@@ -1907,6 +1917,349 @@ impl RigRequest {
                 10 => match value {
                     FieldValue::Len(bytes) => out.skill = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(10, 2, value)),
+                },
+                11 => match value {
+                    FieldValue::Len(bytes) => out.plan = Some(Box::new(RigPlan::decode(bytes)?)),
+                    _ => return Err(wrong_wire_type(11, 2, value)),
+                },
+                12 => match value {
+                    FieldValue::Len(bytes) => out.task_key = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(12, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `RigPlan`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RigPlan {
+    /// 字段 `id`（1）。
+    pub id: String,
+    /// 字段 `goal`（2）。
+    pub goal: String,
+    /// 字段 `cadence`（3）。
+    pub cadence: String,
+    /// 字段 `next_at`（4）。
+    pub next_at: i64,
+    /// 字段 `zone`（5）。
+    pub zone: String,
+    /// 字段 `policy`（6）。
+    pub policy: String,
+    /// 字段 `paused`（7）。
+    pub paused: bool,
+    /// 字段 `revision`（8）。
+    pub revision: String,
+    /// 字段 `skill`（9）。
+    pub skill: String,
+    /// 字段 `anchor`（10）。
+    pub anchor: i64,
+}
+
+impl RigPlan {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        if !self.id.is_empty() {
+            put_len_field(out, 1, self.id.as_bytes());
+        }
+        if !self.goal.is_empty() {
+            put_len_field(out, 2, self.goal.as_bytes());
+        }
+        if !self.cadence.is_empty() {
+            put_len_field(out, 3, self.cadence.as_bytes());
+        }
+        if self.next_at != 0 {
+            encode_tag(out, 4, 0);
+            encode_varint(out, self.next_at as u64);
+        }
+        if !self.zone.is_empty() {
+            put_len_field(out, 5, self.zone.as_bytes());
+        }
+        if !self.policy.is_empty() {
+            put_len_field(out, 6, self.policy.as_bytes());
+        }
+        if self.paused {
+            encode_tag(out, 7, 0);
+            encode_varint(out, u64::from(self.paused));
+        }
+        if !self.revision.is_empty() {
+            put_len_field(out, 8, self.revision.as_bytes());
+        }
+        if !self.skill.is_empty() {
+            put_len_field(out, 9, self.skill.as_bytes());
+        }
+        if self.anchor != 0 {
+            encode_tag(out, 10, 0);
+            encode_varint(out, self.anchor as u64);
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.goal = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Len(bytes) => out.cadence = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(3, 2, value)),
+                },
+                4 => match value {
+                    FieldValue::Varint(raw) => out.next_at = raw as i64,
+                    _ => return Err(wrong_wire_type(4, 0, value)),
+                },
+                5 => match value {
+                    FieldValue::Len(bytes) => out.zone = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(5, 2, value)),
+                },
+                6 => match value {
+                    FieldValue::Len(bytes) => out.policy = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(6, 2, value)),
+                },
+                7 => match value {
+                    FieldValue::Varint(raw) => out.paused = raw != 0,
+                    _ => return Err(wrong_wire_type(7, 0, value)),
+                },
+                8 => match value {
+                    FieldValue::Len(bytes) => out.revision = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(8, 2, value)),
+                },
+                9 => match value {
+                    FieldValue::Len(bytes) => out.skill = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(9, 2, value)),
+                },
+                10 => match value {
+                    FieldValue::Varint(raw) => out.anchor = raw as i64,
+                    _ => return Err(wrong_wire_type(10, 0, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `RigTask`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RigTask {
+    /// 字段 `key`（1）。
+    pub key: String,
+    /// 字段 `turn_id`（2）。
+    pub turn_id: String,
+    /// 字段 `goal`（3）。
+    pub goal: String,
+    /// 字段 `status`（4）。
+    pub status: String,
+    /// 字段 `summary`（5）。
+    pub summary: String,
+    /// 字段 `started_at`（6）。
+    pub started_at: i64,
+    /// 字段 `plan_id`（7）。
+    pub plan_id: String,
+    /// 字段 `steps`（8）。
+    pub steps: Vec<String>,
+    /// 字段 `policy`（9）。
+    pub policy: String,
+    /// 字段 `skill`（10）。
+    pub skill: String,
+    /// 字段 `recovered`（11）。
+    pub recovered: bool,
+}
+
+impl RigTask {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        if !self.key.is_empty() {
+            put_len_field(out, 1, self.key.as_bytes());
+        }
+        if !self.turn_id.is_empty() {
+            put_len_field(out, 2, self.turn_id.as_bytes());
+        }
+        if !self.goal.is_empty() {
+            put_len_field(out, 3, self.goal.as_bytes());
+        }
+        if !self.status.is_empty() {
+            put_len_field(out, 4, self.status.as_bytes());
+        }
+        if !self.summary.is_empty() {
+            put_len_field(out, 5, self.summary.as_bytes());
+        }
+        if self.started_at != 0 {
+            encode_tag(out, 6, 0);
+            encode_varint(out, self.started_at as u64);
+        }
+        if !self.plan_id.is_empty() {
+            put_len_field(out, 7, self.plan_id.as_bytes());
+        }
+        for item in &self.steps {
+            put_len_field(out, 8, item.as_bytes());
+        }
+        if !self.policy.is_empty() {
+            put_len_field(out, 9, self.policy.as_bytes());
+        }
+        if !self.skill.is_empty() {
+            put_len_field(out, 10, self.skill.as_bytes());
+        }
+        if self.recovered {
+            encode_tag(out, 11, 0);
+            encode_varint(out, u64::from(self.recovered));
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.key = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.turn_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Len(bytes) => out.goal = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(3, 2, value)),
+                },
+                4 => match value {
+                    FieldValue::Len(bytes) => out.status = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(4, 2, value)),
+                },
+                5 => match value {
+                    FieldValue::Len(bytes) => out.summary = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(5, 2, value)),
+                },
+                6 => match value {
+                    FieldValue::Varint(raw) => out.started_at = raw as i64,
+                    _ => return Err(wrong_wire_type(6, 0, value)),
+                },
+                7 => match value {
+                    FieldValue::Len(bytes) => out.plan_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(7, 2, value)),
+                },
+                8 => match value {
+                    FieldValue::Len(bytes) => out.steps.push(decode_string(bytes)?),
+                    _ => return Err(wrong_wire_type(8, 2, value)),
+                },
+                9 => match value {
+                    FieldValue::Len(bytes) => out.policy = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(9, 2, value)),
+                },
+                10 => match value {
+                    FieldValue::Len(bytes) => out.skill = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(10, 2, value)),
+                },
+                11 => match value {
+                    FieldValue::Varint(raw) => out.recovered = raw != 0,
+                    _ => return Err(wrong_wire_type(11, 0, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `RigAlert`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RigAlert {
+    /// 字段 `key`（1）。
+    pub key: String,
+    /// 字段 `kind`（2）。
+    pub kind: String,
+    /// 字段 `event_id`（3）。
+    pub event_id: String,
+}
+
+impl RigAlert {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        if !self.key.is_empty() {
+            put_len_field(out, 1, self.key.as_bytes());
+        }
+        if !self.kind.is_empty() {
+            put_len_field(out, 2, self.kind.as_bytes());
+        }
+        if !self.event_id.is_empty() {
+            put_len_field(out, 3, self.event_id.as_bytes());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.key = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.kind = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Len(bytes) => out.event_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(3, 2, value)),
                 },
                 _ => {}
             }
@@ -2167,6 +2520,18 @@ pub struct RigResponse {
     pub approval_preview: String,
     /// 字段 `skills`（13）。
     pub skills: Vec<RigSkill>,
+    /// 字段 `tasks_supported`（14）。
+    pub tasks_supported: bool,
+    /// 字段 `plans`（15）。
+    pub plans: Vec<RigPlan>,
+    /// 字段 `tasks`（16）。
+    pub tasks: Vec<RigTask>,
+    /// 字段 `alert`（17）。
+    pub alert: Option<Box<RigAlert>>,
+    /// 字段 `task_cwd`（18）。
+    pub task_cwd: String,
+    /// 字段 `current_key`（19）。
+    pub current_key: String,
 }
 
 impl RigResponse {
@@ -2222,6 +2587,25 @@ impl RigResponse {
         }
         for item in &self.skills {
             out.nested(13, |child| item.encode_to(child));
+        }
+        if self.tasks_supported {
+            encode_tag(out, 14, 0);
+            encode_varint(out, u64::from(self.tasks_supported));
+        }
+        for item in &self.plans {
+            out.nested(15, |child| item.encode_to(child));
+        }
+        for item in &self.tasks {
+            out.nested(16, |child| item.encode_to(child));
+        }
+        if let Some(item) = &self.alert {
+            out.nested(17, |child| item.encode_to(child));
+        }
+        if !self.task_cwd.is_empty() {
+            put_len_field(out, 18, self.task_cwd.as_bytes());
+        }
+        if !self.current_key.is_empty() {
+            put_len_field(out, 19, self.current_key.as_bytes());
         }
     }
 
@@ -2284,6 +2668,30 @@ impl RigResponse {
                 13 => match value {
                     FieldValue::Len(bytes) => out.skills.push(RigSkill::decode(bytes)?),
                     _ => return Err(wrong_wire_type(13, 2, value)),
+                },
+                14 => match value {
+                    FieldValue::Varint(raw) => out.tasks_supported = raw != 0,
+                    _ => return Err(wrong_wire_type(14, 0, value)),
+                },
+                15 => match value {
+                    FieldValue::Len(bytes) => out.plans.push(RigPlan::decode(bytes)?),
+                    _ => return Err(wrong_wire_type(15, 2, value)),
+                },
+                16 => match value {
+                    FieldValue::Len(bytes) => out.tasks.push(RigTask::decode(bytes)?),
+                    _ => return Err(wrong_wire_type(16, 2, value)),
+                },
+                17 => match value {
+                    FieldValue::Len(bytes) => out.alert = Some(Box::new(RigAlert::decode(bytes)?)),
+                    _ => return Err(wrong_wire_type(17, 2, value)),
+                },
+                18 => match value {
+                    FieldValue::Len(bytes) => out.task_cwd = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(18, 2, value)),
+                },
+                19 => match value {
+                    FieldValue::Len(bytes) => out.current_key = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(19, 2, value)),
                 },
                 _ => {}
             }

@@ -52,6 +52,14 @@ impl RemoteHandler {
         }
     }
 
+    // 调度器由 RelayClient 的运行期持有。掉线时继续推进，退出时停止取新任务。
+    pub(crate) fn schedule_rig(&self, restore: bool) {
+        self.rig.tick(&self.backend, rig::tasks::now(), restore);
+    }
+    pub(crate) async fn rig_changed(&self) {
+        self.rig.feed.wake.notified().await;
+    }
+
     /// 返回共享的慢请求分发器，首次调用时创建固定 worker 池。
     ///
     /// 分发器与 handler 同生命周期；Relay 重连复用同一池，连接实例键隔离迟到的回包。

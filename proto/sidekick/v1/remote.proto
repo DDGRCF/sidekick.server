@@ -109,6 +109,41 @@ message RigRequest {
   string tool_policy = 8; // read, review, edit. Empty keeps the legacy coordinator.
   string approval_id = 9; // One-shot token bound to the exact pending proposal and turn.
   string skill = 10; // Optional project skill for this auto-mode send only.
+  RigPlan plan = 11; // schedule, pause, resume, cancel. tasks lists recent runs and plans.
+  string task_key = 12; // locate by opaque notification key.
+}
+
+message RigPlan {
+  string id = 1;
+  string goal = 2;
+  string cadence = 3; // once, daily, weekdays, weekly
+  int64 next_at = 4; // Unix seconds
+  string zone = 5; // IANA
+  string policy = 6; // read or review
+  bool paused = 7;
+  string revision = 8; // optimistic concurrency check
+  string skill = 9;
+  int64 anchor = 10; // original local time for DST transitions
+}
+
+message RigTask {
+  string key = 1;
+  string turn_id = 2;
+  string goal = 3;
+  string status = 4; // running, done, failed, stopped, unknown
+  string summary = 5;
+  int64 started_at = 6;
+  string plan_id = 7;
+  repeated string steps = 8;
+  string policy = 9;
+  string skill = 10;
+  bool recovered = 11;
+}
+
+message RigAlert {
+  string key = 1;
+  string kind = 2;
+  string event_id = 3;
 }
 
 message RigSkill {
@@ -146,6 +181,12 @@ message RigResponse {
   string approval_id = 11;
   string approval_preview = 12; // Visible only while the proposal is pending.
   repeated RigSkill skills = 13; // Available on idle state snapshots.
+  bool tasks_supported = 14;
+  repeated RigPlan plans = 15;
+  repeated RigTask tasks = 16;
+  RigAlert alert = 17; // Unsolicited, no paths or content.
+  string task_cwd = 18; // locate only.
+  string current_key = 19;
 }
 
 // Sent by both sides right after the encrypted channel is established.

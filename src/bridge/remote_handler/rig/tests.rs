@@ -418,6 +418,12 @@ fn phone_gate_and_policy() -> Result<(), Box<dyn std::error::Error>> {
             let waiting = until(poll, |d| d.phase == "approval")?;
             assert!(!file.exists());
             assert!(!waiting.approval_id.is_empty());
+            let mut cursor = 0;
+            let alert = manager.feed.next(&mut cursor).ok_or("missing approval")?;
+            assert_eq!(alert.kind, "approval");
+            assert_eq!(alert.key, waiting.current_key);
+            assert_ne!(alert.event_id, waiting.approval_id);
+            assert!(manager.feed.next(&mut cursor).is_none());
             assert!(waiting.approval_preview.contains("synthetic"));
             req.action = "approve".into();
             assert!(manager.handle(&backend, req.clone()).is_err());
@@ -1157,5 +1163,249 @@ fn proposed_memories_are_bound_to_visible_sources_and_turn()
     });
     r.propose(vec![("transferred".into(), retention::Origin::Experience)]);
     assert!(r.data.lines.is_empty());
+    Ok(())
+}
+
+#[test]
+fn task_book_survives_reconnect() -> Result<(), Box<dyn std::error::Error>> {
+    let backend: Arc<dyn LocalBackend> = setup()?;
+    let manager = Manager::default();
+    let mut req = RigRequest {
+        cwd: "test".into(),
+        action: "schedule".into(),
+        plan: Some(Box::new(crate::frames::RigPlan {
+            goal: "synthetic-skill".into(),
+            cadence: "daily".into(),
+            zone: "America/New_York".into(),
+            next_at: "2026-03-07T14:00:00Z"
+                .parse::<jiff::Timestamp>()?
+                .as_second(),
+            policy: "read".into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let at = req.plan.as_ref().ok_or("missing")?.next_at;
+    let schedule = manager.dispatch(&backend, req.clone(), None, at - 1)?;
+    let original = schedule.plans[0].clone();
+    req.plan = Some(Box::new(original.clone()));
+    req.action = "pause".into();
+    let paused = manager.dispatch(&backend, req.clone(), None, at - 1)?;
+    assert!(paused.plans[0].paused);
+    assert!(
+        manager
+            .dispatch(&backend, req.clone(), None, at - 1)
+            .is_err()
+    );
+    req.action = "resume".into();
+    req.plan = Some(Box::new(paused.plans[0].clone()));
+    manager.dispatch(&backend, req.clone(), None, at - 1)?;
+    drop(manager);
+    let fresh = Manager::default();
+    let list = || {
+        fresh.handle(
+            &backend,
+            RigRequest {
+                cwd: "test".into(),
+                action: "tasks".into(),
+                ..Default::default()
+            },
+        )
+    };
+    fresh.tick(&backend, at - 1, true);
+    assert!(list()?.tasks.is_empty());
+    fresh.tick(&backend, at, false);
+    fresh.tick(&backend, at, false);
+    let result = until(list, |s| s.phase == "idle")?;
+    assert_eq!(result.tasks.len(), 1);
+    assert_eq!(result.tasks[0].status, "done");
+    assert_eq!(result.tasks[0].summary, "no skill");
+    assert_eq!(result.plans[0].next_at, at + 23 * 3600);
+    let mut cursor = 0;
+    let alert = fresh.feed.next(&mut cursor).ok_or("missing alert")?;
+    assert_eq!(alert.kind, "turn_completed");
+    assert_eq!(fresh.locate(backend.as_ref(), &alert.key)?.task_cwd, "test");
+    assert!(fresh.feed.next(&mut cursor).is_none());
+    req.action = "cancel".into();
+    req.plan = Some(Box::new(result.plans[0].clone()));
+    assert!(fresh.handle(&backend, req)?.plans.is_empty());
+    let after = Manager::default();
+    after.tick(&backend, at + 7 * 86400, true);
+    let snapshot = after.handle(
+        &backend,
+        RigRequest {
+            cwd: "test".into(),
+            action: "tasks".into(),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(result.tasks, snapshot.tasks);
+    assert!(snapshot.plans.is_empty());
+    Ok(())
+}
+
+#[test]
+fn interrupted_runs_do_not_repeat_writes_or_delegation() -> Result<(), Box<dyn std::error::Error>> {
+    for policy in ["review", "edit", "read"] {
+        let fake = setup()?;
+        let backend: Arc<dyn LocalBackend> = fake.clone();
+        let manager = Manager::default();
+        let draft = RigRequest {
+            cwd: "test".into(),
+            turn_id: "restart-1".into(),
+            text: "synthetic-skill".into(),
+            mode: "auto".into(),
+            tool_policy: policy.into(),
+            action: "send".into(),
+            ..Default::default()
+        };
+        let at = tasks::now();
+        let room = manager.room("test", &fake.root, backend.as_ref())?;
+        lock(&room).book.admit(&draft, None, at)?;
+        drop(room);
+        drop(manager);
+        let fresh = Manager::default();
+        fresh.tick(&backend, at, true);
+        let state = || {
+            fresh.handle(
+                &backend,
+                RigRequest {
+                    cwd: "test".into(),
+                    action: "tasks".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let runs = until(state, |s| s.phase == "idle")?.tasks;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].status,
+            if policy == "read" { "done" } else { "unknown" }
+        );
+        fresh.handle(&backend, draft)?;
+        assert_eq!(state()?.tasks, runs);
+        assert_eq!(fake.sends.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn one_shot_and_late_weekdays() -> Result<(), Box<dyn std::error::Error>> {
+    let backend: Arc<dyn LocalBackend> = setup()?;
+    let m = Manager::default();
+    let at = "2026-12-25T01:00:00Z"
+        .parse::<jiff::Timestamp>()?
+        .as_second();
+    let mut plan = crate::frames::RigPlan {
+        goal: "synthetic-skill".into(),
+        cadence: "once".into(),
+        zone: "Asia/Hong_Kong".into(),
+        next_at: at,
+        policy: "edit".into(),
+        ..Default::default()
+    };
+    let create = |p| {
+        m.dispatch(
+            &backend,
+            RigRequest {
+                cwd: "test".into(),
+                action: "schedule".into(),
+                plan: Some(Box::new(p)),
+                ..Default::default()
+            },
+            None,
+            at - 1,
+        )
+    };
+    assert!(create(plan.clone()).is_err());
+    plan.policy = "read".into();
+    create(plan.clone())?;
+    plan.cadence = "weekdays".into();
+    create(plan)?;
+    let poll = || {
+        m.handle(
+            &backend,
+            RigRequest {
+                cwd: "test".into(),
+                action: "tasks".into(),
+                ..Default::default()
+            },
+        )
+    };
+    for _ in 0..3 {
+        m.tick(&backend, at + 8 * 86400, false);
+        until(poll, |s| s.phase == "idle")?;
+    }
+    let result = poll()?;
+    assert_eq!(result.tasks.len(), 2);
+    assert_eq!(result.plans.len(), 1);
+    assert_eq!(result.plans[0].next_at, at + 10 * 86400);
+    Ok(())
+}
+
+#[test]
+fn task_alerts_require_opt_in_and_never_include_contents() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::bridge::remote_handler::{RemoteConnection, RemoteHandler};
+    let backend: Arc<dyn LocalBackend> = setup()?;
+    let handler = Arc::new(RemoteHandler::new("test", backend.clone()));
+    handler.rig.handle(
+        &backend,
+        RigRequest {
+            cwd: "test".into(),
+            action: "send".into(),
+            mode: "auto".into(),
+            text: "synthetic-skill".into(),
+            turn_id: "alert-id".into(),
+            tool_policy: "read".into(),
+            ..Default::default()
+        },
+    )?;
+    let tasks = until(
+        || {
+            handler.rig.handle(
+                &backend,
+                RigRequest {
+                    cwd: "test".into(),
+                    action: "tasks".into(),
+                    ..Default::default()
+                },
+            )
+        },
+        |r| r.phase == "idle",
+    )?;
+    for opt_in in [false, true, true] {
+        let mut connection = RemoteConnection::new(handler.clone(), "peer");
+        let mut capabilities = vec![crate::session::CHAT_IDENTITY_CAPABILITY.to_string()];
+        if opt_in {
+            capabilities.push("rig_alerts_v1".into());
+        }
+        let hello = Frame {
+            version: ProtocolVersion::V3,
+            id: 1,
+            body: Some(FrameBody::Hello(Hello {
+                capabilities,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        connection.process_request(hello).ok_or("missing hello")?;
+        let frame = connection.next_event(Duration::ZERO)?;
+        if !opt_in {
+            assert!(frame.is_none());
+            continue;
+        }
+        let frame = frame.ok_or("missing event")?;
+        assert_eq!(frame.reply_to, 0);
+        assert_eq!(frame, Frame::decode(&frame.encode())?);
+        let Some(FrameBody::RigResp(mut data)) = frame.body else {
+            return Err("missing body".into());
+        };
+        let event = data.alert.take().ok_or("missing notification")?;
+        assert_eq!(data, RigResponse::default());
+        assert_eq!(event.key, tasks.tasks[0].key);
+        assert_eq!(event.kind, "turn_completed");
+        assert!(connection.next_event(Duration::ZERO)?.is_none());
+    }
     Ok(())
 }

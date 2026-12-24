@@ -17,6 +17,9 @@ pub(super) const WRITES: &str = "Additional tools: write(path,content) creates o
 
 impl Room {
     pub(super) fn reset_gate(&mut self) {
+        if !self.data.approval_id.is_empty() {
+            self.attention("resolved");
+        }
         self.data.approval_id.clear();
         self.data.approval_preview.clear();
         self.state.decision = None;
@@ -27,6 +30,7 @@ impl Room {
         }
         match req.action.as_str() {
             "stop" => {
+                self.checkpoint(vec![])?;
                 self.state.stopped = true;
                 self.state.epoch += 1;
                 self.reset_gate();
@@ -40,6 +44,7 @@ impl Room {
                 {
                     return Err(super::failed());
                 }
+                self.checkpoint(vec![])?;
                 self.line("user", req.text.clone());
                 self.state.guidance += 1;
             }
@@ -104,6 +109,7 @@ impl Worker {
             r.data.approval_id = crate::bridge::service::random_instance_hex();
             r.data.approval_preview = preview;
             r.data.phase = "approval".into();
+            r.attention("approval");
         }
         loop {
             {

@@ -1,5 +1,11 @@
 # Rust 后端技术栈
 
+## 2026-12-24　Rig 计划的本地时间
+
+直接依赖 jiff 0.2.38，关闭默认功能，启用 std 和 tzdb-zoneinfo。make tree 核对本机实际新增编译项为 jiff 与 jiff-core 0.1.1，均可选 MIT 或 Unlicense，均无 build.rs，不启用宏、网络或自动系统时区探测。使用系统 IANA zoneinfo 和显式地区名。缺失对应时区会拒绝计划，部署主机须备有 tzdata。
+
+两包包含受审查的第三方 unsafe，涉及时区表示与引用计数、格式化缓冲区及日期计算。Windows、Android 系统检测和 WASM 平台接口未启用。锁文件还包含可选 defmt、defmt-parser、defmt-macros、bitflags 1.x 和 cfg(any()) 下的 jiff-static，当前构建图不编译这些过程宏或嵌入式格式化功能，未升级既有包。
+
 ## 2026-12-24　Rig 的本地归纳和多轮反思
 
 继续维护自研的 docklet-hindsight。对照下文所列 [Hindsight 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 发布包，版本和摘要不变。没有新增依赖、服务、后台队列或模型权重。引入其他项目之前先检查存储依赖、模型和端到端结果，本次未引入第三方重写版。

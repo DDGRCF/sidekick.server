@@ -70,10 +70,14 @@
 
 ### Rig 项目技能
 
+任务扩展沿用帧 94 和 95。RigRequest.plan 11 用于 schedule、pause、resume、cancel，task_key 12 用于 locate。新计划 id 与 revision 留空，修改时按原 id 和 revision 比较后替换。next_at 和 anchor 以 Unix 秒为单位。tasks 只返回目录下的计划和执行快照，不携带审批凭证。
+
+RigResponse.tasks_supported 14 表示任务功能可用，plans 15 和 tasks 16 由 tasks 或管理操作回送。Android 在 Hello 声明 rig_alerts_v1 后，可收到 id 和 reply_to 均为零的独立 RigResponse.alert 17。通知只带 key、kind、event_id。task_cwd 18 仅由 locate 返回，current_key 19 供打开通知时对照 live state，审批必须使用当前轮最新的 approval_id。
+
 RigRequest 字段 10 skill 只用于自动协作的 send。空值保留自动选择。空闲 state 的 RigResponse 字段 13 skills 是重复 RigSkill，字段 1 为目录名，字段 2 为简短说明。旧 Bridge 不提供列表，客户端不显示选择入口。
 
 ### NativeStart 从 Pi 终端切回
 
 Hello 的 pi_terminal_return_v1 表示可以在 NativeStart 的字段 1 传 source_terminal_id。必须是同一工作区的活动 Pi 终端，resume_conversation_id 留空。Bridge 从终端实例读取实际的会话号和落盘状态，已落盘时恢复该历史，否则创建空会话。返回 SessionStarted 中的真实 RPC 标识。客户端收到成功后替换路由。未声明能力时保留原终端并提示升级，禁止拿旧会话号发起新建。普通新建与历史恢复不传来源终端。
 
-Rust、Android 和 iOS 对应的 remote.proto SHA-256 为 ed2534485c2e618c6aba8821f957ae13caabffcb0c9befb773fc5dfd5da27b97。
+Rust、Android 和 iOS 对应的 remote.proto SHA-256 为 ca3350774a8579e122537522fea4c5f0b5643ed418ef8e6bd49ab2ae320f72d0。

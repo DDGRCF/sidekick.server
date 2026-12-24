@@ -49,6 +49,13 @@ impl WorkingMemory {
             turn.messages.push(json!([role, text]));
         }
     }
+    pub(super) fn current(&self) -> Vec<&Value> {
+        self.turns
+            .last()
+            .into_iter()
+            .flat_map(|t| t.messages.iter())
+            .collect()
+    }
     pub(super) fn dialogue(&self) -> Vec<&Value> {
         self.turns.iter().flat_map(|t| t.messages.iter()).collect()
     }
@@ -116,7 +123,14 @@ impl Worker {
     ) -> bool {
         let (window, plan) = {
             let r = lock(&self.room);
-            (r.context.window, r.context.plan(input))
+            (
+                r.context.window,
+                if r.isolated() {
+                    None
+                } else {
+                    r.context.plan(input)
+                },
+            )
         };
         if let Some((cut, source)) = plan {
             let summary = self
