@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- 新增受限的 make rig-eval 入口和 Rust 评分器，按相同规则统计 Rig 与 Hindsight 的召回、排序和文档命中。
 - Rig 记忆工具对齐 Hindsight 部分查询与返回字段，支持事实类型、正文预算、时间锚点和来源编号校验。
 - Rig 用 Rust 融合离线稠密向量、BM25、实体图和事件时间，记忆工具支持时间范围并返回关系路径与原始证据。
 - Rig 移植 rig-memory 的上下文估算和切分算法，Rust 本地记忆支持确认写入、相关性召回与证据反思，任务控制状态独立保存。

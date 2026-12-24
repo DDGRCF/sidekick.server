@@ -2,6 +2,8 @@
 
 ## Rig 工具循环
 
+主仓执行 `./scripts/rig-eval`。只使用本地合成数据时加 `--offline`，重新启动隔离的 Hindsight 对照时加 `--live`。加 `--json` 可保存逐题结果。评分和复现实验边界见[评测说明](../fixtures/rig-eval/README.md)。命令成功表示评测执行完整，答错题数需单独看报告。
+
 `recall_tool_matches_documented_io` 用同一组 Orion 合成事实，经 JSON 解码和 Worker 工具入口检查结构、排序、类型、日期、零预算与首条超预算、无结果和错误参数。假模型从三条证据中引用一条，核对 `based_on.memories` 与原结果逐字段一致。另测伪造编号、重复引用、类型筛选排除中间关系和重载后编号稳定性。预期按公开文档编写，没有调用线上 Hindsight 或采集实际对话。
 
 使用空项目，依次确认 `2025-03-10 Orion uses Atlas`、`2025-03-11 Orion tested Cedar` 和 `2025-03-12 Orion uses Cygnus`。第二条为经验，其余为事实。以下是本地测试实际检查的部分输出。比对其他实现时按事实内容和日期关联记录，不要求不同实现生成相同的编号。命中路径、浮点分数和模型措辞允许变化。

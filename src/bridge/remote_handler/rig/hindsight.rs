@@ -1,5 +1,7 @@
 //! Rust 本地长期记忆。只索引已确认的事实，检索和反思均不产生新的持久化授权。
 mod embedding;
+#[cfg(test)]
+mod evaluation;
 mod graph;
 mod io;
 pub(super) use io::{Recall, Search};

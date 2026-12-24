@@ -1,0 +1,55 @@
+# Rig 召回评测
+
+在 Docklet 主仓库运行 `./scripts/rig-eval`，默认重新跑 Rust 实现并对照 `reference.json` 中的历史测量。用 `--offline` 跳过联网获取的 SciFact，用 `--live` 重新测量临时 Hindsight。可加 `--json` 输出完整报告。正常退出仅表示完成评分。开发机需满足 [Rust 构建约定](../../docs/build.md)，实时测量还需要 uv、Python 3.12、systemd 用户会话和约 3 GiB 临时空间。所有操作都使用独立测试目录，模型仅用于检索和重排。不会调用生产 LLM。
+
+## 数据与方法
+
+采用 [Hindsight 的系统评测](https://github.com/hindsightai/hindsight/tree/fc7ea87f381ddba852e4038da6d8fb1539415ec7/hindsight-system-evals)，固定修订 `fc7ea87f381ddba852e4038da6d8fb1539415ec7`。用例和合成语料来自上游，保留 [MIT 许可](LICENSE)。
+
+- `suite.json` 中 cases 保留 recall_capabilities.py 的 19 题、候选干扰项、查询时间及判定规则。facts 由 fixtures/recall-cases 中的冻结归档提取，保留正文、事实类型和日期。pool 为上游 recall_haystack.py 的 haystack_items() 输出。archives.sha256 校验实时模式导入的各题归档。
+- 每题先导入冻结事实，共 55 条。再给该题加入自身的干扰项，分别测试额外 0、50、300 条背景记忆。本地 Hindsight 关闭归纳，按 chunks 模式直接存储干扰项。Rig 使用事件起始时间，缺失时依次回退到事件时间和提及时间。没有时间的干扰项用固定测试时间。早于 Unix 纪元的日期按未知处理。Rig 自行从原文识别实体。
+- 对于 found，指定范围内出现任一可接受词即通过。对于 ranked，较优项必须出现，且排在仅含较差项的记录之前。两个条件同时存在时要全部满足。说法相近的三个场景检查每一组是否至少召回一条。相同正文写入四次只统计返回条数，未运行上游生成模型和裁判模型。
+- 使用 [SciFact 切片](https://github.com/hindsightai/hindsight/blob/fc7ea87f381ddba852e4038da6d8fb1539415ec7/hindsight-system-evals/hindsight_system_evals/beir.py) 的 500 篇文档、1,812 条冻结事实和 50 个问题。按首次命中的文档编号去重。nDCG 使用线性增益，Recall 取各题召回率的宏平均。Hindsight 使用 high 和 131072 Token。Rig 仍限制最多 8 条事实，前 10 名相关指标受这一限制影响，摘要优先展示前 5 名。
+- 0 和 50 两档走 Rig 的记忆文件加载路径。300 档和 SciFact 直接调用同一 Rust 索引，仅作压力测试。线上每个项目仍以 64 条为限。
+- 参考配置为 hindsight-api-slim 1.4.1、内嵌 pg0、[多语 E5 small](https://huggingface.co/Xenova/multilingual-e5-small) 和 [MiniLM 交叉编码器](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2) 的 ONNX 量化版，文件摘要见 models.sha256。Rig 使用项目自带的 Potion 子集。这里的 Hindsight 得分只代表这次本机配置。两端的模型、实体元数据、时间回退及最大返回条数均有差异。
+
+## 2026-12-24 实测
+
+| 项目 | Rig | 本机 Hindsight |
+|---|---:|---:|
+| 额外 0 条 | 9/19 | 6/19 |
+| 额外 50 条 | 9/19 | 6/19 |
+| 额外 300 条 | 8/19 | 6/19 |
+| 相似事实覆盖 | 3/3 | 3/3 |
+| 同一正文写入四次后的返回条数 | 1 | 4 |
+| SciFact 首位命中 | 29/50 | 41/50 |
+| SciFact nDCG@5 | 0.7301 | 0.8757 |
+| SciFact Recall@5 | 0.8490 | 0.9120 |
+
+### 额外 300 条背景记忆时的逐题结果
+
+名次从 1 开始。∅ 表示没有返回。以斜线分隔较优项和较差项的首次名次。判定列按 Rig、本机 Hindsight 排列。
+
+| 类别 | 用例 | 要求 | Rig 名次 | Hindsight 名次 | 判定 |
+|---|---|---|---|---|---|
+| 语义 | paraphrase-dislike | 前 3 条 | 1 | 4 | 通过 / 未过 |
+| 语义 | no-shared-words | 前 3 条 | ∅ | 7 | 未过 / 未过 |
+| 语义 | intent-over-keywords | 前 3 条且顺序正确 | ∅ 和 ∅/∅ | 6 和 6/50 | 未过 / 未过 |
+| 精确标识 | error-code | 前 1 条 | 1 | 1 | 通过 / 通过 |
+| 精确标识 | order-id | 顺序正确 | 1/6 | 3/4 | 通过 / 通过 |
+| 精确标识 | rare-surname | 前 1 条 | 1 | 1 | 通过 / 通过 |
+| 时间 | last-month | 前 1 条 | 3 | 31 | 未过 / 未过 |
+| 时间 | yesterday | 前 1 条 | 2 | 211 | 未过 / 未过 |
+| 时间 | year-only-event | 前 1 条 | 1 | 2 | 通过 / 未过 |
+| 时间 | named-week | 前 1 条 | 4 | 1 | 未过 / 通过 |
+| 信息更新 | current-job | 顺序正确 | 2/3 | 3/2 | 通过 / 未过 |
+| 信息更新 | latest-decision | 顺序正确 | 5/2 | 3/2 | 未过 / 未过 |
+| 多跳 | employer-headquarters | 前 4 条 | ∅ | 10 | 未过 / 未过 |
+| 多跳 | cause-chain | 前 4 条 | ∅ | 43 | 未过 / 未过 |
+| 多跳 | relative-and-pet | 前 4 条 | ∅ | 59 | 未过 / 未过 |
+| 多语言 | italian | 前 1 条 | 1 | 1 | 通过 / 通过 |
+| 多语言 | chinese-last-week | 前 2 条 | ∅ | 203 | 未过 / 未过 |
+| 精确值与否定 | number-among-numbers | 前 1 条 | 2 | 2 | 未过 / 未过 |
+| 精确值与否定 | negation-kept | 前 3 条且顺序正确 | 1 和 1/3 | 1 和 1/2 | 通过 / 通过 |
+
+多跳、中文相对时间、相近金额和新旧决定是当前主要失分点。评测未覆盖从原始对话生成事实、反思答案质量、自动归纳或 LongMemEval 和 LoCoMo 的端到端问答。

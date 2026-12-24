@@ -1,6 +1,6 @@
 # One cgroup per run. A second invocation fails instead of doubling the budget.
 .NOTPARALLEL:
-.PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames gen-rig-vectors release-build macos-bridge lab-build docker-prepare docker-test
+.PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames gen-rig-vectors rig-eval release-build macos-bridge lab-build docker-prepare docker-test
 .DEFAULT_GOAL := check
 
 # rustdoc 过去在 1 GiB 软阈值处持续回收。仅文档阶段免软阈值，硬上限与其他阶段一致。
@@ -21,6 +21,7 @@ lab-build = cargo build --bins --example oms_lab --example oms_pi $(preview_flag
 docker-prepare = cargo test --workspace --tests --lib --bins --no-run $(preview_flags) --frozen --message-format=json >target/docker-tests.jsonl
 gen-frames = cargo run --frozen --example gen_frames && cargo fmt --all
 gen-rig-vectors = cargo run --frozen --example gen_rig_vectors
+rig-eval = cargo test --frozen --lib hindsight::evaluation::recall_benchmark -- --nocapture
 lint = cargo clippy --workspace --all-targets $(preview_flags) --frozen -- -D warnings
 test = cargo test --workspace $(preview_flags) --frozen
 docs = cargo doc --workspace --no-deps --document-private-items $(preview_flags) --frozen
@@ -31,7 +32,7 @@ fetch = cargo fetch --locked
 tree = cargo tree --workspace --frozen -e features
 verify = $(fmt) && $(check) && $(lint) && $(test)
 
-check fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames gen-rig-vectors release-build macos-bridge lab-build docker-prepare:
+check fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames gen-rig-vectors rig-eval release-build macos-bridge lab-build docker-prepare:
 	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\

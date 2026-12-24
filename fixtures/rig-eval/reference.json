@@ -1,0 +1,366 @@
+{
+  "pools": {
+    "alike-but-distinct": {
+      "covered": true,
+      "returned": 9
+    },
+    "reworded-repeats": {
+      "covered": true,
+      "returned": 9
+    },
+    "same-sentence-four-documents": {
+      "covered": true,
+      "returned": 4
+    },
+    "same-subject": {
+      "covered": true,
+      "returned": 8
+    }
+  },
+  "recall": {
+    "0": {
+      "cause-chain": {
+        "pass": false,
+        "present": 6,
+        "ranks": null
+      },
+      "chinese-last-week": {
+        "pass": false,
+        "present": 3,
+        "ranks": null
+      },
+      "current-job": {
+        "pass": false,
+        "present": null,
+        "ranks": [
+          3,
+          2
+        ]
+      },
+      "employer-headquarters": {
+        "pass": false,
+        "present": 5,
+        "ranks": null
+      },
+      "error-code": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "intent-over-keywords": {
+        "pass": false,
+        "present": 4,
+        "ranks": [
+          4,
+          5
+        ]
+      },
+      "italian": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "last-month": {
+        "pass": false,
+        "present": 5,
+        "ranks": null
+      },
+      "latest-decision": {
+        "pass": false,
+        "present": null,
+        "ranks": [
+          3,
+          2
+        ]
+      },
+      "named-week": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "negation-kept": {
+        "pass": true,
+        "present": 1,
+        "ranks": [
+          1,
+          2
+        ]
+      },
+      "no-shared-words": {
+        "pass": false,
+        "present": 5,
+        "ranks": null
+      },
+      "number-among-numbers": {
+        "pass": false,
+        "present": 2,
+        "ranks": null
+      },
+      "order-id": {
+        "pass": true,
+        "present": null,
+        "ranks": [
+          3,
+          4
+        ]
+      },
+      "paraphrase-dislike": {
+        "pass": false,
+        "present": 4,
+        "ranks": null
+      },
+      "rare-surname": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "relative-and-pet": {
+        "pass": false,
+        "present": 5,
+        "ranks": null
+      },
+      "year-only-event": {
+        "pass": false,
+        "present": 2,
+        "ranks": null
+      },
+      "yesterday": {
+        "pass": false,
+        "present": 5,
+        "ranks": null
+      }
+    },
+    "300": {
+      "cause-chain": {
+        "pass": false,
+        "present": 43,
+        "ranks": null
+      },
+      "chinese-last-week": {
+        "pass": false,
+        "present": 203,
+        "ranks": null
+      },
+      "current-job": {
+        "pass": false,
+        "present": null,
+        "ranks": [
+          3,
+          2
+        ]
+      },
+      "employer-headquarters": {
+        "pass": false,
+        "present": 10,
+        "ranks": null
+      },
+      "error-code": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "intent-over-keywords": {
+        "pass": false,
+        "present": 6,
+        "ranks": [
+          6,
+          50
+        ]
+      },
+      "italian": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "last-month": {
+        "pass": false,
+        "present": 31,
+        "ranks": null
+      },
+      "latest-decision": {
+        "pass": false,
+        "present": null,
+        "ranks": [
+          3,
+          2
+        ]
+      },
+      "named-week": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "negation-kept": {
+        "pass": true,
+        "present": 1,
+        "ranks": [
+          1,
+          2
+        ]
+      },
+      "no-shared-words": {
+        "pass": false,
+        "present": 7,
+        "ranks": null
+      },
+      "number-among-numbers": {
+        "pass": false,
+        "present": 2,
+        "ranks": null
+      },
+      "order-id": {
+        "pass": true,
+        "present": null,
+        "ranks": [
+          3,
+          4
+        ]
+      },
+      "paraphrase-dislike": {
+        "pass": false,
+        "present": 4,
+        "ranks": null
+      },
+      "rare-surname": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "relative-and-pet": {
+        "pass": false,
+        "present": 59,
+        "ranks": null
+      },
+      "year-only-event": {
+        "pass": false,
+        "present": 2,
+        "ranks": null
+      },
+      "yesterday": {
+        "pass": false,
+        "present": 211,
+        "ranks": null
+      }
+    },
+    "50": {
+      "cause-chain": {
+        "pass": false,
+        "present": 17,
+        "ranks": null
+      },
+      "chinese-last-week": {
+        "pass": false,
+        "present": 26,
+        "ranks": null
+      },
+      "current-job": {
+        "pass": false,
+        "present": null,
+        "ranks": [
+          3,
+          2
+        ]
+      },
+      "employer-headquarters": {
+        "pass": false,
+        "present": 5,
+        "ranks": null
+      },
+      "error-code": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "intent-over-keywords": {
+        "pass": false,
+        "present": 4,
+        "ranks": [
+          4,
+          7
+        ]
+      },
+      "italian": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "last-month": {
+        "pass": false,
+        "present": 28,
+        "ranks": null
+      },
+      "latest-decision": {
+        "pass": false,
+        "present": null,
+        "ranks": [
+          3,
+          2
+        ]
+      },
+      "named-week": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "negation-kept": {
+        "pass": true,
+        "present": 1,
+        "ranks": [
+          1,
+          2
+        ]
+      },
+      "no-shared-words": {
+        "pass": false,
+        "present": 6,
+        "ranks": null
+      },
+      "number-among-numbers": {
+        "pass": false,
+        "present": 2,
+        "ranks": null
+      },
+      "order-id": {
+        "pass": true,
+        "present": null,
+        "ranks": [
+          3,
+          4
+        ]
+      },
+      "paraphrase-dislike": {
+        "pass": false,
+        "present": 4,
+        "ranks": null
+      },
+      "rare-surname": {
+        "pass": true,
+        "present": 1,
+        "ranks": null
+      },
+      "relative-and-pet": {
+        "pass": false,
+        "present": 8,
+        "ranks": null
+      },
+      "year-only-event": {
+        "pass": false,
+        "present": 2,
+        "ranks": null
+      },
+      "yesterday": {
+        "pass": false,
+        "present": 36,
+        "ranks": null
+      }
+    }
+  },
+  "scifact": {
+    "n1": 0.82,
+    "n10": 0.8922179652031282,
+    "n5": 0.8757086096836499,
+    "r1": 0.769,
+    "r10": 0.956,
+    "r5": 0.912
+  }
+}
