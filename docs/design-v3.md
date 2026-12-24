@@ -30,6 +30,20 @@ recall_memory 和 reflect_memory 支持 Unix 秒范围 `[since, until)`，范围
 
 `agent_state.rs` 保存受管调用、轮次去重、控制版本、审批决定和停止标志。手机快照复制任务状态。已移交标识从同目录 `*.transfers.json` 加载。首次移交时将原有标识与新增标识一起原子保存。项目记忆文件损坏时，已有的独立移交记录仍然可读写。对话行清理、工具折叠与任务淘汰分开，最多 24 个任务，优先回收非活动任务。新话题清空受管列表和工作记忆。重启仅加载确认记忆和移交标识，不从模型摘要推导权限。
 
+#### Rig 记忆工具的输入与输出
+
+按 [Recall](https://hindsight.ai/oss/developer/api/recall) 和 [Reflect](https://hindsight.ai/oss/developer/api/reflect) 文档对齐常用字段。手机仍用 `remember` 确认单条记忆，模型无法指定其他项目、批量写入或绕过确认。没有开放 Hindsight HTTP 服务。下例为模型提交给 Bridge 的工具请求。
+
+```json
+{"name":"recall_memory","query":"Orion","types":["world"],"max_tokens":256,"temporal_window":{"start":"2025-03-10T00:00:00Z","end":"2025-03-10T23:59:59Z"}}
+```
+
+- 返回对象中的 `results` 为有序数组。每条结果带 `id`、`text`、`type`、`entities`、`occurred_start`、`mentioned_at` 以及本地检索证据。编号取原文 SHA-256 的前 16 字节并做 URL 安全编码，只在对应项目中解释。未知日期、上下文、标签或元数据返回空值或空集合。
+- `types` 可选 `world` 和 `experience`，筛选同时约束图谱的中间证据。当前没有自动归纳的 `observation`，单查此类型返回空列表。只含标点或表情的查询返回空列表。
+- `max_tokens` 默认 4096。按正文每 3 个 UTF-8 字节估算一个 Token。零预算返回空列表，正预算保留完整首条，后续超出剩余预算则跳过。最多返回 8 条。路径等元数据另受工具上下文预算约束。
+- `query_timestamp` 为相对日期和时间排序提供基准。可传 ISO 日期或带时分秒的时间，支持 Z 和 ±HH:MM 偏移，无时区视为 UTC。时间精度为秒。`temporal_window` 的 start、end 含两端，只提高窗内候选排名。严格过滤使用 Docklet 的 since、until。
+- `reflect_memory` 接受 query、since、until 和 `include_facts`。返回 `text` 及兼容字段 `reflection`、`evidence`。要求来源时，模型须给出本次证据列表中从 1 开始的编号，Bridge 去重并从原文构造 `based_on.memories`。缺少必需引用、引用越界、模型失败或无证据时返回空 text，保留可用的 evidence。只进行一次有界模型推理。
+
 ## 连接、会话和内存
 
 BridgeService 持有 Agent。RemoteConnection 析构时释放该连接的订阅队列、终端附着和应答通道，清除设备的序号跟踪。Relay 重新连接时沿用同一个后端。重新握手后按会话和 after_seq 订阅，先取运行状态，再接收缺失的消息和待答请求。超出可补发窗口时仍沿用 Reset 和分页恢复流程。Bridge 自身退出会关闭进程管道。

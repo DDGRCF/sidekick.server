@@ -1,5 +1,13 @@
 # 进度与交接
 
+## 2026-12-24　Rig 记忆工具输入输出
+
+基线 e70f8f2。以公开 Recall 和 Reflect 文档为参考，使用合成记忆核对本地工具行为。旧版返回数组，调用方读取 results 失败，库测试 96 项通过、1 项失败。首次静态检查发现搜索选项字段跨模块不可见，已限制为父模块可访问。首轮完整验证 97 项通过、1 项失败。按日期和按关键词找到了相同的事实，测试误将检索路径也要求为相同，改为比较稳定字段并单独断言命中方式。证据在 /tmp/docklet-hindsight.QAV1CE1I 的 redIO.log、lintIO.log、fullIO.log。
+
+确认和删除使用原有手机请求，模型查询结果改为带编号和类型的 results 对象。反思通过受限的 JSON 返回答案和引用编号，编号校验失败时仅保留证据。没有新增依赖和持久化字段。当前仍未生成 observation，正文 Token 采用估算。无真实 Rig CLI 或官方实例对跑，无法据此断言检索质量等价。后续可用同一批合成输入在隔离环境对比召回率和前几名顺序。
+
+最终 `./scripts/update bridge --build-only` 通过，make verify 通过 811 项，隔离容器通过 801 项，发布版构建峰值 1074479104 字节，启动检查通过。主仓 `./scripts/check` 通过。见 verifyIO.log 和 finalCheckIO.log。未部署。
+
 ## 2026-12-24　Rig 四路长期记忆检索
 
 基线 473340e。先增加英文两跳查找和忘记中间记录的用例，库测试 90 项通过、1 项失败。检索 Orion 时缺少经 Atlas 和 Cedar 关联的维护人记录。生成器首轮编译遇到摘要类型未实现 LowerHex，改成逐字节转十六进制。Clippy 提示固定宽度切片，已改成 as_chunks_mut。证据在 /tmp/docklet-hindsight.QAV1CE1I 下的 redGraph.log、vectors.log、lintGraph.log 和 graphTest.log。

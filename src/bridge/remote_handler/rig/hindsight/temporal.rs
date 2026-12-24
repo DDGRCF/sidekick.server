@@ -55,6 +55,28 @@ pub(super) fn date(text: &str) -> Option<u64> {
     )
 }
 
+// 接收 ISO 日期或精确到秒的时间和时区偏移。无时区按 UTC，非整秒向下取整。
+pub(super) fn timestamp(text: &str) -> Option<u64> {
+    static STAMP: OnceLock<Option<Regex>> = OnceLock::new();
+    let re=STAMP.get_or_init(||Regex::new(
+        r"^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:Z|([+-])([0-9]{2}):([0-9]{2}))?)?$"
+    ).ok()).as_ref()?;
+    let c = re.captures(text)?;
+    let part = |i: usize| c.get(i).map_or(Some(0), |m| m.as_str().parse::<u64>().ok());
+    let day = midnight(part(1)?, part(2)? as usize, part(3)?)?;
+    let (h, m, s, oh, om) = (part(4)?, part(5)?, part(6)?, part(8)?, part(9)?);
+    if h >= 24 || m >= 60 || s >= 60 || oh >= 24 || om >= 60 {
+        return None;
+    }
+    let local = day + h * 3600 + m * 60 + s;
+    let offset = oh * 3600 + om * 60;
+    if c.get(7).is_some_and(|m| m.as_str() == "-") {
+        Some(local + offset)
+    } else {
+        local.checked_sub(offset)
+    }
+}
+
 pub(super) fn query_day(query: &str, now: u64) -> Option<u64> {
     let today = now / DAY * DAY;
     let lower = query.to_ascii_lowercase();

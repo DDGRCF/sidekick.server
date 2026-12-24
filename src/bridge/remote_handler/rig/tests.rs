@@ -696,7 +696,7 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
         dir: dir.to_string_lossy().into_owned(),
         bin,
     };
-    let result = worker.reflect_memory("Rust", 0, Default::default())?;
+    let result = worker.reflect_memory("Rust", 0, Default::default(), false)?;
     assert_eq!(result["reflection"], "grounded in synthetic evidence");
     assert_eq!(result["evidence"][0]["text"], "Rust preference");
     assert_eq!(lock(&room).bank.facts().len(), 1);
@@ -717,7 +717,7 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
     req.action = "forget".into();
     manager.handle(&backend, req.clone())?;
     assert!(
-        worker.reflect_memory("builds", 2, Default::default())?["evidence"]
+        worker.reflect_memory("builds", 2, Default::default(), false)?["evidence"]
             .as_array()
             .is_some_and(Vec::is_empty)
     );
@@ -764,6 +764,10 @@ fn semantic_recall_survives_reload_and_forget() -> Result<(), Box<dyn std::error
     let found = bank.evidence("car", Default::default());
     assert_eq!(found[0]["text"], "汽车");
     assert_eq!(found[0]["lexical"], false);
+    assert_eq!(
+        found[0]["id"],
+        Bank::load(&path)?.evidence("汽车", Default::default())[0]["id"]
+    );
     assert!(found[0]["cosine"].is_number());
     assert!(
         Bank::load(&memory::path(&fake.root, "other"))?
@@ -774,5 +778,138 @@ fn semantic_recall_survives_reload_and_forget() -> Result<(), Box<dyn std::error
     bank.save(&path)?;
     assert!(bank.recall("轿车").is_empty());
     assert!(Bank::load(&path)?.recall("car").is_empty());
+    Ok(())
+}
+
+#[test]
+fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>> {
+    let backend: Arc<dyn LocalBackend> = setup()?;
+    let (dir, bin) = backend.rig_config().ok_or("no config")?;
+    let manager = Manager::default();
+    let room = manager.room("test", &dir, backend.as_ref())?;
+    let worker = Worker {
+        backend,
+        room: room.clone(),
+        cwd: "test".into(),
+        dir: dir.to_string_lossy().into_owned(),
+        bin,
+    };
+    let mut catalog = tools::Catalog::new(&lock(&room));
+    let mut run =
+        |request: serde_json::Value| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let epoch = lock(&room).state.epoch;
+            Ok(worker.step(
+                &mut catalog,
+                epoch,
+                &serde_json::from_value(request)?,
+                "read",
+            )?)
+        };
+    for (text, experience) in [
+        ("2025-03-10 Orion uses Atlas", false),
+        ("2025-03-11 Orion tested Cedar", true),
+        ("2025-03-12 Orion uses Cygnus", false),
+    ] {
+        if experience {
+            lock(&room).context.experiences.insert(text.into());
+        }
+        manager.handle(
+            &worker.backend,
+            RigRequest {
+                cwd: "test".into(),
+                action: "remember".into(),
+                text: text.into(),
+                ..Default::default()
+            },
+        )?;
+    }
+    let input = json!({"name":"recall_memory","query":"Orion"});
+    let result = run(input.clone())?;
+    let rows = result["results"]
+        .as_array()
+        .ok_or("missing results envelope")?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["text"], "2025-03-12 Orion uses Cygnus");
+    assert_eq!(rows[0]["type"], "world");
+    assert_eq!(rows[0]["occurred_start"], "2025-03-12T00:00:00Z");
+    assert!(
+        rows[0]["mentioned_at"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z'))
+    );
+    assert!(
+        rows[0]["entities"]
+            .as_array()
+            .is_some_and(|v| v.contains(&json!("cygnus")))
+    );
+    assert!(rows[0]["id"].as_str().is_some_and(|v| !v.is_empty()));
+    let limited = run(json!({"name":"recall_memory","query":"Orion","max_tokens":1}))?;
+    assert_eq!(limited["results"], json!([rows[0]]));
+    for req in [
+        json!({"query":"Orion","max_tokens":0}),
+        json!({"query":"..."}),
+        json!({"query":"Orion","types":["observation"]}),
+    ] {
+        let mut req = req;
+        req["name"] = json!("recall_memory");
+        assert_eq!(run(req)?["results"], json!([]));
+    }
+    let filtered = run(json!({"name":"recall_memory","query":"Orion","types":["experience"]}))?;
+    assert_eq!(filtered["results"].as_array().map(Vec::len), Some(1));
+    assert_eq!(filtered["results"][0]["type"], "experience");
+    let shifted = run(
+        json!({"name":"recall_memory","query":"Orion","temporal_window":{"start":"2025-03-10T00:00:00Z","end":"2025-03-10T00:00:00Z"}}),
+    )?;
+    assert_eq!(shifted["results"][0]["text"], "2025-03-10 Orion uses Atlas");
+    assert_eq!(shifted["results"].as_array().map(Vec::len), Some(3));
+    let relative = run(
+        json!({"name":"recall_memory","query":"昨天","query_timestamp":"2025-03-12T08:00:00+08:00"}),
+    )?;
+    // 同一事实可由不同检索路径命中。编号、类型和日期稳定，词法命中取决于查询。
+    assert_eq!(relative["results"].as_array().map(Vec::len), Some(1));
+    for key in [
+        "id",
+        "text",
+        "type",
+        "occurred_start",
+        "mentioned_at",
+        "entities",
+    ] {
+        assert_eq!(relative["results"][0][key], filtered["results"][0][key]);
+    }
+    assert_eq!(relative["results"][0]["lexical"], false);
+    assert_eq!(filtered["results"][0]["lexical"], true);
+    for invalid in [
+        json!({"query":" "}),
+        json!({"query":"Orion","query_timestamp":"2025-02-29"}),
+        json!({"query":"Orion","types":["bad"]}),
+        json!({"query":"Orion","since":2,"until":1}),
+    ] {
+        let mut req = invalid;
+        req["name"] = json!("recall_memory");
+        assert!(run(req).is_err());
+    }
+    let reflection = run(json!({"name":"reflect_memory","query":"Orion","include_facts":true}))?;
+    assert_eq!(reflection["based_on"]["memories"], json!([rows[0]]));
+    assert_eq!(reflection["text"], "grounded in synthetic evidence");
+    assert_eq!(reflection["evidence"], result["results"]);
+    let missing = run(json!({"name":"reflect_memory","query":"🌑","include_facts":true}))?;
+    assert_eq!(missing["text"], "");
+    assert_eq!(missing["based_on"]["memories"], json!([]));
+    manager.handle(
+        &worker.backend,
+        RigRequest {
+            cwd: "test".into(),
+            action: "forget".into(),
+            text: "2025-03-12 Orion uses Cygnus".into(),
+            ..Default::default()
+        },
+    )?;
+    let after = run(input)?;
+    let remaining = after["results"]
+        .as_array()
+        .ok_or("missing results after forget")?;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|row| row["id"] != rows[0]["id"]));
     Ok(())
 }

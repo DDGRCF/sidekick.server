@@ -129,6 +129,9 @@ impl Graph {
         }
         graph
     }
+    pub(super) fn entities(&self, i: usize) -> &BTreeSet<String> {
+        &self.docs[i].names
+    }
     pub(super) fn relations(&self, i: usize) -> &[Relation] {
         &self.docs[i].edges
     }

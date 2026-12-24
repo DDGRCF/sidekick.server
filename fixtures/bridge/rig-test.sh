@@ -11,7 +11,7 @@ case "$data" in
             *prior-note*) echo '{"reply":"updated note"}' ;;
             *) echo '{"reply":"synthetic summary"}' ;;
         esac;;
-    *'"operation":"reflect_memory"'*) echo '{"reply":"grounded in synthetic evidence"}';;
+    *'"operation":"reflect_memory"'*) echo '{"reply":"grounded in synthetic evidence","citations":[1]}';;
     *synthetic-guidance*) echo '{"reply":"redirected"}';;
     *synthetic-write*|*synthetic-command*)
         case "$data" in

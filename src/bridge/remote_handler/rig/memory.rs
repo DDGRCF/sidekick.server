@@ -68,10 +68,10 @@ impl Bank {
     pub(super) fn evidence(
         &self,
         query: &str,
-        window: hindsight::Window,
+        search: hindsight::Search,
     ) -> Vec<serde_json::Value> {
         self.index
-            .evidence(&self.facts, &self.stamps, query, window)
+            .evidence(&self.facts, &self.stamps, query, search)
     }
     pub(super) fn save(&self, file: &Path) -> Result<(), LocalError> {
         if self.offline {

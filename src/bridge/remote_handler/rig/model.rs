@@ -22,13 +22,15 @@ pub(super) struct Task {
     pub(super) instruction: String,
 }
 
-fn parse(raw: &str) -> Option<Answer> {
+fn unfence(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let content = trimmed
+    trimmed
         .strip_prefix("```json")
         .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(trimmed);
-    let answer: Answer = serde_json::from_str(content).ok()?;
+        .unwrap_or(trimmed)
+}
+fn parse(raw: &str) -> Option<Answer> {
+    let answer: Answer = serde_json::from_str(unfence(raw)).ok()?;
     if answer.tool_call.is_some()
         && (!answer.tasks.is_empty()
             || !answer.reply.is_empty()
@@ -53,6 +55,43 @@ pub(super) fn infer(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Option<Answer> {
+    parse(&run(bin, dir, input, timeout, cancelled)?)
+}
+
+// 反思仅接收答案和证据编号，不能返回工具、记忆或派工。
+pub(super) fn reflect(
+    bin: &str,
+    dir: &str,
+    input: &serde_json::Value,
+    cancelled: impl Fn() -> bool,
+) -> Option<(String, Vec<usize>)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        reply: String,
+        #[serde(default)]
+        citations: Vec<usize>,
+    }
+    let raw = run(
+        bin,
+        dir,
+        &input.to_string(),
+        Duration::from_secs(15),
+        cancelled,
+    )?;
+    let response: Reply = serde_json::from_str(unfence(&raw)).ok()?;
+    let text = response.reply.trim();
+    (!text.is_empty() && text.len() <= 4096 && response.citations.len() <= 8)
+        .then(|| (text.to_owned(), response.citations))
+}
+
+fn run(
+    bin: &str,
+    dir: &str,
+    input: &str,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
     if cancelled() {
         return None;
     }
@@ -83,13 +122,13 @@ pub(super) fn infer(
             if !exit.success() {
                 return None;
             }
-            return parse(&rx.recv_timeout(Duration::from_secs(1)).ok()??);
+            return rx.recv_timeout(Duration::from_secs(1)).ok()?;
         }
         std::thread::sleep(Duration::from_millis(80));
     }
 }
 
-// 压缩和反思绝不进入派工路径。拒绝混合答案、空输出和过长摘要。
+// 压缩绝不进入派工路径。拒绝混合答案、空输出和过长摘要。
 pub(super) fn auxiliary(
     bin: &str,
     dir: &str,
