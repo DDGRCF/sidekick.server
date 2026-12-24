@@ -79,11 +79,13 @@ fn serve_bridge(args: &[String]) -> Result<(), Box<dyn Error>> {
     });
     let url = config.relay_url.clone();
     let service = Arc::new(
-        BridgeService::new(config)?.with_config_path(
-            config_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("bridge.toml")),
-        ),
+        BridgeService::new(config)?
+            .with_ui_socket(std::path::absolute(&socket_path)?)
+            .with_config_path(
+                config_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("bridge.toml")),
+            ),
     );
     let relay = if flags.relay_dir.is_empty() {
         None

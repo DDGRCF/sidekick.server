@@ -65,6 +65,8 @@ read 应为 checked，reject 应为 failed，approve 应为 done，三项均应�
 
 执行 `make verify`，核对离线命令表、非法参数、会话身份、上传交错提交、停止保护、超限输入和事件断线。主仓库执行 `python3 tests/standalone.py`。模拟 Pi 应收到带附件引用的文本、选项 B、拒绝审批和中断。重复答复和旧对话必须报错。校验三个分块的上传、下载、卡片回读、私有文件权限及拒绝覆盖。可指定 `DOCKLET_BRIDGE_BIN` 复测正式构建。均使用独立临时目录和 socket。
 
+在主仓库运行 `python3 tests/standalone.py`，可用 DOCKLET_BRIDGE_BIN 指向已构建的 Bridge。测试通过隔离 socket、模拟 Pi 和真实 Skill 样例核对受管绑定、独立表单容量、更新与过期版本拒绝、重复答复、取消、事件内容及超时和等待结束后的清理。与 Android 测试样例逐字节对照。make verify 中的 cli_surface_replays_on_v3_and_returns_only_to_owner 验证 V3 编解码、断线重订阅、重复点击和关闭后的磁盘状态。真机另验配对、会话列表刷新与断网恢复，不用真实对话做测试。
+
 ## 会话列表
 
 make verify 使用合成的 Codex 和 ACP 事件验证标题按会话隔离、空标题忽略、过程消息保留和回复预览。历史样例覆盖 Claude 手动命名优先级，绑定更换不沿用上一会话的自动标题。

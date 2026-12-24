@@ -21,6 +21,7 @@ use crate::frames::{
 };
 use crate::session::{SessionSpec, SingleSession};
 
+mod a2ui;
 pub mod acp;
 pub mod agent_default;
 pub mod btw;
@@ -202,6 +203,8 @@ pub struct AgentSession {
     draft_timer: draft_timer::DraftTimer,
     closed: AtomicBool,
     responding: Mutex<()>,
+    surface: Mutex<Option<a2ui::Surface>>,
+    pub(crate) ui_binding: std::sync::OnceLock<String>,
     input_gate: Mutex<()>,
     compact_batch: Mutex<Option<compact_input::Batch>>,
     /// 等待 JSON-RPC 响应的调用方（id → 结果通道）。
@@ -227,6 +230,28 @@ impl DriverEvent {
 }
 
 impl AgentSession {
+    fn allocate(
+        session: Arc<SingleSession>,
+        driver: Box<dyn driver::Driver>,
+        writer: Option<Box<dyn ChildProcess>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: session,
+            writer: Mutex::new(writer),
+            driver: Mutex::new(driver),
+            draft_timer: Default::default(),
+            closed: AtomicBool::new(false),
+            responding: Mutex::new(()),
+            surface: Mutex::new(None),
+            ui_binding: Default::default(),
+            input_gate: Mutex::new(()),
+            compact_batch: Mutex::new(None),
+            pending: Mutex::new(std::collections::HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            commands: Mutex::new(Vec::new()),
+        })
+    }
+
     /// 启动会话：注册驱动、写入首帧（如果有）、起读线程。
     ///
     /// `output` 是子进程的标准输出；测试可以传内存中的脚本行。
@@ -246,19 +271,7 @@ impl AgentSession {
             };
             session.seed_from(spec.initial_messages, start, now_ms);
         }
-        let agent = Arc::new(Self {
-            inner: Arc::clone(&session),
-            writer: Mutex::new(Some(writer)),
-            driver: Mutex::new(driver),
-            draft_timer: Default::default(),
-            closed: AtomicBool::new(false),
-            responding: Mutex::new(()),
-            input_gate: Mutex::new(()),
-            compact_batch: Mutex::new(None),
-            pending: Mutex::new(std::collections::HashMap::new()),
-            next_id: std::sync::atomic::AtomicU64::new(1),
-            commands: Mutex::new(Vec::new()),
-        });
+        let agent = Self::allocate(session, driver, Some(writer));
 
         // 驱动握手帧（例如 codex 的 initialize）。
         let handshake = {
@@ -442,6 +455,9 @@ impl AgentSession {
                     }
                 }
                 DriverEvent::Request(request) => {
+                    if request.request_id.starts_with(a2ui::PREFIX) {
+                        continue;
+                    }
                     if request.resolved {
                         self.inner.resolve_request(&request.request_id, now_ms);
                     } else {
@@ -452,6 +468,9 @@ impl AgentSession {
                     if let Some(conversation) = &session.conversation
                         && !conversation.id.is_empty()
                     {
+                        if self.inner.conversation_id() != conversation.id {
+                            self.cancel_ui(now_ms);
+                        }
                         self.inner.set_conversation_id(&conversation.id, now_ms);
                     }
                     self.inner.set_running(

@@ -1,5 +1,15 @@
 # 进度与交接
 
+## 2026-12-24　通过本机 CLI 给 Android 发交互表单
+
+基线 ba4705b。旧二进制对 ui --stdin 报 unknown or repeated flag，离线能力表缺少 commands.ui。新增 rpc_ui 和 docklet ui，使用现有 docklet-bridge Skill。工具定义受限的 A2UI 界面，受管原生会话继承启动绑定，独立调用创建临时会话。回复只返回给本地持票调用者。没有新增依赖、协议字段或 Relay 改动。
+
+首次验证因重连测试引入公共临时目录后未使用写入方法而被拒。新增对原偏好文件和目录内容的核对，确认临时表单不会写入恢复记录。主仓 ./scripts/check 通过。./scripts/update bridge --build-only 的 make verify、make lab-build 和 make docker-test 均通过。宿主 856 项、容器 844 项，两组有重复。文档阶段记录到峰值 1610612736 字节，触及硬上限并正常完成，未提高限制。
+
+make release-build 和 deploy/test-release.sh 通过。通过 DOCKLET_BRIDGE_BIN 指向发布构建执行主仓 tests/standalone.py，核对 Skill 示例、自动绑定、临时会话容量、更新、取消、超时和结果清理。实际生成的 createSurface、updateComponents 和 action 通过 A2UI v0.9.1 JSON Schema 校验。Android 七个模块 549 项通过，调试包签名校验通过。
+
+仅在隔离环境使用模拟 Pi。表单和未读结果只驻留内存，Bridge 重启后失效。启动器若过滤全部绑定环境变量，CLI 会进入独立模式。下一步用配对测试机核对会话发现、切后台、网络重连和真实 Agent 的环境继承。
+
 ## 2026-12-24　Rig 原生工具调用与 Pi 模型实测
 
 基线 527b2d0。首次 make test 在 phone_gate_and_policy 中复现拒绝审批后任务仍为 done，预期 failed，其余 100 项核心单测通过。现由 Bridge 按执行记录区分普通回复、查询和成功操作。显式拒绝使本轮后续决策只读，失败不会被最终回复覆盖。配置 DOCKLET_RIG_PI_MODEL 时，通过 Pi 1.10.0 的 ModelRuntime 发送工具定义和配对回执，Rust 校验请求、管理审批并执行。模型正文不触发操作。

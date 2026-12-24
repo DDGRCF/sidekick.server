@@ -115,6 +115,13 @@ impl SocketServer {
         req: &ControlRequest,
     ) -> Result<ControlResponse, LocalError> {
         match req.cmd.as_str() {
+            "rpc_ui" => {
+                let input = req
+                    .ui
+                    .as_ref()
+                    .ok_or_else(|| LocalError::invalid("ui required"))?;
+                return Ok(snapshot("ui", self.backend.ui(&req.id, &req.conv, input)?));
+            }
             "media_get" => {
                 let data = STANDARD
                     .decode(&req.chunk)

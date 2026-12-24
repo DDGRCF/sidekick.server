@@ -239,6 +239,7 @@ fn ctl_capabilities_are_available_offline() -> TResult {
     assert_eq!(data["version"], 1);
     assert_eq!(data["commands"]["watch"]["stream"], true);
     assert_eq!(data["commands"]["send"]["write"], true);
+    assert_eq!(data["commands"]["ui"]["write"], true);
     assert_eq!(
         data["commands"]["stop"]["required"],
         serde_json::json!(["id"])

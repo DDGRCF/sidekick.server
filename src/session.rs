@@ -322,7 +322,7 @@ fn persist_locked(inner: &Inner) -> Result<(), state::StateError> {
         Some(crate::state::Conversation {
             id: inner.conversation_id.clone(),
             provider: inner.tool.clone(),
-            resumable: true,
+            resumable: inner.tool != "docklet-ui",
             data: Default::default(),
         })
     };

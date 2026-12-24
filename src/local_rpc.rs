@@ -177,6 +177,8 @@ pub struct ControlRequest {
     pub chunk: String,
     /// 工作区文件检索词。
     pub query: String,
+    /// 受限的 A2UI 本地操作。
+    pub ui: Option<serde_json::Value>,
     /// 结构化回答，仅供 rpc_respond。
     pub reply: Option<serde_json::Value>,
     /// 预共享密钥占位字段（enroll 交接在后续阶段处理，本阶段不消费）。
@@ -543,8 +545,8 @@ impl SocketServer {
                     Err(err) => err_response(err),
                 }
             }
-            "rpc_config" | "rpc_commands" | "rpc_requests" | "rpc_interrupt" | "rpc_respond"
-            | "tools" | "workspaces" | "files" | "media_upload" | "media_get" => {
+            "rpc_ui" | "rpc_config" | "rpc_commands" | "rpc_requests" | "rpc_interrupt"
+            | "rpc_respond" | "tools" | "workspaces" | "files" | "media_upload" | "media_get" => {
                 self.dispatch_agent(&req).unwrap_or_else(err_response)
             }
             "rpc_list" => match self.backend.rpc_sessions() {
@@ -642,6 +644,7 @@ impl SocketServer {
                     serde_json::Value::String(self.socket_path.display().to_string()),
                 );
                 status.insert("local_api".into(), 1.into());
+                status.insert("a2ui_v091".into(), true.into());
                 for (key, value) in self.backend.status_fields() {
                     status.insert(key, value);
                 }

@@ -8,6 +8,7 @@ struct Wake {
     agent: Weak<AgentSession>,
     id: String,
     deadline: i64,
+    ui: bool,
 }
 
 impl Wake {
@@ -15,6 +16,10 @@ impl Wake {
         let Some(agent) = self.agent.upgrade() else {
             return;
         };
+        if self.ui {
+            agent.expire_ui(&self.id, self.deadline);
+            return;
+        }
         let _guard = super::lock(&agent.responding);
         if agent
             .inner
@@ -45,6 +50,9 @@ fn run(rx: mpsc::Receiver<Wake>) {
             if pending.len() >= 256 {
                 pending.retain(|w| {
                     w.agent.upgrade().is_some_and(|a| {
+                        if w.ui {
+                            return a.has_ui(&w.id);
+                        }
                         a.inner
                             .pending_request(&w.id)
                             .as_ref()
@@ -55,12 +63,20 @@ fn run(rx: mpsc::Receiver<Wake>) {
             }
             if pending.len() < 256 {
                 pending.push(wake);
+            } else if wake.ui {
+                wake.expire();
             }
         }
     }
 }
 
 pub(super) fn schedule(agent: &Arc<AgentSession>, id: String, deadline: i64, now: i64) {
+    let _ = enqueue(agent, id, deadline, now, false);
+}
+pub(super) fn schedule_ui(agent: &Arc<AgentSession>, id: String, deadline: i64, now: i64) -> bool {
+    enqueue(agent, id, deadline, now, true)
+}
+fn enqueue(agent: &Arc<AgentSession>, id: String, deadline: i64, now: i64, ui: bool) -> bool {
     static TX: OnceLock<mpsc::SyncSender<Wake>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(64);
@@ -68,13 +84,15 @@ pub(super) fn schedule(agent: &Arc<AgentSession>, id: String, deadline: i64, now
         tx
     });
     let Some(at) = Instant::now().checked_add(Duration::from_millis(deadline.abs_diff(now))) else {
-        return;
+        return false;
     };
     // On saturation the submission guard still rejects expired answers.
-    let _ = tx.try_send(Wake {
+    tx.try_send(Wake {
+        ui,
         at,
         agent: Arc::downgrade(agent),
         id,
         deadline,
-    });
+    })
+    .is_ok()
 }

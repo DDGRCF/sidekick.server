@@ -109,7 +109,7 @@ pub(super) fn codex_answers(reply: &Reply) -> Value {
     json!({"answers":answers})
 }
 
-fn valid(req: &RuntimeRequest, reply: &Reply) -> bool {
+pub(super) fn valid(req: &RuntimeRequest, reply: &Reply) -> bool {
     match reply {
         Reply::Cancel(_) => true,
         Reply::Approval(a) => {
@@ -180,6 +180,9 @@ impl AgentSession {
         reply: &Reply,
         now_ms: i64,
     ) -> Result<(), ResponseError> {
+        if id.starts_with(super::a2ui::PREFIX) {
+            return self.respond_ui(id, reply, now_ms);
+        }
         let _guard = lock(&self.responding);
         let pending = self
             .inner

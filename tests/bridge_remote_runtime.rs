@@ -803,3 +803,107 @@ fn reconnect_releases_queue_and_recovers_running_turn() -> TResult {
     assert!(backend.calls.lock().map_err(|_| "记录不可用")?.is_empty());
     Ok(())
 }
+
+mod common;
+
+#[test]
+fn cli_surface_replays_on_v3_and_returns_only_to_owner() -> TResult {
+    use serde_json::{Value, json};
+    use sidekick_core::bridge::service::BridgeService;
+    use sidekick_core::config::BridgeConfig;
+    use sidekick_core::frames::{
+        RespondRuntimeRequest, RespondRuntimeRequestResponse, RuntimeAnswer, RuntimeAnswers,
+        SessionEventKind, Stream, SubscribeRequest,
+    };
+    let dir = common::TempDir::new("ui-replay")?;
+    let defaults = dir.write("agent-defaults.json", "{}")?;
+    let backend = Arc::new(BridgeService::new(BridgeConfig {
+        state_dir: dir.path().to_string_lossy().into_owned(),
+        tools: vec![],
+        workspaces: vec![],
+        ..Default::default()
+    })?);
+    let input: Value = serde_json::from_str(include_str!("data/a2ui.json"))?;
+    let state = backend.ui("", "", &input)?;
+    let sid = state["sessionId"].as_str().ok_or("missing session")?;
+    let handler = Arc::new(RemoteHandler::new("test", backend.clone()));
+    let reconnect = || -> Result<_, Box<dyn std::error::Error>> {
+        let mut conn = RemoteConnection::new(handler.clone(), "test-ui");
+        conn.process_request(hello()).ok_or("missing hello")?;
+        let subscribe = frame(
+            2,
+            FrameBody::Subscribe(SubscribeRequest {
+                session_id: sid.into(),
+                streams: vec![Stream::Messages],
+                initial_tail_limit: 40,
+                ..Default::default()
+            }),
+        );
+        assert!(matches!(
+            body_of(conn.process_request(subscribe))?,
+            FrameBody::Ack(_)
+        ));
+        while let Some(frame) = conn.next_event(std::time::Duration::ZERO)? {
+            let wire = Frame::decode(&frame.encode())?;
+            if let Some(FrameBody::Event(e)) = wire.body
+                && let Some(SessionEventKind::RuntimeRequest(r)) = e.kind
+            {
+                assert!(!r.resolved);
+                let detail: Value = serde_json::from_str(&r.detail)?;
+                assert_eq!(
+                    detail["a2ui"][1]["updateComponents"]["components"],
+                    input["components"]
+                );
+                return Ok((conn, r.request_id));
+            }
+        }
+        Err("missing surface".into())
+    };
+    let (first, id) = reconnect()?;
+    drop(first);
+    let (mut phone, request_id) = reconnect()?;
+    assert_eq!(id, request_id);
+    let reply = RespondRuntimeRequest {
+        session_id: sid.into(),
+        request_id,
+        response: Some(RespondRuntimeRequestResponse::Answers(RuntimeAnswers {
+            items: vec![
+                RuntimeAnswer {
+                    question_id: "scope".into(),
+                    selected_values: vec!["files".into()],
+                    ..Default::default()
+                },
+                RuntimeAnswer {
+                    question_id: "branch".into(),
+                    custom_text: "test".into(),
+                    ..Default::default()
+                },
+                RuntimeAnswer {
+                    question_id: "_action".into(),
+                    selected_values: vec!["run".into()],
+                    ..Default::default()
+                },
+            ],
+        })),
+    };
+    let body = FrameBody::RespondRuntimeRequest(reply);
+    assert!(matches!(
+        body_of(phone.process_request(frame(3, body.clone())))?,
+        FrameBody::Ack(_)
+    ));
+    assert!(matches!(
+        body_of(phone.process_request(frame(4, body)))?,
+        FrameBody::Error(_)
+    ));
+    let mut poll = json!({"op":"poll","ticket":state["ticket"],"revision":1});
+    let result = backend.ui("", "", &poll)?;
+    assert_eq!(result["event"]["action"]["name"], "plan");
+    assert_eq!(result["event"]["action"]["context"]["branch"], "test");
+    poll["op"] = "close".into();
+    backend.ui("", "", &poll)?;
+    assert!(backend.rpc_session(sid).is_none());
+    // A temporary surface must leave no resumable session or preference changes.
+    assert_eq!(std::fs::read_to_string(defaults)?, "{}");
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}

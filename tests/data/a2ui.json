@@ -1,0 +1,17 @@
+{
+  "op":"open",
+  "components":[
+    {"id":"root","component":"Column","children":["heading","note","scope","separator","branch","run","save"]},
+    {"id":"heading","component":"Text","variant":"h2","text":"测试计划"},
+    {"id":"note","component":"Text","variant":"caption","text":"选择验证范围并填写分支。"},
+    {"id":"scope","component":"ChoicePicker","label":"测试范围","value":{"path":"/scope"},"variant":"multipleSelection","options":[
+      {"label":"会话","value":"chat"},{"label":"附件","value":"files"}
+    ]},
+    {"id":"separator","component":"Divider"},
+    {"id":"branch","component":"TextField","label":"目标分支","value":{"path":"/branch"}},
+    {"id":"runLabel","component":"Text","text":"提交计划"},
+    {"id":"run","component":"Button","child":"runLabel","action":{"event":{"name":"plan","context":{"scope":{"path":"/scope"},"branch":{"path":"/branch"}}}}},
+    {"id":"saveLabel","component":"Text","text":"保存草稿"},
+    {"id":"save","component":"Button","child":"saveLabel","action":{"event":{"name":"draft","context":{"scope":{"path":"/scope"},"branch":{"path":"/branch"}}}}}
+  ]
+}

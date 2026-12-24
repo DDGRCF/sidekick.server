@@ -1,5 +1,6 @@
 //! Docklet 本地 CLI。命令行与标准输入共用命令表和参数校验。
 mod media;
+mod ui;
 use crate::local_rpc::{LocalError, MAX_REQUEST_LINE_BYTES, client, error_code_name, parse_keys};
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
@@ -162,6 +163,14 @@ const COMMANDS: &[Command] = &[
         1,
         "列出 Agent 声明的斜杠命令",
     ),
+    cmd(
+        "ui",
+        &["ui"],
+        &["id", "conv", "wait"],
+        true,
+        1,
+        "通过 --stdin 创建、更新、查询或关闭 A2UI 界面",
+    ),
     cmd("requests", TARGET, &[], false, 1, "列出待确认的审批和问题"),
     cmd(
         "respond",
@@ -221,15 +230,15 @@ fn usage(out: &mut impl Write, name: Option<&str>) -> Result<()> {
     for c in COMMANDS.iter().filter(|c| name.is_none_or(|n| n == c.name)) {
         let mut args = String::new();
         for key in c.required {
-            if matches!(*key, "text" | "reply") {
+            if matches!(*key, "text" | "reply" | "ui") {
                 args.push_str(&format!(" (--{key} <{key}> | --stdin)"));
             } else {
                 args.push_str(&format!(" --{key} <{key}>"));
             }
         }
         for key in c.optional {
-            if *key == "submit" {
-                args.push_str(" [--submit]");
+            if matches!(*key, "submit" | "wait") {
+                args.push_str(&format!(" [--{key}]"));
             } else {
                 args.push_str(&format!(" [--{key} <{key}>]"));
             }
@@ -259,8 +268,8 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
             .map(Value::from)
             .map_err(|_| LocalError::invalid("expected unsigned integer")),
         "keys" => Ok(Value::Array(raw.split(',').map(Value::from).collect())),
-        "reply" => {
-            serde_json::from_str(raw).map_err(|_| LocalError::invalid("expected JSON reply"))
+        "reply" | "ui" => {
+            serde_json::from_str(raw).map_err(|_| LocalError::invalid("expected JSON object"))
         }
         _ => Ok(raw.into()),
     }
@@ -286,16 +295,16 @@ fn parse(args: &[String], input: &mut impl Read) -> Result<(PathBuf, Fields)> {
         if key == "stdin"
             && !stdin
             && inline.is_none()
-            && matches!(name.as_str(), "input" | "send" | "respond")
+            && matches!(name.as_str(), "input" | "send" | "respond" | "ui")
         {
             stdin = true;
             continue;
         }
-        if key == "submit" && inline.is_none() && !fields.contains_key(key) {
+        if matches!(key, "submit" | "wait") && inline.is_none() && !fields.contains_key(key) {
             fields.insert(key.into(), true.into());
             continue;
         }
-        if matches!(key, "stdin" | "cmd" | "submit") || fields.contains_key(key) {
+        if matches!(key, "stdin" | "cmd" | "submit" | "wait") || fields.contains_key(key) {
             return Err(LocalError::invalid("unknown or repeated flag"));
         }
         let raw = inline
@@ -323,7 +332,11 @@ fn parse(args: &[String], input: &mut impl Read) -> Result<(PathBuf, Fields)> {
     } else {
         fields.insert("cmd".into(), name.clone().into());
         if stdin {
-            let key = if name == "respond" { "reply" } else { "text" };
+            let key = match name.as_str() {
+                "respond" => "reply",
+                "ui" => "ui",
+                _ => "text",
+            };
             if fields.contains_key(key) {
                 return Err(LocalError::invalid("ambiguous stdin and flag"));
             }
@@ -375,8 +388,8 @@ fn validate(fields: &Fields) -> Result<&'static Command> {
             "after" => value
                 .as_u64()
                 .is_some_and(|n| n > 0 || spec.name != "result"),
-            "reply" => value.is_object(),
-            "submit" => value.is_boolean(),
+            "reply" | "ui" => value.is_object(),
+            "submit" | "wait" => value.is_boolean(),
             _ => value
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty() || (key == "text" && spec.name == "input")),
@@ -384,6 +397,11 @@ fn validate(fields: &Fields) -> Result<&'static Command> {
         if !valid {
             return Err(LocalError::invalid(format!("invalid {key}")));
         }
+    }
+    if spec.name == "ui" && fields.contains_key("id") != fields.contains_key("conv") {
+        return Err(LocalError::invalid(
+            "--id and --conv must be specified together",
+        ));
     }
     let resume = fields
         .get("after")
@@ -407,7 +425,14 @@ fn wire_request(name: &str, fields: &Fields) -> Value {
     }
     if matches!(
         name,
-        "send" | "watch" | "result" | "config" | "commands" | "requests" | "respond" | "interrupt"
+        "ui" | "send"
+            | "watch"
+            | "result"
+            | "config"
+            | "commands"
+            | "requests"
+            | "respond"
+            | "interrupt"
     ) {
         req.insert("cmd".into(), format!("rpc_{name}").into());
     }
@@ -446,7 +471,7 @@ fn shape(name: &str, fields: &Fields, frame: &mut Value) -> Result<()> {
         }
         "attachments" => media::list(frame),
         "history" | "messages" if frame.get(name).is_none() => frame[name] = json!([]),
-        "tools" | "files" | "workspaces" | "commands" | "config" | "requests" => {
+        "ui" | "tools" | "files" | "workspaces" | "commands" | "config" | "requests" => {
             let value = frame["status"]
                 .get_mut(name)
                 .ok_or_else(|| LocalError::internal("missing response field"))?
@@ -474,8 +499,42 @@ fn run(args: &[String], input: &mut impl Read, out: &mut impl Write) -> Result<b
         usage(out, Some(&args[0]))?;
         return Ok(true);
     }
-    let (path, mut fields) = parse(args, input)?;
+    let (mut path, mut fields) = parse(args, input)?;
     let spec = validate(&fields)?;
+    if spec.name == "ui" && !fields.contains_key("id") {
+        if [
+            "DOCKLET_UI_SESSION",
+            "DOCKLET_UI_BINDING",
+            "DOCKLET_UI_SOCKET",
+        ]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+        {
+            let sid = std::env::var("DOCKLET_UI_SESSION")
+                .map_err(|_| LocalError::invalid("incomplete UI environment"))?;
+            let binding = std::env::var("DOCKLET_UI_BINDING")
+                .map_err(|_| LocalError::invalid("incomplete UI environment"))?;
+            if sid.is_empty() || binding.is_empty() {
+                return Err(LocalError::invalid("empty UI binding"));
+            }
+            fields.insert("id".into(), sid.into());
+            fields.insert("conv".into(), binding.into());
+            if !args
+                .iter()
+                .any(|a| a == "--socket" || a.starts_with("--socket="))
+            {
+                path = std::env::var_os("DOCKLET_UI_SOCKET")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| LocalError::invalid("missing UI socket"))?;
+            }
+        } else {
+            fields.insert("id".into(), "".into());
+            fields.insert("conv".into(), "".into());
+        }
+    }
+    if spec.name == "ui" && fields.remove("wait") == Some(Value::Bool(true)) {
+        return ui::wait(&path, &fields, out);
+    }
     if spec.name == "capabilities" {
         emit(out, &capabilities())?;
         return Ok(true);

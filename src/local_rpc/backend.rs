@@ -103,6 +103,18 @@ pub trait SessionBackend: Send + Sync {
     fn rpc_session(&self, _id: &str) -> Option<Arc<dyn RpcSessionHandle>> {
         None
     }
+    /// 向匹配的受管会话发布、更新或查询一个本地界面。
+    ///
+    /// # Errors
+    /// 后端不支持、身份已过期或布局无效。
+    fn ui(
+        &self,
+        _id: &str,
+        _conv: &str,
+        _input: &serde_json::Value,
+    ) -> Result<serde_json::Value, LocalError> {
+        Err(LocalError::unsupported("UI unavailable"))
+    }
     /// 向 rpc 会话发送提示文本（调用方已完成 conv/live/门控校验）。
     fn send_prompt_to(&self, _id: &str, _conv: &str, _text: &str) -> Result<(), LocalError> {
         Err(LocalError::unsupported(

@@ -6,6 +6,7 @@ mod editor;
 mod launch;
 mod sessions;
 mod terminal;
+mod ui;
 mod workspace;
 use launch::*;
 mod maintenance;
@@ -73,6 +74,7 @@ fn resume_tail<'a>(tool: &str, messages: &'a [Message]) -> &'a [Message] {
 
 #[derive(Clone)]
 enum ManagedAgent {
+    Ui(Arc<AgentSession>),
     Codex(Arc<CodexSession>),
     Claude(Arc<ClaudeSession>),
     Acp(Arc<AcpSession>),
@@ -101,6 +103,7 @@ impl Drop for StartGuard<'_> {
 impl ManagedAgent {
     fn agent(&self) -> Arc<AgentSession> {
         match self {
+            Self::Ui(session) => session.clone(),
             Self::Codex(session) => session.agent(),
             Self::Claude(session) => session.agent(),
             Self::Acp(session) => session.agent(),
@@ -110,6 +113,7 @@ impl ManagedAgent {
 
     fn send_prompt(&self, text: &str) -> Result<(), RuntimeError> {
         match self {
+            Self::Ui(_) => Err(RuntimeError::Unsupported("UI only".into())),
             Self::Codex(session) => session.send_prompt(text),
             Self::Claude(session) => session.send_prompt(text),
             Self::Acp(session) => session.submit_prompt(text),
@@ -119,6 +123,7 @@ impl ManagedAgent {
 
     fn close(&self, reason: &str) {
         match self {
+            Self::Ui(session) => session.close(reason),
             Self::Codex(session) => session.close(reason),
             Self::Claude(session) => session.close(reason),
             Self::Acp(session) => session.close(reason),
@@ -127,7 +132,9 @@ impl ManagedAgent {
     }
 
     fn interrupt(&self) -> Result<(), RuntimeError> {
+        self.agent().cancel_ui(BridgeService::now_ms());
         match self {
+            Self::Ui(_) => Ok(()),
             Self::Codex(session) => session.interrupt(),
             Self::Claude(session) => session.interrupt(),
             Self::Acp(session) => session.interrupt(),
@@ -150,6 +157,7 @@ pub struct BridgeService {
     agent_defaults: Mutex<crate::bridge::agent_defaults::AgentDefaultStore>,
     media: crate::bridge::media::MediaStore,
     workspaces: Mutex<Vec<String>>,
+    ui_socket: Option<PathBuf>,
     config_path: Mutex<Option<PathBuf>>,
     ptys: Mutex<HashMap<String, Arc<crate::bridge::pty_stream::PtyAttachment>>>,
 }
@@ -190,6 +198,7 @@ impl BridgeService {
             starting: Mutex::new(HashMap::new()),
             media,
             workspaces: Mutex::new(workspace_list),
+            ui_socket: None,
             config_path: Mutex::new(None),
             ptys: Mutex::new(HashMap::new()),
             agent_defaults: Mutex::new(agent_defaults),
@@ -470,6 +479,14 @@ impl SessionBackend for BridgeService {
     fn interrupt_session(&self, id: &str, conv: Option<&str>) -> Result<(), LocalError> {
         let agent = self.conversation_agent(id, conv)?;
         agent.interrupt().map_err(Self::map_runtime_error)
+    }
+    fn ui(
+        &self,
+        id: &str,
+        conv: &str,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, LocalError> {
+        self.route_ui(id, conv, input)
     }
     fn respond_runtime_request(
         &self,

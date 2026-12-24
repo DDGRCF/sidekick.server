@@ -156,13 +156,14 @@ impl BridgeService {
         let cwd = launch.cwd.clone();
         let resume = launch.resume_conversation.clone();
         let (program, args) = launch_command(&tool, &resume, mode)?;
+        let ui = self.ui_launch(&sid)?;
         if program == "agy" {
             crate::runtime::agy_keyring::retry_if_needed(
                 &crate::runtime::quota_providers::default_home(),
             );
         }
         let mut child =
-            StdChild::spawn(&program, &args, &cwd, &[]).map_err(Self::map_runtime_error)?;
+            StdChild::spawn(&program, &args, &cwd, &ui.env).map_err(Self::map_runtime_error)?;
         let stdout = child
             .take_stdout()
             .ok_or_else(|| LocalError::internal("Agent stdout is unavailable"))?;
@@ -253,6 +254,9 @@ impl BridgeService {
         }
         let session = Self::runtime_session(&managed);
         let runtime = managed.agent();
+        if let Some(binding) = ui.binding {
+            let _ = runtime.ui_binding.set(binding);
+        }
         lock(&self.agents).insert(sid, managed);
         if tool == "antigravity" {
             self.agy_catalog.ensure(&runtime);
