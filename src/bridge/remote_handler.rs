@@ -18,6 +18,7 @@ const MAX_REMOTE_SUBSCRIPTIONS: usize = 32;
 mod connection;
 mod dispatch;
 mod preview;
+mod rig;
 mod subscription;
 pub use connection::RemoteConnection;
 pub use dispatch::Dispatcher;
@@ -27,6 +28,7 @@ use subscription::{RemoteReceive, RemoteSubscription};
 /// 同步处理请求帧的分发器。
 pub struct RemoteHandler {
     backend: Arc<dyn LocalBackend>,
+    rig: rig::Manager,
     preview_busy: Arc<std::sync::atomic::AtomicBool>,
     agent_name: String,
     next_event_id: AtomicU64,
@@ -40,6 +42,7 @@ impl RemoteHandler {
     pub fn new(agent_name: impl Into<String>, backend: Arc<dyn LocalBackend>) -> Self {
         Self {
             backend,
+            rig: rig::Manager::default(),
             preview_busy: Arc::default(),
             agent_name: agent_name.into(),
             next_event_id: AtomicU64::new(1),
@@ -275,6 +278,11 @@ impl RemoteHandler {
                         self.next_event_id(),
                         FrameBody::Commands(crate::frames::ListCommandsResponse { commands }),
                     )
+                }))
+            }
+            FrameBody::Rig(request) => {
+                Some(self.rig.handle(&self.backend, request).map(|response| {
+                    reply_frame(reply_to, self.next_event_id(), FrameBody::RigResp(response))
                 }))
             }
             FrameBody::BtwQuery(request) => {

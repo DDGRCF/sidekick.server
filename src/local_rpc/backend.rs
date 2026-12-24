@@ -70,6 +70,10 @@ impl RpcSessionHandle for SessionRpcHandle {
 
 /// 会话身份、生命周期、输入与交互。未实现的操作显式返回不支持。
 pub trait SessionBackend: Send + Sync {
+    /// 返回工作站受信任的 Rig 目录和可执行文件，禁止从手机传入。
+    fn rig_config(&self) -> Option<(std::path::PathBuf, String)> {
+        None
+    }
     /// 按协议字段组装 Hello 能力；默认只暴露身份协商。
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
         crate::frames::Hello {

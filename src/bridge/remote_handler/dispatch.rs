@@ -42,6 +42,7 @@ pub fn is_slow(body: &FrameBody) -> bool {
             | FrameBody::SwitchToTerminal(_)
             | FrameBody::HandoverSession(_)
             | FrameBody::CompactSession(_)
+            | FrameBody::Rig(_)
             | FrameBody::BtwQuery(_)
             | FrameBody::BrowseHostDirs(_)
             | FrameBody::AddWorkspace(_)
@@ -72,6 +73,10 @@ pub fn session_key(body: &FrameBody) -> String {
         FrameBody::RespondRuntimeRequest(request) => format!("session:{}", request.session_id),
         FrameBody::SwitchToTerminal(request) => format!("session:{}", request.session_id),
         FrameBody::CompactSession(request) => format!("session:{}", request.session_id),
+        FrameBody::Rig(request) if request.action == "suggest" => {
+            format!("rig-suggest:{}", request.cwd)
+        }
+        FrameBody::Rig(request) => format!("rig:{}", request.cwd),
         FrameBody::BtwQuery(request) => format!("btw:{}", request.session_id),
         FrameBody::BrowseHostDirs(_) | FrameBody::AddWorkspace(_) => "workspace-admin".to_owned(),
         FrameBody::OpenInNvim(request) => format!("editor:{}", request.session_id),

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Bridge 通过 Rig CLI 协调原生 Agent，支持独立移交、按需推荐和工作目录级长期记忆。
 - Docklet 本地 CLI 开放命令查询、JSON 输入、会话与终端管理、事件订阅、结构化答复、工作区检索和分块附件传输。
 - Bridge 接收 Codex 和 ACP 原生标题，解析 Claude 自定义标题，使用首条有效请求兜底，Codex 过程消息不再替换最终回复预览。
 - macOS Bridge 开发预览按应用包定位 Swift 投屏进程，沿用 v5 协议，Relay 仅支持 Linux。

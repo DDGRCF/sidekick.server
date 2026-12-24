@@ -24,6 +24,6 @@ fn frame_matrix_tracks_every_v3_body() -> Result<(), &'static str> {
         assert_eq!(MATRIX.matches(&row).count(), 1, "缺失或重复的行 {row}");
         count += 1;
     }
-    assert_eq!(count, 61, "修改 V3 范围前必须复核基线");
+    assert_eq!(count, 63, "修改 V3 范围前必须复核基线");
     Ok(())
 }

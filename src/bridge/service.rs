@@ -333,6 +333,14 @@ impl BridgeService {
 }
 
 impl SessionBackend for BridgeService {
+    fn rig_config(&self) -> Option<(PathBuf, String)> {
+        let bin = std::env::var("DOCKLET_RIG_BIN").unwrap_or_else(|_| "rig".into());
+        if bin != "rig" && !std::path::Path::new(&bin).is_absolute() {
+            return None;
+        }
+        executable_available(&bin).then(|| (self.state_dir.join("rig"), bin))
+    }
+
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
         let quotas = self.quota_snapshots(false);
         let workspaces =
@@ -361,6 +369,9 @@ impl SessionBackend for BridgeService {
             "agent_maintenance".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
+        if self.rig_config().is_some() {
+            capabilities.push("rig_v1".into());
+        }
         if self.editor_available() {
             capabilities.push("open_in_nvim".to_owned());
         }
@@ -958,7 +969,7 @@ fn runtime_instance(requested: &str, resume: &str) -> String {
     }
 }
 
-fn random_instance_hex() -> String {
+pub(super) fn random_instance_hex() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()

@@ -73,6 +73,7 @@ pub fn frame_route_name(body: &FrameBody) -> &'static str {
         FrameBody::InterruptTurn(_) => "interrupt_turn",
         FrameBody::GetWorkspaceContext(_) => "get_workspace_context",
         FrameBody::OpenInNvim(_) => "open_in_nvim",
+        FrameBody::Rig(_) => "rig",
         FrameBody::BtwQuery(_) => "btw_query",
         FrameBody::CompactSession(_) => "compact_session",
         FrameBody::PtyWrite(_) => "pty_write",

@@ -92,6 +92,11 @@ impl StdChild {
             .map(|stdout| Box::new(BufReader::new(stdout)) as Box<dyn BufRead + Send>)
     }
 
+    /// 一次性请求写入后通知子进程输入结束，保留输出与进程组回收能力。
+    pub(crate) fn finish_input(&mut self) {
+        self.stdin.take();
+    }
+
     /// 非阻塞取一行 stderr。
     pub fn try_stderr(&self) -> Option<String> {
         self.stderr_rx.as_ref()?.try_recv().ok()

@@ -1,6 +1,6 @@
 # V3 帧覆盖表
 
-当前规则见[协议与模块设计](design-v3.md)。表中共 61 个编号，V2 旧验证记录不能作为 V3 验收结果。V3 数据样本从旧向量按新字段布局迁移，未做独立客户端互验。
+当前规则见[协议与模块设计](design-v3.md)。表中共 63 个编号，V2 旧验证记录不能作为 V3 验收结果。V3 数据样本从旧向量按新字段布局迁移，未做独立客户端互验。
 
 | 编号 | 字段 | 类型 | 证据 |
 |---|---|---|---|
@@ -65,9 +65,11 @@
 | 91 | `agent_maintenance_resp` | `AgentMaintenanceResponse` | 版本或恢复后的会话 |
 | 92 | `desktop_preview` | `DesktopPreviewRequest` | 连接内只读启动或组合请求画面和键鼠授权、重选、轮询切屏或调节画质、答复、忘记与停止 |
 | 93 | `desktop_preview_resp` | `DesktopPreviewResponse` | 预览状态、来源数量、记忆状态及视频协商 |
+| 94 | `rig` | `RigRequest` | 工作区消息、推荐、记忆管理和会话转出，按轮次与会话身份校验 |
+| 95 | `rig_resp` | `RigResponse` | Rig 隔离模拟测试覆盖调用快照、工作区记忆和转出 |
 
 ### NativeStart 从 Pi 终端切回
 
 Hello 的 pi_terminal_return_v1 表示可以在 NativeStart 的字段 1 传 source_terminal_id。必须是同一工作区的活动 Pi 终端，resume_conversation_id 留空。Bridge 从终端实例读取实际的会话号和落盘状态，已落盘时恢复该历史，否则创建空会话。返回 SessionStarted 中的真实 RPC 标识。客户端收到成功后替换路由。未声明能力时保留原终端并提示升级，禁止拿旧会话号发起新建。普通新建与历史恢复不传来源终端。
 
-Rust 和 Android 实验分支对应的 remote.proto SHA-256 为 bbaa3d0d7fd2ab31405205e8cfdbd34e35d8ef5fb9fa9b14940f73a7c4326d71。
+Rust 和 Android 实验分支对应的 remote.proto SHA-256 为 a4eed3b36ec0ad074e07d60c2af56894e205ba6d2a482150110156f989c04f34。
