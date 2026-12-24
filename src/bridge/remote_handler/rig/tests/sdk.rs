@@ -1,7 +1,15 @@
-//! Rig SDK 0.47.2 上游的五组纯 JSON Schema 回归，许可见父模块。
-use serde_json::json;
+//! 对照 Rig 0.47.2 的五组上游用例，通过公开接口验证工作站使用的 JSON Schema 语义。
+//! 上游提交 681638ff4d5d9dc84b115568947da9396a055a5c。任意精度字面量的私有比较器由上游测试。
+// Copyright (c) 2024, Playgrounds Analytics Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-use super::*;
+use rig_core::tool::validate::{Problem, validate};
+use serde_json::{Value, json};
 
 /// Each problem as `at: what`.
 fn problems(schema: &Value, value: &Value) -> Vec<String> {
@@ -55,45 +63,6 @@ fn bounds_and_const_compare_large_integers_exactly() {
     assert!(fits(json!({"maximum": 5.0}), &json!(5)));
     assert!(!fits(json!({"const": 9_007_199_254_740_992.0}), &above));
     assert!(fits(json!({"enum": [5.0]}), &json!(5)));
-
-    // What `arbitrary_precision` compares, reachable in any build.
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    let far = "9".repeat(41);
-    let wide = [
-        (format!("10e{far}"), format!("1e1{}", "0".repeat(41)), Equal),
-        (format!("1e-{far}"), format!("2e-{far}"), Less),
-    ];
-    let literals = [
-        ("9007199254740993", "9007199254740993.0", Equal),
-        (
-            "123456789012345678901234567890",
-            "1.2345678901234567890123456789e29",
-            Equal,
-        ),
-        ("1e400", "1.0E+400", Equal),
-        ("0", "-0.0e5", Equal),
-        ("0", "0e9223372036854775808", Equal),
-        ("18446744073709551617.0", "18446744073709551616", Greater),
-        (
-            "170141183460469231731687303715884105729",
-            "170141183460469231731687303715884105728",
-            Greater,
-        ),
-        ("5", "5.0000000000000000000001", Less),
-        ("0.1", "0.01", Greater),
-        ("-3", "-3.5", Greater),
-        ("-1", "1e-400", Less),
-        ("1e-9223372036854775809", "0", Greater),
-        ("1e99999999999999999999", "5", Greater),
-        ("-1e99999999999999999999", "-5", Less),
-    ];
-    let wide = wide
-        .iter()
-        .map(|(a, b, order)| (a.as_str(), b.as_str(), *order));
-    for (a, b, order) in literals.into_iter().chain(wide) {
-        assert_eq!(compare_literals(a, b), order, "{a} against {b}");
-        assert_eq!(compare_literals(b, a), order.reverse(), "{b} against {a}");
-    }
 }
 
 #[test]
@@ -197,4 +166,33 @@ fn a_length_or_item_limit_that_is_not_a_count_is_ignored() {
             }
         }
     }
+}
+
+#[test]
+fn sdk_tool_schema_reaches_pi_without_host_annotations() -> Result<(), &'static str> {
+    use rig_core::{completion::ToolDefinition, message::ToolName};
+    let input = json!({"reads_left":3,"tool_policy":"read","tasks_left":0});
+    let tools = super::super::registry::definitions(&input).ok_or("registry unavailable")?;
+    let read = tools
+        .iter()
+        .find(|t| t.name.as_str() == "read")
+        .ok_or("read missing")?;
+    let wire = serde_json::to_value(read).map_err(|_| "serialization failed")?;
+    assert_eq!(wire.as_object().map(|v| v.len()), Some(3));
+    assert_eq!(wire["name"], "read");
+    assert!(wire["description"].is_string());
+    assert_eq!(wire["parameters"], read.parameters);
+    let restored: ToolDefinition =
+        serde_json::from_value(wire).map_err(|_| "deserialization failed")?;
+    assert_eq!(read, &restored);
+    assert!(validate(&restored.parameters, &json!({"path":"build.txt"})).is_ok());
+    assert!(
+        validate(
+            &restored.parameters,
+            &json!({"path":"build.txt","name":"write"})
+        )
+        .is_err()
+    );
+    assert!(ToolName::new("").is_err());
+    Ok(())
 }

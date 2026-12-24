@@ -4,9 +4,9 @@
 
 Pi 的 ModelRuntime 由工作站提供。Bridge 嵌入一段无第三方安装步骤的 Node 适配代码，只导入 npm 安装的 Pi SDK，通过标准输入收取临时消息，使用其已有认证。验证版本为 @earendil-works/pi-coding-agent 1.10.0。Bridge 不读取 Pi 的认证文件，不启动代理会话。Pi 模型服务能够看到模型请求，需使用工作站信任的 PATH 和服务商。
 
-默认构建从 [Rig 0.47.2](https://github.com/0xPlaygrounds/rig/tree/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src) 提取 tool/validate.rs 和数值辅助函数、五组不依赖派生宏的上游测试。保留 MIT 许可，调整模块路径和可见性。模型侧仅需名称、描述与参数三个字段。RIG_SDK=1 选择同版本 rig-core 的 ToolDefinition、ToolName 和 validate，关闭默认特性，未引入其 TLS 或 HTTP 客户端实现。完整包在 1 GiB 软限制下编译持续节流，故默认采用提取版。
+生产与测试统一依赖 [rig-core 0.47.2](https://github.com/0xPlaygrounds/rig/tree/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core)。工具目录直接使用 ToolName 和 ToolDefinition，校验交给 tool::validate::validate，随后仍由 Bridge 检查具体参数类型、权限和预算。关闭默认特性，未启用 Rig 的派生宏、TLS 和可选 HTTP 客户端。Pi 负责模型调用，协调循环、审批及长期记忆沿用现有实现。升级时需运行工具定义往返和 JSON Schema 回归。
 
-make tree 审查可选依赖。锁文件新增以下 25 个包版本，不升级既有包。均可使用 MIT 许可。没有新增原生库。
+make tree 已审查以下依赖。引入可选 SDK 时锁定的 25 个包版本沿用至今，改为正式依赖未改变锁文件。均可使用 MIT 许可。没有新增原生库。
 
 - rig-core、rig-http 提供工具定义、校验与传输抽象。futures、async-stream 及 async-stream-impl、futures-timer 提供异步组合和定时，第三方 unsafe 涉及生成器借用、唤醒、链表及共享定时器。
 - schemars、schemars_derive、serde_derive_internals、serde_path_to_error、dyn-clone、ref-cast 和 ref-cast-impl 用于描述、反序列化与类型转换。审查过三个过程宏 async-stream-impl、schemars_derive、ref-cast-impl。dyn-clone 操作对象指针，ref-cast 生成布局转换，构建脚本探测编译器并生成私有模块。
@@ -77,7 +77,7 @@ make tree 审查可选依赖。锁文件新增以下 25 个包版本，不升级
 
 ## 2026-12-24　Rig 工作记忆算法
 
-在 `src/bridge/remote_handler/rig/context/compaction.rs` 移植 [rig-memory 0.47.2 的文本压缩逻辑](https://github.com/0xPlaygrounds/rig/blob/v0.47.2/crates/rig-memory/src/compaction/pi.rs)，源提交 681638ff4d5d9dc84b115568947da9396a055a5c，保留 Playgrounds 和 Pi 的 MIT 许可。针对预分组的工作区 JSON 简化切分点检测，并增加多字节文本修正。直接依赖 rig-memory 与 rig-core 的方案即使关闭默认功能也新增 35 个包版本，测试编译持续触发 1 GiB 的软限制。最终只保留移植后的策略，Cargo.toml 与 Cargo.lock 未改动。Hindsight 风格的长期记忆也只使用现有 Rust 依赖。未新增过程宏、构建脚本、原生代码或 unsafe。
+在 `src/bridge/remote_handler/rig/context/compaction.rs` 移植 [rig-memory 0.47.2 的文本压缩逻辑](https://github.com/0xPlaygrounds/rig/blob/v0.47.2/crates/rig-memory/src/compaction/pi.rs)，源提交 681638ff4d5d9dc84b115568947da9396a055a5c，保留 Playgrounds 和 Pi 的 MIT 许可。针对预分组的工作区 JSON 简化切分点检测，并增加多字节文本修正。直接依赖 rig-memory 与 rig-core 的方案即使关闭默认功能也新增 35 个包版本，测试编译持续触发 1 GiB 的软限制。该阶段只保留压缩策略。后续已单独接入 rig-core，当前仍未直接依赖 rig-memory。Hindsight 风格的长期记忆也只使用现有 Rust 依赖。未新增过程宏、构建脚本、原生代码或 unsafe。
 
 ## 2026-12-23　Unix 主机名
 
@@ -115,7 +115,7 @@ P3 的 Devin / Antigravity / OpenCode Provider 需要读 SQLite。基线规则�
 | libsqlite3-sys 0.35.0（bundled）、cc 1.14.0、pkg-config、vcpkg、find-msvc-tools、shlex | `bundled` 把 SQLite amalgamation 的 C 源码打包进产物，构建期由 `cc` 调用系统 C 编译器（已确认 `cc` 为 GCC 15.3.1）；`pkg-config`/`vcpkg` 在 bundled 模式下不真正探测系统库，仅参与构建脚本条件判断 |
 | fallible-iterator、fallible-streaming-iterator、hashlink、hashbrown 0.15.5、foldhash、smallvec | rusqlite 的行迭代与语句缓存依赖，纯 Rust |
 | unsafe 边界 | libsqlite3-sys 与 rusqlite 内部有 unsafe FFI 与 C 代码，业务层只使用安全 API。工作区的 `forbid(unsafe_code)` 不覆盖第三方源码，**不宣称依赖树零 unsafe** |
-| 编译成本 | 打包 SQLite 增加一次单文件 C 编译，构建组峰值仍在 1 GiB `MemoryHigh` / 1.5 GiB `MemoryMax` 之内（记录见 progress.md） |
+| 编译成本 | 打包 SQLite 增加一次单文件 C 编译，当时的构建组峰值在 1 GiB `MemoryHigh` / 1.5 GiB `MemoryMax` 之内（记录见 progress.md） |
 
 若后续替换为纯 Rust 驱动（`turso_core` 等），只需替换 `src/history/devin.rs`、`antigravity.rs`、`opencode.rs` 的打开与查询层，解析逻辑与测试无需改动。
 

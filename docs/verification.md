@@ -2,7 +2,7 @@
 
 ## Rig 工具循环
 
-原生工具回归用模拟的模型响应，覆盖只读筛选、并行夹带写入、参数嵌套、多余字段、调用编号、纠错上限、派工与 MCP 白名单和失败回执。默认构建另运行五组 Rig 上游 JSON 校验测试。测试不需要 Pi、真实账户或外部网络。
+原生工具回归用模拟的模型响应，覆盖只读筛选、并行夹带写入、参数嵌套、多余字段、调用编号、纠错上限、派工与 MCP 白名单和失败回执。tests::sdk 直接调用 rig-core 的公开 validate 运行五组上游校验用例，并对实际 read 定义做 JSON 往返、合法参数和多余字段检查。私有 compare_literals 的任意精度字面量用例留在上游。测试不需要 Pi、真实账户或外部网络。
 
 批次回归对照 [Pi 1.10.0](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656)。pi_three_reads_do_not_trigger_a_format_retry 要求三项读取只触发一次推理。tests::batches 通过实际工作线程和临时目录验证读写顺序、失败项不打乱编号、截断时无副作用、重复编号拒绝、预算耗尽、审批不可复用、拒绝后只读、停止与追加指令。compacted_batch_keeps_every_call_and_error 检查超大结果裁剪后仍保留每项编号与成败。
 

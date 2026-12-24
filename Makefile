@@ -3,13 +3,12 @@
 .PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames rig-eval release-build macos-bridge lab-build docker-prepare docker-test
 .DEFAULT_GOAL := check
 
-# rustdoc 过去在 1 GiB 软阈值处持续回收。仅文档阶段免软阈值，硬上限与其他阶段一致。
 guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
-	$(if $(filter docs,$@),,-p MemoryHigh=1G) -p MemoryMax=1536M -p MemorySwapMax=0 \
+	-p MemoryHigh=2G -p MemoryMax=3G -p MemorySwapMax=0 \
 	-p CPUQuota=100% -p TasksMax=96 \
 	nice -n 15 env CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 \
 	RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=1
-preview_flags = $(if $(filter 1,$(DESKTOP_PREVIEW)),--features desktop-preview) $(if $(filter 1,$(RIG_SDK)),--features rig-sdk)
+preview_flags = $(if $(filter 1,$(DESKTOP_PREVIEW)),--features desktop-preview)
 check = cargo check --workspace --all-targets $(preview_flags) --frozen
 fmt = cargo fmt --all -- --check
 fmt-fix = cargo fmt --all
@@ -36,8 +35,8 @@ check fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames rig-eval
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\
 		cg=/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup); \
-		test "$$(cat "$$cg/memory.max")" = 1610612736; \
-		test "$$(cat "$$cg/memory.high")" = $(if $(filter docs,$@),max,1073741824); \
+		test "$$(cat "$$cg/memory.max")" = 3221225472; \
+		test "$$(cat "$$cg/memory.high")" = 2147483648; \
 		test "$$(cat "$$cg/memory.swap.max")" = 0; \
 		test "$$(cat "$$cg/cpu.max")" = "100000 100000"; \
 		test "$$(cat "$$cg/pids.max")" = 96; \

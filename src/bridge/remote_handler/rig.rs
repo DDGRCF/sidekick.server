@@ -12,7 +12,6 @@ mod native;
 mod registry;
 mod retention;
 mod runtime;
-mod sdk;
 pub(super) mod tasks;
 mod tools;
 mod workspace;

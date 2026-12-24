@@ -6,7 +6,7 @@
 
 指定 DOCKLET_RIG_PI_MODEL 时，Bridge 检查服务商、模型编号和 node、pi 可执行文件，发布 rig_v1。运行时从 PATH 的 npm Pi 入口定位 dist/index.js，使用 ModelRuntime.completeSimple。Node 进程只收发结构化消息，使用 Pi 现有认证，不启动 Pi AgentSession。每次决策通过标准输入提供工具定义、上下文和配对结果，最多 64 KiB 回包，截断或异常结束时不执行调用。没有从模型响应文本提取动作的后备通道。辅助摘要、推荐和记忆反思只使用文本 JSON，不提供执行工具。
 
-工具列表按只读、逐次确认、自动编辑、独立回答和剩余预算筛选。参考 [Pi 1.10.0 的 agent-loop.ts](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656) 实现批次处理。每条模型消息中的请求逐项经过 Rig 参数校验和 Rust 类型解码，错误项返回带原编号的失败回执。正常项继续执行。输出截断时整批不执行，可配对的调用全部标记失败。无法配对、编号重复或超过整轮上限的批次在执行前拒绝，格式纠错最多再请求两次，沿用原截止时间。
+工具列表按只读、逐次确认、自动编辑、独立回答和剩余预算筛选。参考 [Pi 1.10.0 的 agent-loop.ts](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656) 实现批次处理。Bridge 直接用 rig-core 0.47.2 的 ToolName 和 ToolDefinition 构建工具目录，每条模型消息中的请求逐项经过官方 tool::validate::validate 和 Rust 类型解码，错误项返回带原编号的失败回执。正常项继续执行。输出截断时整批不执行，可配对的调用全部标记失败。无法配对、编号重复或超过整轮上限的批次在执行前拒绝，格式纠错最多再请求两次，沿用原截止时间。
 
 Docklet 沿用每轮工具预算，parallel 按子调用计费。只含独立本地读取的批次沿用三个读取线程的上限。涉及审批、会话目录或其他操作时整批串行。拒绝审批后同批剩余调用也按只读处理，停止或移交时放弃旧决策，追加指令会跳过尚未开始的调用。委派和记忆提案作为结束决策须单独提交。回放采用一条助手消息和依次对应的多条工具结果，压缩时整批切分。写入参数、未通过校验的参数不进入回放。模型建议的记忆仍需手机确认。
 

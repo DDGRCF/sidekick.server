@@ -11,12 +11,12 @@
 | 任务 | 命令 | 用途 |
 |---|---|---|
 | 日常 | `make check` | 静态检查全部目标，优先使用 |
-| 发布 | `make release-build` | 离线生成 target/release 下的 sidekick-bridge 和 sidekick-relay。使用 32 个代码生成单元分批优化，保持单任务及原有内存上限，不启动服务 |
+| 发布 | `make release-build` | 离线生成 target/release 下的 sidekick-bridge 和 sidekick-relay。使用 32 个代码生成单元分批优化，沿用统一的单任务及内存限制，不启动服务 |
 | 格式 | `make fmt` | 只检查，按差异编辑源码 |
 | 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |
 | 测试 | `make test` | 串行测试与 doctest |
-| Rig 参数校验 | `make check RIG_SDK=1` | 对照 rig-core 0.47.2 检查工具定义和校验接口。默认构建仅编译相同版本的校验源码，避免在受限构建机编译整套模型客户端。 |
+| Rig 工具校验 | `make test` | 正式依赖 rig-core 0.47.2，默认执行官方接口和 Pi 批次回归，无需额外功能开关。 |
 | Pi 实测程序 | `make lab-build` | 随其他实验程序构建 [rig_pi 示例](verification.md#rig-工具循环)。构建和常规测试均不调用真实模型。 |
 | 记忆评测 | `make rig-eval` | 单独运行 [docklet-hindsight](../crates/hindsight/README.md) 库测试与内置小型语料检查。主仓 `./scripts/rig-eval` 准备临时数据、执行三档召回并汇总分数 |
 | BGE 资源 | 主仓运行 `./scripts/rig-model` | 首次测试、隔离测试或运行 Bridge 前准备[固定资源](../crates/hindsight/assets/README.md)，约 128 MiB。已缓存时可加 `--offline`。受限 Make 任务不下载模型 |
@@ -41,8 +41,9 @@ rustc --version   # 必须是 1.100.1
 ## 资源预算
 
 - 启动前 MemAvailable 至少 3 GiB。不足就暂停。每次只启动一个 make，固定 scope 名防止第二次并发。
-- CPUQuota 为单核总量，nice 15，最多 96 个任务。Cargo 作业、测试线程、Rayon、CMake 并行为 1。开发构建关闭调试信息与增量编译，依赖使用单代码生成单元。sidekick-core 开发和测试按 16 个代码生成单元拆分，降低 LLVM 单次处理量，仍限制单 Cargo 作业和单核总量。关闭发布 LTO。Linux x86_64 使用工具链默认 LLD 的单线程链接选项。
-- 除文档外 MemoryHigh 为 1 GiB，MemoryMax 为 1536 MiB，MemorySwapMax 为 0。限制覆盖本次命令和其子进程。超限可能结束构建。任务在编译前读取实际 cgroup 限值，不满足就退出。
+- CPUQuota 为单核总量，nice 15，最多 96 个任务。Cargo 作业、测试线程、Rayon、CMake 并行为 1。开发构建关闭调试信息与增量编译，依赖默认使用单代码生成单元。sidekick-core 开发和测试按 16 个代码生成单元拆分，降低 LLVM 单次处理量，仍限制单 Cargo 作业和单核总量。关闭发布 LTO。Linux x86_64 使用工具链默认 LLD 的单线程链接选项。
+- rig-core 固定使用 64 个代码生成单元，发布优化级别为 1。开发与测试保留默认调试断言和溢出检查。
+- 包括文档在内的所有阶段使用 MemoryHigh 2 GiB、MemoryMax 3 GiB，MemorySwapMax 为 0。限制覆盖本次命令和其子进程。超限可能结束构建。任务在编译前读取实际 cgroup 限值，不满足就退出。
 - 这些限制只作用于 Make 入口。裸 Cargo、IDE、另开终端运行的服务不会自动继承。测试时不同时运行 Android 构建、Go 基准或其他大型任务。
 
 ## 观察和处理
@@ -67,12 +68,11 @@ wait "$job"
 3. 内存超限先减少默认 features、按包拆测试、移除重复代码生成，必要时拆分过大的模块。为定向检查增加沿用 guard 的 Make 目标。只在做出调整后重试。
 4. 同样限制下仍失败就记录阻塞。禁止自动提高上限、反复 clean 或切到 release 碰运气。
 
-## 文档阶段的内存例外
+## 文档阶段的内存限制
 
-`cargo doc --workspace --no-deps --document-private-items` 的 rustdoc 峰值常驻内存实测约 1.47 GiB（/usr/bin/time 记录 Maximum resident set size：1473800 KiB）。它超过本仓库构建 scope 的 `MemoryHigh=1 GiB`，内核会在达到 soft limit 后持续回收并节流，受限 scope 内 90 分钟仍停在 `Documenting sidekick-core`；同一命令在 scope 外 8 秒完成（墙钟 7.77 s，User 5.59 s）。
+旧的 1 GiB 软阈值曾导致 rustdoc 持续回收内存，文档构建一度单独豁免。现在 `make docs` 和编译使用相同的 `sidekick-rust-build.scope` 配置，并在运行前核对软硬上限。
 
-- `make docs` 与编译阶段共用 `sidekick-rust-build.scope` 和可用内存检查。这样即使在 Agent 内启动验证，rustdoc 也在独立的构建组中运行。文档阶段保留软阈值例外，核对 `memory.high=max`，并执行与其他阶段相同的 1536 MiB 硬上限、零交换、单核 CPU 和 96 个任务限制。
-- 如果文档生成超限，停止验证并保留证据。不要调高硬上限、绕过 scope 或跳过文档阶段。优先拆分生成代码或缩小单次文档编译的范围。
+如果文档生成超限，停止验证并保留证据。不要调高硬上限、绕过 scope 或跳过文档阶段。优先拆分生成代码或缩小单次文档编译的范围。
 
 ## Linux 桌面预览（可选）
 

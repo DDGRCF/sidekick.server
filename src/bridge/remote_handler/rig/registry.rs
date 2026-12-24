@@ -1,5 +1,5 @@
 //! Rig 原生函数目录。按当前决策的权限生成；模型只能提出请求，执行时仍复核权限。
-use super::sdk::{ToolDefinition, ToolName};
+use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde_json::{Value, json};
 
 fn object(fields: Value, required: &[&str]) -> Value {

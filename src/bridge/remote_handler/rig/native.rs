@@ -1,10 +1,10 @@
 //! Pi 的模型传输。只接收原生调用，文本中的 JSON 永远不能触发工具或派工。
-use super::sdk::{ToolDefinition, validate};
 use super::{
     model::{self, Answer},
     registry,
     tools::Query,
 };
+use rig_core::{completion::ToolDefinition, tool::validate::validate};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
