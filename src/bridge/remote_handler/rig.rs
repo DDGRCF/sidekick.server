@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use workspace::skills;
 
 type Shared = Arc<Mutex<Room>>;
 #[derive(Default)]
@@ -256,6 +257,16 @@ impl Manager {
         let room = self.room(&req.cwd, &root, backend.as_ref())?;
         let mut r = lock(&room);
         match req.action.as_str() {
+            "state" if r.data.phase == "idle" => {
+                // 不持有目录锁读取项目文件，运行中的轮询也不扫描目录。
+                drop(r);
+                let catalog = skills::Catalog::discover(&req.cwd);
+                let mut data = lock(&room).snapshot();
+                if data.phase == "idle" {
+                    data.skills = catalog.entries;
+                }
+                return Ok(data);
+            }
             "state" => {}
             "approve" | "reject" | "steer" | "stop" => r.control(&req)?,
             "clear" => {
@@ -327,6 +338,7 @@ impl Manager {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     || !matches!(req.tool_policy.as_str(), "" | "read" | "review" | "edit")
                     || !matches!(req.mode.as_str(), "solo" | "auto")
+                    || (!req.skill.is_empty() && (req.mode != "auto" || req.tool_policy.is_empty()))
                 {
                     return Err(LocalError::invalid("invalid Rig prompt"));
                 }
@@ -336,6 +348,23 @@ impl Manager {
                 if r.data.phase != "idle" {
                     return Err(failed());
                 }
+                let selected = if req.skill.is_empty() {
+                    None
+                } else {
+                    let epoch = r.state.epoch;
+                    drop(r);
+                    let page = skills::page(&req.cwd, &req.skill, 0);
+                    r = lock(&room);
+                    if r.state.seen.contains(&req.turn_id) {
+                        return Ok(r.snapshot());
+                    }
+                    if r.data.phase != "idle" || r.state.epoch != epoch {
+                        return Err(stale());
+                    }
+                    let page =
+                        page.map_err(|_| LocalError::invalid("project skill unavailable"))?;
+                    Some(json!({"name": req.skill, "page": page}))
+                };
                 let worker = Worker {
                     room: room.clone(),
                     backend: backend.clone(),
@@ -347,7 +376,7 @@ impl Manager {
                 // 启动时仍持锁，只有线程创建成功才接纳消息。
                 std::thread::Builder::new()
                     .name("rig-turn".into())
-                    .spawn(move || worker.run(solo))
+                    .spawn(move || worker.run(solo, selected))
                     .map_err(|_| failed())?;
                 r.state.seen.push_back(req.turn_id.clone());
                 if r.state.seen.len() > 128 {
@@ -362,6 +391,9 @@ impl Manager {
                 r.data.notice.clear();
                 r.state.epoch += 1;
                 r.line("user", req.text);
+                if !req.skill.is_empty() {
+                    r.line("tool", "read_skill".into());
+                }
             }
             _ => r.modify(&req, backend.as_ref())?,
         }
@@ -401,7 +433,13 @@ impl Worker {
         r.state.epoch += 1;
     }
     // 每次决策单独分配工具编号和上下文。移交使 epoch 失效，整段在途观察随之作废。
-    fn decide(&self, solo: bool, remaining: usize, reads: &mut usize) -> Option<Decision> {
+    fn decide(
+        &self,
+        solo: bool,
+        remaining: usize,
+        reads: &mut usize,
+        skill_context: Option<(&str, &serde_json::Value)>,
+    ) -> Option<Decision> {
         let mut deadline = Instant::now() + Duration::from_secs(90);
         let operation = if remaining == 3 { "plan" } else { "reflect" };
         let policy = lock(&self.room).data.tool_policy.clone();
@@ -449,6 +487,9 @@ impl Worker {
                 if !solo {
                     if !policy.is_empty() {
                         input["project_tools"] = json!(runtime::READS);
+                        if let Some((key, value)) = skill_context {
+                            input[key] = value.clone();
+                        }
                         input["tool_policy"] = json!(policy);
                         if policy != "read" {
                             input["actions"] = json!(runtime::WRITES);
@@ -546,12 +587,22 @@ impl Worker {
         None
     }
 
-    fn run(self, solo: bool) {
+    fn run(self, solo: bool, selected: Option<serde_json::Value>) {
         let mut remaining = 3;
-        let mut reads = if lock(&self.room).data.tool_policy.is_empty() {
-            8
+        let legacy = lock(&self.room).data.tool_policy.is_empty();
+        let mut reads = if legacy { 8 } else { 20 };
+        // 仅本轮规划和汇总可用。正文不进入对话、推荐、记忆或重连快照。
+        let available = if !solo && !legacy && selected.is_none() {
+            let catalog = skills::Catalog::discover(&self.cwd);
+            (!catalog.entries.is_empty()).then(|| catalog.view(true))
         } else {
-            20
+            None
+        };
+        let skill_context = if let Some(page) = &selected {
+            reads -= 1;
+            Some(("selected_skill", page))
+        } else {
+            available.as_ref().map(|index| ("available_skills", index))
         };
         let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
@@ -560,7 +611,7 @@ impl Worker {
                 epoch,
                 guidance,
                 proposals,
-            }) = self.decide(solo, remaining, &mut reads)
+            }) = self.decide(solo, remaining, &mut reads, skill_context)
             else {
                 return self.fail();
             };

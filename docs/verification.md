@@ -2,6 +2,8 @@
 
 ## Rig 工具循环
 
+`project_skill_is_scoped_to_one_auto_turn` 用合成目录核对空闲快照、目录名与简介、软链接和非法路径拒绝、空策略与独立回答拒绝手动加载、重复提交和文件移除。`auto_skills_load_pages_only_on_demand` 用假 CLI 核对自动发现、`list_skills` 和两页 `read_skill`，并检查独立回答拿不到索引。
+
 `make rig-eval` 检查原始记录和归纳的筛选、归纳来源完整性、遗忘级联、按类型划分的时间候选、证据加分，以及同一快照上的反思循环。固定合成输入先查单日事实，再让模型搜索归纳、回查原文，最终只回填本轮所见的编号。另测跨时间范围、重复查询、指令夹带、伪造编号和取消。反思用例的模型是回调，未访问真实模型服务。
 
 `make verify` 覆盖假 CLI 和 Bridge。retention_review_and_forgetting_survive_reconnect 用两个已确认来源提出一个偏好和一个归纳，同时拒绝虚假来源。逐条确认、从磁盘重读、遗忘其中一条来源，核对另一个来源和独立偏好仍在。proposed_memories_are_bound_to_visible_sources_and_turn 验证未完成的任务或已移交的工作不产生经验，删除来源也取消待确认的归纳。

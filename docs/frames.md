@@ -68,8 +68,12 @@
 | 94 | `rig` | `RigRequest` | 工作区消息、推荐、记忆管理和会话转出，按轮次与会话身份校验 |
 | 95 | `rig_resp` | `RigResponse` | Rig 隔离模拟测试覆盖调用快照、工作区记忆和转出 |
 
+### Rig 项目技能
+
+RigRequest 字段 10 skill 只用于自动协作的 send。空值保留自动选择。空闲 state 的 RigResponse 字段 13 skills 是重复 RigSkill，字段 1 为目录名，字段 2 为简短说明。旧 Bridge 不提供列表，客户端不显示选择入口。
+
 ### NativeStart 从 Pi 终端切回
 
 Hello 的 pi_terminal_return_v1 表示可以在 NativeStart 的字段 1 传 source_terminal_id。必须是同一工作区的活动 Pi 终端，resume_conversation_id 留空。Bridge 从终端实例读取实际的会话号和落盘状态，已落盘时恢复该历史，否则创建空会话。返回 SessionStarted 中的真实 RPC 标识。客户端收到成功后替换路由。未声明能力时保留原终端并提示升级，禁止拿旧会话号发起新建。普通新建与历史恢复不传来源终端。
 
-Rust 和 Android 实验分支对应的 remote.proto SHA-256 为 a4eed3b36ec0ad074e07d60c2af56894e205ba6d2a482150110156f989c04f34。
+Rust、Android 和 iOS 对应的 remote.proto SHA-256 为 ed2534485c2e618c6aba8821f957ae13caabffcb0c9befb773fc5dfd5da27b97。

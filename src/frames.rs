@@ -1809,6 +1809,8 @@ pub struct RigRequest {
     pub tool_policy: String,
     /// 字段 `approval_id`（9）。
     pub approval_id: String,
+    /// 字段 `skill`（10）。
+    pub skill: String,
 }
 
 impl RigRequest {
@@ -1852,6 +1854,9 @@ impl RigRequest {
         }
         if !self.approval_id.is_empty() {
             put_len_field(out, 9, self.approval_id.as_bytes());
+        }
+        if !self.skill.is_empty() {
+            put_len_field(out, 10, self.skill.as_bytes());
         }
     }
 
@@ -1898,6 +1903,66 @@ impl RigRequest {
                 9 => match value {
                     FieldValue::Len(bytes) => out.approval_id = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(9, 2, value)),
+                },
+                10 => match value {
+                    FieldValue::Len(bytes) => out.skill = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(10, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `RigSkill`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RigSkill {
+    /// 字段 `name`（1）。
+    pub name: String,
+    /// 字段 `description`（2）。
+    pub description: String,
+}
+
+impl RigSkill {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        if !self.name.is_empty() {
+            put_len_field(out, 1, self.name.as_bytes());
+        }
+        if !self.description.is_empty() {
+            put_len_field(out, 2, self.description.as_bytes());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.name = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => out.description = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(2, 2, value)),
                 },
                 _ => {}
             }
@@ -2100,6 +2165,8 @@ pub struct RigResponse {
     pub approval_id: String,
     /// 字段 `approval_preview`（12）。
     pub approval_preview: String,
+    /// 字段 `skills`（13）。
+    pub skills: Vec<RigSkill>,
 }
 
 impl RigResponse {
@@ -2152,6 +2219,9 @@ impl RigResponse {
         }
         if !self.approval_preview.is_empty() {
             put_len_field(out, 12, self.approval_preview.as_bytes());
+        }
+        for item in &self.skills {
+            out.nested(13, |child| item.encode_to(child));
         }
     }
 
@@ -2210,6 +2280,10 @@ impl RigResponse {
                 12 => match value {
                     FieldValue::Len(bytes) => out.approval_preview = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(12, 2, value)),
+                },
+                13 => match value {
+                    FieldValue::Len(bytes) => out.skills.push(RigSkill::decode(bytes)?),
+                    _ => return Err(wrong_wire_type(13, 2, value)),
                 },
                 _ => {}
             }

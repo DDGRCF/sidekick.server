@@ -1,5 +1,11 @@
 # 进度与交接
 
+## 2026-12-24　Rig 项目技能目录与本轮加载
+
+初测基线 10e4ad1，提交基线 1312967。在只同步新协议时，`make test` 复现 `project_skill_is_scoped_to_one_auto_turn` 期望一个有效技能但空闲快照返回零个，同批其余 95 个核心单测通过。原 list_skills 会列出缺少说明文件的普通目录。改为统一校验目录和 SKILL.md，自动规划只提供短索引，手动选择在接纳消息前加载首页。模型续读、审批和取消继续使用原工具循环。只识别项目 skills 目录和单行前言简介，未接入个人目录、安装器或额外执行权限。
+
+make gen-frames、make verify、lab-build 和 Docker 测试通过。首次 ./scripts/update bridge --build-only 在 release-build 阶段遇到同名 systemd scope 被占用，释放后以 --build-only --skip-tests 补跑该阶段并单独通过 deploy/test-release.sh。两项新增 Rig 回归使用临时项目与模拟模型，未连接真实工作站或验证真实模型选择准确率。
+
 ## 2026-12-24　远端新建原生会话的身份隔离
 
 基线 10e4ad1。使用临时 HOME 和模拟 Codex 复现同一目录的空会话关闭与新建重叠时报 session already active or starting。远端普通 native 启动沿用分支会话和终端的实例号生成方式，不改本地默认会话、协议、停用流程或历史排重。tests/bridge_native_start.rs 覆盖无输入关闭重建、旧关闭请求迟到、重复恢复同一对话和最终清理。

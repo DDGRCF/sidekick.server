@@ -1,4 +1,5 @@
 //! 工作区工具。目录逐段以 NOFOLLOW 打开，写入先生成计划，审批后复核源文件再同目录替换。
+pub(super) mod skills;
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde_json::{Value, json};
 use std::{
@@ -106,9 +107,16 @@ fn source(parent: &File, name: &str) -> Result<Option<Source>> {
     }))
 }
 
-pub(super) fn read(root: &str, path: &str, offset: usize) -> Result<Value> {
+fn read_text(root: &str, path: &str) -> Result<String> {
     let (dir, name) = parent(root, path)?;
-    let data = source(&dir, name)?.ok_or("file not found")?.text;
+    Ok(source(&dir, name)?.ok_or("file not found")?.text)
+}
+
+pub(super) fn read(root: &str, path: &str, offset: usize) -> Result<Value> {
+    text_page(&read_text(root, path)?, offset)
+}
+
+fn text_page(data: &str, offset: usize) -> Result<Value> {
     let slice = data.get(offset..).ok_or("invalid byte offset")?;
     let end = slice.floor_char_boundary(8192.min(slice.len()));
     let next = offset + end;

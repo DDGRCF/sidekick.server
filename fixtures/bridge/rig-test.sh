@@ -5,6 +5,20 @@ set -eu
 read -r data
 case "$data" in
     *hidden-marker*|*outside.md*|*credentials.json*) exit 1;;
+    *synthetic-discovery*)
+        case "$data" in
+            *'"selected_skill":'*) exit 1;;
+            *'"available_skills":'*'second-page'*) echo '{"reply":"loaded both pages"}';;
+            *'"available_skills":'*'"next_offset":8192'*) echo '{"tool_call":{"name":"read_skill","skill":"sample","offset":8192}}';;
+            *'"available_skills":'*'"tool_call":{"name":"list_skills"'*) echo '{"tool_call":{"name":"read_skill","skill":"sample"}}';;
+            *'"available_skills":'*'sample description'*) echo '{"tool_call":{"name":"list_skills"}}';;
+            *) echo '{"reply":"no index"}';;
+        esac;;
+    *synthetic-skill*)
+        case "$data" in
+            *'"selected_skill":'*skill-body-marker*) echo '{"reply":"skill applied"}';;
+            *) echo '{"reply":"no skill"}';;
+        esac;;
     *'"operation":"compact"'*)
         case "$data" in
             *bad-summary*) echo '{"reply":"untrusted","tasks":[{"tool":"pi","instruction":"inspect"}]}' ;;

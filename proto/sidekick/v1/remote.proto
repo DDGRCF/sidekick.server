@@ -108,6 +108,12 @@ message RigRequest {
   string mode = 7; // auto or solo
   string tool_policy = 8; // read, review, edit. Empty keeps the legacy coordinator.
   string approval_id = 9; // One-shot token bound to the exact pending proposal and turn.
+  string skill = 10; // Optional project skill for this auto-mode send only.
+}
+
+message RigSkill {
+  string name = 1; // Directory under the current workspace's skills/.
+  string description = 2; // Short discovery hint, never the instructions.
 }
 
 message RigCall {
@@ -139,6 +145,7 @@ message RigResponse {
   string active_tool = 10; // Tool name only. Never a shell stream or raw result.
   string approval_id = 11;
   string approval_preview = 12; // Visible only while the proposal is pending.
+  repeated RigSkill skills = 13; // Available on idle state snapshots.
 }
 
 // Sent by both sides right after the encrypted channel is established.

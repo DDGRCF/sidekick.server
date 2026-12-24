@@ -450,6 +450,141 @@ fn phone_gate_and_policy() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn project_skill_is_scoped_to_one_auto_turn() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let dir = fake.root.join("skills");
+    std::fs::create_dir_all(dir.join("example"))?;
+    std::fs::create_dir_all(dir.join("missing"))?;
+    std::fs::create_dir_all(dir.join("linked"))?;
+    std::fs::create_dir_all(dir.join("invalid"))?;
+    std::fs::write(dir.join("invalid/SKILL.md"), [0xff])?;
+    let path = dir.join("example/SKILL.md");
+    std::fs::write(
+        &path,
+        "---\nname: example\ndescription: '核对示例'\n---\nskill-body-marker",
+    )?;
+    std::os::unix::fs::symlink(&path, dir.join("linked/SKILL.md"))?;
+    std::os::unix::fs::symlink(dir.join("example"), dir.join("alias"))?;
+    let cwd = fake.root.to_string_lossy().into_owned();
+    let backend: Arc<dyn LocalBackend> = fake;
+    let manager = Manager::default();
+    let state = || {
+        manager.handle(
+            &backend,
+            RigRequest {
+                cwd: cwd.clone(),
+                action: "state".into(),
+                ..Default::default()
+            },
+        )
+    };
+    let idle = state()?;
+    assert_eq!(idle.skills.len(), 1);
+    assert_eq!(idle.skills[0].name, "example");
+    assert_eq!(idle.skills[0].description, "核对示例");
+    let mut req = RigRequest {
+        cwd: cwd.clone(),
+        action: "send".into(),
+        mode: "auto".into(),
+        tool_policy: "read".into(),
+        turn_id: "skill-123".into(),
+        text: "synthetic-skill".into(),
+        ..Default::default()
+    };
+    for bad in ["../example", "alias", "linked", "missing", "invalid"] {
+        req.skill = bad.into();
+        assert!(manager.handle(&backend, req.clone()).is_err());
+    }
+    req.skill = "example".into();
+    req.mode = "solo".into();
+    assert!(manager.handle(&backend, req.clone()).is_err());
+    req.mode = "auto".into();
+    req.tool_policy.clear();
+    assert!(manager.handle(&backend, req.clone()).is_err());
+    req.tool_policy = "read".into();
+    assert!(state()?.lines.is_empty());
+    manager.handle(&backend, req.clone())?;
+    let result = until(state, |d| d.phase == "idle")?;
+    assert_eq!(result.lines.last().ok_or("no reply")?.text, "skill applied");
+    assert_eq!(
+        result
+            .lines
+            .iter()
+            .filter(|l| l.role == "tool" && l.text == "read_skill")
+            .count(),
+        1
+    );
+    assert!(
+        !result
+            .lines
+            .iter()
+            .any(|l| l.text.contains("skill-body-marker"))
+    );
+    std::fs::remove_file(path)?;
+    manager.handle(&backend, req.clone())?;
+    req.turn_id = "skill-456".into();
+    assert!(manager.handle(&backend, req.clone()).is_err());
+    req.skill.clear();
+    manager.handle(&backend, req)?;
+    let next = until(state, |d| d.phase == "idle")?;
+    assert!(next.skills.is_empty());
+    assert_eq!(next.lines.last().ok_or("no reply")?.text, "no skill");
+    Ok(())
+}
+
+#[test]
+fn auto_skills_load_pages_only_on_demand() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let dir = fake.root.join("skills/sample");
+    std::fs::create_dir_all(&dir)?;
+    let mut doc = String::from("---\ndescription: sample description\n---\n");
+    doc.push_str(&"x".repeat(8192 - doc.len()));
+    doc.push_str("second-page");
+    std::fs::write(dir.join("SKILL.md"), doc)?;
+    let cwd = fake.root.to_string_lossy().into_owned();
+    let backend: Arc<dyn LocalBackend> = fake;
+    let manager = Manager::default();
+    let state = || {
+        manager.handle(
+            &backend,
+            RigRequest {
+                cwd: cwd.clone(),
+                action: "state".into(),
+                ..Default::default()
+            },
+        )
+    };
+    for (mode, expected) in [("solo", "no index"), ("auto", "loaded both pages")] {
+        manager.handle(
+            &backend,
+            RigRequest {
+                cwd: cwd.clone(),
+                action: "send".into(),
+                mode: mode.into(),
+                tool_policy: "read".into(),
+                turn_id: format!("discovery-{mode}"),
+                text: "synthetic-discovery".into(),
+                ..Default::default()
+            },
+        )?;
+        let result = until(state, |d| d.phase == "idle")?;
+        assert_eq!(result.lines.last().ok_or("no reply")?.text, expected);
+        let trace: Vec<_> = result
+            .lines
+            .iter()
+            .filter(|l| l.role == "tool")
+            .map(|l| l.text.as_str())
+            .collect();
+        if mode == "solo" {
+            assert!(trace.is_empty());
+        } else {
+            assert_eq!(trace, ["list_skills", "read_skill", "read_skill"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn parallel_reads_keep_order_and_never_mutate() -> Result<(), Box<dyn std::error::Error>> {
     let fake = setup()?;
     let cwd = fake.root.to_string_lossy().into_owned();
