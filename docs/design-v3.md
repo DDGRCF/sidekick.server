@@ -22,7 +22,7 @@ Shell 和固定 Git 命令、已配置的 MCP stdio 服务及对已有 Agent 的
 
 `context.rs` 在内存中按轮次记录公开对话，移植 `rig-memory` 的 Token 估计、预算判断和切分算法。默认窗口 32768，四分之一预留，按 UTF-8 字节数额外修正多字节文本估计。完整轮次和工具请求及响应各自作为不可拆的切分单元，当前轮次受到保护。对话摘要与本次决策的工具摘要独立。超出预算或累计超过 16 轮时生成增量摘要，持续取消最多保留 32 轮。摘要结果只接受纯文本回复，不能派工或批准操作。若单项观察超过模型预算，在推理输入里用带截断标识的预览代替。摘要和反思均在释放目录锁后调用现有模型，控制版本和追加指令序号用于中断过期推理。
 
-`memory.rs` 按工作区加载和原子保存 [docklet-hindsight](../crates/hindsight/README.md) 的 MemoryBank，在同一层保留旧版 transfers 字段。`hindsight.rs` 负责通过 Rig 调用反思模型。旧文件中的移交标识用于初始化独立台账。旧版缺少 stamps 的记录视作确认时间未知的事实。原文件损坏时不覆盖它。每个目录最多 64 条确认记录，加载、写入和忘记时从原文重建内存索引，磁盘只保留原有记忆格式。
+`memory.rs` 按工作区加载和原子保存 [docklet-hindsight](../crates/hindsight/README.md) 的 MemoryBank，在同一层保留旧版 transfers 字段。`hindsight.rs` 负责通过 Rig 调用反思模型。旧文件中的移交标识用于初始化独立台账。旧版缺少 stamps 的记录视作确认时间未知的事实。原文件损坏时不覆盖它。每个目录最多 64 条确认记录，加载、写入和忘记时从原文重建内存索引，归纳在原有 stamps 中增加可选的 source_fact_ids，普通记录保持旧格式。
 
 `crates/hindsight/src/index.rs` 按 Hindsight 1.4.1 的 RRF 模式融合 384 维 BGE 稠密向量、BM25、实体图和可选时间候选，最多返回 8 条。实体图按中英文规则提取关系，以共享实体在记录间广度优先扩展两跳，跳过关联超过 8 条的中间实体。路径只作为线索，保留实体和经过的原始证据。检索无需模型服务。reflect_memory 将证据交给 Rig 模型核对，推理限时 15 秒，失败回退原证据，不自动持久化反思结论。
 
@@ -30,7 +30,7 @@ Shell 和固定 Git 命令、已配置的 MCP stdio 服务及对已有 Agent 的
 
 首次用到时惰性计算当前目录中通过范围筛选的向量。修改记忆时只复用同一目录中完全相同的原文。当前轮次在房间锁内取得快照，锁外执行推理，返回时检查 epoch，规划与反思同时检查追加指令版本。计算中的单句不抢占，停止或变化后丢弃失效结果。
 
-`ranking.rs` 按语义、关键词、图谱、时间的顺序，给每路第 r 名加上 1/(60+r)，r 从 1 开始。同分按首次出现顺序保留。无时间约束时不添加时间路。合并后最多取 300 个候选，按上游 `reranking="rrf"` 先从名次映射到 1.0 至 0.1，再乘以新旧程度和时间接近度的修正系数。线性衰减窗口 365 天，缺失信号中性。保留本地词法和图谱候选的生成方式，去掉精确短语、标识符和路径长度的额外融合加分。
+`ranking.rs` 按语义、关键词、图谱、时间的顺序，给每路第 r 名加上 1/(60+r)，r 从 1 开始。同分按首次出现顺序保留。无时间约束时不添加时间路。合并后最多取 300 个候选，按上游 `reranking="rrf"` 先从名次映射到 1.0 至 0.1，再乘以新旧程度、时间接近度和归纳来源数量的修正系数。线性衰减窗口 365 天，缺失信号中性。保留本地词法和图谱候选的生成方式，去掉精确短语、标识符和路径长度的额外融合加分。
 
 `coverage.rs` 为显式时间窗按类型分别选择时间入口，事件或确认时间在窗内且相似度至少 0.1 才参与。每类取相似度最高的 60 条，按时间分成 8 桶，逐层按相似度取最多 10 条。事件时间优先计算接近度。未命中时间路的事实仍可从其余路径返回。空文本配严格范围、仅凭明确日期检索保留本地行为。
 
@@ -40,6 +40,10 @@ recall_memory 和 reflect_memory 支持 Unix 秒范围 `[since, until)`，范围
 
 #### Rig 记忆工具的输入与输出
 
+`retention.rs` 将确认卡的来源和上下文压缩分开保存。自研库在相同决策版本和相同输入下复用一次检索视图，输入改变或工作区状态更新后重建。模型的最终回复可以同时携带 `facts`，每轮最多展示三张卡片。新格式的 world 必须来自本次用户消息的原句，experience 要求本轮有已完成的调用且没有移交，observation 要求本次视图中 2 到 8 条原始证据的不同编号。旧模型仍可返回单条 memory。卡片只在内存中存在，与手机手动添加共用逐条确认入口。
+
+确认时再次在本库核对归纳的来源，禁止归纳互相引用。忘记原文同时删除依赖它的归纳及相关候选，先原子保存成功再交换内存快照。来源校验仅能证实编号和范围，无法替用户判断归纳内容是否成立。
+
 按 [Recall](https://hindsight.ai/oss/developer/api/recall) 和 [Reflect](https://hindsight.ai/oss/developer/api/reflect) 文档对齐常用字段。手机仍用 `remember` 确认单条记忆，模型无法指定其他项目、批量写入或绕过确认。没有开放 Hindsight HTTP 服务。下例为模型提交给 Bridge 的工具请求。
 
 ```json
@@ -47,10 +51,10 @@ recall_memory 和 reflect_memory 支持 Unix 秒范围 `[since, until)`，范围
 ```
 
 - 返回对象中的 `results` 为有序数组。每条结果带 `id`、`text`、`type`、`entities`、`occurred_start`、`mentioned_at` 以及本地检索证据。编号取原文 SHA-256 的前 16 字节并做 URL 安全编码，只在对应项目中解释。未知日期、上下文、标签或元数据返回空值或空集合。
-- `types` 可选 `world` 和 `experience`，筛选同时约束图谱的中间证据。当前没有自动归纳的 `observation`，单查此类型返回空列表。只含标点或表情的查询返回空列表。
+- `types` 可选 `world`、`experience` 和 `observation`，筛选同时约束图谱的中间证据。归纳额外返回 `source_fact_ids` 与 `proof_count`。只含标点或表情的查询返回空列表。
 - `max_tokens` 默认 4096。按正文每 3 个 UTF-8 字节估算一个 Token。零预算返回空列表，正预算逐条跳过放不下的事实，仅当全部超限时保留完整首条。最多返回 8 条。路径等元数据另受工具上下文预算约束。
 - `query_timestamp` 为相对日期和时间排序提供基准。可传 ISO 日期或带时分秒的时间，支持 Z 和 ±HH:MM 偏移，无时区视为 UTC。时间精度为秒。`temporal_window` 的 start、end 含两端，用于额外召回和排序，保留其他途径命中的窗外事实。严格过滤使用 Docklet 的 since、until。
-- `reflect_memory` 接受 query、since、until 和 `include_facts`。返回 `text` 及兼容字段 `reflection`、`evidence`。要求来源时，模型须给出本次证据列表中从 1 开始的编号，Bridge 去重并从原文构造 `based_on.memories`。缺少必需引用、引用越界、模型失败或无证据时返回空 text，保留可用的 evidence。只进行一次有界模型推理。
+- `reflect_memory` 接受 query、since、until 和 `include_facts`。返回 `text` 及兼容字段 `reflection`、`evidence`。模型用 done.answer、answer_found、memory_ids、observation_ids 提交答案，也兼容旧的 reply、从 1 开始的 citations，Bridge 去重并从原文构造 `based_on.memories`。缺少必需引用、引用越界、模型失败或无证据时返回空 text，保留可用的 evidence。首轮可直接回答。允许在原时间范围内补查事实或归纳，或按归纳中的来源编号展开原文。最多 10 轮共享 15 秒，重复查询或无新增证据时下一轮只收答案。
 
 ## 连接、会话和内存
 

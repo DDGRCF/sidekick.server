@@ -23,6 +23,7 @@ mod graph;
 mod index;
 mod io;
 mod ranking;
+pub mod reflect;
 mod temporal;
 
 use bank::Stamp;

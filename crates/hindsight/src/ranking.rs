@@ -20,12 +20,13 @@ fn fuse(size: usize, arms: [&[usize]; 4]) -> Vec<(usize, f64)> {
 }
 
 // engine/search/reranking.py::apply_combined_scoring，reranking="rrf"。
-// 本地只有时间点，没有跨月区间或 observation 的 proof_count，后者的乘数为 1。
+// 本地只有时间点，没有跨月区间。普通事实的 proof_count 乘数为 1。
 fn passthrough(
     mut merged: Vec<(usize, f64)>,
     now: u64,
     at: impl Fn(usize) -> Option<u64>,
     proximity: &[Option<f64>],
+    stamps: &[super::Stamp],
 ) -> Vec<(usize, f64)> {
     merged.truncate(300); // DEFAULT_RERANKER_MAX_CANDIDATES
     let denom = merged.len().saturating_sub(1).max(1) as f64;
@@ -36,10 +37,18 @@ fn passthrough(
             (1.0 - days / 365.0).clamp(0.1, 1.0)
         });
         let temporal = proximity[*id].unwrap_or(0.5);
-        *score = base * (1.0 + 0.2 * (recency - 0.5)) * (1.0 + 0.2 * (temporal - 0.5));
+        let count = stamps.get(*id).map_or(0, |s| s.source_fact_ids.len());
+        let proof = proof_multiplier(count);
+        *score = base * (1.0 + 0.2 * (recency - 0.5)) * (1.0 + 0.2 * (temporal - 0.5)) * proof;
     }
     merged.sort_by(|a, b| b.1.total_cmp(&a.1));
     merged
+}
+
+// Hindsight 1.4.1 apply_combined_scoring，单条证据为中性，最多提升 5%。
+fn proof_multiplier(count: usize) -> f64 {
+    let norm = (0.5 + (count.max(1) as f64).ln() / 10.0).clamp(0.0, 1.0);
+    1.0 + 0.1 * (norm - 0.5)
 }
 
 pub(super) fn rank(
@@ -47,9 +56,10 @@ pub(super) fn rank(
     now: u64,
     at: impl Fn(usize) -> Option<u64>,
     proximity: &[Option<f64>],
+    stamps: &[super::Stamp],
 ) -> Vec<usize> {
     let merged = fuse(proximity.len(), arms);
-    passthrough(merged, now, at, proximity)
+    passthrough(merged, now, at, proximity, stamps)
         .into_iter()
         .map(|(id, _)| id)
         .collect()
@@ -83,6 +93,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn evidence_strength_matches_upstream() {
+        assert_eq!(proof_multiplier(0), 1.0);
+        assert_eq!(proof_multiplier(1), 1.0);
+        // 从 1.4.1 apply_combined_scoring 取得，中性日期、单候选、RRF 模式。
+        let expected = [
+            1.0069314718055995,
+            1.010986122886681,
+            1.013862943611199,
+            1.016094379124341,
+            1.0179175946922805,
+            1.0194591014905532,
+            1.0207944154167983,
+        ];
+        for (i, value) in expected.into_iter().enumerate() {
+            assert!((proof_multiplier(i + 2) - value).abs() < 1e-12);
+        }
+        assert_eq!(proof_multiplier(150), 1.05);
+    }
+    #[test]
     fn official_fusion_and_passthrough() -> Result<(), Box<dyn std::error::Error>> {
         // 官方函数直接输出。A 一年前发生，B 明天提及，C 时间未知，时间路补上 A 的接近度。
         let now = 100_000_000;
@@ -96,7 +125,7 @@ mod tests {
                 (2, 0.03252247488101534)
             ]
         );
-        let reranked = passthrough(merged, now, |i| dates[i], &[Some(1.0), None, None]);
+        let reranked = passthrough(merged, now, |i| dates[i], &[Some(1.0), None, None], &[]);
         assert_eq!(
             reranked,
             [
@@ -116,6 +145,7 @@ mod tests {
             now,
             |i| dates.get(i).copied().flatten(),
             &[None; 10],
+            &[],
         );
         assert_eq!(ranked, [1, 0, 2, 3, 4, 5, 6, 7, 8, 9]);
         Ok(())
@@ -124,13 +154,13 @@ mod tests {
     #[test]
     fn passthrough_limits_and_empty_inputs() -> Result<(), Box<dyn std::error::Error>> {
         let ids: Vec<_> = (0..301).collect();
-        let order = rank([&ids, &[], &[], &[]], 0, |_| None, &[None; 301]);
+        let order = rank([&ids, &[], &[], &[]], 0, |_| None, &[None; 301], &[]);
         assert_eq!(order, ids[..300]);
         assert_eq!(
-            passthrough(vec![(0, 1.0)], 0, |_| Some(DAY), &[None]),
+            passthrough(vec![(0, 1.0)], 0, |_| Some(DAY), &[None], &[]),
             [(0, 1.1)]
         );
-        assert!(rank([&[]; 4], 0, |_| None, &[]).is_empty());
+        assert!(rank([&[]; 4], 0, |_| None, &[], &[]).is_empty());
         assert!(within_budget(&[], 1, |_| 1).is_empty());
         assert_eq!(within_budget(&[0, 1, 2], 5, |id| [2, 4, 3][id]), [0, 2]);
         Ok(())

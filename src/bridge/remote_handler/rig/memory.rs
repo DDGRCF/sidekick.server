@@ -31,6 +31,9 @@ fn unavailable() -> LocalError {
 }
 
 impl Bank {
+    pub(super) fn memory(&self) -> &MemoryBank {
+        &self.memory
+    }
     pub(super) fn load(file: &Path) -> Result<Self, LocalError> {
         let mut data = Vec::new();
         match std::fs::File::open(file) {
@@ -73,6 +76,9 @@ impl Bank {
     pub(super) fn facts(&self) -> &[String] {
         self.memory.facts()
     }
+    pub(super) fn observe(&mut self, text: &str, ids: &[String]) -> Result<(), LocalError> {
+        self.memory.observe(text, ids).map_err(invalid)
+    }
     pub(super) fn edit(
         &mut self,
         action: &str,
@@ -84,17 +90,19 @@ impl Bank {
             "forget" => self.memory.forget(text),
             _ => return Err(LocalError::invalid("invalid memory action")),
         }
-        .map_err(|e| {
-            LocalError::invalid(match e {
-                MemoryError::Full => "Rig memory is full",
-                MemoryError::InvalidLength => "invalid memory length",
-                MemoryError::InvalidQuery => "invalid memory query",
-            })
-        })
+        .map_err(invalid)
     }
     pub(super) fn recall(&self, query: &str) -> Vec<&str> {
         self.memory.prompt(query)
     }
+}
+fn invalid(error: MemoryError) -> LocalError {
+    LocalError::invalid(match error {
+        MemoryError::Full => "Rig memory is full",
+        MemoryError::InvalidLength => "invalid memory length",
+        MemoryError::InvalidQuery => "invalid memory query",
+        MemoryError::InvalidSources => "invalid observation sources",
+    })
 }
 #[cfg(test)]
 mod tests {

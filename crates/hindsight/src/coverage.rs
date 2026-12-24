@@ -63,14 +63,18 @@ pub(super) fn entries(
 ) -> Vec<usize> {
     let (start, end) = window;
     let inside = |t| (start..=end).contains(&t);
-    let mut pools = [Vec::new(), Vec::new()];
+    let mut pools = [Vec::new(), Vec::new(), Vec::new()];
     for (id, &ok) in allowed.iter().enumerate() {
         let stamp = stamps.get(id);
         if ok
             && similarities[id] >= 0.1
             && (at(id).is_some_and(inside) || stamp.is_some_and(|s| s.at > 0 && inside(s.at)))
         {
-            let kind = usize::from(stamp.is_some_and(|s| s.experience));
+            let kind = if stamp.is_some_and(|s| !s.source_fact_ids.is_empty()) {
+                2
+            } else {
+                usize::from(stamp.is_some_and(|s| s.experience))
+            };
             pools[kind].push(id);
         }
     }
@@ -98,6 +102,7 @@ mod tests {
     fn temporal_entries_use_similarity_and_filters() -> Result<(), Box<dyn std::error::Error>> {
         let stamps = vec![
             Stamp {
+                source_fact_ids: Vec::new(),
                 at: 10,
                 experience: false
             };
@@ -117,6 +122,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn separate_temporal_pool_for_observations() {
+        let mut stamps = vec![Stamp::default(); 12];
+        stamps[10].experience = true;
+        stamps[11].source_fact_ids = vec!["a".into(), "b".into()];
+        let mut scores = [None; 12];
+        let ids = entries(
+            (1, 1),
+            &[true; 12],
+            &stamps,
+            &[0.5; 12],
+            |_| Some(1),
+            &mut scores,
+        );
+        assert_eq!(ids.len(), 12);
+    }
     #[test]
     fn official_coverage_and_proximity() -> Result<(), Box<dyn std::error::Error>> {
         let days = [0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8];

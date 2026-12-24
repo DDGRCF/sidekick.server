@@ -7,6 +7,7 @@ mod hindsight;
 mod mcp;
 mod memory;
 mod model;
+mod retention;
 mod runtime;
 mod tools;
 mod workspace;
@@ -30,6 +31,7 @@ struct Room {
     data: RigResponse,
     file: PathBuf,
     bank: Bank,
+    pending: retention::Pending,
     state: agent_state::AgentState,
     context: context::WorkingMemory,
 }
@@ -72,12 +74,7 @@ impl Room {
                 return;
             }
             self.data.lines.retain(|line| line.turn_id != oldest);
-            self.context.experiences.retain(|text| {
-                self.data
-                    .lines
-                    .iter()
-                    .any(|l| l.role == "memory_candidate" && &l.text == text)
-            });
+            self.pending.retain_visible(&self.data.lines);
         }
     }
     fn snapshot(&self) -> RigResponse {
@@ -127,12 +124,10 @@ impl Room {
                 "Answer the user or delegate up to three independent tasks to the available tools. Use @name to choose a requested tool. Each gets a fresh session. No recursive delegation, no additional permissions. Return {\"reply\":\"...\",\"tasks\":[{\"tool\":\"name\",\"instruction\":\"...\"}]}. Use [] when no action is needed."
             }
         };
-        let preference = if operation == "reflect" {
-            "Optional memory: propose one verified, reusable project lesson from completed work. Exclude secrets, raw outputs, one-off task details and transferred work. Only the user may confirm it."
-        } else if operation == "plan" {
-            "Optional field memory: one durable project preference explicitly stated by the last user. Omit for one-off requests, sensitive data, secrets or inferred details. This is only a proposal for user review."
-        } else {
+        let preference = if operation == "suggest" {
             ""
+        } else {
+            retention::CONTRACT
         };
         json!({
             "operation": operation, "contract": contract, "preference": preference,
@@ -189,15 +184,7 @@ impl Room {
                 if self.data.phase != "idle" {
                     return Err(failed());
                 }
-                let mut next = self.bank.clone();
-                let experience = self.context.experiences.contains(req.text.trim());
-                next.edit(&req.action, &req.text, experience)?;
-                next.save(&self.file)?;
-                self.bank = next;
-                self.context.experiences.remove(req.text.trim());
-                self.data
-                    .lines
-                    .retain(|l| l.role != "memory_candidate" || l.text != req.text.trim());
+                self.edit_memory(&req.action, &req.text)?;
             }
             _ => return Err(LocalError::invalid("unknown Rig action")),
         }
@@ -242,6 +229,7 @@ impl Manager {
         let room = Arc::new(Mutex::new(Room {
             file,
             bank,
+            pending: Default::default(),
             state: agent_state::AgentState {
                 transfers,
                 ..Default::default()
@@ -276,6 +264,7 @@ impl Manager {
                 }
                 r.data.lines.clear();
                 r.context = Default::default();
+                r.pending = Default::default();
                 r.state.calls.clear();
                 r.data.notice.clear();
                 r.data.turn_id.clear();
@@ -387,6 +376,13 @@ struct Worker {
     bin: String,
     dir: String,
 }
+struct Decision {
+    answer: model::Answer,
+    proposals: Vec<(String, retention::Origin)>,
+    epoch: u64,
+    guidance: u8,
+}
+
 impl Worker {
     fn fail(&self) {
         let mut r = lock(&self.room);
@@ -405,12 +401,7 @@ impl Worker {
         r.state.epoch += 1;
     }
     // 每次决策单独分配工具编号和上下文。移交使 epoch 失效，整段在途观察随之作废。
-    fn decide(
-        &self,
-        solo: bool,
-        remaining: usize,
-        reads: &mut usize,
-    ) -> Option<(model::Answer, u64, u8)> {
+    fn decide(&self, solo: bool, remaining: usize, reads: &mut usize) -> Option<Decision> {
         let mut deadline = Instant::now() + Duration::from_secs(90);
         let operation = if remaining == 3 { "plan" } else { "reflect" };
         let policy = lock(&self.room).data.tool_policy.clone();
@@ -428,6 +419,7 @@ impl Worker {
                 (room.state.epoch, tools::Catalog::new(&room))
             };
             let mut results = context::Observations::default();
+            let mut cached: Option<retention::View> = None;
             loop {
                 let (mut input, guidance, (bank, query)) = {
                     let room = lock(&self.room);
@@ -440,7 +432,11 @@ impl Worker {
                         room.recall_snapshot(),
                     )
                 };
-                input["remembered"] = json!(bank.recall(&query));
+                if cached.as_ref().is_some_and(|view| !view.matches(&query)) {
+                    cached = None;
+                }
+                let view = cached.get_or_insert_with(|| retention::View::new(&bank, query));
+                view.attach(&mut input);
                 {
                     let r = lock(&self.room);
                     if r.state.epoch != epoch {
@@ -489,7 +485,13 @@ impl Worker {
                     if answer.reply.trim().is_empty() || answer.tasks.len() > available {
                         return None;
                     }
-                    return Some((answer, epoch, guidance));
+                    let proposals = view.proposals(&answer, operation == "reflect");
+                    return Some(Decision {
+                        answer,
+                        epoch,
+                        guidance,
+                        proposals,
+                    });
                 };
                 if solo || *reads == 0 {
                     return None;
@@ -553,7 +555,13 @@ impl Worker {
         };
         let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
-            let Some((answer, epoch, guidance)) = self.decide(solo, remaining, &mut reads) else {
+            let Some(Decision {
+                answer,
+                epoch,
+                guidance,
+                proposals,
+            }) = self.decide(solo, remaining, &mut reads)
+            else {
                 return self.fail();
             };
             {
@@ -569,21 +577,7 @@ impl Worker {
                     return self.fail();
                 }
                 r.line("assistant", answer.reply);
-                let fact = answer.memory.trim();
-                if !fact.is_empty()
-                    && fact.len() <= 768
-                    && !r.bank.facts().iter().any(|f| f == fact)
-                    && !r
-                        .data
-                        .lines
-                        .iter()
-                        .any(|l| l.role == "memory_candidate" && l.text == fact)
-                {
-                    if remaining != 3 {
-                        r.context.experiences.insert(fact.to_owned());
-                    }
-                    r.line("memory_candidate", fact.to_owned());
-                }
+                r.propose(proposals);
                 r.state.epoch += 1;
                 if answer.tasks.is_empty() {
                     r.data.phase = "idle".into();

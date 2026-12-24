@@ -1,5 +1,15 @@
 # 进度与交接
 
+## 2026-12-24　自研长期记忆的归纳、反思和 Rig 适配
+
+基线 de048e4。按用户最终选择继续使用 docklet-hindsight。试接 Rustsight 0.1.2 时锁解析会把 libsqlite3-sys 从 0.35.0 降至 0.30.1，验证可适配后已完全撤回该分支方案。当前清单、锁、模型文件与构建入口均未改变。切换前自研包在本机另存为独立备份，单独的受限 make rig-eval 通过 17 项，Bridge 不依赖备份路径。
+
+先加入来源和删除的测试，发现旧库缺少 observe，见 /tmp/docklet-rustsight.YXalyJpl/obsRed.log。加入确认归纳、来源约束、联动遗忘和官方 proof_count_boost 后首轮 19 项通过。接入只读反思与 Rig 适配后 22 项通过。后续增加从已见归纳展开原始证据和时间候选分池。反思复用现有 Rig 模型，新候选沿用手机确认卡，未改协议。有效性和边界见[验证手册](verification.md)和[上游对应关系](tech-stack.md)。
+
+复核同一 1.4.1 wheel 的 SHA-256，在临时目录对原始 apply_combined_scoring 和 _parse_tool_int_arg 分别计算证据强度及检索预算边界。见 proof.log、budgets.log。原始记录语料的 `./scripts/rig-eval --json` 用时约 185 秒，三档召回 12、12、10 题，SciFact 首位 36/50、Recall@5 为 0.894，完整报告与 de048e4 逐字节一致。此回放不含归纳，不能代表多轮回答质量。未重跑实时官方服务、在线生成模型、移动端打包或真实对话。
+
+最终 `./scripts/update bridge --build-only` 通过，工作区 834 项（其中独立库 24 项及两个示例）、隔离容器 822 项通过，发布构建及启动检查成功。文档阶段 cgroup 峰值 1,610,612,736 字节，触及现有 1.5 GiB 上限但未失败，未调整限制。最后复核 make fmt、make lint 和主仓 `./scripts/check` 通过。详见同一临时目录 full.log 和 post.log。没有安装、部署、推送或发布。后续优先用固定的中英文冲突、跨时间和多跳样本比较引用正确率和延迟，仍以同输入对照上游函数为准。
+
 ## 2026-12-24　拆出 docklet-hindsight
 
 基线 be09896。独立的 [Rust 记忆库](../crates/hindsight/README.md) 持有事实、时间类型、检索索引、反思引用校验和评测。Bridge 只负责按工作区加载和保存、权限控制、工具调用及请求生成模型。记忆 JSON 不需要迁移。主仓 Linux、macOS 和测试脚本按新路径获取模型，模型权重不随 Git 分发。未更改上游模型修订、排序参数、题库、评分规则或协议。

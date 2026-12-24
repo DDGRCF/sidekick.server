@@ -1,5 +1,17 @@
 # Rust 后端技术栈
 
+## 2026-12-24　Rig 的本地归纳和多轮反思
+
+继续维护自研的 docklet-hindsight。对照下文所列 [Hindsight 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 发布包，版本和摘要不变。没有新增依赖、服务、后台队列或模型权重。引入其他项目之前先检查存储依赖、模型和端到端结果，本次未引入第三方重写版。
+
+| 实现 | 官方依据 | Docklet 适配 |
+|---|---|---|
+| retention.rs 和 bank.rs | engine/retain/fact_extraction.py 的 world、experience，engine/consolidation/consolidator.py 的 source_fact_ids | 和主回答一并提取，沿用手机确认卡片，最多三条候选。归纳只引用本次可见的 2 到 8 条原始证据，无后台合并与自动改写 |
+| ranking.rs 和 coverage.rs | engine/search/reranking.py 的 apply_combined_scoring，engine/memories/pg/recall.py 的按类型选取时间入口 | 沿用 RRF 模式。归纳的 proof_count 为去重后的已确认来源数，归纳单独进入时间候选池。普通记录的证据系数为 1 |
+| reflect.rs | engine/reflect/agent.py 的迭代上限、工具预算和结束规则，tools_schema.py 的 recall、search_observations、expand、done | 首轮已有检索结果，答复有效即结束。只展开已见归纳关联的已确认来源。每次反思总限时 15 秒，模型展示的证据总计最多 32 KiB。未实现独立模型路由、文档块、心智模型或页面 |
+
+上游证据系数为 `1 + 0.1 × (clamp(0.5 + ln(n) / 10, 0, 1) - 0.5)`。无来源时中性，最大 1.05。原样运行上游函数取得参考值，测试覆盖本地允许的所有来源数及中性和封顶情况。未根据评测成绩更改权重。旧版的交叉编码器、区间事实和后台归纳限制仍适用。
+
 ## 2026-12-24　独立的 docklet-hindsight
 
 [记忆库](../crates/hindsight/README.md) 是独立 Cargo 工作区成员。sidekick-core 单向依赖该库。分词、权重解析和矩阵计算只由库直接依赖，库不依赖 RPC、Tokio、会话或生成模型。原有 serde、serde_json、regex、base64 与 sha2 改用工作区统一版本。沿用下文列出的依赖审查与资源边界，锁文件仅增加本地包并调整依赖归属。开发构建保留记忆库和数值计算的优化设置，避免逐句推理在调试配置下占用过多时间。

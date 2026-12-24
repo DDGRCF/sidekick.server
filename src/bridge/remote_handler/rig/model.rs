@@ -11,6 +11,7 @@ pub(super) struct Answer {
     pub(super) tool_call: Option<super::tools::Query>,
     pub(super) reply: String,
     pub(super) memory: String,
+    pub(super) facts: Vec<serde_json::Value>,
     pub(super) tasks: Vec<Task>,
     pub(super) suggestions: Vec<String>,
 }
@@ -35,6 +36,7 @@ fn parse(raw: &str) -> Option<Answer> {
         && (!answer.tasks.is_empty()
             || !answer.reply.is_empty()
             || !answer.memory.is_empty()
+            || !answer.facts.is_empty()
             || !answer.suggestions.is_empty())
     {
         return None;
@@ -58,31 +60,16 @@ pub(super) fn infer(
     parse(&run(bin, dir, input, timeout, cancelled)?)
 }
 
-// 反思仅接收答案和证据编号，不能返回工具、记忆或派工。
+// 反思单独解析，原始 JSON 只交给同库的受限状态机，不走 Rig 的项目工具调度。
 pub(super) fn reflect(
     bin: &str,
     dir: &str,
     input: &serde_json::Value,
+    timeout: Duration,
     cancelled: impl Fn() -> bool,
-) -> Option<(String, Vec<usize>)> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Reply {
-        reply: String,
-        #[serde(default)]
-        citations: Vec<usize>,
-    }
-    let raw = run(
-        bin,
-        dir,
-        &input.to_string(),
-        Duration::from_secs(15),
-        cancelled,
-    )?;
-    let response: Reply = serde_json::from_str(unfence(&raw)).ok()?;
-    let text = response.reply.trim();
-    (!text.is_empty() && text.len() <= 4096 && response.citations.len() <= 8)
-        .then(|| (text.to_owned(), response.citations))
+) -> Option<String> {
+    let raw = run(bin, dir, &input.to_string(), timeout, cancelled)?;
+    Some(unfence(&raw).to_owned())
 }
 
 fn run(
@@ -142,6 +129,7 @@ pub(super) fn auxiliary(
         && answer.tasks.is_empty()
         && answer.suggestions.is_empty()
         && answer.memory.is_empty()
+        && answer.facts.is_empty()
         && !text.is_empty()
         && text.len() <= 4096)
         .then(|| text.into())
@@ -155,6 +143,7 @@ mod tests {
         assert!(parse(r#"{"tool_call":{"name":"read","path":"src/lib.rs"}}"#).is_some());
         assert!(parse(r#"{"tool_call":{"name":"edit","path":"a","old":"x","new":"y"}}"#).is_some());
         assert!(parse(r#"{"tool_call":{"name":"read_conversation","agent":0}}"#).is_some());
+        assert!(parse(r#"{"tool_call":{"name":"list_agents"},"facts":[{}]}"#).is_none());
         assert!(parse(r#"{"tool_call":{"name":"read_artifact","path":"/etc/passwd"}}"#).is_none());
         assert!(parse(r#"{"tool_call":{"name":"list_agents"},"reply":"done"}"#).is_none());
     }

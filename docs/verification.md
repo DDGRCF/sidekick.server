@@ -2,6 +2,10 @@
 
 ## Rig 工具循环
 
+`make rig-eval` 检查原始记录和归纳的筛选、归纳来源完整性、遗忘级联、按类型划分的时间候选、证据加分，以及同一快照上的反思循环。固定合成输入先查单日事实，再让模型搜索归纳、回查原文，最终只回填本轮所见的编号。另测跨时间范围、重复查询、指令夹带、伪造编号和取消。反思用例的模型是回调，未访问真实模型服务。
+
+`make verify` 覆盖假 CLI 和 Bridge。retention_review_and_forgetting_survive_reconnect 用两个已确认来源提出一个偏好和一个归纳，同时拒绝虚假来源。逐条确认、从磁盘重读、遗忘其中一条来源，核对另一个来源和独立偏好仍在。proposed_memories_are_bound_to_visible_sources_and_turn 验证未完成的任务或已移交的工作不产生经验，删除来源也取消待确认的归纳。
+
 `make verify` 另测库文档示例和 Bridge 存储适配。bridge_snapshot_keeps_legacy_keys 要求 facts、stamps 和 transfers 保持旧格式，拒绝缺少事实列表或含空事实的文件。snapshot_and_limits 验证无 stamps 的旧快照、容量、重复更新和克隆后遗忘。
 
 单独运行 `make rig-eval` 可验证 [docklet-hindsight](../crates/hindsight/README.md) 库，包含 1.4.1 排序和裁剪回归。固定输入来自同版发布包的函数调用。用 A、B 表示语义候选，B、C 表示关键词候选，图谱只命中 C，时间只命中 A。A 已过去 365 天且时间接近度为 1，B 提及时间为明天，C 无日期。融合后 A 先于同分的 B、C，直通重排后分数约为 1.012、0.605、0.1。另测同分稳定性、跨名次重排、300 条截断、单候选、空候选以及时间分桶。成本为 10、2、3，预算 5 应选后两条，预算 1 应仅选首条。这里固定成本，实际分词差异单独记录。

@@ -11,7 +11,17 @@ case "$data" in
             *prior-note*) echo '{"reply":"updated note"}' ;;
             *) echo '{"reply":"synthetic summary"}' ;;
         esac;;
-    *'"operation":"reflect_memory"'*) echo '{"reply":"grounded in synthetic evidence","citations":[1]}';;
+    *'"operation":"reflect_memory"'*)
+        case "$data" in
+            *synthetic-recheck*'"searches":[]'*) echo '{"tool_call":{"name":"recall","query":"Atlas"}}';;
+            *synthetic-recheck*'"name":"recall","query":"Atlas"'*) echo '{"reply":"checked via memory loop","citations":[1]}';;
+            *) echo '{"reply":"grounded in synthetic evidence","citations":[1]}';;
+        esac;;
+    *synthetic-retain*'"operation":"plan"'*)
+        # 复用本次视图返回的两个合成事实编号，避免在测试中预置引用。
+        ids=${data#*'"memory_source_ids":['}
+        ids=${ids%%]*}
+        printf '{"reply":"review","facts":[{"fact_type":"world","text":"prefer Rust"},{"fact_type":"observation","text":"Orion uses Atlas CI","source_fact_ids":[%s]},{"fact_type":"observation","text":"invented","source_fact_ids":["missing","foreign"]}]}\n' "$ids";;
     *synthetic-guidance*) echo '{"reply":"redirected"}';;
     *synthetic-write*|*synthetic-command*)
         case "$data" in

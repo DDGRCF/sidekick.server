@@ -706,7 +706,7 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
         text: "Rust builds".into(),
         ..Default::default()
     };
-    lock(&room).context.experiences.insert(req.text.clone());
+    lock(&room).pending.add_experience(req.text.clone());
     manager.handle(&backend, req.clone())?;
     let loaded = Bank::load(&path)?;
     assert_eq!(loaded.transfers(), ["old"]);
@@ -819,7 +819,7 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
         ("2025-03-12 Orion uses Cygnus", false),
     ] {
         if experience {
-            lock(&room).context.experiences.insert(text.into());
+            lock(&room).pending.add_experience(text.into());
         }
         manager.handle(
             &worker.backend,
@@ -906,6 +906,10 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(reflection["based_on"]["memories"], json!([rows[0]]));
     assert_eq!(reflection["text"], "grounded in synthetic evidence");
     assert_eq!(reflection["evidence"], result["results"]);
+    let follow = run(
+        json!({"name":"reflect_memory","query":"Orion synthetic-recheck","include_facts":true}),
+    )?;
+    assert_eq!(follow["text"], "checked via memory loop");
     let missing = run(json!({"name":"reflect_memory","query":"🌑","include_facts":true}))?;
     assert_eq!(missing["text"], "");
     assert_eq!(missing["based_on"]["memories"], json!([]));
@@ -924,5 +928,99 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
         .ok_or("missing results after forget")?;
     assert_eq!(remaining.len(), 2);
     assert!(remaining.iter().all(|row| row["id"] != rows[0]["id"]));
+    Ok(())
+}
+
+#[test]
+fn retention_review_and_forgetting_survive_reconnect() -> Result<(), Box<dyn std::error::Error>> {
+    let backend: Arc<dyn LocalBackend> = setup()?;
+    let (dir, _) = backend.rig_config().ok_or("no config")?;
+    let manager = Manager::default();
+    let act = |action: &str, text: &str| {
+        manager.handle(
+            &backend,
+            RigRequest {
+                action: action.into(),
+                text: text.into(),
+                turn_id: "retain-01".into(),
+                cwd: "test".into(),
+                mode: "auto".into(),
+                ..Default::default()
+            },
+        )
+    };
+    act("remember", "Orion uses Atlas")?;
+    act("remember", "Atlas provides CI")?;
+    act("send", "synthetic-retain Orion Atlas prefer Rust")?;
+    let state = until(|| act("state", ""), |r| r.phase == "idle")?;
+    assert_eq!(state.memories, ["Orion uses Atlas", "Atlas provides CI"]);
+    assert_eq!(
+        state
+            .lines
+            .iter()
+            .filter(|l| l.role == "memory_candidate")
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>(),
+        ["prefer Rust", "Orion uses Atlas CI"]
+    );
+    let file = memory::path(&dir, "test");
+    let obs = hindsight::Recall::observations("Orion");
+    assert!(Bank::load(&file)?.query(&obs)?.is_empty());
+    act("remember", "Orion uses Atlas CI")?;
+    let stored = Bank::load(&file)?;
+    let rows = stored.query(&obs)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "Orion uses Atlas CI");
+    assert_eq!(rows[0]["proof_count"], 2);
+    assert_eq!(stored.memory().source_id("Orion uses Atlas CI"), None);
+    act("remember", "prefer Rust")?;
+    assert_eq!(
+        act("forget", "Atlas provides CI")?.memories,
+        ["Orion uses Atlas", "prefer Rust"]
+    );
+    assert!(Bank::load(&file)?.query(&obs)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn proposed_memories_are_bound_to_visible_sources_and_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    let backend: Arc<dyn LocalBackend> = setup()?;
+    let (dir, _) = backend.rig_config().ok_or("no config")?;
+    let manager = Manager::default();
+    let room = manager.room("test", &dir, backend.as_ref())?;
+    let mut r = lock(&room);
+    r.data.turn_id = "test-turn".into();
+    r.edit_memory("remember", "Orion uses Atlas")?;
+    r.edit_memory("remember", "Atlas has CI")?;
+    let view = retention::View::new(&r.bank, "Orion Atlas".to_owned());
+    let mut input = json!({});
+    view.attach(&mut input);
+    let ids = &input["memory_source_ids"];
+    let answer = serde_json::from_value(json!({"reply":"ok","facts":[
+        {"fact_type":"experience","text":"unverified"},
+        {"fact_type":"world","text":"invented"},
+        {"fact_type":"observation","text":"Orion uses CI","source_fact_ids":ids}
+    ]}))?;
+    r.propose(view.proposals(&answer, true));
+    assert_eq!(r.data.lines.len(), 1);
+    assert_eq!(r.data.lines[0].text, "Orion uses CI");
+    r.edit_memory("forget", "Atlas has CI")?;
+    assert!(r.data.lines.is_empty());
+    assert_eq!(r.bank.facts(), ["Orion uses Atlas"]);
+    r.state.record(RigCall {
+        turn_id: "test-turn".into(),
+        session_id: "one".into(),
+        status: "done".into(),
+        ..Default::default()
+    });
+    r.state.record(RigCall {
+        turn_id: "test-turn".into(),
+        session_id: "two".into(),
+        status: "independent".into(),
+        ..Default::default()
+    });
+    r.propose(vec![("transferred".into(), retention::Origin::Experience)]);
+    assert!(r.data.lines.is_empty());
     Ok(())
 }

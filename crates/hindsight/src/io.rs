@@ -38,6 +38,7 @@ pub(super) struct Search {
     pub(super) prefer: Option<(u64, u64)>,
     pub(super) anchor: Option<u64>,
     pub(super) tokens: Option<u64>,
+    pub(super) exclude_observation: bool,
     pub(super) exclude_world: bool,
     pub(super) exclude_experience: bool,
 }
@@ -54,6 +55,24 @@ impl Recall {
             query_timestamp: None,
             temporal_window: None,
         }
+    }
+    /// 只查已确认的归纳。长度与时间限制和普通查询相同。
+    pub fn observations(query: impl Into<String>) -> Self {
+        Self {
+            types: Some(vec![Kind::Observation]),
+            ..Self::new(query)
+        }
+    }
+    /// 只查原始事实与经验，不将归纳重复用作独立证据。
+    pub fn originals(query: impl Into<String>) -> Self {
+        Self {
+            types: Some(vec![Kind::World, Kind::Experience]),
+            ..Self::new(query)
+        }
+    }
+    pub(super) fn with_budget(mut self, max_tokens: u64) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
     }
     /// 替换严格时间范围，按 Unix 秒左闭右开。
     pub fn within(mut self, window: Window) -> Self {
@@ -88,6 +107,7 @@ impl Recall {
             search.prefer = Some((a, b));
         }
         if let Some(types) = &self.types {
+            search.exclude_observation = !types.iter().any(|t| matches!(t, Kind::Observation));
             search.exclude_world = !types.iter().any(|t| matches!(t, Kind::World));
             search.exclude_experience = !types.iter().any(|t| matches!(t, Kind::Experience));
         }
@@ -97,7 +117,9 @@ impl Recall {
 
 impl Search {
     pub(super) fn allows(self, stamp: Option<&Stamp>, time: Option<u64>) -> bool {
-        let excluded = if stamp.is_some_and(|s| s.experience) {
+        let excluded = if stamp.is_some_and(|s| !s.source_fact_ids.is_empty()) {
+            self.exclude_observation
+        } else if stamp.is_some_and(|s| s.experience) {
             self.exclude_experience
         } else {
             self.exclude_world

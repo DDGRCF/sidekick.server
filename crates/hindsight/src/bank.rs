@@ -15,6 +15,8 @@ const MAX_BYTES: usize = 768;
 pub(super) struct Stamp {
     pub(super) at: u64,
     pub(super) experience: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) source_fact_ids: Vec<String>,
 }
 
 /// 校验失败不会改动已保存的事实。
@@ -26,6 +28,8 @@ pub enum MemoryError {
     Full,
     /// 查询或时间范围无效。
     InvalidQuery,
+    /// 归纳引用缺失、重复或指向其他归纳。
+    InvalidSources,
 }
 
 impl fmt::Display for MemoryError {
@@ -33,6 +37,7 @@ impl fmt::Display for MemoryError {
         f.write_str(match self {
             Self::InvalidLength => "invalid memory length",
             Self::Full => "memory bank is full",
+            Self::InvalidSources => "invalid observation sources",
             Self::InvalidQuery => "invalid memory query",
         })
     }
@@ -46,7 +51,7 @@ struct Snapshot {
     stamps: Vec<Stamp>,
 }
 
-/// 单个授权范围内的记忆库。快照克隆共享只读索引，序列化仅包含原文与时间类型。
+/// 单个授权范围内的记忆库。快照克隆共享只读索引，序列化仅包含原文、时间、类型和归纳来源编号。
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(try_from = "Snapshot")]
 pub struct MemoryBank {
@@ -72,6 +77,22 @@ impl TryFrom<Snapshot> for MemoryBank {
         snapshot
             .stamps
             .resize_with(snapshot.facts.len(), Stamp::default);
+        let raw: std::collections::BTreeSet<_> = snapshot
+            .facts
+            .iter()
+            .zip(&snapshot.stamps)
+            .filter(|(_, s)| s.source_fact_ids.is_empty())
+            .map(|(text, _)| super::io::fact_id(text))
+            .collect();
+        for (text, stamp) in snapshot.facts.iter().zip(&snapshot.stamps) {
+            if !stamp.source_fact_ids.is_empty()
+                && (stamp.experience
+                    || raw.contains(&super::io::fact_id(text))
+                    || !valid_sources(&stamp.source_fact_ids, |id| raw.contains(id)))
+            {
+                return Err(MemoryError::InvalidSources);
+            }
+        }
         Ok(Self {
             index: Arc::new(Index::build(&snapshot.facts)),
             facts: snapshot.facts,
@@ -79,7 +100,66 @@ impl TryFrom<Snapshot> for MemoryBank {
         })
     }
 }
+fn valid_sources(ids: &[String], present: impl Fn(&str) -> bool) -> bool {
+    (2..=8).contains(&ids.len())
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(i, id)| !ids[..i].contains(id) && present(id))
+}
 impl MemoryBank {
+    /// 返回已确认事实或经验的稳定编号。归纳不能作为下一次归纳的原始证据。
+    pub fn source_id(&self, text: &str) -> Option<String> {
+        self.facts
+            .iter()
+            .zip(&self.stamps)
+            .find(|(t, _)| t.as_str() == text)
+            .filter(|(_, s)| s.source_fact_ids.is_empty())
+            .map(|_| super::io::fact_id(text))
+    }
+    /// 检查原始事实编号在此快照中是否仍有效。
+    pub fn contains_source(&self, id: &str) -> bool {
+        self.facts
+            .iter()
+            .zip(&self.stamps)
+            .any(|(t, s)| s.source_fact_ids.is_empty() && super::io::fact_id(t) == id)
+    }
+    // 本地只保存经用户确认的原文。归纳展开不触碰会话或工具正文，也不重新跑向量检索。
+    pub(super) fn originals_by_id(&self, ids: &[String], window: super::Window) -> Vec<Value> {
+        let mut rows = Vec::new();
+        for (text, s) in self.facts.iter().zip(&self.stamps) {
+            if !s.source_fact_ids.is_empty() {
+                continue;
+            }
+            let id = super::io::fact_id(text);
+            if !ids.contains(&id) {
+                continue;
+            }
+            let event = super::temporal::date(text);
+            let confirmed = (s.at != 0).then_some(s.at);
+            if window.includes(event.or(confirmed)) {
+                rows.push(
+                    serde_json::json!({"id":id,"type":if s.experience{"experience"}else{"world"},
+                    "text":text,"event_day_utc":event,"confirmed_at":confirmed}),
+                );
+            }
+        }
+        rows
+    }
+
+    /// 确认模型从本库 2 到 8 条原始证据归纳的新结论。删除来源也会删除结论。
+    ///
+    /// # Errors
+    /// 拒绝重复原文、未知或重复来源、嵌套归纳，以及超出正文和容量限制的输入。
+    pub fn observe(&mut self, text: &str, ids: &[String]) -> Result<(), MemoryError> {
+        if self.facts.iter().any(|v| v == text.trim())
+            || !valid_sources(ids, |id| self.contains_source(id))
+        {
+            return Err(MemoryError::InvalidSources);
+        }
+        self.confirm(text, false, ids.to_owned())
+    }
+
     /// 按确认先后返回所有事实的原文。
     pub fn facts(&self) -> &[String] {
         &self.facts
@@ -88,13 +168,36 @@ impl MemoryBank {
     /// 按当前 UTC 秒确认事实，experience 为真表示经验。重复原文更新类型与时间。
     ///
     /// # Errors
-    /// 去掉首尾空白后不足 1 或超过 768 字节，或第 65 条新记录会被拒绝。
+    /// 去掉首尾空白后不足 1 或超过 768 字节，第 65 条新记录或试图把归纳改成原始证据会被拒绝。
     pub fn remember(&mut self, text: &str, experience: bool) -> Result<(), MemoryError> {
+        if self
+            .facts
+            .iter()
+            .zip(&self.stamps)
+            .any(|(t, s)| t == text.trim() && !s.source_fact_ids.is_empty())
+        {
+            return Err(MemoryError::InvalidSources);
+        }
+        self.confirm(text, experience, Vec::new())
+    }
+    fn confirm(
+        &mut self,
+        text: &str,
+        experience: bool,
+        source_fact_ids: Vec<String>,
+    ) -> Result<(), MemoryError> {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.edit(text, Some(Stamp { at, experience }))
+        self.edit(
+            text,
+            Some(Stamp {
+                at,
+                experience,
+                source_fact_ids,
+            }),
+        )
     }
 
     /// 按完整正文移除记忆及对应索引。记录不存在时无副作用。
@@ -127,6 +230,14 @@ impl MemoryBank {
         if let Some(stamp) = stamp {
             self.facts.push(text.into());
             self.stamps.push(stamp);
+        } else {
+            let id = super::io::fact_id(text);
+            for i in (0..self.stamps.len()).rev() {
+                if self.stamps[i].source_fact_ids.contains(&id) {
+                    self.stamps.remove(i);
+                    self.facts.remove(i);
+                }
+            }
         }
         self.index = Arc::new(self.index.rebuild(&previous, &self.facts));
         Ok(())
@@ -172,6 +283,39 @@ mod tests {
             copy.recall(&Recall::new("")),
             Err(MemoryError::InvalidQuery)
         ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod observations {
+    use super::*;
+    #[test]
+    fn observation_requires_live_sources_and_forgets_with_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bank = MemoryBank::default();
+        bank.remember("Orion uses Atlas", false)?;
+        bank.remember("Atlas has CI", true)?;
+        let ids: Vec<_> = bank.facts().iter().map(|t| crate::io::fact_id(t)).collect();
+        let text = "Orion depends on CI through Atlas";
+        assert!(
+            bank.observe(text, &[ids[0].clone(), "fake".into()])
+                .is_err()
+        );
+        assert!(
+            bank.observe(text, &[ids[0].clone(), ids[0].clone()])
+                .is_err()
+        );
+        bank.observe(text, &ids)?;
+        let mut bank: MemoryBank = serde_json::from_value(serde_json::to_value(&bank)?)?;
+        let request: Recall = serde_json::from_str(r#"{"query":"Orion","types":["observation"]}"#)?;
+        let results = bank.recall(&request)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["source_fact_ids"], serde_json::json!(ids));
+        assert_eq!(results[0]["type"], "observation");
+        bank.forget("Atlas has CI")?;
+        assert_eq!(bank.facts(), ["Orion uses Atlas"]);
+        assert!(bank.recall(&request)?.is_empty());
         Ok(())
     }
 }

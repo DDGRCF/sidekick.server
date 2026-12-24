@@ -13,7 +13,6 @@ struct Turn {
 pub(super) struct WorkingMemory {
     turns: Vec<Turn>,
     pub(super) summary: String,
-    pub(super) experiences: std::collections::BTreeSet<String>,
     pub(super) window: u64,
 }
 impl Default for WorkingMemory {
@@ -26,7 +25,6 @@ impl Default for WorkingMemory {
         Self {
             turns: vec![],
             summary: String::new(),
-            experiences: Default::default(),
             window,
         }
     }

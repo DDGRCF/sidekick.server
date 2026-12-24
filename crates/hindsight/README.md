@@ -4,6 +4,10 @@ Docklet 的本地长期记忆库，独立于 Bridge、Rig 会话和 RPC。项目
 
 ## 在 Rust 中使用
 
+调用方可以用 `MemoryBank::source_id` 取得原文编号，`observe` 在用户确认后保存有来源的归纳。归纳和普通记忆共享 64 条上限。来源必须是本库中 2 到 8 条不同的原始事实或经验，删除任一来源会一并撤销相关归纳。按类型查询可用 `Recall::observations` 和 `Recall::originals`。
+
+`MemoryBank::reflect_with` 从同一个只读快照进行多轮检索。调用方提供模型回调和总截止，模型可以要求补查事实、搜索归纳，或按已见的来源编号展开原文。模型不能通过这一接口管理任务、写入记忆或执行项目工具。示例见 [reflect.rs](src/reflect.rs)。
+
 从其他包添加路径依赖 `docklet-hindsight = { path = "../server/crates/hindsight" }`，相对路径以调用方的 Cargo.toml 为准。每个授权范围单独创建一个库，调用方先取得用户确认，再把原文交给库。
 
 ```rust

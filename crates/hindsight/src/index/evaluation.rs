@@ -45,6 +45,7 @@ fn materialize<'a>(items: impl Iterator<Item = &'a Item>) -> Result<(Vec<String>
             None => 1_793_188_800,
         };
         stamps.push(Stamp {
+            source_fact_ids: Vec::new(),
             at,
             experience: item.kind.as_deref() == Some("experience"),
         });
@@ -300,6 +301,7 @@ fn recall_benchmark_fact_budget() -> Result<()> {
     let stamps: Vec<_> = [30, 20, 10]
         .into_iter()
         .map(|at| Stamp {
+            source_fact_ids: Vec::new(),
             at,
             experience: false,
         })

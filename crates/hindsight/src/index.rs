@@ -223,7 +223,13 @@ impl Index {
             Vec::new()
         };
         let vectors: Vec<_> = semantic.iter().map(|p| p.0).collect();
-        let ranked = ranking::rank([&vectors, &words, &links, &time], now, at, &proximity);
+        let ranked = ranking::rank(
+            [&vectors, &words, &links, &time],
+            now,
+            at,
+            &proximity,
+            stamps,
+        );
         ranking::within_budget(&ranked, search.tokens.unwrap_or(4096), |id| {
             (facts[id].len() as u64).div_ceil(3)
         })
@@ -275,7 +281,10 @@ impl Index {
                 });
                 let confirmed = meta.map(|s| s.at).filter(|v| *v > 0);
                 let experience = meta.is_some_and(|s| s.experience);
-                json!({
+                let sources = meta
+                    .map(|s| s.source_fact_ids.as_slice())
+                    .unwrap_or_default();
+                let mut row = json!({
                     "id":io::fact_id(&facts[i]),"text":facts[i],
                     "type":if experience{"experience"}else{"world"},
                     "entities":self.graph.entities(i),"context":null,"metadata":{},"tags":[],
@@ -285,7 +294,14 @@ impl Index {
                     "kind":if experience{"experience"}else{"fact"},
                     "lexical":m.lexical,"cosine":(m.cosine>0.).then_some(m.cosine),
                     "path":path,"relations":self.graph.relations(i)
-                })
+                });
+                if !sources.is_empty() {
+                    row["kind"] = json!("observation");
+                    row["type"] = json!("observation");
+                    row["source_fact_ids"] = json!(sources);
+                    row["proof_count"] = json!(sources.len());
+                }
+                row
             })
             .collect()
     }
@@ -335,6 +351,7 @@ mod retrieval_tests {
         ];
         let stamps = vec![
             Stamp {
+                source_fact_ids: Vec::new(),
                 at: temporal::date("2025-04-04").unwrap_or_default(),
                 experience: false
             };
@@ -363,6 +380,7 @@ mod retrieval_tests {
         let stamps: Vec<_> = [20, 10, 25, 40]
             .into_iter()
             .map(|at| Stamp {
+                source_fact_ids: Vec::new(),
                 at,
                 experience: false,
             })
