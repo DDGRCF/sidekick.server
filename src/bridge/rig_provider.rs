@@ -82,6 +82,9 @@ impl Failure {
 impl From<rig_core::ProviderError> for Failure {
     fn from(error: rig_core::ProviderError) -> Self {
         use rig_core::ErrorKind;
+        if let rig_core::ProviderError::Http(source) = &error {
+            return http::classify(source);
+        }
         match error.provider_response_status().map(|s| s.as_u16()) {
             Some(401 | 403) => Self::Auth,
             Some(408 | 504) => Self::Timeout,

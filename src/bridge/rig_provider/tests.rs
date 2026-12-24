@@ -360,3 +360,53 @@ fn timeout_and_cancel_have_distinct_notices() -> TestResult {
     assert_eq!(Failure::Config.notice(), "model_config");
     Ok(())
 }
+
+#[test]
+fn failed_tls_handshake_reconnects_once_before_post() -> TestResult {
+    check_attempts("https", 2)
+}
+
+#[test]
+fn post_without_reply_is_never_replayed() -> TestResult {
+    check_attempts("http", 1)
+}
+
+fn check_attempts(scheme: &'static str, expected: usize) -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let mut provider = Provider::new("deepseek/test", "fixture".into()).ok_or("config")?;
+    let base = format!("{scheme}://{addr}/v1");
+    provider.config = provider.config.with_base_url(&base);
+    provider.origin = base.parse()?;
+    let server = std::thread::spawn(move || -> std::io::Result<usize> {
+        let mut attempts = 0;
+        for connection in listener.incoming() {
+            let mut socket = connection?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut hello = [0; 8192];
+            if socket.read(&mut hello)? == 0 {
+                break;
+            }
+            attempts += 1;
+            if scheme == "https" {
+                assert_eq!(hello[0], 22, "只接受 TLS 握手");
+                // TLS fatal alert: handshake_failure。未交换 HTTP 数据。
+                socket.write_all(&[21, 3, 3, 0, 2, 2, 40])?;
+            } else {
+                assert_eq!(hello[0], b'P', "收到 POST 后断开，不返回任何数据");
+            }
+        }
+        Ok(attempts)
+    });
+    let reply = provider.run(
+        &body(vec![])?,
+        Duration::from_secs(5),
+        &|| false,
+        &mut |_| {},
+    );
+    let _ = std::net::TcpStream::connect(addr);
+    let attempts = server.join().map_err(|_| "server failed")??;
+    assert!(matches!(reply, Err(Failure::Network)));
+    assert_eq!(attempts, expected);
+    Ok(())
+}

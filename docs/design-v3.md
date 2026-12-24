@@ -18,6 +18,8 @@ registry.rs 的 tools! 声明同时生成 Query、Tool、模型名称和工具�
 
 服务商错误通过 RigResponse.notice 传递。HTTP 401 和 403 对应 model_auth，408 和 504 对应 model_timeout，429 对应 model_rate_limit，其余 4xx 对应 model_request，其他 5xx 对应 model_unavailable。配置、网络、拒绝和无效回复分别使用 model_config、model_network、model_refused 和 inference_failed。HTTP 失败只保留状态码，不传递响应头或正文。连接故障不会触发格式纠错或重放动作。
 
+首次连接采用 [Undici 默认的 10 秒连接时限](https://github.com/nodejs/undici/blob/main/lib/core/connect.js)。curl 未收到任何响应字节，退出码为 6、7、28 或 35，且 [size_request 和 size_upload](https://curl.se/docs/manpage.html#-w) 都为零时，才允许在同一推理期限内重连一次。第二次使用原来的 90 秒上限，外层截止时间和取消仍优先。只在出错时检查最多四字节的计数，不保留 curl 输出。计数异常、证书校验失败、已发送或收到数据均不会触发重连。
+
 工具列表按只读、逐次确认、自动编辑、独立回答和剩余预算筛选。参考 [Pi 1.10.0 的 agent-loop.ts](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656) 实现批次处理。Bridge 直接用 rig-core 0.47.2 的 ToolName 和 ToolDefinition 构建工具目录，每条模型消息中的请求逐项经过官方 tool::validate::validate 和 Rust 类型解码，错误项返回带原编号的失败回执。正常项继续执行。输出截断时整批不执行，可配对的调用全部标记失败。无法配对、编号重复或超过整轮上限的批次在执行前拒绝，格式纠错最多再请求两次，沿用原截止时间。
 
 Docklet 沿用每轮工具预算，parallel 按子调用计费。只含独立本地读取的批次沿用三个读取线程的上限。涉及审批、会话目录或其他操作时整批串行。拒绝审批后同批剩余调用也按只读处理，停止或移交时放弃旧决策，追加指令会跳过尚未开始的调用。委派和记忆提案作为结束决策须单独提交。回放采用一条助手消息和依次对应的多条工具结果，压缩时整批切分。写入参数、未通过校验的参数不进入回放。模型建议的记忆仍需手机确认。
