@@ -98,7 +98,7 @@ impl AcpDriver {
             if !self.model.is_empty() && self.model != cfg.model {
                 cfg.context_usage = self.switched_usage(result, &cfg.model);
             }
-            self.model_from_history = false;
+            self.model_needs_confirmation = false;
             self.model.clone_from(&cfg.model);
         }
         cfg
@@ -135,18 +135,18 @@ impl super::AcpSession {
                         .any(|level| level == value),
                 )
             };
-            let (option, historical) = self
+            let (option, needs_confirmation) = self
                 .agent
                 .with_driver(|driver| {
                     let driver = driver.as_any_mut()?.downcast_mut::<AcpDriver>()?;
                     Some(if is_model {
-                        (driver.model_option.clone(), driver.model_from_history)
+                        (driver.model_option.clone(), driver.model_needs_confirmation)
                     } else {
                         (driver.thinking_option.clone(), false)
                     })
                 })
                 .ok_or(RuntimeError::Closed)?;
-            if current == value && !historical {
+            if current == value && !needs_confirmation {
                 continue;
             }
             if !valid {
@@ -180,6 +180,22 @@ impl super::AcpSession {
                     .as_any_mut()
                     .and_then(|v| v.downcast_mut::<AcpDriver>())
                 {
+                    // 恢复初期的配置推送和 RPC 回包可能交错。仅当这个会话已推送
+                    // 所请求的新模型，且回包恰好仍是切换前的值时，保留推送。
+                    if is_model
+                        && current != value
+                        && driver.model == value
+                        && !driver.model_needs_confirmation
+                        && result["configOptions"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| {
+                                text(item, "id") == option
+                                    && !option.is_empty()
+                                    && text(item, "currentValue") == current
+                            })
+                        })
+                    {
+                        return;
+                    }
                     let was_unknown = driver.model.is_empty();
                     let mut options = driver.options(result);
                     if method == "session/set_model" && options.model.is_empty() {
@@ -202,12 +218,12 @@ impl super::AcpSession {
                     session.apply_options(options);
                 }
             });
-            if historical
+            if needs_confirmation
                 && self.agent.with_driver(|driver| {
                     driver
                         .as_any_mut()
                         .and_then(|v| v.downcast_mut::<AcpDriver>())
-                        .is_none_or(|d| d.model_from_history)
+                        .is_none_or(|d| d.model_needs_confirmation)
                 })
             {
                 return Err(RuntimeError::Unsupported("ACP model not confirmed".into()));
@@ -257,6 +273,10 @@ mod tests {
                         assert_eq!(params["configId"], "model");
                         assert_eq!(params["value"], "new");
                     }
+                    if let Some(update) = self.response.get("beforeReply") {
+                        let event = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"restored","update":update}});
+                        writeln!(self.writer, "{event}").map_err(|_| RuntimeError::Closed)?;
+                    }
                     self.response.clone()
                 }
                 None => return Err(RuntimeError::Closed),
@@ -298,6 +318,64 @@ mod tests {
             Duration::from_secs(2),
         )
         .map_err(Into::into)
+    }
+
+    #[test]
+    fn failed_executor_allows_explicit_reselection() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::runtime::driver::Driver;
+        let config = json!({"configOptions":[{"id":"model","currentValue":"new","options":[{"value":"new"}]}]});
+        let session = start_fake(
+            config,
+            json!({"error":{"code":-32602}}),
+            "session/set_config_option",
+            Vec::new(),
+        )?;
+        assert!(session.select("new", "").is_ok());
+        session.agent.with_driver(|d| {
+            if let Some(driver) = d.as_any_mut().and_then(|d| d.downcast_mut::<super::AcpDriver>()) {
+                driver.active_prompt = Some(super::super::ActivePrompt { id:"turn".into(), input:None, segment:0 });
+                driver.text = "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found".into();
+                let _ = driver.on_json(json!({"id":"turn","result":{"stopReason":"end_turn"}}), 1);
+            }
+        });
+        assert!(
+            session.select("new", "").is_err(),
+            "不能把失效的同名模型直接当成已确认"
+        );
+        session.close("test");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_selection_preserves_newer_native_confirmation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = |current: &str| json!({"id":"model","currentValue":current,"options":[{"value":"old"},{"value":"new"}]});
+        let session = start_fake(
+            json!({"configOptions":[config("old")]}),
+            json!({"beforeReply":{"sessionUpdate":"config_option_update","configOptions":[config("new")]},
+                   "result":{"configOptions":[config("old")]}}),
+            "session/set_config_option",
+            Vec::new(),
+        )?;
+        let selected = session.select("new", "");
+        session.close("test");
+        assert_eq!(selected?.model, "new");
+        Ok(())
+    }
+
+    #[test]
+    fn restored_legacy_selection_accepts_newly_advertised_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = start_fake(
+            json!({"models":{"currentModelId":"old","availableModels":[{"modelId":"new"}]}}),
+            json!({"beforeReply":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"old","options":[{"value":"new"}]}]},
+                   "result":{}}),
+            "session/set_model",
+            Vec::new(),
+        )?;
+        assert_eq!(session.select("new", "")?.model, "new");
+        session.close("test");
+        Ok(())
     }
 
     #[test]

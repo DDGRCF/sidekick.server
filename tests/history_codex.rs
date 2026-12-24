@@ -472,3 +472,64 @@ fn history_preserves_commentary_but_previews_answer() -> TResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn codex_native_name_tracks_renames_without_rollout_changes() -> TResult {
+    use futures_executor::block_on;
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let home = temp_dir("codex-names")?;
+    let root = home.join("sessions");
+    write(
+        &root.join("rollout-thread.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"thread","cwd":"/ws"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"original request"}]}}"#,
+            "\n",
+        ),
+    )?;
+    let cache = SummaryCache::new();
+    let title = || -> Result<String, HistoryError> {
+        Ok(CodexParser.list(&root, &cache)?[0].title.clone())
+    };
+    assert_eq!(title()?, "original request");
+    write(
+        &home.join("session_index.jsonl"),
+        concat!(
+            r#"{"id":"thread","thread_name":"earlier"}"#,
+            "\n",
+            r#"{"id":"other","thread_name":"unrelated"}"#,
+            "\n",
+            r#"{"id":"thread","thread_name":"renamed"}"#,
+            "\n",
+            "{"
+        ),
+    )?;
+    assert_eq!(title()?, "renamed");
+    let mut db = block_on(SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(home.join("state_5.sqlite"))
+            .create_if_missing(true),
+    ))?;
+    for (sql, expected) in [
+        (
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT)",
+            "renamed",
+        ),
+        (
+            "INSERT INTO threads VALUES ('thread', '/other', 'wrong', 'other')",
+            "renamed",
+        ),
+        (
+            "UPDATE threads SET cwd='/ws', name='native title'",
+            "native title",
+        ),
+        ("UPDATE threads SET name='new name'", "new name"),
+    ] {
+        block_on(sqlx::query(sql).execute(&mut db))?;
+        assert_eq!(title()?, expected);
+    }
+    block_on(db.close())?;
+    fs::remove_dir_all(home)?;
+    Ok(())
+}

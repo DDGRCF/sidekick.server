@@ -8,6 +8,8 @@ BridgeService 持有 Agent。RemoteConnection 析构时释放该连接的订阅�
 
 ## 原生标题与回复预览
 
+Codex 的原生名称和对话文件可以独立更新。每次生成历史列表时，在当前 Codex 的 sessions 目录旁查找原生索引，仅读取已解析的最多 250 个会话。优先按 id 和 cwd 匹配 state_5.sqlite 的 threads.name，无名称时保留 rollout 的有效请求。没有匹配记录、缺少表字段或数据库不可用时，采用 session_index.jsonl 末尾最多 512 KiB 内同一 id 的最后一个 thread_name。名称不写回文件摘要缓存，也不改变历史排序或消息序号。列表本身保留两秒缓存。
+
 已指定的会话标题优先。Codex 读取启动或恢复响应中的 thread.name 和 thread/name/updated，ACP 使用 session_info_update。缺少名称时采用首条有效用户请求。Claude 历史依次使用自定义标题、自动标题、summary 和用户请求。Codex 的 commentary 留在时间线，回复预览使用非过程回复。没有阶段标记的 Agent 仍按已提交的助手文本预览。无需新增协议字段或模型请求。
 
 ## 2026-12-23　macOS 投屏开发预览
@@ -118,6 +120,8 @@ Codex 的 autoResolutionMs 与 Pi / OMP 的 timeout 仅在正整数毫秒且加�
 
 
 ## Agy 模型恢复
+
+ACP 切换过程中同步收到 config_option_update，明确推送目标模型且成功回包仍带切换前的旧值时，保留该会话已确认的目标值。明确拒绝仍返回失败。agy 在本轮输出或 RPC 错误中报告执行器找不到模型键时，将当前型号标为需要再次确认。用户可主动选择同名模型，Bridge 会实际请求切换。禁止自动切换到其他模型、重发原问题或重启 Agent。
 
 恢复握手以当前 ACP 返回值和推送为准。仅当模型缺失时，从同一会话已校验的恢复窗口逆序读取最近一条带模型的助手消息。用户主动选择与历史相同的模型时也要向 Agent 请求确认。历史值代表上次使用的模型，不能证明之后没有通过其他客户端切换。模型不同、已有档位或历史档位不在实时可选范围时不回填档位。新建会话不使用历史模型。
 

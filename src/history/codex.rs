@@ -5,6 +5,8 @@
 //! `response_item` 才是对话内容。只有 `response_item` 消耗消息序号；通知类
 //! 事件不影响序号。大文件按头/尾片段生成列表摘要，避免列表页整份解析。
 
+mod names;
+
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -561,6 +563,7 @@ impl Parser for CodexParser {
                 Err(_) => continue,
             }
         }
+        names::overlay(root, &mut entries);
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_unix_ms));
         Ok(entries)
     }

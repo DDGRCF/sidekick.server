@@ -1,5 +1,9 @@
 # 验证手册
 
+## 恢复后切换模型与历史改名
+
+在 `make verify` 中核对模拟 ACP 推送先于旧值回包、失效模型重选、拒绝切换及旧式模型接口。Codex 测试使用临时 sessions 目录、模拟 JSONL 名称索引和只读查询的本地测试库。在保持 rollout 和摘要缓存不变时两次修改名称，验证目录匹配、旧索引回退以及半行输入。不要用真实会话发送探测问题。
+
 ## 短暂断线与临时内存
 
 `make verify` 中的 `reconnect_releases_queue_and_recovers_running_turn` 在仍有积压时丢弃连接，检查队列归零、会话仍运行、离线消息和待答请求可在原会话补发，且没有触发停止或中断。主仓库 `python3 tests/standalone.py` 用模拟 Pi 在提问中断开订阅，离线答复后重新订阅并处理审批。

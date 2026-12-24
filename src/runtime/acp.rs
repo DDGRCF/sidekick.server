@@ -112,7 +112,8 @@ pub struct AcpDriver {
     session_id: String,
     model: String,
     windows: std::collections::HashMap<String, u64>,
-    model_from_history: bool,
+    // 历史回填和已被执行器拒绝的模型都不能作为本次会话的选择确认。
+    model_needs_confirmation: bool,
     model_option: String,
     thinking_option: String,
     usage_seen: bool,
@@ -136,6 +137,13 @@ struct ActivePrompt {
     id: String,
     input: Option<String>,
     segment: u64,
+}
+
+fn invalid_model_key(text: &str) -> bool {
+    text.trim()
+        .trim_start_matches(['⚠', '\u{fe0f}', ' '])
+        .strip_prefix("failed to construct executor: unknown model key ")
+        .is_some_and(|detail| detail.ends_with(": model not found"))
 }
 
 impl AcpDriver {
@@ -193,7 +201,7 @@ impl AcpDriver {
             session_id: String::new(),
             model: String::new(),
             windows: Default::default(),
-            model_from_history: false,
+            model_needs_confirmation: false,
             model_option: String::new(),
             thinking_option: String::new(),
             usage_seen: false,
@@ -780,7 +788,7 @@ impl AcpSession {
             if let Some((model, level)) = history {
                 let current = agent.session().config();
                 if driver.model.is_empty() && current.model.is_empty() && !model.is_empty() {
-                    driver.model_from_history = true;
+                    driver.model_needs_confirmation = true;
                     driver.model.clone_from(&model);
                     options.model.clone_from(&model);
                 }
@@ -983,6 +991,16 @@ impl Driver for AcpDriver {
             }) && (value.get("result").is_some() || value.get("error").is_some())
             {
                 self.accept_input(&mut events);
+                // agy 可能把失效的模型键作为正常分片返回。允许用户显式重选，
+                // 不自动更换模型或重发输入。
+                if self.spec == AcpSpec::ANTIGRAVITY
+                    && (invalid_model_key(&self.text)
+                        || value["error"]["message"]
+                            .as_str()
+                            .is_some_and(invalid_model_key))
+                {
+                    self.model_needs_confirmation = true;
+                }
                 self.commit_segment(&mut events);
                 for request_id in self
                     .forms
