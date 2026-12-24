@@ -74,6 +74,10 @@ pub trait SessionBackend: Send + Sync {
     fn rig_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// 当前账户实际配置的候选模型。只允许返回公开标识，不含端点和凭据。
+    fn rig_models(&self) -> Option<Vec<crate::frames::ModelOption>> {
+        None
+    }
     /// 按协议字段组装 Hello 能力；默认只暴露身份协商。
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
         crate::frames::Hello {

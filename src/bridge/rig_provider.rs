@@ -1,4 +1,5 @@
 //! Rig 官方模型。只从 Bridge 的受信任配置选择服务商，手机和模型均不能改地址或凭据。
+mod catalog;
 mod http;
 #[cfg(test)]
 pub(super) mod tests;
@@ -132,31 +133,38 @@ fn key(path: &Path) -> Option<String> {
         .then(|| value.to_owned())
 }
 
-impl Provider {
-    fn load() -> Option<Self> {
-        let selection = std::env::var("DOCKLET_RIG_MODEL").ok()?;
-        let file = std::env::var_os("DOCKLET_RIG_API_KEY_FILE")?;
-        Self::new(&selection, key(Path::new(&file))?)
-    }
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 256
+        && !model.split('/').any(|part| matches!(part, "" | "." | ".."))
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/:".contains(&b))
+}
 
+impl Provider {
     fn new(selection: &str, secret: String) -> Option<Self> {
         let (vendor, model) = selection.split_once('/')?;
-        if secret.is_empty()
-            || model.is_empty()
-            || model.len() > 256
-            || model.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || !model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._/:".contains(&b))
-        {
+        if !valid_model(model) {
             return None;
         }
-        let name = match vendor {
-            "deepseek" | "openai" | "anthropic" => vendor,
-            "gemini" => gemini::PROVIDER_NAME,
-            _ => return None,
+        Self::from_config(model, Self::preset(vendor, secret)?)
+    }
+
+    fn preset(vendor: &str, secret: String) -> Option<ProviderConfig> {
+        if secret.is_empty() || matches!(vendor, "copilot" | "chatgpt" | "azure") {
+            return None;
+        }
+        let name = if vendor == "gemini" {
+            gemini::PROVIDER_NAME
+        } else {
+            vendor
         };
         let config = ProviderId::catalog(name)?.config(secret)?;
+        config.base_url().starts_with("https://").then_some(config)
+    }
+
+    fn from_config(model: &str, config: ProviderConfig) -> Option<Self> {
         let origin: Uri = config.base_url().parse().ok()?;
         if origin.host()?.is_empty() || origin.scheme_str() != Some("https") {
             return None;
@@ -253,21 +261,27 @@ impl Provider {
     }
 }
 
+pub(super) fn options() -> Vec<crate::frames::ModelOption> {
+    catalog::Directory::discover().options()
+}
+
 pub(super) fn configured() -> bool {
     Path::new("/usr/bin/curl")
         .metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        && Provider::load().is_some()
+        && (std::env::var_os("DOCKLET_RIG_PI_DIR").is_some() || !options().is_empty())
 }
 
 #[cfg(not(test))]
 pub(super) fn send(
+    selected: &str,
     body: &Prompt,
     timeout: Duration,
     cancelled: &impl Fn() -> bool,
     update: &mut impl FnMut(&str),
 ) -> Reply {
-    Provider::load()
+    catalog::Directory::discover()
+        .resolve(selected)
         .ok_or(Failure::Config)?
         .run(body, timeout, cancelled, update)
 }

@@ -11,7 +11,15 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
 fn explicit_models_never_change_provider_on_bad_config() -> TestResult {
-    for name in ["deepseek", "openai", "anthropic", "gemini"] {
+    for name in [
+        "deepseek",
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "groq",
+        "mistral",
+    ] {
         let provider = Provider::new(&format!("{name}/test"), "fixture".into()).ok_or(name)?;
         assert_eq!(provider.origin.scheme_str(), Some("https"));
     }
@@ -155,8 +163,14 @@ fn roundtrip(
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let base = format!("http://{addr}/v1");
-    let mut provider =
-        Provider::new(&format!("{vendor}/model-test"), "fixture".into()).ok_or("config")?;
+    let mut provider = if vendor == "gateway" {
+        let cfg = rig_core::providers::openai::OpenAIConfig::new("fixture")
+            .with_route(rig_core::providers::openai::Route::Chat);
+        Provider::from_config("vendor/flash", ProviderConfig::OpenAi(cfg))
+    } else {
+        Provider::new(&format!("{vendor}/model-test"), "fixture".into())
+    }
+    .ok_or("config")?;
     provider.config = provider.config.with_base_url(&base);
     provider.origin = base.parse()?;
     let server = std::thread::spawn(move || -> Option<()> {
@@ -181,14 +195,17 @@ fn roundtrip(
         }
         assert!(lines.starts_with("post /v1/"));
         assert!(lines.contains("fixture"));
-        if vendor == "deepseek" {
+        if matches!(vendor, "deepseek" | "gateway") {
             assert!(lines.starts_with("post /v1/chat/completions "));
             assert!(lines.contains("authorization: bearer fixture"));
         }
         let mut buf = vec![0; len];
         reader.read_exact(&mut buf).ok()?;
         let data: Value = serde_json::from_slice(&buf).ok()?;
-        if vendor == "deepseek" {
+        if vendor == "gateway" {
+            assert_eq!(data["model"], "vendor/flash");
+        }
+        if matches!(vendor, "deepseek" | "gateway") {
             assert_eq!(data["stream"], true);
             if worker {
                 let messages = data["messages"].as_array()?;
@@ -295,6 +312,7 @@ fn official_dialects_stream_offline() -> TestResult {
         + &event(json!({}), Some("stop"))
         + "data: [DONE]\n\n";
     for (vendor, data) in [
+        ("gateway", deepseek.clone()),
         ("deepseek", deepseek),
         (
             "openai",

@@ -107,6 +107,7 @@ impl Step {
             .checked_duration_since(Instant::now())
             .ok_or(Failure::Timeout)?;
         let response = native::infer(
+            &worker.model_id,
             prompt,
             timeout,
             || !self.current(&lock(&worker.room)),

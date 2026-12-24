@@ -1815,6 +1815,8 @@ pub struct RigRequest {
     pub plan: Option<Box<RigPlan>>,
     /// 字段 `task_key`（12）。
     pub task_key: String,
+    /// 字段 `model_id`（13）。
+    pub model_id: String,
 }
 
 impl RigRequest {
@@ -1867,6 +1869,9 @@ impl RigRequest {
         }
         if !self.task_key.is_empty() {
             put_len_field(out, 12, self.task_key.as_bytes());
+        }
+        if !self.model_id.is_empty() {
+            put_len_field(out, 13, self.model_id.as_bytes());
         }
     }
 
@@ -1925,6 +1930,10 @@ impl RigRequest {
                 12 => match value {
                     FieldValue::Len(bytes) => out.task_key = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(12, 2, value)),
+                },
+                13 => match value {
+                    FieldValue::Len(bytes) => out.model_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(13, 2, value)),
                 },
                 _ => {}
             }
@@ -2532,6 +2541,10 @@ pub struct RigResponse {
     pub task_cwd: String,
     /// 字段 `current_key`（19）。
     pub current_key: String,
+    /// 字段 `model_catalog`（20）。
+    pub model_catalog: Option<Box<RigModelCatalog>>,
+    /// 字段 `model_id`（21）。
+    pub model_id: String,
 }
 
 impl RigResponse {
@@ -2606,6 +2619,12 @@ impl RigResponse {
         }
         if !self.current_key.is_empty() {
             put_len_field(out, 19, self.current_key.as_bytes());
+        }
+        if let Some(item) = &self.model_catalog {
+            out.nested(20, |child| item.encode_to(child));
+        }
+        if !self.model_id.is_empty() {
+            put_len_field(out, 21, self.model_id.as_bytes());
         }
     }
 
@@ -2692,6 +2711,83 @@ impl RigResponse {
                 19 => match value {
                     FieldValue::Len(bytes) => out.current_key = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(19, 2, value)),
+                },
+                20 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.model_catalog = Some(Box::new(RigModelCatalog::decode(bytes)?))
+                    }
+                    _ => return Err(wrong_wire_type(20, 2, value)),
+                },
+                21 => match value {
+                    FieldValue::Len(bytes) => out.model_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(21, 2, value)),
+                },
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// Proto 消息 `RigModelCatalog`（字段号与 remote.proto 一致）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RigModelCatalog {
+    /// 字段 `models`（1）。
+    pub models: Vec<ModelOption>,
+    /// 字段 `importable_models`（2）。
+    pub importable_models: Vec<ModelOption>,
+    /// 字段 `unavailable_model_ids`（3）。
+    pub unavailable_model_ids: Vec<String>,
+}
+
+impl RigModelCatalog {
+    /// 编码为 protobuf wire 字节（proto3 默认值省略）。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.encode_to(&mut out);
+        out
+    }
+
+    /// 返回 protobuf 字节数，不分配载荷缓冲区。
+    pub fn encoded_len(&self) -> usize {
+        let mut size = 0;
+        self.encode_to(&mut size);
+        size
+    }
+    fn encode_to(&self, out: &mut impl WireOutput) {
+        for item in &self.models {
+            out.nested(1, |child| item.encode_to(child));
+        }
+        for item in &self.importable_models {
+            out.nested(2, |child| item.encode_to(child));
+        }
+        for item in &self.unavailable_model_ids {
+            put_len_field(out, 3, item.as_bytes());
+        }
+    }
+
+    /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
+    ///
+    /// # Errors
+    /// 输入截断、varint 溢出、wire type 错误或字符串非 UTF-8 时返回错误。
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut out = Self::default();
+        decode_fields(bytes, |field_number, value| {
+            match field_number {
+                1 => match value {
+                    FieldValue::Len(bytes) => out.models.push(ModelOption::decode(bytes)?),
+                    _ => return Err(wrong_wire_type(1, 2, value)),
+                },
+                2 => match value {
+                    FieldValue::Len(bytes) => {
+                        out.importable_models.push(ModelOption::decode(bytes)?)
+                    }
+                    _ => return Err(wrong_wire_type(2, 2, value)),
+                },
+                3 => match value {
+                    FieldValue::Len(bytes) => out.unavailable_model_ids.push(decode_string(bytes)?),
+                    _ => return Err(wrong_wire_type(3, 2, value)),
                 },
                 _ => {}
             }

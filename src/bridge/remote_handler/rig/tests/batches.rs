@@ -20,6 +20,7 @@ fn worker() -> TestResult<Worker> {
     std::fs::write(fake.root.join("a"), "alpha")?;
     std::fs::write(fake.root.join("b"), "beta")?;
     Ok(Worker {
+        model_id: String::new(),
         cwd,
         backend: fake,
         room,

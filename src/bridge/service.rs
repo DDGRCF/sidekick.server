@@ -342,6 +342,10 @@ impl BridgeService {
 }
 
 impl SessionBackend for BridgeService {
+    fn rig_models(&self) -> Option<Vec<crate::frames::ModelOption>> {
+        Some(super::rig_provider::options())
+    }
+
     fn rig_dir(&self) -> Option<PathBuf> {
         super::rig_provider::configured().then(|| self.state_dir.join("rig"))
     }
@@ -397,7 +401,13 @@ impl SessionBackend for BridgeService {
         }
     }
     fn status_fields(&self) -> Vec<(String, serde_json::Value)> {
+        let models = super::rig_provider::options();
         vec![
+            ("rig_model_count".into(), models.len().into()),
+            (
+                "rig_has_default".into(),
+                models.iter().any(|m| m.current).into(),
+            ),
             (
                 "tools".to_owned(),
                 serde_json::Value::Array(

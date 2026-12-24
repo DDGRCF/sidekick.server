@@ -6,7 +6,7 @@
 
 ## Rig SDK 0.47.2 原生工具
 
-模型调用直接使用官方注册表 ProviderId、ProviderConfig 和 CompletionResponse。只开放四个内置服务商的 HTTPS 端点。Bridge 账户通过私有文件传入 API 密钥。工作站 /usr/bin/curl 提供 TLS，禁用用户配置和重定向，清空子进程环境并通过标准输入传递地址、认证头和正文。Bridge 的当前线程运行时按需读取响应，取消和超时丢弃子进程。外部程序和系统 CA 属于工作站信任边界。
+模型调用直接使用官方注册表 ProviderId、ProviderConfig 和 CompletionResponse。使用内置 HTTPS 端点或由工作站固定地址的 Chat Completions 网关。认证来自私有密钥文件或本机账户主动开启的 Pi API 配置。手机只传模型标识。工作站 /usr/bin/curl 提供 TLS，禁用用户配置和重定向，清空子进程环境并通过标准输入传递地址、认证头和正文。Bridge 的当前线程运行时按需读取响应，取消和超时丢弃子进程。外部程序和系统 CA 属于工作站信任边界。
 
 本轮 make tree 与 Cargo.lock 核对没有新增包版本、过程宏和原生链接库。httparse 1.10.1 为既有 HTTP 依赖，提升为直接依赖以解析响应头，MIT 或 Apache-2.0，build.rs 探测编译器与 SIMD 支持，第三方 unsafe 涉及字节解析与 SIMD。tokio 1.54.2 使用 MIT，增加 process 和 io-util，复用既有运行时，需重新编译其下游。Linux 进程管理启用已锁定的 signal-hook-registry 1.4.9，MIT 或 Apache-2.0，额外编译一个小型库。两者无 build.rs，第三方 unsafe 涉及 Unix 文件描述符、缓冲区和信号处理。
 

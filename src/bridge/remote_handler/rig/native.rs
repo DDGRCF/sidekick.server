@@ -22,11 +22,13 @@ use super::tests::fixture::send;
 use crate::bridge::rig_provider::send;
 
 pub(super) fn compact(
+    model: &str,
     prompt: &str,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Option<String> {
     let raw = send(
+        model,
         &Prompt::text(rig_memory::SUMMARIZATION_SYSTEM_PROMPT, json!(prompt)),
         timeout,
         &cancelled,
@@ -48,11 +50,13 @@ fn compact_text(text: &str) -> Option<&str> {
 }
 
 pub(super) fn auxiliary(
+    model: &str,
     input: &Value,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Option<String> {
     let raw = send(
+        model,
         &Prompt::text(AUX, input.clone()),
         timeout,
         &cancelled,
@@ -62,13 +66,17 @@ pub(super) fn auxiliary(
     plain_text(raw)
 }
 
-pub(super) fn suggest(input: &Value, cancelled: impl Fn() -> bool) -> Option<Vec<String>> {
+pub(super) fn suggest(
+    model: &str,
+    input: &Value,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<String>> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Suggestions {
         suggestions: Vec<String>,
     }
-    let raw = auxiliary(input, Duration::from_secs(22), cancelled)?;
+    let raw = auxiliary(model, input, Duration::from_secs(22), cancelled)?;
     Some(serde_json::from_str::<Suggestions>(&raw).ok()?.suggestions)
 }
 
@@ -196,6 +204,7 @@ pub(super) fn decide(
 }
 
 pub(super) fn infer(
+    model: &str,
     prompt: Prompt,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
@@ -205,6 +214,7 @@ pub(super) fn infer(
     decide(prompt, |body| {
         update("");
         send(
+            model,
             body,
             until
                 .checked_duration_since(Instant::now())

@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Features
+- 自动识别的 Rig 模型需要手机确认导入方可使用，移除只撤销当前工作目录的引用。
+- Rig 通过 SDK 注册表选择服务商，可选读取本机 Pi 的 API 模型并按工作区保存手机选择，网关只接受本机授权的 HTTPS 地址。
+- Bridge 和 Relay 发布程序裁剪符号表，保留开发构建的诊断信息。
 - Rig 集中定义工具参数、权限和回放规则，拆分调度循环的会话范围与单步状态，并向手机返回脱敏的模型故障类别。
 - Rig 改用内置的服务商接口流式回复，移除 Pi 模型通道和 Rig CLI。工作站须设置 `DOCKLET_RIG_MODEL` 与 `DOCKLET_RIG_API_KEY_FILE`。
 - Rig 工作记忆直接使用官方 rig-memory 的 Pi 压缩策略，短对话不再固定在第 17 轮生成摘要。

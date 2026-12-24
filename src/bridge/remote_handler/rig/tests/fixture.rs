@@ -31,6 +31,7 @@ pub(in crate::bridge::remote_handler::rig) fn text(content: &str) -> CompletionR
 }
 
 pub(in crate::bridge::remote_handler::rig) fn send(
+    _selected: &str,
     body: &crate::bridge::rig_provider::Prompt,
     timeout: Duration,
     cancelled: &impl Fn() -> bool,

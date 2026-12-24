@@ -5,6 +5,7 @@ mod batch;
 mod command;
 mod context;
 mod hindsight;
+mod imports;
 mod mcp;
 mod memory;
 mod model;
@@ -35,6 +36,7 @@ pub(super) struct Manager {
 }
 
 struct Room {
+    imports: imports::Imports,
     book: tasks::Book,
     data: RigResponse,
     file: PathBuf,
@@ -87,6 +89,7 @@ impl Room {
     }
     fn snapshot(&self) -> RigResponse {
         let mut data = self.data.clone();
+        data.model_id = self.imports.selected.clone();
         // 临时文本只出现在手机快照中。新指令、停止或移交使旧版本即时失效。
         if let Some((epoch, guidance, text)) = &self.state.draft
             && (*epoch, *guidance) == (self.state.epoch, self.state.guidance)
@@ -250,6 +253,7 @@ impl Manager {
         }
         std::fs::create_dir_all(root).map_err(|_| failed())?;
         let file = memory::path(root, cwd);
+        let imports = imports::Imports::load(&file)?;
         let bank = Bank::load(&file).unwrap_or_else(|_| Bank::offline());
         let transfers = agent_state::Transfers::load(&file, bank.transfers())?;
         let tools = hello
@@ -259,6 +263,7 @@ impl Manager {
             .map(|t| t.name)
             .collect();
         let room = Arc::new(Mutex::new(Room {
+            imports,
             book: tasks::Book::load(&file, self.feed.clone())?,
             file,
             bank,
@@ -298,7 +303,14 @@ impl Manager {
         }
         if matches!(
             req.action.as_str(),
-            "send" | "schedule" | "resume" | "tasks" | "approve"
+            "send"
+                | "schedule"
+                | "resume"
+                | "tasks"
+                | "approve"
+                | "select_model"
+                | "import_model"
+                | "remove_model"
         ) && !backend
             .hello_info("rig")
             .workspaces
@@ -311,7 +323,7 @@ impl Manager {
         // 创建房间、发起推理和授权新操作仍需工作站配置有效。
         let existing = match req.action.as_str() {
             "state" | "tasks" | "stop" | "reject" | "pause" | "cancel" | "promote"
-            | "interrupt" => lock(&self.rooms).get(&req.cwd).cloned(),
+            | "interrupt" | "remove_model" => lock(&self.rooms).get(&req.cwd).cloned(),
             _ => None,
         };
         let room = match existing {
@@ -323,7 +335,30 @@ impl Manager {
                 self.room(&req.cwd, &root, backend.as_ref())?
             }
         };
+        let change = matches!(
+            req.action.as_str(),
+            "select_model" | "import_model" | "remove_model"
+        );
+        let inference = matches!(
+            req.action.as_str(),
+            "send" | "suggest" | "schedule" | "resume"
+        );
+        let choices = if change || inference {
+            backend.rig_models()
+        } else {
+            None
+        };
         let mut r = lock(&room);
+        if change {
+            return r.change_model(&req, choices.ok_or_else(stale)?);
+        }
+        if inference
+            && choices
+                .as_ref()
+                .is_some_and(|options| !r.imports.permits(&req.model_id, options))
+        {
+            return Err(stale());
+        }
         match req.action.as_str() {
             "tasks" => return Ok(r.tasks()),
             "schedule" | "pause" | "resume" | "cancel" => {
@@ -334,9 +369,14 @@ impl Manager {
                 // 不持有目录锁读取项目文件，运行中的轮询也不扫描目录。
                 drop(r);
                 let catalog = skills::Catalog::discover(&req.cwd);
-                let mut data = lock(&room).snapshot();
+                let models = backend.rig_models();
+                let room = lock(&room);
+                let mut data = room.snapshot();
                 if data.phase == "idle" {
                     data.skills = catalog.entries;
+                    if let Some(options) = models {
+                        room.imports.fill(&mut data, options)
+                    }
                 }
                 return Ok(data);
             }
@@ -366,6 +406,7 @@ impl Manager {
                     "en"
                 };
                 let mut input = r.input("suggest", true, language);
+                let model_id = r.imports.selected.clone();
                 let (bank, query) = r.recall_snapshot();
                 let epoch = r.state.epoch;
                 drop(r);
@@ -373,8 +414,9 @@ impl Manager {
                 if lock(&room).state.epoch != epoch {
                     return Err(stale());
                 }
-                let suggestions = native::suggest(&input, || lock(&room).state.epoch != epoch)
-                    .ok_or_else(failed)?;
+                let suggestions =
+                    native::suggest(&model_id, &input, || lock(&room).state.epoch != epoch)
+                        .ok_or_else(failed)?;
                 let r = lock(&room);
                 if r.state.epoch != epoch {
                     return Err(stale());
@@ -444,6 +486,7 @@ impl Manager {
                     Some(json!({"name": req.skill, "page": page}))
                 };
                 let worker = Worker {
+                    model_id: r.imports.selected.clone(),
                     room: room.clone(),
                     backend: backend.clone(),
                     cwd: req.cwd.clone(),
@@ -491,6 +534,7 @@ impl Manager {
 }
 
 struct Worker {
+    model_id: String,
     room: Shared,
     backend: Arc<dyn LocalBackend>,
     cwd: String,

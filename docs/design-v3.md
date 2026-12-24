@@ -4,7 +4,11 @@
 
 ### Rig 原生模型与工具调用
 
-Bridge 从 DOCKLET_RIG_MODEL 与 DOCKLET_RIG_API_KEY_FILE 读取服务商、模型编号和独立的密钥文件。只接受 deepseek、openai、anthropic、gemini。rig_provider 模块使用 rig-core 的注册表、原生请求编码和流式解码，HTTPS 传输由工作站的 /usr/bin/curl 提供。模型请求与流式响应正文各限 2 MiB，响应头限 16 KiB，工具参数增量合计限 64 KiB。密钥文件必须是绝对路径指向的私有普通文件，最多 4096 字节。Pi 作为独立 Agent 的认证和会话不参与推理。
+Bridge 从 DOCKLET_RIG_MODEL 与 DOCKLET_RIG_API_KEY_FILE 读取服务商、模型编号和独立的密钥文件。显式配置使用 Rig 注册表中支持 API 密钥且基地址为 HTTPS 的服务商预设。rig_provider 模块使用 rig-core 的注册表、原生请求编码和流式解码，HTTPS 传输由工作站的 /usr/bin/curl 提供。模型请求与流式响应正文各限 2 MiB，响应头限 16 KiB，工具参数增量合计限 64 KiB。密钥文件必须是绝对路径指向的私有普通文件，最多 4096 字节。推理全部经过 Rig。
+
+DOCKLET_RIG_PI_DIR 可选开启用户级模型发现，未配置时不访问 Pi 文件。目录须为当前用户独占，配置文件须为当前用户拥有、其他用户不可写的普通文件，每份最多 1 MiB，拒绝符号链接。只使用明确的 API 密钥，忽略 OAuth 和命令。自定义 Chat Completions 网关还须匹配 DOCKLET_RIG_PI_GATEWAYS 里的同名 HTTPS 基地址。每个配置最多显示 128 项，从 SDK 目录补充时每个服务商最多 64 项，总计最多 256 项。候选项不代表余额或订阅状态。
+
+空闲 state 返回 RigModelCatalog，分别列出可用的已导入模型、候选项和失效引用。来源的默认项仅供排序。手机必须确认 import_model 后才可使用，select_model 只能切换已导入项，remove_model 可以移除已失效的项，移除当前项时清空选择。三个操作要求受信任的手机、已登记的工作目录、空闲状态及匹配的轮次。每个工作区最多记住 256 条模型引用，原子保存编号和选择，不持久化密钥。发送、推荐、设置或恢复计划前核对当前模型已经导入且可用。每轮 Worker 固定模型编号，模型请求前重新解析本机授权，撤销后禁止自动改投。status 只增加候选数 rig_model_count 与默认项标记 rig_has_default。
 
 rig.rs 处理手机请求和工作区状态，worker.rs 持有单轮预算并管理模型与原生会话的调度。每次决策只生成一次工具定义，供预算估计、请求和参数校验使用。native.rs 直接消费 CompletionResponse，batch.rs 执行校验后的操作。Receipt 带有脱敏的原生 ToolCall、执行结果和错误标记，按批进入工作记忆并配对回放。消息按用户提示、助手调用、工具回执的顺序排列。运行时只把文本增量合并到当前轮次和指令版本的快照，草稿不入史、不写入记忆。模型完成前不执行工具，纯文本内容不触发动作。摘要、推荐和记忆反思均不提供执行工具。
 
@@ -32,7 +36,7 @@ RelayClient 运行期间有一个独立计时线程。启动时只从登记目�
 
 ### 会话与权限
 
-Hello 在模型、密钥文件和本机 curl 通过本地检查时发布 `rig_v1`。已认证的手机使用帧 94 和 95，以已登记工作目录为键请求 `state/send/suggest/promote/interrupt/remember/forget/clear/approve/reject/steer/stop`。任务记录、计划和提醒定位使用 `tasks/schedule/pause/resume/cancel/locate`。发起请求的轮次标识保留最近 128 个，重复发送返回同一目录的快照。推荐按目录另排慢请求队列，使用请求的 text 作为界面语言提示。已打开目录的状态轮询和停止、拒绝、暂停、取消、移交与中断不依赖模型配置。新请求和批准操作仍检查配置。
+Hello 在启用了 Pi 发现或存在显式候选模型、且本机 curl 可用时发布 `rig_v1`。已认证的手机使用帧 94 和 95，以已登记工作目录为键请求 `state/import_model/select_model/remove_model/send/suggest/promote/interrupt/remember/forget/clear/approve/reject/steer/stop`。任务记录、计划和提醒定位使用 `tasks/schedule/pause/resume/cancel/locate`。发起请求的轮次标识保留最近 128 个，重复发送返回同一目录的快照。推荐按目录另排慢请求队列，使用请求的 text 作为界面语言提示。已打开目录的状态轮询和停止、拒绝、暂停、取消、移交与中断不依赖模型配置。新请求和批准操作仍检查配置。
 
 RemoteHandler 拥有最多 8 个目录，每目录同一时刻一轮。工作线程持有后端和目录状态，网络断开后可继续。推荐推理限 22 秒，规划和汇总各限 90 秒，取消或超时释放子进程。每轮最多三个任务，按顺序启动新的原生会话，运行可重叠。跟进一小时后停止观察，原生会话由 BridgeService 继续管理。可根据会话状态、末次回复预览和按需查询的资料汇总。审批和问答由手机打开原生会话处理。
 

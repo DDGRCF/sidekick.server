@@ -86,6 +86,10 @@ codegen-units = 1
 [profile.dev.package.rig-core]
 codegen-units = 64
 
+# 只裁剪发布程序的符号表，保留开发构建的诊断信息。
+[profile.release.package.sidekick-core]
+strip = "symbols"
+
 [profile.release.package.rig-core]
 codegen-units = 64
 opt-level = 1

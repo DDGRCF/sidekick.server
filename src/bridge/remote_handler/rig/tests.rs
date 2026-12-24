@@ -20,6 +20,7 @@ struct Fake {
     session: Arc<SingleSession>,
     sends: AtomicUsize,
     offline: AtomicBool,
+    discovery: AtomicBool,
 }
 impl Drop for Fake {
     fn drop(&mut self) {
@@ -55,6 +56,26 @@ impl WorkspaceBackend for Fake {
     }
 }
 impl SessionBackend for Fake {
+    fn rig_models(&self) -> Option<Vec<crate::frames::ModelOption>> {
+        if !self.discovery.load(Ordering::Relaxed) {
+            return None;
+        }
+        if self.offline.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        Some(
+            ["one", "two"]
+                .into_iter()
+                .map(|name| crate::frames::ModelOption {
+                    id: format!("pi:test/{name}"),
+                    provider: "test".into(),
+                    name: name.into(),
+                    current: name == "one",
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
     fn rig_dir(&self) -> Option<PathBuf> {
         (!self.offline.load(Ordering::Relaxed)).then(|| self.root.clone())
     }
@@ -242,6 +263,7 @@ fn setup() -> std::io::Result<Arc<Fake>> {
         )),
         sends: AtomicUsize::default(),
         offline: AtomicBool::default(),
+        discovery: AtomicBool::default(),
     }))
 }
 
@@ -315,6 +337,7 @@ fn reads_scoped_artifacts_and_delegates_again() -> Result<(), Box<dyn std::error
             .any(|l| l.text.contains("report-evidence"))
     );
     let worker = Worker {
+        model_id: String::new(),
         room: manager.room("test", &fake.root, backend.as_ref())?,
         backend: backend.clone(),
         cwd: "test".into(),
@@ -758,7 +781,12 @@ fn parallel_reads_keep_order_and_never_mutate() -> Result<(), Box<dyn std::error
     let room = manager.room(&cwd, &fake.root, backend.as_ref())?;
     std::fs::create_dir_all(fake.root.join("skills/example"))?;
     std::fs::write(fake.root.join("skills/example/SKILL.md"), "synthetic skill")?;
-    let worker = Worker { cwd, backend, room };
+    let worker = Worker {
+        model_id: String::new(),
+        cwd,
+        backend,
+        room,
+    };
     let mut catalog = tools::Catalog::new(&lock(&worker.room));
     let query = tools::Query::Parallel {
         calls: vec![
@@ -849,6 +877,7 @@ fn follow_up_requires_live_approval_and_new_evidence() -> Result<(), Box<dyn std
             });
         }
         let worker = Worker {
+            model_id: String::new(),
             cwd: "test".into(),
             backend: backend.clone(),
             room,
@@ -912,6 +941,7 @@ fn compacted_dialogue_and_tool_pairs_preserve_control_state()
     let manager = Manager::default();
     let room = manager.room("test", &dir, backend.as_ref())?;
     let worker = Worker {
+        model_id: String::new(),
         backend,
         room: room.clone(),
         cwd: "test".into(),
@@ -997,6 +1027,7 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
     let manager = Manager::default();
     let room = manager.room("test", &dir, backend.as_ref())?;
     let worker = Worker {
+        model_id: String::new(),
         backend: backend.clone(),
         room: room.clone(),
         cwd: "test".into(),
@@ -1101,6 +1132,7 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
     let manager = Manager::default();
     let room = manager.room("test", &dir, backend.as_ref())?;
     let worker = Worker {
+        model_id: String::new(),
         backend,
         room: room.clone(),
         cwd: "test".into(),
@@ -1574,5 +1606,103 @@ fn task_alerts_require_opt_in_and_never_include_contents() -> Result<(), Box<dyn
         assert_eq!(event.kind, "turn_completed");
         assert!(connection.next_event(Duration::ZERO)?.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn model_import_requires_confirmation_and_persists_by_workspace()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn catalog(data: &RigResponse) -> Result<&crate::frames::RigModelCatalog, &'static str> {
+        data.model_catalog.as_deref().ok_or("missing catalog")
+    }
+    let fake = setup()?;
+    fake.discovery.store(true, Ordering::Relaxed);
+    let backend: Arc<dyn LocalBackend> = fake.clone();
+    let manager = Manager::default();
+    let mut req = RigRequest {
+        cwd: fake.root.to_string_lossy().into_owned(),
+        action: "state".into(),
+        ..Default::default()
+    };
+    let initial = manager.handle(&backend, req.clone())?;
+    assert!(
+        initial.model_id.is_empty() && catalog(&initial)?.models.is_empty(),
+        "发现不能授权使用"
+    );
+    assert_eq!(catalog(&initial)?.importable_models.len(), 2);
+    for action in ["suggest", "send", "resume", "schedule"] {
+        let blocked = RigRequest {
+            action: action.into(),
+            text: "synthetic".into(),
+            mode: "auto".into(),
+            tool_policy: "read".into(),
+            turn_id: "blocked-before-import".into(),
+            model_id: "pi:test/one".into(),
+            ..req.clone()
+        };
+        assert!(manager.handle(&backend, blocked).is_err(), "{action}");
+    }
+    req.action = "select_model".into();
+    req.model_id = "pi:test/two".into();
+    assert!(manager.handle(&backend, req.clone()).is_err());
+    req.action = "import_model".into();
+    req.model_id = "https://other.example/m".into();
+    assert!(manager.handle(&backend, req.clone()).is_err());
+    req.model_id = "pi:test/two".into();
+    let chosen = manager.handle(&backend, RigRequest::decode(&req.encode())?)?;
+    let chosen = RigResponse::decode(&chosen.encode())?;
+    assert_eq!(chosen.model_id, req.model_id);
+    assert_eq!(catalog(&chosen)?.models.len(), 1);
+    assert_eq!(catalog(&chosen)?.importable_models.len(), 1);
+    assert!(catalog(&chosen)?.models[0].current);
+    assert!(
+        manager.handle(&backend, req.clone()).is_err(),
+        "不能重复导入"
+    );
+    req.model_id = "pi:test/one".into();
+    let both = manager.handle(&backend, req.clone())?;
+    assert_eq!(catalog(&both)?.models.len(), 2);
+    req.model_id = "pi:test/two".into();
+    req.action = "select_model".into();
+    assert_eq!(
+        manager.handle(&backend, req.clone())?.model_id,
+        "pi:test/two"
+    );
+    req.action = "remove_model".into();
+    req.model_id = "pi:test/one".into();
+    assert_eq!(
+        manager.handle(&backend, req.clone())?.model_id,
+        "pi:test/two"
+    );
+    req.action = "import_model".into();
+    let second = manager.handle(
+        &backend,
+        RigRequest {
+            cwd: "test".into(),
+            action: "state".into(),
+            ..Default::default()
+        },
+    )?;
+    assert!(catalog(&second)?.models.is_empty());
+    let room = manager.room(&req.cwd, &fake.root, fake.as_ref())?;
+    lock(&room).data.phase = "working".into();
+    req.model_id = "pi:test/one".into();
+    assert!(manager.handle(&backend, req.clone()).is_err());
+    let restored = Manager::default();
+    req.action = "state".into();
+    assert_eq!(
+        restored.handle(&backend, req.clone())?.model_id,
+        "pi:test/two"
+    );
+    fake.offline.store(true, Ordering::Relaxed);
+    let missing = restored.handle(&backend, req.clone())?;
+    assert_eq!(catalog(&missing)?.unavailable_model_ids, ["pi:test/two"]);
+    req.action = "remove_model".into();
+    req.model_id = "pi:test/two".into();
+    assert!(restored.handle(&backend, req.clone())?.model_id.is_empty());
+    fake.offline.store(false, Ordering::Relaxed);
+    req.action = "state".into();
+    let after = Manager::default().handle(&backend, req)?;
+    assert!(after.model_id.is_empty() && catalog(&after)?.models.is_empty());
     Ok(())
 }

@@ -163,7 +163,7 @@ impl Worker {
         history: &[impl std::borrow::Borrow<Message>],
     ) -> Option<String> {
         let input = summary_prompt(previous, history)?;
-        native::compact(&input, Duration::from_secs(20), || {
+        native::compact(&self.model_id, &input, Duration::from_secs(20), || {
             let r = lock(&self.room);
             r.state.epoch != epoch || r.state.guidance != guidance
         })

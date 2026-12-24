@@ -30,6 +30,7 @@ impl Worker {
             .reflect_with(query, window, include_facts, |input| {
                 let cancelled = || Instant::now() >= deadline || stale();
                 let raw = native::auxiliary(
+                    &self.model_id,
                     input,
                     deadline.checked_duration_since(Instant::now())?,
                     cancelled,

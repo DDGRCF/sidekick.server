@@ -2,7 +2,9 @@
 
 ## Rig 工具循环
 
-使用 make rig-test 运行定向回归。rig_provider::tests 通过本地回环和合成密钥检查四种原生流式响应。DeepSeek 路径还核对工具声明、编号、消息顺序、分片、未完成的流、取消和 401。测试只在回环端口使用明文 HTTP，不覆盖公网 TLS 或真实认证。
+使用 make rig-test 运行定向回归。gateway_matches_user_pin_and_only_exposes_model_names 使用合成配置检查私有目录、网关匹配、重复模型、OAuth 排除和撤销。model_import_requires_confirmation_and_persists_by_workspace 检查发现不等于导入、未授权推荐、跨目录隔离、协议往返、未知模型、忙时拒绝、重启恢复和移除失效记录。official_dialects_stream_offline 还覆盖自定义 Chat Completions 网关和含斜线的模型名。
+
+rig_provider::tests 通过本地回环和合成密钥检查四种原生流式响应。DeepSeek 路径还核对工具声明、编号、消息顺序、分片、未完成的流、取消和 401。测试只在回环端口使用明文 HTTP，不覆盖公网 TLS 或真实认证。
 
 native_stream_reads_once_and_replays_one_result 从 RigRequest 进入工作线程，在两次真实 SDK 请求之间读取临时项目文件。第二次请求核对 read 回执的原编号和合成内容，提示词不得重复包含结果。空策略和未知策略必须在发送前拒绝，手机只得到一次读取记录和最终回复。losing_model_access_does_not_lock_an_active_approval 模拟运行中撤下模型配置，已打开的工作区应能查看进度、拒绝审批和停止，不能批准新写入或发送下一轮。
 
