@@ -1,4 +1,4 @@
-//! 只读工具。模型只持有本次决策的短编号，真实会话和附件句柄不接受模型输入。
+//! 工具契约与托管会话访问。模型只持有本次决策的短编号，真实会话和附件句柄不接受模型输入。
 use super::{RigCall, Room, Worker, lock, short};
 use crate::frames::{GetMediaRequest, MediaPart, Message, Part, Role};
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,62 @@ use std::path::{Component, Path};
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Query {
+    ListDir {
+        #[serde(default)]
+        path: String,
+    },
+    Find {
+        #[serde(default)]
+        path: String,
+        query: String,
+    },
+    Grep {
+        #[serde(default)]
+        path: String,
+        query: String,
+    },
+    Read {
+        path: String,
+        #[serde(default)]
+        offset: usize,
+    },
+    Write {
+        path: String,
+        content: String,
+    },
+    Edit {
+        path: String,
+        old: String,
+        new: String,
+    },
+    Shell {
+        command: String,
+    },
+    GitStatus {},
+    McpList {
+        server: String,
+    },
+    McpCall {
+        server: String,
+        tool: String,
+        arguments: Value,
+    },
+    GitDiff {
+        path: String,
+    },
+    ListSkills {},
+    ReadSkill {
+        skill: String,
+        #[serde(default)]
+        offset: usize,
+    },
+    Parallel {
+        calls: Vec<Query>,
+    },
+    SendAgent {
+        agent: usize,
+        text: String,
+    },
     ListAgents {},
     RecallMemory {
         query: String,
@@ -96,7 +152,7 @@ fn readable(m: &MediaPart) -> bool {
         )
 }
 
-fn text(message: &Message, offset: usize, limit: usize) -> Value {
+pub(super) fn text(message: &Message, offset: usize, limit: usize) -> Value {
     let value: String = message
         .parts
         .iter()
@@ -130,6 +186,18 @@ impl Catalog {
             calls,
             artifacts: Vec::new(),
         }
+    }
+
+    pub(super) fn refresh(&mut self, index: usize, call: &RigCall) {
+        if let Some(entry) = self.calls.get_mut(index) {
+            entry.clone_from(call);
+        }
+    }
+
+    pub(super) fn target(&self, worker: &Worker, epoch: u64, agent: usize) -> Option<RigCall> {
+        let c = self.calls.get(agent)?;
+        (matches!(c.status.as_str(), "done" | "finished") && Self::authorized(worker, c, epoch))
+            .then(|| c.clone())
     }
 
     fn authorized(worker: &Worker, call: &RigCall, epoch: u64) -> bool {
@@ -168,6 +236,7 @@ impl Catalog {
             Query::ReadMessage { agent, .. }
             | Query::ReadConversation { agent, .. }
             | Query::ListArtifacts { agent, .. } => *agent,
+            _ => return None,
         };
         let call = self.calls.get(agent)?.clone();
         if !Self::authorized(worker, &call, epoch) {

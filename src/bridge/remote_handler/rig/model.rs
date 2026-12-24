@@ -94,6 +94,8 @@ mod tests {
     use super::*;
     #[test]
     fn accepts_scoped_tool_request() {
+        assert!(parse(r#"{"tool_call":{"name":"read","path":"src/lib.rs"}}"#).is_some());
+        assert!(parse(r#"{"tool_call":{"name":"edit","path":"a","old":"x","new":"y"}}"#).is_some());
         assert!(parse(r#"{"tool_call":{"name":"read_conversation","agent":0}}"#).is_some());
         assert!(parse(r#"{"tool_call":{"name":"read_artifact","path":"/etc/passwd"}}"#).is_none());
         assert!(parse(r#"{"tool_call":{"name":"list_agents"},"reply":"done"}"#).is_none());

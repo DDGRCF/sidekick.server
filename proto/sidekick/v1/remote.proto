@@ -100,12 +100,14 @@ message Frame {
 // One coordinator per registered workspace. Unknown actions are rejected.
 message RigRequest {
   string cwd = 1;
-  string action = 2; // state, send, suggest, promote, interrupt, remember, forget, clear
+  string action = 2; // state, send, suggest, promote, interrupt, remember, forget, clear, approve, reject, steer, stop
   string text = 3;
   string turn_id = 4;
   string session_id = 5;
   string conversation_id = 6;
   string mode = 7; // auto or solo
+  string tool_policy = 8; // read, review, edit. Empty keeps the legacy coordinator.
+  string approval_id = 9; // One-shot token bound to the exact pending proposal and turn.
 }
 
 message RigCall {
@@ -133,6 +135,10 @@ message RigResponse {
   repeated string memories = 6;
   repeated string tools = 7;
   string notice = 8;
+  string tool_policy = 9; // Empty on older bridges.
+  string active_tool = 10; // Tool name only. Never a shell stream or raw result.
+  string approval_id = 11;
+  string approval_preview = 12; // Visible only while the proposal is pending.
 }
 
 // Sent by both sides right after the encrypted channel is established.

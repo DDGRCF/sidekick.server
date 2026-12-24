@@ -5,6 +5,14 @@ set -eu
 read -r data
 case "$data" in
     *hidden-marker*|*outside.md*|*credentials.json*) exit 1;;
+    *synthetic-guidance*) echo '{"reply":"redirected"}';;
+    *synthetic-write*|*synthetic-command*)
+        case "$data" in
+            *'"written":'*|*'"output":"synthetic"'*) echo '{"reply":"complete"}';;
+            *'"error":'*) echo '{"reply":"declined"}';;
+            *synthetic-command*) echo '{"tool_call":{"name":"shell","command":"printf synthetic"}}';;
+            *) echo '{"tool_call":{"name":"write","path":"note.md","content":"synthetic"}}';;
+        esac;;
     *synthetic-spin*) echo '{"tool_call":{"name":"list_agents"}}';;
     *synthetic-loop*'"operation":"reflect"'*)
         case "$data" in

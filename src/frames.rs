@@ -1805,6 +1805,10 @@ pub struct RigRequest {
     pub conversation_id: String,
     /// 字段 `mode`（7）。
     pub mode: String,
+    /// 字段 `tool_policy`（8）。
+    pub tool_policy: String,
+    /// 字段 `approval_id`（9）。
+    pub approval_id: String,
 }
 
 impl RigRequest {
@@ -1843,6 +1847,12 @@ impl RigRequest {
         if !self.mode.is_empty() {
             put_len_field(out, 7, self.mode.as_bytes());
         }
+        if !self.tool_policy.is_empty() {
+            put_len_field(out, 8, self.tool_policy.as_bytes());
+        }
+        if !self.approval_id.is_empty() {
+            put_len_field(out, 9, self.approval_id.as_bytes());
+        }
     }
 
     /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
@@ -1880,6 +1890,14 @@ impl RigRequest {
                 7 => match value {
                     FieldValue::Len(bytes) => out.mode = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(7, 2, value)),
+                },
+                8 => match value {
+                    FieldValue::Len(bytes) => out.tool_policy = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(8, 2, value)),
+                },
+                9 => match value {
+                    FieldValue::Len(bytes) => out.approval_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(9, 2, value)),
                 },
                 _ => {}
             }
@@ -2074,6 +2092,14 @@ pub struct RigResponse {
     pub tools: Vec<String>,
     /// 字段 `notice`（8）。
     pub notice: String,
+    /// 字段 `tool_policy`（9）。
+    pub tool_policy: String,
+    /// 字段 `active_tool`（10）。
+    pub active_tool: String,
+    /// 字段 `approval_id`（11）。
+    pub approval_id: String,
+    /// 字段 `approval_preview`（12）。
+    pub approval_preview: String,
 }
 
 impl RigResponse {
@@ -2114,6 +2140,18 @@ impl RigResponse {
         }
         if !self.notice.is_empty() {
             put_len_field(out, 8, self.notice.as_bytes());
+        }
+        if !self.tool_policy.is_empty() {
+            put_len_field(out, 9, self.tool_policy.as_bytes());
+        }
+        if !self.active_tool.is_empty() {
+            put_len_field(out, 10, self.active_tool.as_bytes());
+        }
+        if !self.approval_id.is_empty() {
+            put_len_field(out, 11, self.approval_id.as_bytes());
+        }
+        if !self.approval_preview.is_empty() {
+            put_len_field(out, 12, self.approval_preview.as_bytes());
         }
     }
 
@@ -2156,6 +2194,22 @@ impl RigResponse {
                 8 => match value {
                     FieldValue::Len(bytes) => out.notice = decode_string(bytes)?,
                     _ => return Err(wrong_wire_type(8, 2, value)),
+                },
+                9 => match value {
+                    FieldValue::Len(bytes) => out.tool_policy = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(9, 2, value)),
+                },
+                10 => match value {
+                    FieldValue::Len(bytes) => out.active_tool = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(10, 2, value)),
+                },
+                11 => match value {
+                    FieldValue::Len(bytes) => out.approval_id = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(11, 2, value)),
+                },
+                12 => match value {
+                    FieldValue::Len(bytes) => out.approval_preview = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(12, 2, value)),
                 },
                 _ => {}
             }

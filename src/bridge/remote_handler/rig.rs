@@ -1,8 +1,12 @@
-//! 受信任手机的工作区协调器。由 Bridge 执行有界只读工具，委派只创建新的原生会话。
+//! 受信任手机的工作区协调器。由 Bridge 执行有界工具并校验工作区权限。
 //! 每个工作区同一时刻一轮，后台所有者与网络连接分离。转出与控制在同一把锁内线性化。
+mod command;
+mod mcp;
 mod memory;
 mod model;
+mod runtime;
 mod tools;
+mod workspace;
 use super::lock;
 use crate::frames::{RigCall, RigLine, RigRequest, RigResponse, SessionActivity};
 use crate::local_rpc::{LocalBackend, LocalError};
@@ -24,6 +28,9 @@ struct Room {
     file: PathBuf,
     bank: Bank,
     epoch: u64,
+    stopped: bool,
+    decision: Option<bool>,
+    guidance: u8,
     seen: VecDeque<String>,
 }
 fn active(call: &RigCall) -> bool {
@@ -52,26 +59,40 @@ impl Room {
         // 按整轮淘汰，避免卡片与首条助手消息分离。
         if self.data.lines.len() > 32 {
             let oldest = self.data.lines[0].turn_id.clone();
+            if oldest == self.data.turn_id {
+                if let Some(i) = self
+                    .data
+                    .lines
+                    .iter()
+                    .position(|l| matches!(l.role.as_str(), "tool" | "tool_error"))
+                {
+                    self.data.lines.remove(i);
+                }
+                return;
+            }
             self.data.lines.retain(|line| line.turn_id != oldest);
             self.data.calls.retain(|call| call.turn_id != oldest);
         }
     }
     fn snapshot(&self) -> RigResponse {
         let mut data = self.data.clone();
+        if data.tool_policy.is_empty() {
+            data.tool_policy = "review".into();
+        }
         data.memories = self.bank.facts().to_owned();
         data
     }
     fn input(&self, operation: &str, solo: bool, language: &str) -> serde_json::Value {
         let d = &self.data;
-        let history: Vec<_> = d
+        let mut history: Vec<_> = d
             .lines
             .iter()
             .rev()
-            .take(12)
-            .rev()
-            .filter(|m| m.role != "memory_candidate")
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant" | "transfer"))
+            .take(16)
             .map(|m| json!([m.role, m.text]))
             .collect();
+        history.reverse();
         let calls: Vec<_> = d
             .calls
             .iter()
@@ -167,6 +188,7 @@ impl Room {
             }
             _ => return Err(LocalError::invalid("unknown Rig action")),
         }
+        self.reset_gate();
         self.bank = next;
         self.epoch += 1;
         Ok(())
@@ -204,6 +226,9 @@ impl Manager {
             file,
             bank,
             epoch: 0,
+            stopped: false,
+            decision: None,
+            guidance: 0,
             seen: VecDeque::new(),
             data: RigResponse {
                 tools,
@@ -227,6 +252,7 @@ impl Manager {
         let mut r = lock(&room);
         match req.action.as_str() {
             "state" => {}
+            "approve" | "reject" | "steer" | "stop" => r.control(&req)?,
             "clear" => {
                 if r.data.phase != "idle" {
                     return Err(failed());
@@ -287,6 +313,7 @@ impl Manager {
                         .turn_id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || !matches!(req.tool_policy.as_str(), "" | "read" | "review" | "edit")
                     || !matches!(req.mode.as_str(), "solo" | "auto")
                 {
                     return Err(LocalError::invalid("invalid Rig prompt"));
@@ -314,6 +341,10 @@ impl Manager {
                 if r.seen.len() > 128 {
                     r.seen.pop_front();
                 }
+                r.stopped = false;
+                r.guidance = 0;
+                r.reset_gate();
+                r.data.tool_policy = req.tool_policy;
                 r.data.turn_id = req.turn_id;
                 r.data.phase = "thinking".into();
                 r.data.notice.clear();
@@ -336,7 +367,17 @@ struct Worker {
 impl Worker {
     fn fail(&self) {
         let mut r = lock(&self.room);
-        r.data.notice = "inference_failed".into();
+        r.data.notice = if r.stopped {
+            "stopped"
+        } else {
+            "inference_failed"
+        }
+        .into();
+        r.reset_gate();
+        r.data.active_tool.clear();
+        for c in r.data.calls.iter_mut().filter(|c| active(c)) {
+            c.status = "timeout".into();
+        }
         r.data.phase = "idle".into();
         r.epoch += 1;
     }
@@ -346,22 +387,43 @@ impl Worker {
         solo: bool,
         remaining: usize,
         reads: &mut usize,
-    ) -> Option<(model::Answer, u64)> {
-        let deadline = Instant::now() + Duration::from_secs(90);
+    ) -> Option<(model::Answer, u64, u8)> {
+        let mut deadline = Instant::now() + Duration::from_secs(90);
         let operation = if remaining == 3 { "plan" } else { "reflect" };
-        let available = if solo { 0 } else { remaining };
-        for _ in 0..4 {
-            let (mut input, epoch, mut catalog) = {
+        let policy = lock(&self.room).data.tool_policy.clone();
+        let available = if solo || policy == "read" {
+            0
+        } else {
+            remaining
+        };
+        for _ in 0..10 {
+            let (epoch, mut catalog) = {
                 let room = lock(&self.room);
-                (
-                    room.input(operation, solo, ""),
-                    room.epoch,
-                    tools::Catalog::new(&room),
-                )
+                if room.stopped {
+                    return None;
+                }
+                (room.epoch, tools::Catalog::new(&room))
             };
-            let mut results = Vec::new();
+            let mut results: Vec<serde_json::Value> = Vec::new();
             loop {
+                let (mut input, guidance) = {
+                    let room = lock(&self.room);
+                    if room.epoch != epoch {
+                        break;
+                    }
+                    (room.input(operation, solo, ""), room.guidance)
+                };
                 if !solo {
+                    if !policy.is_empty() {
+                        input["project_tools"] = json!(runtime::READS);
+                        input["tool_policy"] = json!(policy);
+                        if policy != "read" {
+                            input["actions"] = json!(runtime::WRITES);
+                            mcp::offer(&mut input);
+                        } else {
+                            input["tools"] = json!([]);
+                        }
+                    }
                     input["tool_contract"] = json!(tools::CONTRACT);
                     input["reads_left"] = json!(*reads);
                     input["tasks_left"] = json!(available);
@@ -372,36 +434,80 @@ impl Worker {
                     &self.dir,
                     &input.to_string(),
                     deadline.checked_duration_since(Instant::now())?,
-                    || lock(&self.room).epoch != epoch,
+                    || {
+                        let r = lock(&self.room);
+                        r.epoch != epoch || r.guidance != guidance
+                    },
                 );
                 if lock(&self.room).epoch != epoch {
                     break;
+                }
+                if lock(&self.room).guidance != guidance {
+                    continue;
                 }
                 let answer = answer?;
                 let Some(query) = answer.tool_call else {
                     if answer.reply.trim().is_empty() || answer.tasks.len() > available {
                         return None;
                     }
-                    return Some((answer, epoch));
+                    return Some((answer, epoch, guidance));
                 };
                 if solo || *reads == 0 {
                     return None;
                 }
-                *reads -= 1;
+                let cost = match &query {
+                    tools::Query::Parallel { calls } => calls.len().max(1),
+                    _ => 1,
+                };
+                *reads = reads.checked_sub(cost)?;
                 let request = json!(query);
                 let name = request["name"].as_str()?;
-                let value = catalog.query(self, epoch, &query);
+                {
+                    let mut r = lock(&self.room);
+                    if r.epoch != epoch {
+                        break;
+                    }
+                    if r.guidance != guidance {
+                        continue;
+                    }
+                    r.data.active_tool = name.into();
+                }
+                let started = Instant::now();
+                let value = self.step(&mut catalog, epoch, &query, &policy);
+                deadline += started.elapsed();
                 let mut room = lock(&self.room);
+                room.reset_gate();
+                room.data.active_tool.clear();
+                if room.data.phase == "approval" {
+                    room.data.phase = "thinking".into();
+                }
                 if room.epoch != epoch {
                     break;
                 }
-                let role = if value.is_some() {
+                let role = if value
+                    .as_ref()
+                    .is_ok_and(|v| v["success"] != false && v["isError"] != true)
+                {
                     "tool"
                 } else {
                     "tool_error"
                 };
                 room.line(role, name.into());
-                results.push(json!({"tool_call":request,"result":value.unwrap_or_else(||json!({"error":"unavailable or outside delegated scope"}))}));
+                drop(room);
+                let request = if matches!(name, "edit" | "write" | "shell" | "send_agent") {
+                    json!({"name":name})
+                } else {
+                    request
+                };
+                results.push(json!({"tool_call":request,"result":value.unwrap_or_else(|error|json!({"error":error}))}));
+                // 先折叠最旧的观察，始终保留最新结果和每一步的执行状态。
+                let mut bytes = 0;
+                for (i, entry) in results.iter_mut().rev().enumerate() {
+                    bytes += entry.to_string().len();
+                    if bytes > 32768 && i > 0 {
+                        *entry = json!({"tool_call":{"name":entry["tool_call"]["name"]},"result":{"compacted":true,"error":entry["result"]["error"]}});
+                    }
+                }
             }
         }
         None
@@ -409,15 +515,22 @@ impl Worker {
 
     fn run(self, solo: bool) {
         let mut remaining = 3;
-        let mut reads = 8;
+        let mut reads = if lock(&self.room).data.tool_policy.is_empty() {
+            8
+        } else {
+            20
+        };
         let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
-            let Some((answer, epoch)) = self.decide(solo, remaining, &mut reads) else {
+            let Some((answer, epoch, guidance)) = self.decide(solo, remaining, &mut reads) else {
                 return self.fail();
             };
             {
                 let mut r = lock(&self.room);
-                if r.epoch != epoch
+                if (r.epoch != epoch || r.guidance != guidance) && !r.stopped {
+                    continue;
+                }
+                if r.stopped
                     || answer.tasks.iter().any(|t| !r.data.tools.contains(&t.tool))
                     || (!answer.tasks.is_empty() && Instant::now() >= deadline)
                 {
@@ -452,6 +565,9 @@ impl Worker {
 
     fn execute(&self, tasks: Vec<model::Task>, deadline: Instant) {
         for task in tasks {
+            if lock(&self.room).stopped {
+                return;
+            }
             let mut c = RigCall {
                 tool: task.tool,
                 instruction: task.instruction,
@@ -471,6 +587,9 @@ impl Worker {
         loop {
             {
                 let mut r = lock(&self.room);
+                if r.stopped {
+                    return;
+                }
                 let turn = r.data.turn_id.clone();
                 for call in r
                     .data

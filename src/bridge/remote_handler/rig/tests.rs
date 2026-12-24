@@ -58,10 +58,16 @@ impl SessionBackend for Fake {
     }
     fn hello_info(&self, _: &str) -> Hello {
         Hello {
-            workspaces: vec![Workspace {
-                cwd: "test".into(),
-                ..Default::default()
-            }],
+            workspaces: vec![
+                Workspace {
+                    cwd: self.root.to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+                Workspace {
+                    cwd: "test".into(),
+                    ..Default::default()
+                },
+            ],
             tools: vec![ToolInfo {
                 name: "pi".into(),
                 installed: true,
@@ -87,7 +93,20 @@ impl SessionBackend for Fake {
         Ok(self.session.proto_session())
     }
     fn send_prompt_to(&self, id: &str, conv: &str, text: &str) -> Result<(), LocalError> {
-        assert_eq!((id, conv, text), ("sid-pi", "conv-pi", "inspect"));
+        assert_eq!((id, conv), ("sid-pi", "conv-pi"));
+        if text == "follow" {
+            self.session.append_message(
+                Role::Assistant,
+                "fresh",
+                "",
+                vec![Part::Text(TextPart {
+                    text: "fresh reply".into(),
+                })],
+                3,
+            );
+        } else {
+            assert_eq!(text, "inspect");
+        }
         self.sends.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -330,6 +349,264 @@ fn tool_budget_and_solo_are_enforced() -> Result<(), Box<dyn std::error::Error>>
         let calls = response.lines.iter().filter(|l| l.role == "tool").count();
         assert_eq!(calls, expected);
         assert!(response.calls.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_edits_and_reads() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    let fake = setup()?;
+    let root = fake.root.to_str().ok_or("invalid root")?;
+    fs::write(fake.root.join("a.md"), "abc abc")?;
+    assert!(workspace::Change::prepare(root, "a.md", Some("abc"), "ok").is_err());
+    let edit = workspace::Change::prepare(root, "a.md", Some("abc abc"), "ok")?;
+    fs::write(fake.root.join("a.md"), "newer")?;
+    assert!(edit.apply(root).is_err());
+    assert_eq!(workspace::read(root, "a.md", 0)?["text"], "newer");
+    workspace::Change::prepare(root, "a.md", Some("wer"), "w")?.apply(root)?;
+    assert_eq!(
+        workspace::browse(root, "", Some("new"), true)?["matches"][0]["line"],
+        1
+    );
+    std::os::unix::fs::symlink(&fake.root, fake.root.join("alias"))?;
+    for path in [
+        "alias/a.md",
+        "../a.md",
+        "/a.md",
+        ".env",
+        "auth.json",
+        "a/../../b",
+    ] {
+        assert!(workspace::read(root, path, 0).is_err());
+        assert!(workspace::Change::prepare(root, path, None, "x").is_err());
+    }
+    fs::hard_link(fake.root.join("a.md"), fake.root.join("link"))?;
+    assert!(workspace::read(root, "link", 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn phone_gate_and_policy() -> Result<(), Box<dyn std::error::Error>> {
+    for (policy, action, tool) in [
+        ("read", "", "write"),
+        ("edit", "", "write"),
+        ("review", "approve", "write"),
+        ("review", "reject", "write"),
+        ("review", "stop", "write"),
+        ("edit", "approve", "command"),
+        ("edit", "reject", "command"),
+    ] {
+        let fake = setup()?;
+        let backend: Arc<dyn LocalBackend> = fake.clone();
+        let manager = Manager::default();
+        let mut req = RigRequest {
+            cwd: fake.root.to_string_lossy().into_owned(),
+            action: "send".into(),
+            turn_id: "phone-test".into(),
+            mode: "auto".into(),
+            text: format!("synthetic-{tool}"),
+            tool_policy: policy.into(),
+            ..Default::default()
+        };
+        manager.handle(&backend, req.clone())?;
+        req.action = "state".into();
+        let state = req.clone();
+        let poll = || manager.handle(&backend, state.clone());
+        let file = fake.root.join("note.md");
+        if !action.is_empty() {
+            let waiting = until(poll, |d| d.phase == "approval")?;
+            assert!(!file.exists());
+            assert!(!waiting.approval_id.is_empty());
+            assert!(waiting.approval_preview.contains("synthetic"));
+            req.action = "approve".into();
+            assert!(manager.handle(&backend, req.clone()).is_err());
+            req.approval_id = waiting.approval_id;
+            req.turn_id = "wrong-turn".into();
+            assert!(manager.handle(&backend, req.clone()).is_err());
+            req.turn_id = state.turn_id.clone();
+            req.action = action.into();
+            assert!(
+                manager
+                    .handle(&backend, req.clone())?
+                    .approval_preview
+                    .is_empty()
+            );
+            assert!(manager.handle(&backend, req.clone()).is_err());
+        }
+        let result = until(poll, |d| d.phase == "idle")?;
+        let success = action == "approve" || (action.is_empty() && policy == "edit");
+        assert_eq!(file.exists(), success && tool == "write");
+        if action == "stop" {
+            assert_eq!(result.notice, "stopped");
+        } else {
+            assert_eq!(
+                result.lines.last().ok_or("missing reply")?.text,
+                if success { "complete" } else { "declined" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_reads_keep_order_and_never_mutate() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let cwd = fake.root.to_string_lossy().into_owned();
+    let backend: Arc<dyn LocalBackend> = fake.clone();
+    let manager = Manager::default();
+    let room = manager.room(&cwd, &fake.root, backend.as_ref())?;
+    std::fs::create_dir_all(fake.root.join("skills/example"))?;
+    std::fs::write(fake.root.join("skills/example/SKILL.md"), "synthetic skill")?;
+    let worker = Worker {
+        cwd,
+        backend,
+        room,
+        bin: String::new(),
+        dir: String::new(),
+    };
+    let mut catalog = tools::Catalog::new(&lock(&worker.room));
+    let query = tools::Query::Parallel {
+        calls: vec![
+            tools::Query::Find {
+                query: "SKILL".into(),
+                path: String::new(),
+            },
+            tools::Query::ReadSkill {
+                skill: "example".into(),
+                offset: 0,
+            },
+            tools::Query::Write {
+                path: "blocked".into(),
+                content: "no".into(),
+            },
+        ],
+    };
+    let output = worker.step(&mut catalog, 0, &query, "edit")?;
+    assert_eq!(output[0]["matches"][0]["path"], "skills/example/SKILL.md");
+    assert_eq!(output[1]["text"], "synthetic skill");
+    assert!(output[2]["error"].is_string());
+    assert!(!fake.root.join("blocked").exists());
+    Ok(())
+}
+
+#[test]
+fn guidance_replaces_inflight_plan() -> Result<(), Box<dyn std::error::Error>> {
+    let backend: Arc<dyn LocalBackend> = setup()?;
+    let manager = Manager::default();
+    let mut req = RigRequest {
+        cwd: "test".into(),
+        turn_id: "guide-123".into(),
+        mode: "auto".into(),
+        tool_policy: "read".into(),
+        action: "send".into(),
+        text: "synthetic-spin".into(),
+        ..Default::default()
+    };
+    manager.handle(&backend, req.clone())?;
+    req.action = "state".into();
+    until(
+        || manager.handle(&backend, req.clone()),
+        |s| s.lines.iter().any(|l| l.role == "tool"),
+    )?;
+    req.text = "synthetic-guidance".into();
+    req.action = "steer".into();
+    manager.handle(&backend, req.clone())?;
+    req.action = "state".into();
+    let state = until(
+        || manager.handle(&backend, req.clone()),
+        |s| s.phase == "idle",
+    )?;
+    assert_eq!(
+        state.lines.last().ok_or("missing reply")?.text,
+        "redirected"
+    );
+    Ok(())
+}
+
+#[test]
+fn follow_up_requires_live_approval_and_new_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    for transfer in [true, false] {
+        let fake = setup()?;
+        fake.session.seed_messages(
+            vec![Message {
+                role: Role::Assistant,
+                parts: vec![Part::Text(TextPart {
+                    text: "previous".into(),
+                })],
+                ..Default::default()
+            }],
+            2,
+        );
+        let backend: Arc<dyn LocalBackend> = fake.clone();
+        let manager = Manager::default();
+        let room = manager.room("test", &fake.root, backend.as_ref())?;
+        {
+            let mut r = lock(&room);
+            r.data.turn_id = "follow-test".into();
+            r.data.phase = "thinking".into();
+            r.data.calls.push(RigCall {
+                turn_id: "previous-turn".into(),
+                session_id: "sid-pi".into(),
+                conversation_id: "conv-pi".into(),
+                status: "done".into(),
+                tool: "pi".into(),
+                ..Default::default()
+            });
+        }
+        let worker = Worker {
+            cwd: "test".into(),
+            backend: backend.clone(),
+            room,
+            bin: String::new(),
+            dir: String::new(),
+        };
+        let mut catalog = tools::Catalog::new(&lock(&worker.room));
+        let job = std::thread::spawn(move || {
+            worker.step(
+                &mut catalog,
+                0,
+                &tools::Query::SendAgent {
+                    agent: 0,
+                    text: "follow".into(),
+                },
+                "review",
+            )
+        });
+        let mut req = RigRequest {
+            cwd: "test".into(),
+            action: "state".into(),
+            ..Default::default()
+        };
+        let state = until(
+            || manager.handle(&backend, req.clone()),
+            |d| d.phase == "approval",
+        )?;
+        if transfer {
+            manager.handle(
+                &backend,
+                RigRequest {
+                    cwd: "test".into(),
+                    action: "promote".into(),
+                    turn_id: "previous-turn".into(),
+                    session_id: "sid-pi".into(),
+                    conversation_id: "conv-pi".into(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        req.action = "approve".into();
+        req.turn_id = state.turn_id;
+        req.approval_id = state.approval_id;
+        assert_eq!(manager.handle(&backend, req).is_err(), transfer);
+        let result = job.join().map_err(|_| "worker failed")?;
+        if transfer {
+            assert!(result.is_err());
+            assert_eq!(fake.sends.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(result?["reply"], "fresh reply");
+            assert_eq!(fake.sends.load(Ordering::Relaxed), 1);
+        }
     }
     Ok(())
 }
