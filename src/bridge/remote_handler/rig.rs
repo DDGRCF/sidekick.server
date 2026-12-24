@@ -7,8 +7,11 @@ mod hindsight;
 mod mcp;
 mod memory;
 mod model;
+mod native;
+mod registry;
 mod retention;
 mod runtime;
+mod sdk;
 pub(super) mod tasks;
 mod tools;
 mod workspace;
@@ -454,7 +457,9 @@ impl Manager {
                     r.state.seen.pop_front();
                 }
                 r.state.stopped = false;
+                r.state.denied = false;
                 r.state.guidance = 0;
+                r.state.outcome = Default::default();
                 r.reset_gate();
                 r.data.tool_policy = req.tool_policy;
                 r.data.turn_id = req.turn_id;
@@ -518,12 +523,6 @@ impl Worker {
     ) -> Option<Decision> {
         let mut deadline = Instant::now() + Duration::from_secs(90);
         let operation = if remaining == 3 { "plan" } else { "reflect" };
-        let policy = lock(&self.room).data.tool_policy.clone();
-        let available = if solo || policy == "read" {
-            0
-        } else {
-            remaining
-        };
         for _ in 0..10 {
             let (epoch, mut catalog) = {
                 let room = lock(&self.room);
@@ -535,7 +534,7 @@ impl Worker {
             let mut results = context::Observations::default();
             let mut cached: Option<retention::View> = None;
             loop {
-                let (mut input, guidance, (bank, query)) = {
+                let (mut input, guidance, (bank, query), policy) = {
                     let room = lock(&self.room);
                     if room.state.epoch != epoch {
                         break;
@@ -544,7 +543,18 @@ impl Worker {
                         room.input(operation, solo, ""),
                         room.state.guidance,
                         room.recall_snapshot(),
+                        if room.state.denied {
+                            "read".to_owned()
+                        } else {
+                            room.data.tool_policy.clone()
+                        },
                     )
+                };
+                // 用户明确拒绝后，本轮只允许查询。模型无法换工具或新派工绕开拒绝。
+                let available = if solo || policy == "read" {
+                    0
+                } else {
+                    remaining
                 };
                 if cached.as_ref().is_some_and(|view| !view.matches(&query)) {
                     cached = None;
@@ -577,6 +587,10 @@ impl Worker {
                     input["tool_contract"] = json!(tools::CONTRACT);
                     input["reads_left"] = json!(*reads);
                     input["tasks_left"] = json!(available);
+                }
+                if self.bin == "pi" {
+                    // 工具定义也计入压缩预算，不再为旧 CLI 的文本契约重复计费。
+                    native::prepare(&mut input)?;
                 }
                 if !self.prepare_context(epoch, guidance, &mut input, &mut results) {
                     continue;
@@ -619,6 +633,7 @@ impl Worker {
                 };
                 *reads = reads.checked_sub(cost)?;
                 let request = json!(query);
+                let call_id = answer.call_id;
                 let name = request["name"].as_str()?;
                 {
                     let mut r = lock(&self.room);
@@ -645,21 +660,28 @@ impl Worker {
                 }
                 let role = if value
                     .as_ref()
-                    .is_ok_and(|v| v["success"] != false && v["isError"] != true)
+                    .is_ok_and(|v| agent_state::successful(name, v))
                 {
                     "tool"
                 } else {
                     "tool_error"
                 };
+                room.state.outcome.record(name, role == "tool");
                 room.operation(name, Some(role == "tool")).ok()?;
                 room.line(role, name.into());
                 drop(room);
-                let request = if matches!(name, "edit" | "write" | "shell" | "send_agent") {
-                    json!({"name":name})
-                } else {
-                    request
-                };
-                results.recent.push(json!({"tool_call":request,"result":value.unwrap_or_else(|error|json!({"error":error}))}));
+                let request =
+                    if matches!(name, "edit" | "write" | "shell" | "send_agent" | "mcp_call") {
+                        json!({"name":name})
+                    } else {
+                        request
+                    };
+                let mut row = json!({"tool_call":request,"result":value.unwrap_or_else(|error|json!({"error":error}))});
+                if let Some(id) = call_id {
+                    row["call_id"] = json!(id);
+                    row["error"] = json!(role == "tool_error");
+                }
+                results.recent.push(row);
             }
         }
         None
@@ -709,7 +731,11 @@ impl Worker {
                 r.propose(proposals);
                 r.state.epoch += 1;
                 if answer.tasks.is_empty() {
-                    r.finish("done");
+                    let status = r
+                        .state
+                        .outcome
+                        .status(r.state.calls.iter().filter(|c| c.turn_id == r.data.turn_id));
+                    r.finish(status);
                     return;
                 }
                 let steps = answer

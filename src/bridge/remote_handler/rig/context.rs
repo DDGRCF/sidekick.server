@@ -174,7 +174,7 @@ impl Worker {
         if units(&input["observations"]) > available
             && let Some(last) = obs.recent.last()
         {
-            input["observations"] = json!([{"tool_call":{"name":last["tool_call"]["name"]},
+            input["observations"] = json!([{"call_id":last["call_id"],"error":last["error"],"tool_call":{"name":last["tool_call"]["name"]},
               "result":{"truncated":true,"preview":excerpt(&last["result"],(available as usize*2).max(256))}}]);
         }
         true

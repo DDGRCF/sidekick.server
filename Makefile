@@ -9,7 +9,7 @@ guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
 	-p CPUQuota=100% -p TasksMax=96 \
 	nice -n 15 env CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 \
 	RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=1
-preview_flags = $(if $(filter 1,$(DESKTOP_PREVIEW)),--features desktop-preview)
+preview_flags = $(if $(filter 1,$(DESKTOP_PREVIEW)),--features desktop-preview) $(if $(filter 1,$(RIG_SDK)),--features rig-sdk)
 check = cargo check --workspace --all-targets $(preview_flags) --frozen
 fmt = cargo fmt --all -- --check
 fmt-fix = cargo fmt --all
@@ -17,7 +17,7 @@ fmt-fix = cargo fmt --all
 release-build = CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release --bin sidekick-bridge --bin sidekick-relay $(preview_flags) --frozen
 # 仅在受限 Linux 构建机使用预配置的 Apple 交叉工具链，不构建 Relay。
 macos-bridge = { test -d "$$SDKROOT/System/Library/Frameworks" && test -n "$$CC_aarch64_apple_darwin" && test -n "$$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"; } || { echo "需要 macOS SDK、Apple arm64 交叉编译器和链接器" >&2; exit 2; }; MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --release --target aarch64-apple-darwin --bin sidekick-bridge --frozen
-lab-build = cargo build --bins --example oms_lab --example oms_pi $(preview_flags) --frozen
+lab-build = cargo build --bins --example oms_lab --example oms_pi --example rig_pi $(preview_flags) --frozen
 docker-prepare = cargo test --workspace --tests --lib --bins --no-run $(preview_flags) --frozen --message-format=json >target/docker-tests.jsonl
 gen-frames = cargo run --frozen --example gen_frames && cargo fmt --all
 rig-eval = cargo test --frozen -p docklet-hindsight --lib -- --nocapture

@@ -1,5 +1,18 @@
 # Rust 后端技术栈
 
+## Rig SDK 0.47.2 原生工具
+
+Pi 的 ModelRuntime 由工作站提供。Bridge 嵌入一段无第三方安装步骤的 Node 适配代码，只导入 npm 安装的 Pi SDK，通过标准输入收取临时消息，使用其已有认证。验证版本为 @earendil-works/pi-coding-agent 1.10.0。Bridge 不读取 Pi 的认证文件，不启动代理会话。Pi 模型服务能够看到模型请求，需使用工作站信任的 PATH 和服务商。
+
+默认构建从 [Rig 0.47.2](https://github.com/0xPlaygrounds/rig/tree/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src) 提取 tool/validate.rs 和数值辅助函数、五组不依赖派生宏的上游测试。保留 MIT 许可，调整模块路径和可见性。模型侧仅需名称、描述与参数三个字段。RIG_SDK=1 选择同版本 rig-core 的 ToolDefinition、ToolName 和 validate，关闭默认特性，未引入其 TLS 或 HTTP 客户端实现。完整包在 1 GiB 软限制下编译持续节流，故默认采用提取版。
+
+make tree 审查可选依赖。锁文件新增以下 25 个包版本，不升级既有包。均可使用 MIT 许可。没有新增原生库。
+
+- rig-core、rig-http 提供工具定义、校验与传输抽象。futures、async-stream 及 async-stream-impl、futures-timer 提供异步组合和定时，第三方 unsafe 涉及生成器借用、唤醒、链表及共享定时器。
+- schemars、schemars_derive、serde_derive_internals、serde_path_to_error、dyn-clone、ref-cast 和 ref-cast-impl 用于描述、反序列化与类型转换。审查过三个过程宏 async-stream-impl、schemars_derive、ref-cast-impl。dyn-clone 操作对象指针，ref-cast 生成布局转换，构建脚本探测编译器并生成私有模块。
+- base64 0.23、const-oid 0.10、ordered-float、fastrand、glob、mime_guess、unicase、uuid、web-time 用于编码、数值、资源匹配、标识与计时。mime_guess 的构建脚本生成静态表。第三方 unsafe 涉及 SIMD、数值和标识表示等。
+- gloo-timers、send_wrapper 与 uuid-rng-internal 为非当前目标依赖，涉及浏览器计时、线程封装和随机源。当前 Linux 构建未启用。
+
 ## 2026-12-24　Rig 计划的本地时间
 
 直接依赖 jiff 0.2.38，关闭默认功能，启用 std 和 tzdb-zoneinfo。make tree 核对本机实际新增编译项为 jiff 与 jiff-core 0.1.1，均可选 MIT 或 Unlicense，均无 build.rs，不启用宏、网络或自动系统时区探测。使用系统 IANA zoneinfo 和显式地区名。缺失对应时区会拒绝计划，部署主机须备有 tzdata。

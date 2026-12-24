@@ -52,7 +52,8 @@ impl Room {
                 if !req.approval_id.is_empty() && self.data.approval_id == req.approval_id =>
             {
                 self.reset_gate();
-                self.state.decision = Some(req.action == "approve");
+                self.state.denied = req.action == "reject";
+                self.state.decision = Some(!self.state.denied);
                 self.data.phase = "thinking".into();
             }
             _ => return Err(super::stale()),

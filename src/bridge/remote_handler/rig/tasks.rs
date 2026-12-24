@@ -256,7 +256,7 @@ impl Book {
     }
     fn alert(&self, t: &RigTask) {
         let kind = match t.status.as_str() {
-            "done" => "turn_completed",
+            "done" | "answered" | "checked" => "turn_completed",
             "stopped" => "resolved",
             _ => "error",
         };

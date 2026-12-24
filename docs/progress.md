@@ -1,5 +1,17 @@
 # 进度与交接
 
+## 2026-12-24　Rig 原生工具调用与 Pi 模型实测
+
+基线 527b2d0。首次 make test 在 phone_gate_and_policy 中复现拒绝审批后任务仍为 done，预期 failed，其余 100 项核心单测通过。现由 Bridge 按执行记录区分普通回复、查询和成功操作。显式拒绝使本轮后续决策只读，失败不会被最终回复覆盖。配置 DOCKLET_RIG_PI_MODEL 时，通过 Pi 1.10.0 的 ModelRuntime 发送工具定义和配对回执，Rust 校验请求、管理审批并执行。模型正文不触发操作。
+
+make lock 保留已有依赖版本，make tree 审查新增项。完整 rig-core 0.47.2 即使关闭默认特性且设为 64 个代码生成单元，make lab-build 仍在 1 GiB 软阈值下持续节流。停止本次构建时记录到 high 121495 次，峰值 1107980288 字节，oom 和 oom_kill 均为 0。未提高上限。默认构建提取该版 MIT 校验源码、数值辅助函数及五组上游测试。make check RIG_SDK=1 已通过，完整 SDK 链接验证仍受阻。
+
+按 docs/verification.md 运行独立 rig_pi 示例。首轮发现 Pi 回放消息缺少 usage，补齐后复测通过读取和拒绝。批准样本原先仅接受不含末尾换行的替换，现也接受新旧文本均保留换行的等价操作，仍逐字节核对结果。最终通过 commandcode/deepseek/deepseek-v4.1-flash 完成三次合成任务。读报告返回随机编号和失败用例，状态 checked，耗时 13.724 秒。拒绝编辑后文件不变，状态 failed，耗时 21.789 秒。批准编辑后文件完全匹配，状态 done，耗时 18.539 秒。两次旧审批均失效。没有使用真实会话、生产连接或真机。该样本不能推断其他模型、Pi 安装方式或长期成功率。
+
+首次 ./scripts/update bridge --build-only 由 Clippy 提示上游数值检查元组过于复杂，提取类型别名后通过。复查跨轮 send_agent 时补充失败、关闭、无新回复和超时回执测试。原工作区 Docker 验证遇到并行修改的 tests/cli_args.rs 要求新增 ui 命令，未改动该文件。用 527b2d0 加本次 24 个文件的隔离副本串行通过 make verify、make lab-build、make docker-test、make release-build 和 deploy/test-release.sh。宿主 853 项通过，容器 841 项通过，均含 112 项核心测试。两组有重复。后续用隔离 Android 设备验证真实审批与断线重连。
+
+最终隔离构建再次通过三个 Pi 实测，读取、拒绝和批准分别用时 8.174、44.601 和 73.570 秒。外部推理延迟波动较大。主仓 ./scripts/check 通过。
+
 ## 2026-12-24　Rig 后台任务、定时计划与结果提醒
 
 基线 4ec0a84。先增加 task_book_survives_reconnect，首次 make test 在请求 tasks 时得到 unknown Rig action，其余 97 个核心单测通过。新增本地任务簿、基于 IANA 时区的日历调度、重启后只读重查、待核对状态和按连接订阅的加密提醒。接纳任务与推进计划使用同一次原子替换。审批令牌不写盘，跨重启不重放写操作或派工。任务簿包含明文目标与助手结果，文件由工作站账户持有。

@@ -443,6 +443,25 @@ fn phone_gate_and_policy() -> Result<(), Box<dyn std::error::Error>> {
         let result = until(poll, |d| d.phase == "idle")?;
         let success = action == "approve" || (action.is_empty() && policy == "edit");
         assert_eq!(file.exists(), success && tool == "write");
+        let tasks = manager.handle(
+            &backend,
+            RigRequest {
+                cwd: state.cwd.clone(),
+                action: "tasks".into(),
+                ..Default::default()
+            },
+        )?;
+        let expected = if action == "stop" {
+            "stopped"
+        } else if success {
+            "done"
+        } else {
+            "failed"
+        };
+        assert_eq!(
+            tasks.tasks[0].status, expected,
+            "a denied operation must not report success"
+        );
         if action == "stop" {
             assert_eq!(result.notice, "stopped");
         } else {
@@ -1218,7 +1237,7 @@ fn task_book_survives_reconnect() -> Result<(), Box<dyn std::error::Error>> {
     fresh.tick(&backend, at, false);
     let result = until(list, |s| s.phase == "idle")?;
     assert_eq!(result.tasks.len(), 1);
-    assert_eq!(result.tasks[0].status, "done");
+    assert_eq!(result.tasks[0].status, "answered");
     assert_eq!(result.tasks[0].summary, "no skill");
     assert_eq!(result.plans[0].next_at, at + 23 * 3600);
     let mut cursor = 0;
@@ -1280,7 +1299,11 @@ fn interrupted_runs_do_not_repeat_writes_or_delegation() -> Result<(), Box<dyn s
         assert_eq!(runs.len(), 1);
         assert_eq!(
             runs[0].status,
-            if policy == "read" { "done" } else { "unknown" }
+            if policy == "read" {
+                "answered"
+            } else {
+                "unknown"
+            }
         );
         fresh.handle(&backend, draft)?;
         assert_eq!(state()?.tasks, runs);

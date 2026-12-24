@@ -2,6 +2,17 @@
 
 ## Rig 工具循环
 
+原生工具回归用模拟的模型响应，覆盖只读筛选、并行夹带写入、参数嵌套、多余字段、调用编号、纠错上限、派工与 MCP 白名单和失败回执。默认构建另运行五组 Rig 上游 JSON 校验测试。测试不需要 Pi、真实账户或外部网络。
+
+可选实测会使用指定 Pi 服务商的额度。只在已获授权时运行，测试用例以临时工作区、随机构建编号和临时文件检查读取、拒绝和批准，校验旧审批已失效。通过 RemoteConnection 调用真实处理器，不读生产会话，不启动 Relay。授权样本仅允许编辑 flag.txt 的单处文字，其他审批会中止测试。
+
+```sh
+make -C server lab-build
+env -u DOCKLET_RIG_MCP DOCKLET_RIG_PI_MODEL=commandcode/deepseek/deepseek-v4.1-flash server/target/debug/examples/rig_pi
+```
+
+read 应为 checked，reject 应为 failed，approve 应为 done，三项均应显示 verified=true。
+
 任务测试使用隔离假模型、临时状态目录和注入的 Unix 秒。task_book_survives_reconnect 覆盖计划版本冲突、重启、重复计时、纽约春季夏令时和取消。one_shot_and_late_weekdays 覆盖单次、周末和多日漏跑合并。interrupted_runs_do_not_repeat_writes_or_delegation 验证不确定任务不会重派，且只读可重查。task_alerts_require_opt_in_and_never_include_contents 比较新旧握手和重连通知，phone_gate_and_policy 检查提醒不携带审批令牌。
 
 `project_skill_is_scoped_to_one_auto_turn` 用合成目录核对空闲快照、目录名与简介、软链接和非法路径拒绝、空策略与独立回答拒绝手动加载、重复提交和文件移除。`auto_skills_load_pages_only_on_demand` 用假 CLI 核对自动发现、`list_skills` 和两页 `read_skill`，并检查独立回答拿不到索引。

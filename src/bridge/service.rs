@@ -334,6 +334,14 @@ impl BridgeService {
 
 impl SessionBackend for BridgeService {
     fn rig_config(&self) -> Option<(PathBuf, String)> {
+        if let Ok(model) = std::env::var("DOCKLET_RIG_PI_MODEL") {
+            let (provider, id) = model.split_once('/')?;
+            return (!provider.is_empty()
+                && !id.is_empty()
+                && executable_available("node")
+                && executable_available("pi"))
+            .then(|| (self.state_dir.join("rig"), "pi".into()));
+        }
         let bin = std::env::var("DOCKLET_RIG_BIN").unwrap_or_else(|_| "rig".into());
         if bin != "rig" && !std::path::Path::new(&bin).is_absolute() {
             return None;

@@ -16,6 +16,8 @@
 | 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |
 | 测试 | `make test` | 串行测试与 doctest |
+| Rig 参数校验 | `make check RIG_SDK=1` | 对照 rig-core 0.47.2 检查工具定义和校验接口。默认构建仅编译相同版本的校验源码，避免在受限构建机编译整套模型客户端。 |
+| Pi 实测程序 | `make lab-build` | 随其他实验程序构建 [rig_pi 示例](verification.md#rig-工具循环)。构建和常规测试均不调用真实模型。 |
 | 记忆评测 | `make rig-eval` | 单独运行 [docklet-hindsight](../crates/hindsight/README.md) 库测试与内置小型语料检查。主仓 `./scripts/rig-eval` 准备临时数据、执行三档召回并汇总分数 |
 | BGE 资源 | 主仓运行 `./scripts/rig-model` | 首次测试、隔离测试或运行 Bridge 前准备[固定资源](../crates/hindsight/assets/README.md)，约 128 MiB。已缓存时可加 `--offline`。受限 Make 任务不下载模型 |
 | 文档 | `make docs` | 构建本项目文档，不生成依赖文档；与其他阶段共用硬上限，单独免除软阈值（见下） |
