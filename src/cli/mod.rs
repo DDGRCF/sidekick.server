@@ -1,8 +1,9 @@
 //! 二进制入口的参数解析（对照 `cmd/sidekick-bridge/main.go` 与 `cmd/sidekick-relay/main.go`）。
 //!
-//! 只做纯解析：守卫链（`serve`/`ctl`/`login`…）与各自的标志默认值。实际运行流程
-//! 由 `main` 接线。
+//! 保留原有守护进程标志解析。Docklet 的本地命令在 control 中校验与执行。
 
+mod control;
+pub use control::run_control;
 use std::collections::BTreeMap;
 
 /// 用法说明（与基线逐字一致）。

@@ -201,7 +201,7 @@ impl MediaStore {
         }
         if request.data.len() as u64 > MAX_MEDIA_CHUNK_BYTES {
             return Err(UploadError::InvalidArgument(
-                "upload chunk exceeds 512 KiB limit".to_owned(),
+                "upload chunk exceeds 1 MiB limit".to_owned(),
             ));
         }
         if request.offset.saturating_add(request.data.len() as u64) > request.total_size {
@@ -233,7 +233,9 @@ impl MediaStore {
                                 "concurrent upload chunk for same upload_id".to_owned(),
                             ));
                         }
-                        if guard.cwd != resolved_cwd.to_string_lossy() {
+                        if guard.cwd != resolved_cwd.to_string_lossy()
+                            || guard.session_id != request.session_id
+                        {
                             true
                         } else {
                             guard.in_use = true;
@@ -241,6 +243,7 @@ impl MediaStore {
                         }
                     };
                     if mismatch {
+                        drop(sessions);
                         staging.abort(&key);
                         return Err(UploadError::Forbidden(
                             "upload workspace mismatch".to_owned(),
@@ -260,23 +263,10 @@ impl MediaStore {
                         ));
                     }
                     ensure_attachments_dir(&resolved_cwd, &attach_dir)?;
-                    let temp_path = attach_dir.join(format!(
-                        ".upload-{}-{}",
-                        std::process::id(),
-                        sessions.len() + upload_id.len()
-                    ));
-                    let handle = std::fs::File::create(&temp_path).map_err(|error| {
-                        UploadError::Internal(format!("stage temp file: {error}"))
-                    })?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        handle
-                            .set_permissions(std::fs::Permissions::from_mode(0o600))
-                            .map_err(|error| {
-                                UploadError::Internal(format!("chmod stage file: {error}"))
-                            })?;
-                    }
+                    let (temp_path, handle) = crate::atomic::staging_file(
+                        &attach_dir.join(&safe_name),
+                    )
+                    .map_err(|error| UploadError::Internal(format!("stage temp file: {error}")))?;
                     let session = Arc::new(Mutex::new(UploadSession {
                         peer_id: peer_id.to_owned(),
                         session_id: request.session_id.clone(),
@@ -467,7 +457,7 @@ fn ensure_attachments_dir(resolved_cwd: &Path, attach_dir: &Path) -> Result<(), 
 }
 
 fn write_gitignore(path: &Path) -> std::io::Result<()> {
-    std::fs::write(path, "*\n!.gitignore\n")
+    std::fs::File::create_new(path)?.write_all(b"*\n!.gitignore\n")
 }
 
 /// 清洗上传文件名（去掉控制字符、路径分隔符与危险点）。

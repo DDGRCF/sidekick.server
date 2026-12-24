@@ -151,6 +151,7 @@ pub(super) fn watch_frame(ev: &crate::session::Event) -> Option<serde_json::Valu
             );
         }
         crate::session::Event::Request(request) => {
+            frame.insert("request_id".into(), request.request_id.clone().into());
             frame.insert(
                 "request".to_owned(),
                 serde_json::Value::String(request.title.clone()),

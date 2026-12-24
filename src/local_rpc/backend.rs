@@ -14,6 +14,10 @@ pub trait RpcSessionHandle: Send + Sync {
     fn is_live(&self) -> bool;
     /// 工具名。
     fn tool(&self) -> String;
+    /// 只读配置快照，不触发模型或额度查询。
+    fn config(&self) -> crate::frames::SessionConfig;
+    /// 仍在等待答复的请求。
+    fn pending_requests(&self) -> Vec<crate::frames::RuntimeRequest>;
     /// 按 seq 取消息（锚点校验用）。
     fn message_by_seq(&self, seq: u64) -> Option<Message>;
     /// 订阅事件窗口（after_seq、初始尾窗、仅通知）。
@@ -49,6 +53,12 @@ impl RpcSessionHandle for SessionRpcHandle {
     }
     fn tool(&self) -> String {
         self.session.tool()
+    }
+    fn config(&self) -> crate::frames::SessionConfig {
+        self.session.config()
+    }
+    fn pending_requests(&self) -> Vec<crate::frames::RuntimeRequest> {
+        self.session.pending_requests()
     }
     fn message_by_seq(&self, seq: u64) -> Option<Message> {
         self.session.message_by_seq(seq)
@@ -90,7 +100,7 @@ pub trait SessionBackend: Send + Sync {
         None
     }
     /// 向 rpc 会话发送提示文本（调用方已完成 conv/live/门控校验）。
-    fn send_prompt_to(&self, _id: &str, _text: &str) -> Result<(), LocalError> {
+    fn send_prompt_to(&self, _id: &str, _conv: &str, _text: &str) -> Result<(), LocalError> {
         Err(LocalError::unsupported(
             "rpc send is not available in this backend",
         ))
@@ -131,7 +141,7 @@ pub trait SessionBackend: Send + Sync {
         ))
     }
     /// 中断 native Agent 当前轮次。
-    fn interrupt_session(&self, _id: &str) -> Result<(), LocalError> {
+    fn interrupt_session(&self, _id: &str, _conv: Option<&str>) -> Result<(), LocalError> {
         Err(LocalError::unsupported(
             "interrupt is not available in this backend",
         ))
@@ -140,6 +150,7 @@ pub trait SessionBackend: Send + Sync {
     fn respond_runtime_request(
         &self,
         _request: &crate::frames::RespondRuntimeRequest,
+        _conv: Option<&str>,
     ) -> Result<(), LocalError> {
         Err(LocalError::unsupported(
             "runtime request response is not available in this backend",

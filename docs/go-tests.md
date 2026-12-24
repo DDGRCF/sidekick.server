@@ -72,8 +72,8 @@
 | `internal/bridge/media_test.go` | `TestEnrichLeavesWebAndDocumentLinksAsPlainLinks` | 待迁移 |
 | `internal/bridge/media_test.go` | `TestOrdinaryMediaLinksAreNotDeliveries` | 待迁移 |
 | `internal/bridge/media_upload_test.go` | `TestMediaStoreVideoAudioExtractionAndDiskChunking` | 待迁移 |
-| `internal/bridge/media_upload_test.go` | `TestMediaStoreUploadChunkedCommitsAndWritesGitignore` | 待迁移 |
-| `internal/bridge/media_upload_test.go` | `TestMediaStoreUploadRejections` | 待迁移 |
+| `internal/bridge/media_upload_test.go` | `TestMediaStoreUploadChunkedCommitsAndWritesGitignore` | `tests/bridge_media_upload.rs` 的 upload_chunks_commit_into_workspace 和 interleaved_uploads_keep_independent_staging_files 验证分块和交错提交。主仓库 tests/standalone.py 检查 .gitignore |
+| `internal/bridge/media_upload_test.go` | `TestMediaStoreUploadRejections` | 部分覆盖，tests/bridge_media_upload.rs 的 upload_rejects_unknown_session_and_oversize_chunk 验证未知会话和块上限 |
 | `internal/bridge/media_upload_test.go` | `TestServiceUploadMediaAllowlist` | 待迁移 |
 | `internal/bridge/media_upload_test.go` | `TestMediaStoreImageStatCacheReuse` | 待迁移 |
 | `internal/bridge/operations_test.go` | `TestOpRegistrySharesInflightExecution` | 待迁移 |

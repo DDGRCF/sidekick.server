@@ -201,3 +201,24 @@ fn outside_link_and_card_share_file_but_not_directory_access() -> TResult {
     std::fs::remove_dir_all(fixture.base)?;
     Ok(())
 }
+
+#[test]
+fn interleaved_uploads_keep_independent_staging_files() -> TResult {
+    let f = fixture()?;
+    for peer in ["a", "b"] {
+        f.service
+            .upload_media(peer, &upload(&f.sid, 0, 2, peer.as_bytes(), &[]))?;
+    }
+    for (peer, bytes) in [("a", b"aa"), ("c", b"cc"), ("b", b"bb")] {
+        if peer == "c" {
+            f.service
+                .upload_media(peer, &upload(&f.sid, 0, 2, b"c", &[]))?;
+        }
+        let result = f
+            .service
+            .upload_media(peer, &upload(&f.sid, 1, 2, peer.as_bytes(), &sha256(bytes)))?;
+        assert_eq!(std::fs::read(f.dir.join(result.rel_path))?, bytes);
+    }
+    std::fs::remove_dir_all(f.base)?;
+    Ok(())
+}

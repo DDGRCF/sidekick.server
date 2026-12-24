@@ -221,6 +221,13 @@ impl BridgeService {
             .cloned()
     }
 
+    // 对核对过身份的进程执行动作，避免校验后按 SID 再查时命中新实例。
+    fn conversation_agent(&self, id: &str, conv: Option<&str>) -> Result<ManagedAgent, LocalError> {
+        self.live_agent(id)
+            .filter(|agent| conv.is_none_or(|id| agent.agent().session().conversation_id() == id))
+            .ok_or_else(|| LocalError::not_found("runtime session not found"))
+    }
+
     fn runtime_sessions(&self) -> Vec<Session> {
         let mut agents = lock(&self.agents);
         agents.retain(|_, a| !a.agent().is_closed());
@@ -441,15 +448,14 @@ impl SessionBackend for BridgeService {
         self.close_pty(id);
         self.mux.stop(id).map_err(Self::map_mux_error)
     }
-    fn interrupt_session(&self, id: &str) -> Result<(), LocalError> {
-        let agent = self
-            .live_agent(id)
-            .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
+    fn interrupt_session(&self, id: &str, conv: Option<&str>) -> Result<(), LocalError> {
+        let agent = self.conversation_agent(id, conv)?;
         agent.interrupt().map_err(Self::map_runtime_error)
     }
     fn respond_runtime_request(
         &self,
         request: &crate::frames::RespondRuntimeRequest,
+        conv: Option<&str>,
     ) -> Result<(), LocalError> {
         crate::bridge::runtime_bridge::validate_respond_request(
             &request.session_id,
@@ -460,9 +466,7 @@ impl SessionBackend for BridgeService {
             .response
             .as_ref()
             .ok_or_else(|| LocalError::invalid("response required"))?;
-        let agent = self
-            .live_agent(&request.session_id)
-            .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
+        let agent = self.conversation_agent(&request.session_id, conv)?;
         use crate::runtime::response::ResponseError;
         agent
             .agent()
@@ -489,13 +493,11 @@ impl SessionBackend for BridgeService {
             )) as Arc<dyn crate::local_rpc::RpcSessionHandle>
         })
     }
-    fn send_prompt_to(&self, id: &str, text: &str) -> Result<(), LocalError> {
+    fn send_prompt_to(&self, id: &str, conv: &str, text: &str) -> Result<(), LocalError> {
         if text.len() > self.max_input_bytes() {
             return Err(LocalError::invalid("input exceeds configured byte limit"));
         }
-        let agent = self
-            .live_agent(id)
-            .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
+        let agent = self.conversation_agent(id, Some(conv))?;
         agent.send_prompt(text).map_err(Self::map_runtime_error)
     }
     fn start_session(
@@ -1014,7 +1016,10 @@ mod session_start_tests {
         pi.close("process exited");
         assert!(service.rpc_session(sid).is_none());
         assert_eq!(
-            service.send_prompt_to(sid, "test").err().map(|e| e.code()),
+            service
+                .send_prompt_to(sid, "missing", "test")
+                .err()
+                .map(|e| e.code()),
             Some(ErrorCode::NotFound)
         );
         assert!(service.session_config(sid).is_err());

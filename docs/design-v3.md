@@ -202,6 +202,12 @@ Agy、OpenCode、Devin 和 Grok 复用同一接收路径。一次只下发一个
 
 ctl 沿用本地 Unix socket 的 JSON 契约。CLI 解析参数后复用 ControlRequest 和响应编码，capture 输出 ANSI，其他会话命令输出 JSON，status 保持已有输出。ctl stop 必须指定会话 ID，进程退出仅通过顶层 stop。客户端在读取时限制响应为 16 MiB，禁止先分配任意长度的字符串再判断。
 
+Docklet CLI v1 使用 `ctl --json`。本机客户端启动时可离线调用 capabilities 读取参数和写入标记，再用 status.local_api 判断运行中的 Bridge 是否支持新版命令。call 从 stdin 读取单个对象，和命令行共用白名单。不允许通过 call 关闭整个 Bridge。socket 权限保持 0600，调用者必须可信。无需 Relay 和编辑器。移动端消息与帧编号不变。
+
+send、watch、result 映射到已有 rpc_send、rpc_watch、rpc_result。新增 rpc_interrupt、rpc_respond、rpc_config、rpc_requests、rpc_commands 均要求活动 SID 和对话 ID 匹配。原生写操作在取得实际进程后再次检查身份。问答走运行时的单次答复校验。配置只取本地快照。watch 首帧后按行读取，断线释放订阅。普通请求和首帧写、读超时分别为 10 秒、60 秒。请求上限 4 MiB，响应每帧 16 MiB，每个客户端逐块处理，服务沿用 32 个连接上限。
+
+tools、workspaces 从 Hello 取快照。files 复用授权工作区索引。附件上传和下载分别使用 media_upload 和 media_get。chunk 字段只在本地传输层对已有 Protobuf 分块帧做 Base64 编码，命令行只传文件名和媒体 ID。客户端每块 256 KiB，上传最多 16 MiB，按 ID 下载最多 48 MiB。下载发布前检查偏移、大小和 SHA-256。同目录临时文件权限 0600，硬链接发布避免覆盖。上传沿用 8 个暂存名额，后续上传触发清理超过 10 分钟的空闲项。发送附件先提交文件再发送引用，后一步失败时保留已提交的文件。
+
 ## ACP 长轮次
 
 Bridge 写入 session/prompt 后即可确认投递。轮次完成由原 stdout 读取线程按请求 ID 收尾，接收循环必须能继续处理权限请求与取消。每个 ACP 实例只允许一轮在途，忙时拒绝新输入，禁止自动重试。首个关联事件先提交用户输入，工具前提交已生成文本，结束时提交剩余文本。轮次一直保留到对应响应或进程关闭，允许人工中断。握手结果须绑定到 SingleSession，恢复时拒绝不同的对话 ID。

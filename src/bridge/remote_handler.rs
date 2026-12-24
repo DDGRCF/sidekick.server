@@ -225,11 +225,11 @@ impl RemoteHandler {
             ),
             FrameBody::InterruptTurn(request) => Some(
                 self.backend
-                    .interrupt_session(&request.session_id)
+                    .interrupt_session(&request.session_id, None)
                     .map(|()| ack_frame(reply_to, self.next_event_id())),
             ),
             FrameBody::RespondRuntimeRequest(request) => {
-                let response = self.backend.respond_runtime_request(&request);
+                let response = self.backend.respond_runtime_request(&request, None);
                 Some(response.map(|()| ack_frame(reply_to, self.next_event_id())))
             }
             FrameBody::AgentMaintenance(request) => {

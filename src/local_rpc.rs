@@ -7,7 +7,9 @@
 //! 数据面（Agent 进程、Mux、历史解析）通过 [`LocalBackend`](crate::local_rpc::LocalBackend) 注入，
 //! 本模块只负责帧、权限、门控与 watch 转发。
 
+mod agent;
 mod backend;
+pub(crate) mod client;
 pub use backend::{
     AgentBackend, HistoryBackend, LocalBackend, RpcSessionHandle, SessionBackend, SessionRpcHandle,
     TerminalBackend, WorkspaceBackend,
@@ -39,7 +41,7 @@ use crate::frames::{
 use crate::session::{SingleSession, Subscription, SubscriptionRecv};
 
 /// 单行请求最大字节数（与基线 scanner 缓冲一致）。
-const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// 单行响应最大字节数（客户端读取上限，与基线 CallSocket 一致）。
 const MAX_RESPONSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// 本地控制 socket 的并发连接上限。
@@ -171,6 +173,12 @@ pub struct ControlRequest {
     pub after: u64,
     /// 页大小上限。
     pub limit: u32,
+    /// 单个媒体帧的 Base64，沿用现有分块协议。
+    pub chunk: String,
+    /// 工作区文件检索词。
+    pub query: String,
+    /// 结构化回答，仅供 rpc_respond。
+    pub reply: Option<serde_json::Value>,
     /// 预共享密钥占位字段（enroll 交接在后续阶段处理，本阶段不消费）。
     pub psk: String,
 }
@@ -535,6 +543,10 @@ impl SocketServer {
                     Err(err) => err_response(err),
                 }
             }
+            "rpc_config" | "rpc_commands" | "rpc_requests" | "rpc_interrupt" | "rpc_respond"
+            | "tools" | "workspaces" | "files" | "media_upload" | "media_get" => {
+                self.dispatch_agent(&req).unwrap_or_else(err_response)
+            }
             "rpc_list" => match self.backend.rpc_sessions() {
                 Ok(sessions) => ControlResponse {
                     ok: true,
@@ -629,6 +641,7 @@ impl SocketServer {
                     "socket".to_owned(),
                     serde_json::Value::String(self.socket_path.display().to_string()),
                 );
+                status.insert("local_api".into(), 1.into());
                 for (key, value) in self.backend.status_fields() {
                     status.insert(key, value);
                 }
@@ -696,7 +709,7 @@ impl SocketServer {
                 "Conversation changed or unavailable. Reopen before sending.",
             );
         }
-        let result = self.backend.send_prompt_to(&req.id, &req.text);
+        let result = self.backend.send_prompt_to(&req.id, &req.conv, &req.text);
         drop(reservation);
         match result {
             Ok(()) => ControlResponse::ok_empty(),
@@ -810,26 +823,9 @@ pub fn call_socket(
     socket_path: &Path,
     request: &ControlRequest,
 ) -> Result<ControlResponse, LocalError> {
-    let mut conn = UnixStream::connect(socket_path)
-        .map_err(|e| LocalError::internal(format!("connect bridge socket: {e}")))?;
-    let encoded = serde_json::to_string(&request_to_value(request))
-        .map_err(|e| LocalError::internal(format!("encode request: {e}")))?;
-    conn.write_all(encoded.as_bytes())
-        .and_then(|()| conn.write_all(b"\n"))
-        .map_err(|e| LocalError::internal(format!("write request: {e}")))?;
-    let mut reader = BufReader::new(conn).take(MAX_RESPONSE_LINE_BYTES as u64 + 1);
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .map_err(|e| LocalError::internal(format!("read response: {e}")))?;
-    if read == 0 {
-        return Err(LocalError::internal("eof from bridge socket"));
-    }
-    if line.len() > MAX_RESPONSE_LINE_BYTES {
-        return Err(LocalError::internal("response line too large"));
-    }
-    let value: serde_json::Value = serde_json::from_str(line.trim())
-        .map_err(|e| LocalError::internal(format!("decode response: {e}")))?;
+    let mut reader = client::connect(socket_path, &request_to_value(request))?;
+    let value = client::read_frame(&mut reader)?
+        .ok_or_else(|| LocalError::internal("eof from bridge socket"))?;
     response_from_value(&value).map_err(LocalError::internal)
 }
 

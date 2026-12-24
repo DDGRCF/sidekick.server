@@ -227,3 +227,95 @@ fn login_enroll_and_relay_flags() -> TResult {
     assert!(parse_relay_args(&args(&["-nope"])).is_err());
     Ok(())
 }
+
+#[test]
+fn ctl_capabilities_are_available_offline() -> TResult {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_sidekick-bridge"))
+        .args(["ctl", "capabilities"])
+        .env_clear()
+        .output()?;
+    assert!(output.status.success(), "无法离线查询本地 CLI");
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(data["version"], 1);
+    assert_eq!(data["commands"]["watch"]["stream"], true);
+    assert_eq!(data["commands"]["send"]["write"], true);
+    assert_eq!(
+        data["commands"]["stop"]["required"],
+        serde_json::json!(["id"])
+    );
+    Ok(())
+}
+
+#[test]
+fn control_rejects_ambiguous_or_unscoped_writes_before_connect() -> TResult {
+    for (params, stdin) in [
+        (vec!["call"], r#"{"cmd":"stop"}"#),
+        (vec!["call"], r#"{"cmd":"stop","id":" "}"#),
+        (vec!["call"], r#"{"cmd":"stop","id":"s","socket":"/bad"}"#),
+        (
+            vec!["call"],
+            r#"{"cmd":"send","id":"s","conv":"c","text":12}"#,
+        ),
+        (
+            vec!["call"],
+            r#"{"cmd":"rpc_send","id":"s","conv":"c","text":"secret"}"#,
+        ),
+        (vec!["call"], r#"{"cmd":"keys","id":"s","keys":["bad"]}"#),
+        (
+            vec!["call"],
+            r#"{"cmd":"messages","tool":"pi","conv":"c","limit":501}"#,
+        ),
+        (vec!["call"], r#"{"cmd":"status"} {"cmd":"status"}"#),
+        (
+            vec![
+                "send", "--id", "s", "--conv", "c", "--text", "secret", "--stdin",
+            ],
+            "secret",
+        ),
+        (
+            vec!["respond", "--id", "s", "--conv", "c", "--stdin"],
+            "bad",
+        ),
+        (vec!["stop", "--id", "s", "--id", "other"], ""),
+        (vec!["interrupt", "--id", "s"], ""),
+        (
+            vec!["watch", "--id", "s", "--conv", "c", "--after", "7"],
+            "",
+        ),
+        (vec!["session", "--id", "s", "unexpected"], ""),
+    ] {
+        let mut out = Vec::new();
+        let mut argv = args(&params);
+        argv.extend(args(&["--socket", "/nonexistent/docklet-test.sock"]));
+        assert!(!sidekick_core::cli::run_control(
+            &argv,
+            &mut stdin.as_bytes(),
+            &mut out
+        ));
+        let reply: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(reply["code"], "ERROR_CODE_INVALID_ARGUMENT");
+        assert!(!reply.to_string().contains("secret"));
+    }
+    Ok(())
+}
+
+#[test]
+fn control_bounds_stdin_and_reports_unavailable_socket() -> TResult {
+    for (input, code) in [
+        (
+            vec![b' '; 4 * 1024 * 1024 + 1],
+            "ERROR_CODE_INVALID_ARGUMENT",
+        ),
+        (br#"{"cmd":"status"}"#.to_vec(), "ERROR_CODE_UNAVAILABLE"),
+    ] {
+        let mut out = Vec::new();
+        assert!(!sidekick_core::cli::run_control(
+            &args(&["call", "--socket", "/nonexistent/docklet-test.sock"]),
+            &mut input.as_slice(),
+            &mut out
+        ));
+        let reply: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(reply["code"], code);
+    }
+    Ok(())
+}

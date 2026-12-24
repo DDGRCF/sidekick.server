@@ -92,7 +92,7 @@ pub fn resolve_browse_path(
 }
 
 // 拒绝设备、管道和内核伪文件。打开后仍校验同一描述符，避免文件被替换成阻塞管道。
-pub(super) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags, open};
     if ["/proc", "/sys", "/dev"]
         .iter()

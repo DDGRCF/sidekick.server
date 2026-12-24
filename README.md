@@ -12,7 +12,7 @@ Android 子模块使用 rust 分支。参阅 [Docker 与手机浏览验收](docs
 
 默认 serve 仅监听本地 socket。使用 `serve --config /tmp/sk-lab/config.toml --socket /tmp/sk-lab/bridge.sock --relay-dir /tmp/sk-lab/identity` 显式启用回环 Relay。要求配置中的 relay_url 和已登记设备一致，例如 `ws://127.0.0.1:8080`。仅使用隔离环境已配对设备，目录格式见[出站连接设计](docs/design-v3.md#r36-出站连接)。当前没有 WSS 或自动令牌刷新。
 
-ctl 支持 sessions、start、capture、input、keys、stop、status、messages、history。停止单个会话使用 `ctl stop --id <sid>`，顶层 stop 退出本地进程。
+Docklet 的公开入口是主仓库的 `scripts/docklet`，直接调用本程序可使用 `sidekick-bridge ctl --json`。执行 `ctl capabilities` 离线查询命令和参数。会话、历史、终端、审批、问答、工作区和附件都通过本机 Unix socket 访问。详见[本地接口设计](docs/design-v3.md#本地控制面)。旧版 ctl 的 status 和 capture 保持原输出。停止单个会话使用 `docklet stop --id <sid>`。
 
 原生恢复要求工具、对话和工作目录匹配。历史超过 10000 条或估算超过工具上限（Codex 32 MiB，其他 8 MiB）时仅支持分页浏览。订阅首屏默认 100 条，游标超前或缺口超过 500 条时按 [R3.7 恢复规则](docs/design-v3.md#r37-恢复与分页一致性) 重取尾窗。
 
@@ -41,7 +41,7 @@ ctl 支持 sessions、start、capture、input、keys、stop、status、messages�
 | `src/runtime/response.rs` | 运行时问题、选项和答复校验 |
 | `src/relayclient/transport.rs`、`router.rs` | 出站连接、心跳和设备密文分流 |
 | `src/session.rs` | 单会话状态与锁、事件广播和订阅快照 |
-| `src/local_rpc.rs` | 本地 Unix socket 控制面（status/list/history/messages/rpc_*） |
+| `src/local_rpc.rs` | 本地 Unix socket 控制面，子模块 src/local_rpc/ 负责单行编解码、客户端传输、Agent 交互与订阅 |
 | `src/history/mod.rs` | 历史层契约：`Parser`、`SummaryCache`、`Registry` 之外的纯函数（预览、时间戳、分页、注入信封清洗） |
 | `src/history/registry.rs` | 跨 Provider 聚合、TTL 缓存、游标分页、定位与分页读取 |
 | `src/history/<tool>.rs` | 单个 Provider 的解析（`codex`/`claude`/`pi`+`omp`/`grok`/`devin`/`antigravity`/`opencode`） |
@@ -65,7 +65,7 @@ ctl 支持 sessions、start、capture、input、keys、stop、status、messages�
 | `src/relayclient/` | Bridge 出站连接状态机（线缆压缩、会话管理、退避） |
 | `src/push/` | 离线推送（端点 SSRF 校验、限流、ntfy 文案） |
 | `src/net/` | 认证请求和响应类型、出站 HTTP 传输、实验工具 HTTP 辅助函数、两端 WebSocket 上限 |
-| `src/cli/` | 两个二进制的参数解析 |
+| `src/cli/` | 两个二进制的参数解析与 Docklet 本地 CLI 客户端 |
 | `tests/` | 与 `src` 一一对应的集成测试；`tests/support/` 放数据库和 WebSocket 夹具 |
 | `fixtures/` | 与 Go 基线逐字节一致的样本（`history/`、`sid/`、`state/`、`noise/`、`bridge/`） |
 | `docs/` | [agent-handoff.md](docs/agent-handoff.md) 剩余任务与分工、`design-v3.md` 协议决策、`migration.md` 阶段、`progress.md` 交接、`verification.md` 验收手册、`frames.md` 帧覆盖、`go-tests.md` 用例映射、`tech-stack.md` 依赖审查、`build.md` 构建与工具链 |

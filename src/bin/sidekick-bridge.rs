@@ -170,15 +170,46 @@ fn request_control(args: &[String], command: &str) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+fn docklet(args: &[String]) -> Result<(), Box<dyn Error>> {
+    if !sidekick_core::cli::run_control(
+        args,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout().lock(),
+    ) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn ctl(args: &[String]) -> Result<(), Box<dyn Error>> {
+    if let [mode, rest @ ..] = args
+        && mode == "--json"
+    {
+        return docklet(rest);
+    }
+    if !args.first().is_some_and(|name| {
+        matches!(
+            name.as_str(),
+            "status"
+                | "sessions"
+                | "start"
+                | "capture"
+                | "input"
+                | "keys"
+                | "stop"
+                | "messages"
+                | "history"
+        )
+    }) {
+        return docklet(args);
+    }
     let flags = parse_ctl_flags(args).map_err(invalid_input)?;
     match flags.cmd.as_str() {
         "status" => return request_control(&args[1..], "status"),
         "input" | "stop" | "keys" | "capture" if flags.id.trim().is_empty() => {
             return Err(invalid_input("session id required".into()).into());
         }
-        "sessions" | "start" | "capture" | "input" | "keys" | "stop" | "messages" | "history" => {}
-        _ => return Err(invalid_input(sidekick_core::cli::CTL_USAGE.into()).into()),
+        _ => {}
     }
     let path = if flags.socket.is_empty() {
         default_bridge_socket_path()

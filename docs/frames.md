@@ -22,14 +22,14 @@
 | 43 | `session_started` | `StartSessionResponse` | 待 V3 联调 |
 | 44 | `stop_session` | `StopSessionRequest` | 待 V3 联调 |
 | 50 | `presence` | `Presence` | 待 V3 联调 |
-| 51 | `get_media` | `GetMediaRequest` | 待 V3 联调 |
-| 52 | `media` | `GetMediaResponse` | 待 V3 联调 |
+| 51 | `get_media` | `GetMediaRequest` | 主仓库 tests/standalone.py 通过本地 CLI 验证分块帧往返和文件一致性，远端待联调 |
+| 52 | `media` | `GetMediaResponse` | 主仓库 tests/standalone.py 通过本地 CLI 验证分块帧往返和文件一致性，远端待联调 |
 | 53 | `list_files` | `ListFilesRequest` | 待 V3 联调 |
 | 54 | `files` | `ListFilesResponse` | 待 V3 联调 |
 | 55 | `list_commands` | `ListCommandsRequest` | 待 V3 联调 |
 | 56 | `commands` | `ListCommandsResponse` | 待 V3 联调 |
-| 57 | `upload_media` | `UploadMediaRequest` | 待 V3 联调 |
-| 58 | `upload_media_resp` | `UploadMediaResponse` | 待 V3 联调 |
+| 57 | `upload_media` | `UploadMediaRequest` | 主仓库 tests/standalone.py 通过本地 CLI 验证分块帧往返和文件一致性，远端待联调 |
+| 58 | `upload_media_resp` | `UploadMediaResponse` | 主仓库 tests/standalone.py 通过本地 CLI 验证分块帧往返和文件一致性，远端待联调 |
 | 59 | `handover_session` | `HandoverSessionRequest` | 待 V3 联调 |
 | 60 | `handover_session_resp` | `HandoverSessionResponse` | 待 V3 联调 |
 | 61 | `get_session_config` | `GetSessionConfigRequest` | 待 V3 联调 |

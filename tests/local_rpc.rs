@@ -102,7 +102,7 @@ impl SessionBackend for FakeBackend {
             None
         }
     }
-    fn send_prompt_to(&self, id: &str, text: &str) -> Result<(), LocalError> {
+    fn send_prompt_to(&self, id: &str, _conv: &str, text: &str) -> Result<(), LocalError> {
         if id != "pi abc" {
             return Err(LocalError::not_found("session unavailable"));
         }
@@ -797,5 +797,70 @@ fn oversized_request_line_is_rejected_without_buffering() -> TResult {
     let _ = writer_thread.join();
     server.close();
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn public_cli_uses_same_guarded_socket_for_flags_and_json() -> TResult {
+    let dir = temp_dir("public-cli");
+    let sock = dir.join("private/bridge.sock");
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_server(Arc::clone(&backend), &sock)?;
+    let call =
+        |args: &[&str], stdin: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let mut argv = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            argv.extend(["--socket".into(), sock.to_string_lossy().into_owned()]);
+            let mut out = Vec::new();
+            let ok = sidekick_core::cli::run_control(&argv, &mut stdin.as_bytes(), &mut out);
+            let frame: serde_json::Value = serde_json::from_slice(&out)?;
+            assert_eq!(frame["ok"], ok);
+            Ok(frame)
+        };
+    assert_eq!(call(&["status"], "")?["status"]["local_api"], 1);
+    assert_eq!(
+        call(&["sessions", "--tool", "codex"], "")?["sessions"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        call(&["session", "--id", "pi abc"], "")?["session"]["conversation"]["id"],
+        "conv-1"
+    );
+    assert_eq!(
+        call(&["session", "--id", "missing"], "")?["code"],
+        "ERROR_CODE_NOT_FOUND"
+    );
+    assert_eq!(
+        call(
+            &["send", "--id", "pi abc", "--conv", "conv-1", "--stdin"],
+            "一\n二"
+        )?["ok"],
+        true
+    );
+    assert_eq!(
+        call(
+            &["call"],
+            r#"{"cmd":"send","id":"pi abc","conv":"wrong","text":"bad"}"#
+        )?["ok"],
+        false
+    );
+    assert_eq!(
+        call(
+            &["call"],
+            r#"{"cmd":"interrupt","id":"pi abc","conv":"wrong"}"#
+        )?["code"],
+        "ERROR_CODE_NOT_FOUND"
+    );
+    assert_eq!(
+        call(&["config", "--id", "pi abc", "--conv", "conv-1"], "")?["config"]["is_running"],
+        false
+    );
+    assert_eq!(call(&["call"], r#"{"cmd":"stop"}"#)?["ok"], false);
+    assert!(backend.stopped.lock().map_err(|_| "lock")?.is_empty());
+    assert_eq!(
+        *backend.sent_prompts.lock().map_err(|_| "lock")?,
+        ["一\n二"]
+    );
+    server.close();
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

@@ -27,6 +27,9 @@ pub(super) fn parse_control_request(line: &str) -> Result<ControlRequest, String
         after: json_u64(object, "after")?,
         limit: u32::try_from(json_u64(object, "limit")?)
             .map_err(|_| "field limit out of range".to_owned())?,
+        chunk: json_string(object, "chunk")?,
+        query: json_string(object, "query")?,
+        reply: object.get("reply").cloned(),
         psk: json_string(object, "psk")?,
     })
 }
@@ -140,6 +143,11 @@ pub(super) fn request_to_value(request: &ControlRequest) -> serde_json::Value {
             "limit".to_owned(),
             serde_json::Value::Number(request.limit.into()),
         );
+    }
+    insert_str(&mut map, "chunk", &request.chunk);
+    insert_str(&mut map, "query", &request.query);
+    if let Some(reply) = &request.reply {
+        map.insert("reply".into(), reply.clone());
     }
     insert_str(&mut map, "psk", &request.psk);
     serde_json::Value::Object(map)
