@@ -17,6 +17,8 @@ pub(super) struct Bank {
     stamps: Vec<Stamp>,
     #[serde(skip)]
     offline: bool,
+    #[serde(skip)]
+    index: std::sync::Arc<hindsight::Index>,
 }
 
 pub(super) fn path(root: &Path, cwd: &str) -> PathBuf {
@@ -51,7 +53,11 @@ impl Bank {
             return Err(unavailable());
         }
         bank.stamps.resize_with(bank.facts.len(), Stamp::default);
+        bank.rebuild();
         Ok(bank)
+    }
+    fn rebuild(&mut self) {
+        self.index = std::sync::Arc::new(hindsight::Index::build(&self.facts));
     }
     pub(super) fn offline() -> Self {
         Self {
@@ -59,8 +65,13 @@ impl Bank {
             ..Self::default()
         }
     }
-    pub(super) fn evidence(&self, query: &str) -> Vec<serde_json::Value> {
-        hindsight::evidence(&self.facts, &self.stamps, query)
+    pub(super) fn evidence(
+        &self,
+        query: &str,
+        window: hindsight::Window,
+    ) -> Vec<serde_json::Value> {
+        self.index
+            .evidence(&self.facts, &self.stamps, query, window)
     }
     pub(super) fn save(&self, file: &Path) -> Result<(), LocalError> {
         if self.offline {
@@ -99,13 +110,11 @@ impl Bank {
             self.facts.push(text.into());
             self.stamps.push(Stamp::confirmed(experience));
         }
+        self.rebuild();
         Ok(())
     }
     pub(super) fn recall(&self, query: &str) -> Vec<&str> {
-        hindsight::rank(&self.facts, query)
-            .into_iter()
-            .map(|i| self.facts[i].as_str())
-            .collect()
+        self.index.recall(&self.facts, &self.stamps, query)
     }
 }
 #[cfg(test)]
@@ -124,6 +133,32 @@ mod tests {
         assert_ne!(path(Path::new("/tmp"), "a"), path(Path::new("/tmp"), "b"));
         bank.edit("forget", "安卓用中文", false)?;
         assert_eq!(bank.facts(), ["iOS"]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recall_tests {
+    use super::*;
+    #[test]
+    fn multi_hop_retrieval_respects_forgetting() -> Result<(), Box<dyn std::error::Error>> {
+        let mut bank = Bank::default();
+        for fact in [
+            "Orion uses Atlas",
+            "Atlas depends on Cedar",
+            "Cedar is maintained by Lin",
+            "Mercury uses Apollo",
+        ] {
+            bank.edit("remember", fact, false)?;
+        }
+        let results = bank.recall("Orion");
+        assert!(
+            results.contains(&"Cedar is maintained by Lin"),
+            "missing second hop"
+        );
+        assert!(!results.contains(&"Mercury uses Apollo"));
+        bank.edit("forget", "Atlas depends on Cedar", false)?;
+        assert_eq!(bank.recall("Orion"), ["Orion uses Atlas"]);
         Ok(())
     }
 }

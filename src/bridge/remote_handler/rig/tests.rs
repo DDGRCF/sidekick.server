@@ -696,7 +696,7 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
         dir: dir.to_string_lossy().into_owned(),
         bin,
     };
-    let result = worker.reflect_memory("Rust", 0)?;
+    let result = worker.reflect_memory("Rust", 0, Default::default())?;
     assert_eq!(result["reflection"], "grounded in synthetic evidence");
     assert_eq!(result["evidence"][0]["text"], "Rust preference");
     assert_eq!(lock(&room).bank.facts().len(), 1);
@@ -710,11 +710,14 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
     manager.handle(&backend, req.clone())?;
     let loaded = Bank::load(&path)?;
     assert_eq!(loaded.transfers(), ["old"]);
-    assert_eq!(loaded.evidence("Rust builds")[0]["kind"], "experience");
+    assert_eq!(
+        loaded.evidence("Rust builds", Default::default())[0]["kind"],
+        "experience"
+    );
     req.action = "forget".into();
     manager.handle(&backend, req.clone())?;
     assert!(
-        worker.reflect_memory("builds", 2)?["evidence"]
+        worker.reflect_memory("builds", 2, Default::default())?["evidence"]
             .as_array()
             .is_some_and(Vec::is_empty)
     );
@@ -747,5 +750,29 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
     );
     assert_eq!(agent_state::Transfers::load(&path, &[])?.0.len(), 1);
     assert_eq!(std::fs::read_to_string(path)?, "corrupt");
+    Ok(())
+}
+
+#[test]
+fn semantic_recall_survives_reload_and_forget() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let path = memory::path(&fake.root, "test");
+    let mut bank = Bank::default();
+    bank.edit("remember", "汽车", false)?;
+    bank.save(&path)?;
+    let mut bank = Bank::load(&path)?;
+    let found = bank.evidence("car", Default::default());
+    assert_eq!(found[0]["text"], "汽车");
+    assert_eq!(found[0]["lexical"], false);
+    assert!(found[0]["cosine"].is_number());
+    assert!(
+        Bank::load(&memory::path(&fake.root, "other"))?
+            .recall("车辆")
+            .is_empty()
+    );
+    bank.edit("forget", "汽车", false)?;
+    bank.save(&path)?;
+    assert!(bank.recall("轿车").is_empty());
+    assert!(Bank::load(&path)?.recall("car").is_empty());
     Ok(())
 }

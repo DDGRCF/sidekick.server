@@ -16,6 +16,7 @@
 | 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |
 | 测试 | `make test` | 串行测试与 doctest |
+| 离线词向量 | `POTION_DIR=/tmp/potion-input make gen-rig-vectors` | 仅用于从[固定版本的上游文件](../assets/rig/README.md)复现内置权重。常规构建直接使用仓库内资源 |
 | 文档 | `make docs` | 构建本项目文档，不生成依赖文档；与其他阶段共用硬上限，单独免除软阈值（见下） |
 | 交接 | `make verify` | 依次检查格式、编译、Clippy、测试和文档，首个失败即停止 |
 | 依赖 | `make lock`、`make fetch` | 仅在有意改依赖时离线生成锁并审查差异，再按锁下载 |
