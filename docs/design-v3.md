@@ -536,7 +536,7 @@ Android 前台订阅和首屏历史并行，历史晚到时沿用 Room 的锚点
 
 ### 历史会话恢复与运行标识
 
-Android 打开已有历史时先请求 attach_existing，只有该请求返回 NOT_FOUND 才发出携带原 conversation_id、tool、cwd 的 native 请求。严格挂接本身不创建会话。Bridge 恢复历史时若调用者未指定 instance，则为本次运行分配独立实例后缀，避免同一工作区下的不同历史复用同一个 sid。显式 instance 和没有历史目标的默认本地会话沿用原有规则。工作区校验、历史身份校验、按工具和对话 ID 防重复启动均保持有效。
+Android 打开已有历史时先请求 attach_existing，只有该请求返回 NOT_FOUND 才发出携带原 conversation_id、tool、cwd 的 native 请求。严格挂接本身不创建会话。远端普通 native 新建和恢复都由 Bridge 分配独立实例后缀。即使还没有输入，关闭也只按原 sid 生效，同一目录下后续新建的会话不受影响。本地恢复历史时若未指定 instance，也会分配独立实例后缀。显式 instance 和没有历史目标的默认本地会话沿用原有规则。工作区校验、历史身份校验、按工具和对话 ID 防重复启动均保持有效。
 
 ### 手动压缩与待发输入
 

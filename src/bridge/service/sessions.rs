@@ -49,7 +49,11 @@ pub(super) fn start_remote(
                 None,
             )
         }
-        Target::Native(_) => service.start_session(tool, &cwd, resume, ""),
+        // 远端关闭只携带 SID。新建时也要分配实例，避免旧关闭请求命中新会话。
+        // 恢复同一历史仍由 reserve_start 按工具和对话编号排重。
+        Target::Native(_) => {
+            service.start_session(tool, &cwd, resume, &super::random_instance_hex())
+        }
         Target::AttachExisting(_) => {
             if resume.trim().is_empty() {
                 return Err(LocalError::invalid("conversation required"));

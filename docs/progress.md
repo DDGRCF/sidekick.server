@@ -1,5 +1,11 @@
 # 进度与交接
 
+## 2026-12-24　远端新建原生会话的身份隔离
+
+基线 10e4ad1。使用临时 HOME 和模拟 Codex 复现同一目录的空会话关闭与新建重叠时报 session already active or starting。远端普通 native 启动沿用分支会话和终端的实例号生成方式，不改本地默认会话、协议、停用流程或历史排重。tests/bridge_native_start.rs 覆盖无输入关闭重建、旧关闭请求迟到、重复恢复同一对话和最终清理。
+
+首次本机测试通过，Docker 的临时目录无法执行模拟脚本。改为从只读 fixtures 加载后，以该基线加本次改动单独运行 make verify 和 make docker-test，均通过。未连接生产会话，未部署。
+
 ## 2026-12-24　自研长期记忆的归纳、反思和 Rig 适配
 
 基线 de048e4。按用户最终选择继续使用 docklet-hindsight。试接 Rustsight 0.1.2 时锁解析会把 libsqlite3-sys 从 0.35.0 降至 0.30.1，验证可适配后已完全撤回该分支方案。当前清单、锁、模型文件与构建入口均未改变。切换前自研包在本机另存为独立备份，单独的受限 make rig-eval 通过 17 项，Bridge 不依赖备份路径。
