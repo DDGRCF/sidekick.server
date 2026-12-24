@@ -154,6 +154,9 @@ pub(super) fn auxiliary(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Option<String> {
+    if bin == "pi" {
+        return super::native::compact(dir, input["prompt"].as_str()?, timeout, cancelled);
+    }
     let answer = infer(bin, dir, &input.to_string(), timeout, cancelled)?;
     let text = answer.reply.trim();
     (answer.tool_call.is_none()

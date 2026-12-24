@@ -13,7 +13,7 @@ async function complete() {
     const model = runtime.getModel(selection.slice(0, separator), selection.slice(separator + 1));
     if (!model) throw Error();
     const timestamp = Date.now();
-    const messages = [{ role: "user", content: JSON.stringify(input), timestamp }];
+    const messages = [{ role: "user", content: typeof input === "string" ? input : JSON.stringify(input), timestamp }];
     // 这些是 Bridge 回放的历史记录。Pi 的 AssistantMessage 要求包含 usage。
     const counts = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const usage = { ...counts, totalTokens: 0, cost: { ...counts, total: 0 } };

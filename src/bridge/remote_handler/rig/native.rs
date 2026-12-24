@@ -45,6 +45,27 @@ fn transport(
     serde_json::from_str(&raw).ok()
 }
 
+// Rig 的摘要协议直接返回带标题的文本。只发送压缩提示词，不提供工具或历史。
+pub(super) fn compact(
+    dir: &str,
+    prompt: &str,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    let raw = transport(
+        dir,
+        &json!({"systemPrompt":rig_memory::SUMMARIZATION_SYSTEM_PROMPT,"input":prompt,"tools":[],"history":[]}),
+        timeout,
+        &cancelled,
+    )?;
+    compact_text(&raw).map(str::to_owned)
+}
+
+fn compact_text(raw: &Value) -> Option<&str> {
+    let text = raw["text"].as_str()?.trim();
+    (raw.as_object()?.len() == 1 && text.starts_with("## ") && text.len() <= 4096).then_some(text)
+}
+
 pub(super) fn auxiliary(
     dir: &str,
     input: &str,
@@ -247,6 +268,20 @@ pub(super) fn infer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_compaction_accepts_only_bounded_summary_text() {
+        let summary = "## Goal\n核对构建\n## Next Steps\n继续验证";
+        assert_eq!(compact_text(&json!({"text":summary})), Some(summary));
+        for bad in [
+            json!({"text":""}),
+            json!({"text":"## ".to_owned()+&"长".repeat(1400)}),
+            json!({"text":summary,"calls":[{}]}),
+            json!({"text":json!({"tasks":[{}]}).to_string()}),
+        ] {
+            assert_eq!(compact_text(&bad), None);
+        }
+    }
 
     fn plan(policy: &str) -> Value {
         json!({"operation":"plan","reads_left":4,"tasks_left":1,"tools":["pi"],"tool_policy":policy})

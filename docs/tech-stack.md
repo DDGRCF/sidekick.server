@@ -1,5 +1,9 @@
 # Rust 后端技术栈
 
+## rig-memory 0.47.2 工作记忆
+
+直接使用 [Rig 移植的 Pi 压缩模块](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-memory/src/compaction/pi.rs)。新增一个 MIT 包，关闭默认特性，未启用 fs 和 test-utils。make tree 核对 rig-core、base64、memchr、serde、serde_json、thiserror 均复用已审查的锁定版本。检查包清单和源文件，未引入新的过程宏、build.rs、原生库或 unsafe 块。只在构建中额外编译该库，未启用会话文件写入。ModelSpec 仅用于构造摘要请求，认证和推理沿用原通道。长期记忆由 docklet-hindsight 独立管理。
+
 ## Rig SDK 0.47.2 原生工具
 
 Pi 的 ModelRuntime 由工作站提供。Bridge 嵌入一段无第三方安装步骤的 Node 适配代码，只导入 npm 安装的 Pi SDK，通过标准输入收取临时消息，使用其已有认证。验证版本为 @earendil-works/pi-coding-agent 1.10.0。Bridge 不读取 Pi 的认证文件，不启动代理会话。Pi 模型服务能够看到模型请求，需使用工作站信任的 PATH 和服务商。
@@ -77,7 +81,7 @@ make tree 已审查以下依赖。引入可选 SDK 时锁定的 25 个包版本�
 
 ## 2026-12-24　Rig 工作记忆算法
 
-在 `src/bridge/remote_handler/rig/context/compaction.rs` 移植 [rig-memory 0.47.2 的文本压缩逻辑](https://github.com/0xPlaygrounds/rig/blob/v0.47.2/crates/rig-memory/src/compaction/pi.rs)，源提交 681638ff4d5d9dc84b115568947da9396a055a5c，保留 Playgrounds 和 Pi 的 MIT 许可。针对预分组的工作区 JSON 简化切分点检测，并增加多字节文本修正。直接依赖 rig-memory 与 rig-core 的方案即使关闭默认功能也新增 35 个包版本，测试编译持续触发 1 GiB 的软限制。该阶段只保留压缩策略。后续已单独接入 rig-core，当前仍未直接依赖 rig-memory。Hindsight 风格的长期记忆也只使用现有 Rust 依赖。未新增过程宏、构建脚本、原生代码或 unsafe。
+在 `src/bridge/remote_handler/rig/context/compaction.rs` 移植 [rig-memory 0.47.2 的文本压缩逻辑](https://github.com/0xPlaygrounds/rig/blob/v0.47.2/crates/rig-memory/src/compaction/pi.rs)，源提交 681638ff4d5d9dc84b115568947da9396a055a5c，保留 Playgrounds 和 Pi 的 MIT 许可。针对预分组的工作区 JSON 简化切分点检测，并增加多字节文本修正。直接依赖 rig-memory 与 rig-core 的方案即使关闭默认功能也新增 35 个包版本，测试编译持续触发 1 GiB 的软限制。该阶段只保留压缩策略。后续已直接接入 rig-core 和 rig-memory，移除本地算法副本。Hindsight 风格的长期记忆也只使用现有 Rust 依赖。未新增过程宏、构建脚本、原生代码或 unsafe。
 
 ## 2026-12-23　Unix 主机名
 

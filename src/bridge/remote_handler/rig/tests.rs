@@ -800,7 +800,7 @@ fn compacted_dialogue_and_tool_pairs_preserve_control_state()
         });
         for i in 0..18 {
             r.data.turn_id = i.to_string();
-            r.line("user", format!("goal-{i}"));
+            r.line("user", format!("goal-{i} {}", "evidence".repeat(140)));
             r.line("assistant", "accepted".into());
         }
         r.data.turn_id = "last".into();
@@ -829,12 +829,16 @@ fn compacted_dialogue_and_tool_pairs_preserve_control_state()
         r.context.summary = "bad-summary".into();
         for i in 20..38 {
             r.data.turn_id = i.to_string();
-            r.line("user", format!("goal-{i}"));
+            r.line("user", format!("goal-{i} {}", "evidence".repeat(140)));
         }
         r.input("plan", false, "")
     };
     assert!(worker.prepare_context(0, 0, &mut input, &mut context::Observations::default()));
-    assert_ne!(input["summary"], "untrusted");
+    assert!(
+        input["summary"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Partial history: "))
+    );
     assert_eq!(fake.sends.load(Ordering::Relaxed), 0);
     Ok(())
 }
