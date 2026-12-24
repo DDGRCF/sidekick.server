@@ -1,9 +1,11 @@
 //! Rust 本地长期记忆。只索引已确认的事实，检索和反思均不产生新的持久化授权。
+mod coverage;
 mod embedding;
 #[cfg(test)]
 mod evaluation;
 mod graph;
 mod io;
+mod ranking;
 pub(super) use io::{Recall, Search};
 mod temporal;
 use super::{Worker, lock, model};
@@ -94,14 +96,6 @@ fn contains_phrase(text: &str, phrase: &str) -> bool {
     })
 }
 
-struct Hit {
-    index: usize,
-    bm25: f64,
-    identifiers: usize,
-    phrase: bool,
-    score: f64,
-}
-
 // 最多 64 条事实，全量重算统计量让忘记立即生效，无需持久化第二份文本索引。
 pub(super) fn rank(facts: &[String], query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
@@ -119,48 +113,21 @@ pub(super) fn rank(facts: &[String], query: &str) -> Vec<usize> {
     let mut hits = Vec::new();
     for (index, doc) in docs.iter().enumerate() {
         let mut bm25 = 0.0;
-        let mut identifiers = 0;
         for (term, &tf) in doc.iter().filter(|(k, _)| keys.contains_key(*k)) {
             let df = docs.iter().filter(|d| d.contains_key(term)).count() as f64;
             let idf = ((size + 1.0) / (df + 0.5)).ln();
             bm25 +=
                 idf * tf as f64 * 2.2 / (tf as f64 + 1.2 * (0.25 + 0.75 * lengths[index] / avg));
-            if term.is_ascii() {
-                identifiers += 1;
-            }
         }
         let fact = facts[index].to_lowercase();
         let phrase =
             contains_phrase(&fact, &q) || (fact.chars().count() >= 2 && contains_phrase(&q, &fact));
         if bm25 > 0.0 || phrase {
-            hits.push(Hit {
-                index,
-                bm25,
-                identifiers,
-                phrase,
-                score: 0.0,
-            });
+            hits.push((index, bm25));
         }
     }
-    // 倒数排名融合。只给命中过的记录加时序分，精确短语优先。
-    hits.reverse();
-    for (i, h) in hits.iter_mut().enumerate() {
-        h.score = 0.2 / (8 + i) as f64 + if h.phrase { 0.25 } else { 0.0 };
-    }
-    hits.sort_by(|a, b| b.bm25.total_cmp(&a.bm25));
-    for (i, h) in hits.iter_mut().enumerate() {
-        h.score += 1.0 / (8 + i) as f64;
-    }
-    hits.sort_by_key(|h| std::cmp::Reverse(h.identifiers));
-    for (i, h) in hits
-        .iter_mut()
-        .enumerate()
-        .filter(|(_, h)| h.identifiers > 0)
-    {
-        h.score += 0.25 / (8 + i) as f64;
-    }
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    hits.into_iter().map(|h| h.index).collect()
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+    hits.into_iter().map(|(id, _)| id).collect()
 }
 
 #[derive(Default, Copy, Clone)]
@@ -188,7 +155,6 @@ pub(super) struct Index {
 }
 struct Match {
     id: usize,
-    score: f32,
     cosine: f32,
     path: Option<graph::Path>,
     lexical: bool,
@@ -244,13 +210,16 @@ impl Index {
             .filter(|&i| allowed[i])
             .collect();
         let encoded = embedding::Embedding::encode(query);
-        let mut semantic: Vec<_> = self
+        let similarities: Vec<_> = self
             .vectors
             .iter()
+            .map(|v| v.similarity(&encoded))
+            .collect();
+        let mut semantic: Vec<_> = similarities
+            .iter()
+            .copied()
             .enumerate()
-            .filter(|(i, _)| allowed[*i])
-            .map(|(i, v)| (i, v.similarity(&encoded)))
-            .filter(|(_, score)| *score >= 0.52)
+            .filter(|(i, score)| allowed[*i] && *score >= 0.52)
             .collect();
         semantic.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
         let seeds: Vec<_> = words
@@ -261,69 +230,40 @@ impl Index {
         let mut graph = self.graph.traverse(query, &allowed, &seeds);
         let mut links: Vec<_> = graph.keys().copied().collect();
         links.sort_by_key(|i| (graph[i].via.len(), std::cmp::Reverse(*i)));
-        let mut time: Vec<_> = (0..facts.len()).filter(|&i| allowed[i]).collect();
-        time.sort_by_key(|&i| {
-            (
-                at(i).map_or(u64::MAX, |t| t.abs_diff(now)),
-                std::cmp::Reverse(i),
-            )
-        });
-        let mut matches = Vec::new();
-        // 四个候选集分别排名。仅指定时间范围且没有查询文字时，允许时间独立召回。
-        let rrf = |rank: usize| 1.0 / (12 + rank) as f32;
-        for (recent, id) in time.into_iter().enumerate() {
-            let text = words.iter().position(|&i| i == id);
-            let vector = semantic.iter().position(|p| p.0 == id);
-            let path = graph.remove(&id);
-            if text.is_none()
-                && vector.is_none()
-                && path.is_none()
-                && !query.trim().is_empty()
-                && day.is_none()
-            {
-                continue;
-            }
-            let mut score = 0.18 * rrf(recent);
-            if let (Some((start, end)), Some(t)) = (search.prefer, at(id))
-                && (start..=end).contains(&t)
-            {
-                score += rrf(recent);
-            }
-            if let Some(rank) = text {
-                score += 1.2 * rrf(rank);
-            }
-            let cosine = vector.map_or(0.0, |rank| semantic[rank].1);
-            if let Some(rank) = vector {
-                score += cosine * rrf(rank);
-            }
-            if let Some(rank) = links.iter().position(|&i| i == id)
-                && let Some(ref p) = path
-            {
-                score += 0.85 * rrf(rank) * 0.65f32.powi(p.via.len() as i32);
-            }
-            matches.push(Match {
-                id,
-                score,
-                cosine,
-                path,
-                lexical: text.is_some(),
+        let mut proximity = vec![None; facts.len()];
+        let time = if let Some(window) = search.prefer {
+            coverage::entries(window, &allowed, stamps, &similarities, at, &mut proximity)
+        } else if query.trim().is_empty() || day.is_some() {
+            // 本地按日期列出事实无需向量命中。保留范围筛选，不给普通查询添加时间路。
+            let mut ids: Vec<_> = (0..facts.len()).filter(|&i| allowed[i]).collect();
+            ids.sort_by_key(|&i| {
+                (
+                    at(i).map_or(u64::MAX, |t| t.abs_diff(now)),
+                    std::cmp::Reverse(i),
+                )
             });
-        }
-        matches.sort_by(|a, b| b.score.total_cmp(&a.score));
-        // 按正文估算预算。首条完整保留，后续放不下的跳过，尝试更短的记录。
-        let mut remaining = search.tokens.unwrap_or(4096);
-        let mut selected = Vec::new();
-        for m in matches {
-            let cost = (facts[m.id].len() as u64).div_ceil(3);
-            if selected.is_empty() || cost <= remaining {
-                selected.push(m);
-                remaining = remaining.saturating_sub(cost);
-                if selected.len() == 8 || remaining == 0 {
-                    break;
-                }
-            }
-        }
-        selected
+            ids
+        } else {
+            Vec::new()
+        };
+        let vectors: Vec<_> = semantic.iter().map(|p| p.0).collect();
+        let ranked = ranking::rank([&vectors, &words, &links, &time], now, at, &proximity);
+        ranking::within_budget(&ranked, search.tokens.unwrap_or(4096), |id| {
+            (facts[id].len() as u64).div_ceil(3)
+        })
+        .into_iter()
+        .take(8)
+        .map(|id| Match {
+            id,
+            cosine: if vectors.contains(&id) {
+                similarities[id]
+            } else {
+                0.0
+            },
+            path: graph.remove(&id),
+            lexical: words.contains(&id),
+        })
+        .collect()
     }
 
     pub(super) fn recall<'a>(

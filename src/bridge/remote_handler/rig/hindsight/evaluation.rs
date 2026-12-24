@@ -263,3 +263,55 @@ fn recall_benchmark() -> Result<()> {
     }
     Ok(())
 }
+
+// Hindsight 1.4.1 engine/fact_budget.py，给两端相同的候选次序和成本。
+#[test]
+fn recall_benchmark_fact_budget() -> Result<()> {
+    let facts = vec!["a".repeat(30), "b".repeat(6), "c".repeat(9)];
+    let stamps: Vec<_> = [30, 20, 10]
+        .into_iter()
+        .map(|at| Stamp {
+            at,
+            experience: false,
+        })
+        .collect();
+    let index = Index::build(&facts);
+    for (tokens, expected) in [(0, vec![]), (1, vec![0]), (5, vec![1, 2]), (10, vec![0])] {
+        let search = Search {
+            bounds: Window {
+                since: Some(1),
+                until: None,
+            },
+            anchor: Some(40),
+            tokens: Some(tokens),
+            ..Search::default()
+        };
+        let ids: Vec<_> = index
+            .search(&facts, &stamps, "", search)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, expected, "max_tokens={tokens}");
+    }
+    Ok(())
+}
+
+#[test]
+fn recall_benchmark_temporal_window() -> Result<()> {
+    let facts = vec![
+        "2025-03-10 Project uses Atlas".into(),
+        "2025-03-11 Project tested Cedar".into(),
+        "2025-03-12 Project uses Cygnus".into(),
+    ];
+    let index = Index::build(&facts);
+    let request: Recall = serde_json::from_value(
+        json!({"query":"Project","temporal_window":{"start":"2025-03-10T00:00:00Z","end":"2025-03-10T00:00:00Z"}}),
+    )?;
+    let opts = request.search().ok_or("invalid window")?;
+    let plain = index.evidence(&facts, &[], &request.query, Search::default());
+    let shifted = index.evidence(&facts, &[], &request.query, opts);
+    assert_eq!(plain[0]["text"], facts[2]);
+    assert_eq!(shifted.len(), 3);
+    assert_eq!(shifted[0]["text"], facts[0]);
+    Ok(())
+}

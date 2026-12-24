@@ -860,8 +860,13 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
     let shifted = run(
         json!({"name":"recall_memory","query":"Orion","temporal_window":{"start":"2025-03-10T00:00:00Z","end":"2025-03-10T00:00:00Z"}}),
     )?;
-    assert_eq!(shifted["results"][0]["text"], "2025-03-10 Orion uses Atlas");
-    assert_eq!(shifted["results"].as_array().map(Vec::len), Some(3));
+    // 裁剪词表不包含 Orion，未过官方时间入口的 0.1 门槛，仍有词法和图谱命中。
+    assert!(rows.iter().all(|row| row["cosine"].is_null()));
+    assert_eq!(shifted["results"], result["results"]);
+    let strict =
+        run(json!({"name":"recall_memory","query":"Orion","since":1741564800,"until":1741651200}))?;
+    assert_eq!(strict["results"][0]["text"], "2025-03-10 Orion uses Atlas");
+    assert_eq!(strict["results"].as_array().map(Vec::len), Some(1));
     let relative = run(
         json!({"name":"recall_memory","query":"昨天","query_timestamp":"2025-03-12T08:00:00+08:00"}),
     )?;

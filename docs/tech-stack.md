@@ -1,5 +1,17 @@
 # Rust 后端技术栈
 
+## 2026-12-24　Rig 离线召回排序
+
+移植自 [hindsight-api-slim 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 发布包，wheel 的 SHA-256 为 `adcb80f7d28a234daa027c2b308b9200ad6b665b67d83d2b8600a95692160ebb`。保留 [Vectorize AI 的 MIT 许可](../fixtures/rig-eval/LICENSE)。排序、时间分桶、预算裁剪只用 Rust 标准库，无新增运行时、构建脚本、第三方依赖或协议字段。
+
+| Rust 模块 | 上游 engine 内的实现 | 边界 |
+|---|---|---|
+| hindsight/ranking.rs | search/fusion.py 的 reciprocal_rank_fusion、search/reranking.py 的 apply_combined_scoring 和 memory_engine.py 的 rrf 路径 | 使用默认线性衰减和单个时间点。没有交叉编码器、区间事实和自动归纳的观察 |
+| hindsight/coverage.rs | memories/pg/recall.py 的 _window_proximity、_select_with_temporal_coverage 和时间入口筛选 | 使用项目已有的向量及时间戳，不含 PostgreSQL 查询与因果边传播 |
+| hindsight/ranking.rs | fact_budget.py 的 select_facts_within_budget | 保留本地 Token 估计，按同等成本比较选取结果 |
+
+上游的候选检索依赖、分词和模型仍与本地不同。服务端只在现有项目索引快照上同步处理，最多 64 条，不引入队列或后台任务。
+
 ## 2026-12-24　Rig 评测
 
 评分器只进入测试构建，复用 serde、serde_json 与现有索引，未改变依赖或生产协议。合成用例取自 [Hindsight 固定修订](../fixtures/rig-eval/README.md)，随附上游 MIT 许可。主仓的实时对照模式把第三方 Hindsight、pg0、ONNX Runtime 与两个模型放在临时目录，只接收公开语料。该模式运行上游 Python 包和原生推理组件，uv 只装二进制发行包，模型和输入归档按 SHA-256 核验。外部依赖的传递版本没有锁定，不保证跨机器分数完全相同。默认对照读已记录的指标，无需启动第三方程序。

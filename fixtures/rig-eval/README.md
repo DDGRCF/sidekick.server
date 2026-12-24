@@ -13,7 +13,26 @@
 - 0 和 50 两档走 Rig 的记忆文件加载路径。300 档和 SciFact 直接调用同一 Rust 索引，仅作压力测试。线上每个项目仍以 64 条为限。
 - 参考配置为 hindsight-api-slim 1.4.1、内嵌 pg0、[多语 E5 small](https://huggingface.co/Xenova/multilingual-e5-small) 和 [MiniLM 交叉编码器](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2) 的 ONNX 量化版，文件摘要见 models.sha256。Rig 使用项目自带的 Potion 子集。这里的 Hindsight 得分只代表这次本机配置。两端的模型、实体元数据、时间回退及最大返回条数均有差异。
 
-## 2026-12-24 实测
+## 2026-12-24　Rust 移植 RRF 后复测
+
+以服务端 74e1ef7 为基线。采用 [Hindsight 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 显式 `reranking="rrf"` 路径。本地模型和项目容量不变。右列沿用同一份 Hindsight 实测参考，配置有交叉编码器。三列共用原题、冻结事实和判定条件。
+
+| 项目 | 移植前 | 移植后 | 本机 Hindsight 参考 |
+|---|---:|---:|---:|
+| 额外 0 条 | 9/19 | 9/19 | 6/19 |
+| 额外 50 条 | 9/19 | 9/19 | 6/19 |
+| 额外 300 条 | 8/19 | 6/19 | 6/19 |
+| 相似事实覆盖 | 3/3 | 3/3 | 3/3 |
+| 同一正文写入四次后的返回条数 | 1 | 1 | 4 |
+| SciFact 首位命中 | 29/50 | 25/50 | 41/50 |
+| SciFact nDCG@5 | 0.7301 | 0.6610 | 0.8757 |
+| SciFact Recall@5 | 0.8490 | 0.7790 | 0.9120 |
+
+0、50 条的逐题通过判定未变。300 条时，罕见姓氏从第 1 名降至第 3 名，意大利语从第 1 名降至第 2 名，两题均要求首位命中。此档和 Hindsight 的通过判定一致 13/19 题，包含双方都未通过的题。各自原始返回范围内，测试所检查的目标名次完全一致 2/19 题。可运行 `./scripts/rig-eval --json` 查看当前各题的 present、ranks 和 pass。
+
+另对排序模块做同输入校验。使用临时测试构建导出公开评测和合成用例的各路候选编号、有效时间、时间接近度和估算成本。给上游 reciprocal_rank_fusion、apply_combined_scoring 与 select_facts_within_budget 相同输入，使用上游默认的前 300 条和 RRF 直通模式。124 组输入的 14,178 个排序位置与预算所选编号均一致。这个对照从已有候选开始，不涉及向量、分词或图谱如何产生候选。常规一键评测包含[固定输入的回归测试](../../docs/verification.md#rig-工具循环)，不依赖上述临时构建。
+
+## 2026-12-24　移植前的基线实测（74e1ef7）
 
 | 项目 | Rig | 本机 Hindsight |
 |---|---:|---:|

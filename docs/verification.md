@@ -2,6 +2,8 @@
 
 ## Rig 工具循环
 
+`make rig-eval` 会运行 hindsight 模块测试，包含 1.4.1 排序和裁剪回归。固定输入来自同版发布包的函数调用。用 A、B 表示语义候选，B、C 表示关键词候选，图谱只命中 C，时间只命中 A。A 已过去 365 天且时间接近度为 1，B 提及时间为明天，C 无日期。融合后 A 先于同分的 B、C，直通重排后分数约为 1.012、0.605、0.1。另测同分稳定性、跨名次重排、300 条截断、单候选、空候选以及时间分桶。成本为 10、2、3，预算 5 应选后两条，预算 1 应仅选首条。这里固定成本，实际分词差异单独记录。
+
 主仓执行 `./scripts/rig-eval`。只使用本地合成数据时加 `--offline`，重新启动隔离的 Hindsight 对照时加 `--live`。加 `--json` 可保存逐题结果。评分和复现实验边界见[评测说明](../fixtures/rig-eval/README.md)。命令成功表示评测执行完整，答错题数需单独看报告。
 
 `recall_tool_matches_documented_io` 用同一组 Orion 合成事实，经 JSON 解码和 Worker 工具入口检查结构、排序、类型、日期、零预算与首条超预算、无结果和错误参数。假模型从三条证据中引用一条，核对 `based_on.memories` 与原结果逐字段一致。另测伪造编号、重复引用、类型筛选排除中间关系和重载后编号稳定性。预期按公开文档编写，没有调用线上 Hindsight 或采集实际对话。
@@ -13,7 +15,9 @@
 | Orion | 默认 | 共 3 条，首条是 Cygnus |
 | Orion | `types=["experience"]` | 仅返回 Cedar |
 | 昨天 | `query_timestamp="2025-03-12T08:00:00+08:00"` | 返回 Cedar，与上一行编号相同 |
-| Orion | `temporal_window` 起止均为 3 月 10 日 UTC 零点 | Atlas 提至首条，保留其余 2 条 |
+| Orion | `temporal_window` 起止均为 3 月 10 日 UTC 零点 | 本地词表未收录 Orion，未达时间路门槛，顺序不变 |
+| Orion | 严格范围 3 月 10 日全天 UTC | 仅返回 Atlas |
+| Project | 把三条合成事实中的 Orion 换为 Project，时间窗为 3 月 10 日 UTC 零点 | Atlas 提至首条，保留其余 2 条 |
 | Orion | `max_tokens=1` 或 `0` | 前者保留完整首条，后者返回空数组 |
 | Orion | 反思时 `include_facts=true`，假模型引用第 1 条 | evidence 有 3 条，based_on.memories 只有 Cygnus |
 | Orion | 忘记 Cygnus 后重新查询 | 剩余 2 条，已删除的编号不再出现 |

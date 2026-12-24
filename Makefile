@@ -21,7 +21,7 @@ lab-build = cargo build --bins --example oms_lab --example oms_pi $(preview_flag
 docker-prepare = cargo test --workspace --tests --lib --bins --no-run $(preview_flags) --frozen --message-format=json >target/docker-tests.jsonl
 gen-frames = cargo run --frozen --example gen_frames && cargo fmt --all
 gen-rig-vectors = cargo run --frozen --example gen_rig_vectors
-rig-eval = cargo test --frozen --lib hindsight::evaluation::recall_benchmark -- --nocapture
+rig-eval = cargo test --frozen --lib hindsight:: -- --nocapture
 lint = cargo clippy --workspace --all-targets $(preview_flags) --frozen -- -D warnings
 test = cargo test --workspace $(preview_flags) --frozen
 docs = cargo doc --workspace --no-deps --document-private-items $(preview_flags) --frozen

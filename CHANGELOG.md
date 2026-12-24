@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Rig 长期记忆移植 Hindsight 1.4.1 的等权倒数排名融合、RRF 重排、时间窗口候选选择与事实预算裁剪。
 - 新增受限的 make rig-eval 入口和 Rust 评分器，按相同规则统计 Rig 与 Hindsight 的召回、排序和文档命中。
 - Rig 记忆工具对齐 Hindsight 部分查询与返回字段，支持事实类型、正文预算、时间锚点和来源编号校验。
 - Rig 用 Rust 融合离线稠密向量、BM25、实体图和事件时间，记忆工具支持时间范围并返回关系路径与原始证据。
