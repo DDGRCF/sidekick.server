@@ -41,8 +41,8 @@ impl RemoteHandler {
     /// 创建远端帧分发器。
     pub fn new(agent_name: impl Into<String>, backend: Arc<dyn LocalBackend>) -> Self {
         Self {
+            rig: rig::Manager::new(backend.as_ref()),
             backend,
-            rig: rig::Manager::default(),
             preview_busy: Arc::default(),
             agent_name: agent_name.into(),
             next_event_id: AtomicU64::new(1),

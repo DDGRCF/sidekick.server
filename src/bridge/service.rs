@@ -145,6 +145,7 @@ impl ManagedAgent {
 
 /// 本地 Bridge Service 的首个可运行切片。
 pub struct BridgeService {
+    home: String,
     config: BridgeConfig,
     history: Registry,
     quotas: crate::runtime::quota_providers::ProviderQuotas,
@@ -187,6 +188,7 @@ impl BridgeService {
         let media = crate::bridge::media::MediaStore::new(&home);
         let workspace_list = config.workspaces.clone();
         Ok(Self {
+            home,
             state_dir: state_dir.clone(),
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
             config,
@@ -342,6 +344,10 @@ impl BridgeService {
 }
 
 impl SessionBackend for BridgeService {
+    fn rig_skill_home(&self) -> &str {
+        &self.home
+    }
+
     fn rig_models(&self) -> Option<Vec<crate::frames::ModelOption>> {
         Some(super::rig_provider::options())
     }

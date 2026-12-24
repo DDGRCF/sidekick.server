@@ -76,6 +76,9 @@ impl SessionBackend for Fake {
                 .collect(),
         )
     }
+    fn rig_skill_home(&self) -> &str {
+        self.root.to_str().unwrap_or_default()
+    }
     fn rig_dir(&self) -> Option<PathBuf> {
         (!self.offline.load(Ordering::Relaxed)).then(|| self.root.clone())
     }
@@ -723,7 +726,7 @@ fn project_skill_is_scoped_to_one_auto_turn() -> Result<(), Box<dyn std::error::
 #[test]
 fn auto_skills_load_pages_only_on_demand() -> Result<(), Box<dyn std::error::Error>> {
     let fake = setup()?;
-    let dir = fake.root.join("skills/sample");
+    let dir = fake.root.join(".agents/skills/sample");
     std::fs::create_dir_all(&dir)?;
     let mut doc = String::from("---\ndescription: sample description\n---\n");
     doc.push_str(&"x".repeat(8192 - doc.len()));
@@ -731,7 +734,8 @@ fn auto_skills_load_pages_only_on_demand() -> Result<(), Box<dyn std::error::Err
     std::fs::write(dir.join("SKILL.md"), doc)?;
     let cwd = fake.root.to_string_lossy().into_owned();
     let backend: Arc<dyn LocalBackend> = fake;
-    let manager = Manager::default();
+    let manager = Manager::new(backend.as_ref());
+    assert!(std::path::Path::new(&cwd).join(".rig/skills").is_dir());
     let state = || {
         manager.handle(
             &backend,
@@ -742,6 +746,10 @@ fn auto_skills_load_pages_only_on_demand() -> Result<(), Box<dyn std::error::Err
             },
         )
     };
+    let listed = state()?.skills;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "sample");
+    assert_eq!(listed[0].description, "sample description");
     for (mode, expected) in [("solo", "no index"), ("auto", "loaded both pages")] {
         manager.handle(
             &backend,

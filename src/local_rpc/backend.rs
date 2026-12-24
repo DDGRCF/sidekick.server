@@ -74,6 +74,10 @@ pub trait SessionBackend: Send + Sync {
     fn rig_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// 返回工作站用户技能的基目录。默认仅使用当前项目，不访问运行账户的个人目录。
+    fn rig_skill_home(&self) -> &str {
+        ""
+    }
     /// 当前账户实际配置的候选模型。只允许返回公开标识，不含端点和凭据。
     fn rig_models(&self) -> Option<Vec<crate::frames::ModelOption>> {
         None

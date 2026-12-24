@@ -109,7 +109,7 @@ impl Worker {
                 vec![Err("Skipped after new user guidance."); group.len()].into_iter()
             } else if parallel {
                 let queries: Vec<_> = group.iter().filter_map(|c| c.query.as_ref().ok()).collect();
-                runtime::local_reads(&self.cwd, &queries).into_iter()
+                runtime::local_reads(self, &queries).into_iter()
             } else {
                 let result = match &group[0].query {
                     Ok(q) => self.step(catalog, turn.epoch, q, policy),

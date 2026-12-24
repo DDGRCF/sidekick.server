@@ -222,6 +222,14 @@ impl Room {
 }
 
 impl Manager {
+    pub(super) fn new(backend: &dyn LocalBackend) -> Self {
+        if backend.rig_dir().is_some() {
+            // 目录只在服务端启动时初始化，不能由远端请求指定或创建。
+            let _ = skills::initialize(backend.rig_skill_home());
+        }
+        Self::default()
+    }
+
     fn room(
         &self,
         cwd: &str,
@@ -362,18 +370,18 @@ impl Manager {
         match req.action.as_str() {
             "tasks" => return Ok(r.tasks()),
             "schedule" | "pause" | "resume" | "cancel" => {
-                r.book.change(&req, at)?;
+                r.book.change(&req, at, backend.rig_skill_home())?;
                 return Ok(r.tasks());
             }
             "state" if r.data.phase == "idle" => {
                 // 不持有目录锁读取项目文件，运行中的轮询也不扫描目录。
                 drop(r);
-                let catalog = skills::Catalog::discover(&req.cwd);
+                let catalog = skills::Catalog::discover(&req.cwd, backend.rig_skill_home());
                 let models = backend.rig_models();
                 let room = lock(&room);
                 let mut data = room.snapshot();
                 if data.phase == "idle" {
-                    data.skills = catalog.entries;
+                    data.skills = catalog.into_skills();
                     if let Some(options) = models {
                         room.imports.fill(&mut data, options)
                     }
@@ -463,7 +471,7 @@ impl Manager {
                 } else {
                     let epoch = r.state.epoch;
                     drop(r);
-                    let page = skills::page(&req.cwd, &req.skill, 0);
+                    let page = skills::page(&req.cwd, backend.rig_skill_home(), &req.skill, 0);
                     r = lock(&room);
                     if origin.is_none()
                         && (r.state.seen.contains(&req.turn_id) || r.book.seen(&req.turn_id))
@@ -481,8 +489,7 @@ impl Manager {
                         r.finish("failed");
                         return Ok(r.snapshot());
                     }
-                    let page =
-                        page.map_err(|_| LocalError::invalid("project skill unavailable"))?;
+                    let page = page.map_err(|_| LocalError::invalid("skill unavailable"))?;
                     Some(json!({"name": req.skill, "page": page}))
                 };
                 let worker = Worker {

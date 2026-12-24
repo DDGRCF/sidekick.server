@@ -59,28 +59,35 @@ impl Room {
         Ok(())
     }
 }
-fn local(root: &str, q: &Query) -> Result<Value> {
+fn local(worker: &Worker, q: &Query) -> Result<Value> {
+    let root = &worker.cwd;
     match q {
         Query::ListDir { path } => workspace::browse(root, path, None, false),
         Query::Find { path, query } => workspace::browse(root, path, Some(query), false),
         Query::Grep { path, query } => workspace::browse(root, path, Some(query), true),
         Query::Read { path, offset } => workspace::read(root, path, *offset),
-        Query::ListSkills {} => Ok(workspace::skills::Catalog::discover(root).view(false)),
-        Query::ReadSkill { skill, offset } => workspace::skills::page(root, skill, *offset),
+        Query::ListSkills {} => Ok(workspace::skills::Catalog::discover(
+            root,
+            worker.backend.rig_skill_home(),
+        )
+        .view(false)),
+        Query::ReadSkill { skill, offset } => {
+            workspace::skills::page(root, worker.backend.rig_skill_home(), skill, *offset)
+        }
         _ => Err("expected a local read tool"),
     }
 }
 
 // 原有 parallel 工具和 Pi 批次共用本地读取入口，单组最多三个工作线程。
 pub(super) const READ_CONCURRENCY: usize = 3;
-pub(super) fn local_reads(root: &str, calls: &[&Query]) -> Vec<Result<Value>> {
+pub(super) fn local_reads(worker: &Worker, calls: &[&Query]) -> Vec<Result<Value>> {
     std::thread::scope(|scope| {
         let jobs: Vec<_> = calls
             .iter()
             .map(|q| {
                 std::thread::Builder::new()
                     .name("rig-query".into())
-                    .spawn_scoped(scope, move || local(root, q))
+                    .spawn_scoped(scope, move || local(worker, q))
             })
             .collect();
         jobs.into_iter()
@@ -93,13 +100,13 @@ pub(super) fn local_reads(root: &str, calls: &[&Query]) -> Vec<Result<Value>> {
     })
 }
 
-fn parallel(root: &str, calls: &[Query]) -> Result<Value> {
+fn parallel(worker: &Worker, calls: &[Query]) -> Result<Value> {
     if !(1..=READ_CONCURRENCY).contains(&calls.len()) {
         return Err("expected 1-3 calls");
     }
     let refs: Vec<_> = calls.iter().collect();
     Ok(Value::Array(
-        local_reads(root, &refs)
+        local_reads(worker, &refs)
             .into_iter()
             .map(|v| v.unwrap_or_else(|e| json!({"error":e})))
             .collect(),
@@ -260,7 +267,7 @@ impl Worker {
                 },
                 *include_facts,
             ),
-            Query::Parallel { calls } => parallel(root, calls),
+            Query::Parallel { calls } => parallel(self, calls),
             Query::Write { path, content }
             | Query::Edit {
                 path, new: content, ..
@@ -290,7 +297,7 @@ impl Worker {
             | Query::Find { .. }
             | Query::ListDir { .. }
             | Query::ListSkills {}
-            | Query::ReadSkill { .. } => local(root, q),
+            | Query::ReadSkill { .. } => local(self, q),
             Query::ListAgents {}
             | Query::ReadConversation { .. }
             | Query::ReadMessage { .. }

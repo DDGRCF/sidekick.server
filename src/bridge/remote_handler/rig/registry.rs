@@ -134,10 +134,10 @@ tools! {input;
         "Read a text file. Follow next_offset in bytes.",
         json!({"path":path(),"offset":number()}), &["path"];
     ListSkills {} => "list_skills", LocalRead,
-        "List project workflows.",
+        "List skills from the project, Rig and shared user directories.",
         json!({}), &[];
     ReadSkill { skill: String, #[serde(default)] offset: usize } => "read_skill", LocalRead,
-        "Read a project workflow by name and byte offset.",
+        "Read a skill by name and byte offset. Use read_skill for every skill source.",
         json!({"skill":text(),"offset":number()}), &["skill"];
     Parallel { calls: Vec<Query> } => "parallel", Read,
         "Batch independent local reads. Use the same fields as the individual tools beside name.",

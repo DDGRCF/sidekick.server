@@ -197,13 +197,13 @@ impl Book {
         self.data = d;
         Ok(())
     }
-    pub(super) fn change(&mut self, req: &RigRequest, at: i64) -> Result<()> {
+    pub(super) fn change(&mut self, req: &RigRequest, at: i64, home: &str) -> Result<()> {
         let mut p = req.plan.as_deref().ok_or_else(invalid)?.clone();
         let mut d = self.data.clone();
         if req.action == "schedule" {
             validate(&p, at)?;
             if !p.skill.is_empty() {
-                super::skills::page(&req.cwd, &p.skill, 0).map_err(|_| invalid())?;
+                super::skills::page(&req.cwd, home, &p.skill, 0).map_err(|_| invalid())?;
             }
             p.anchor = p.next_at;
         }

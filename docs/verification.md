@@ -2,6 +2,8 @@
 
 ## Rig 工具循环
 
+`project_rig_and_shared_skills_follow_one_precedence_order` 检查名称去重、简介与正文来源一致、缺失时回退和链接拒绝。`initialization_only_creates_rig_directories_and_refuses_links` 检查初始化权限、重复创建和链接拒绝。`auto_skills_load_pages_only_on_demand` 以临时后端提供用户根，检查启动后目录、手机列表、索引与跨页读取。
+
 failed_tls_handshake_reconnects_once_before_post 由回环服务器在 ClientHello 后拒绝握手，断言恰好两次建连。post_without_reply_is_never_replayed 收到 POST 后关闭，断言只有一次请求。reconnect_requires_positive_proof_of_no_request 核对发送计数缺失、异常或非零时禁用重连，证书错误也禁用重连，传输超时映射为 model_timeout。
 
 使用 make rig-test 运行定向回归。gateway_matches_user_pin_and_only_exposes_model_names 使用合成配置检查私有目录、网关匹配、重复模型、OAuth 排除和撤销。model_import_requires_confirmation_and_persists_by_workspace 检查发现不等于导入、未授权推荐、跨目录隔离、协议往返、未知模型、忙时拒绝、重启恢复和移除失效记录。official_dialects_stream_offline 还覆盖自定义 Chat Completions 网关和含斜线的模型名。

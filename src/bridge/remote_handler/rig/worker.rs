@@ -232,8 +232,8 @@ impl Worker {
         let mut reads = batch::MAX_CALLS;
         // 仅本轮规划和汇总可用。正文不进入对话、推荐、记忆或重连快照。
         let available = if !solo && selected.is_none() {
-            let catalog = skills::Catalog::discover(&self.cwd);
-            (!catalog.entries.is_empty()).then(|| catalog.view(true))
+            let catalog = skills::Catalog::discover(&self.cwd, self.backend.rig_skill_home());
+            (!catalog.is_empty()).then(|| catalog.view(true))
         } else {
             None
         };
