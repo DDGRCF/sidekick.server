@@ -1,4 +1,4 @@
-//! Rig 工作记忆。以完整轮次和一次调用及其返回值作为切分单元，摘要没有控制权限。
+//! Rig 工作记忆。以完整轮次和一批调用及其全部返回值作为切分单元，摘要没有控制权限。
 use super::{Worker, lock, model};
 mod compaction;
 use compaction::{CompactionSettings, split, units};
@@ -90,6 +90,22 @@ fn excerpt(value: &Value, limit: usize) -> String {
     }
     raw
 }
+// 一个模型消息的调用与回执是同一切分单元，不能只保留最后一个工具的编号。
+fn preview(row: &Value, limit: usize) -> Value {
+    if let Some(batch) = row.as_array() {
+        let each = limit / batch.len().max(1);
+        return Value::Array(batch.iter().map(|v| preview(v, each)).collect());
+    }
+    json!({"call_id":row["call_id"],"error":row["error"],"tool_call":{"name":row["tool_call"]["name"]},
+        "result":{"truncated":true,"preview":excerpt(&row["result"],limit)}})
+}
+fn statuses(row: &Value) -> Value {
+    if let Some(batch) = row.as_array() {
+        return Value::Array(batch.iter().map(statuses).collect());
+    }
+    json!({"name":row["tool_call"]["name"],"error":row["error"]==true ||row["result"].get("error").is_some(),"success":row["result"]["success"]})
+}
+
 impl Worker {
     fn summarize(&self, epoch: u64, guidance: u8, window: u64, source: &Value) -> Option<String> {
         let max = (window as usize * 2).min(96 * 1024);
@@ -161,9 +177,9 @@ impl Worker {
                 return false;
             }
             drop(r);
-            obs.summary=summary.unwrap_or_else(||{
-                let steps:Vec<_>=obs.recent[..cut].iter().map(|v|json!({"name":v["tool_call"]["name"],"error":v["result"]["error"],"success":v["result"]["success"]})).collect();
-                excerpt(&json!({"steps":steps,"previous":obs.summary}),2048)
+            obs.summary = summary.unwrap_or_else(|| {
+                let steps: Vec<_> = obs.recent[..cut].iter().map(statuses).collect();
+                excerpt(&json!({"steps":steps,"previous":obs.summary}), 2048)
             });
             obs.recent.drain(..cut);
         }
@@ -174,8 +190,7 @@ impl Worker {
         if units(&input["observations"]) > available
             && let Some(last) = obs.recent.last()
         {
-            input["observations"] = json!([{"call_id":last["call_id"],"error":last["error"],"tool_call":{"name":last["tool_call"]["name"]},
-              "result":{"truncated":true,"preview":excerpt(&last["result"],(available as usize*2).max(256))}}]);
+            input["observations"] = json!([preview(last, (available as usize * 2).max(256))]);
         }
         true
     }
@@ -184,6 +199,20 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compacted_batch_keeps_every_call_and_error() {
+        let batch = json!([
+        {"call_id":"a","tool_call":{"name":"read","path":"sample"},"error":false,"result":{"text":"x".repeat(1024)}},
+        {"call_id":"b","tool_call":{"name":"write"},"error":true,"result":{"error":"denied"}}
+        ]);
+        let short = preview(&batch, 256);
+        assert_eq!(short[0]["call_id"], "a");
+        assert_eq!(short[1]["call_id"], "b");
+        assert_eq!(short[1]["error"], true);
+        assert_eq!(short[0]["result"]["truncated"], true);
+        assert_eq!(statuses(&batch)[1]["error"], true);
+        assert!(short.to_string().len() < batch.to_string().len());
+    }
     #[test]
     fn cuts_atomic_turns_and_pins_newest() -> Result<(), &'static str> {
         let mut ctx = WorkingMemory {

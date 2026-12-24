@@ -17,24 +17,32 @@ async function complete() {
     // 这些是 Bridge 回放的历史记录。Pi 的 AssistantMessage 要求包含 usage。
     const counts = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const usage = { ...counts, totalTokens: 0, cost: { ...counts, total: 0 } };
-    for (const { id, name, args, result, error } of history) {
+    for (const batch of history) {
       messages.push({
         role: "assistant", usage, api: model.api, provider: model.provider, model: model.id,
-        content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse", timestamp,
-      }, {
+        content: batch.map(({ id, name, args }) => ({ type: "toolCall", id, name, arguments: args })),
+        stopReason: "toolUse", timestamp,
+      }, ...batch.map(({ id, name, result, error }) => ({
         role: "toolResult", toolCallId: id, toolName: name, isError: error,
         content: [{ type: "text", text: JSON.stringify(result) }], timestamp,
-      });
+      })));
     }
     const answer = await runtime.completeSimple(model, { systemPrompt, messages, tools }, { maxRetries: 0 });
-    if (!["stop", "toolUse"].includes(answer.stopReason)) throw Error();
+    if (!["stop", "toolUse", "length"].includes(answer.stopReason)) throw Error();
     const calls = answer.content.filter(c => c.type === "toolCall");
     if (calls.length === 0 && answer.stopReason === "stop") {
       return { text: answer.content.filter(c => c.type === "text").map(c => c.text).join("") };
     }
-    if (calls.length !== 1 || calls[0].argumentsError != null) return { invalid: true };
-    const { id, name, arguments: args } = calls[0];
-    return { id, name, arguments: args };
+    if (!calls.length) throw Error();
+    // Pi v1.10.0 的截断消息整批失败。保留每个调用的标识，丢弃不完整参数。
+    const truncated = answer.stopReason === "length";
+    return {
+      truncated,
+      calls: calls.map(c => ({
+        id: c.id, name: c.name,
+        arguments: truncated || c.argumentsError != null ? null : c.arguments,
+      })),
+    };
   } finally {
     await runtime.settleCredentialWrites();
   }

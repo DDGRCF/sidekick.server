@@ -107,7 +107,7 @@ pub(super) fn definitions(input: &Value) -> Option<Vec<ToolDefinition>> {
                 add(
                     "parallel",
                     "Batch independent local reads. Use the same fields as the individual tools beside name.",
-                    json!({"calls":{"type":"array","items":item,"minItems":1,"maxItems":remaining.min(3)}}),
+                    json!({"calls":{"type":"array","items":item,"minItems":1,"maxItems":remaining.min(super::runtime::READ_CONCURRENCY as u64)}}),
                     &["calls"],
                 )?;
             }

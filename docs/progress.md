@@ -1,5 +1,13 @@
 # 进度与交接
 
+## 2026-12-24　Pi 多工具批次与逐项回执
+
+基线 2d66a1b。首次 make test 复现 pi_three_reads_do_not_trigger_a_format_retry 请求模型三次，预期一次，同批其余 114 项核心测试通过。参照 Pi 1.10.0 的 agent-loop.ts 实现独立本地读取并行、涉及审批或共享状态时整批串行、按顺序回填成功或失败回执。截断批次不执行。原有单次审批、拒绝后只读、最多三项并行读取、整轮预算和时限不变。派工与记忆提案仍是独立结束决策。未改客户端或协议。
+
+对照本机 Pi 1.10.0 runAgentLoop 的三个合成调用，正常、拦截中间项和截断分别产生 0、1、3 条错误，共三条回执，适配器回放保留编号和顺序。以临时 Rust 验收程序经 RemoteConnection 调用 commandcode/deepseek/deepseek-v4.1-flash。合成目录同时有当前和历史报告，两次任务均未指定工具。识别当前报告、失败用例和负责人通过，用时 24.827 秒。审批写入后核对文件内容和访问事件通过，用时 45.274 秒。后者有五个多调用批次，分别为 3、3、2、3、2 项，两次任务共 14 次模型响应，没有格式纠错。仅记录调用类型、数量和结果标记。未使用生产连接或真机，不据此推断长期成功率。
+
+通过 ./scripts/update bridge --build-only，包含 make verify、lab-build、Docker、release-build 和发布包冒烟。宿主 863 项通过，容器 851 项通过，两组均含 121 项核心测试。make check RIG_SDK=1 和主仓 ./scripts/check 通过。隔离 Pi 模型替身经实际 Node 适配器和 Rust 工作线程检查三项读取、第二项参数损坏、截断三种情况，三批分别执行 3、2、0 项，均收到三个配对回执，后续可重新查询。完整 Rig SDK 仅做接口检查。后续需在配对设备核对连续审批与断线重连。
+
 ## 2026-12-24　通过本机 CLI 给 Android 发交互表单
 
 基线 ba4705b。旧二进制对 ui --stdin 报 unknown or repeated flag，离线能力表缺少 commands.ui。新增 rpc_ui 和 docklet ui，使用现有 docklet-bridge Skill。工具定义受限的 A2UI 界面，受管原生会话继承启动绑定，独立调用创建临时会话。回复只返回给本地持票调用者。没有新增依赖、协议字段或 Relay 改动。

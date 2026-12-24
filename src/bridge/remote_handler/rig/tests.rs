@@ -1,4 +1,5 @@
 //! 通过隔离的假模型和内存会话核对委派、重连、转出与召回。
+mod batches;
 use super::*;
 use crate::frames::{Frame, FrameBody, Hello, ProtocolVersion, Session, ToolInfo, Workspace};
 use crate::frames::{

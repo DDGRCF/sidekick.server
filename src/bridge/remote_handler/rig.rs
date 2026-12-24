@@ -1,6 +1,7 @@
 //! 受信任手机的工作区协调器。由 Bridge 执行有界工具并校验工作区权限。
 //! 每个工作区同一时刻一轮，后台所有者与网络连接分离。转出与控制在同一把锁内线性化。
 mod agent_state;
+mod batch;
 mod command;
 mod context;
 mod hindsight;
@@ -611,8 +612,15 @@ impl Worker {
                 if lock(&self.room).state.guidance != guidance {
                     continue;
                 }
-                let answer = answer?;
-                let Some(query) = answer.tool_call else {
+                let mut answer = answer?;
+                if let Some(query) = answer.tool_call.take() {
+                    answer.batch.push(batch::Call {
+                        id: answer.call_id.take(),
+                        name: json!(query)["name"].as_str()?.to_owned(),
+                        query: Ok(query),
+                    });
+                }
+                if answer.batch.is_empty() {
                     if answer.reply.trim().is_empty() || answer.tasks.len() > available {
                         return None;
                     }
@@ -627,61 +635,17 @@ impl Worker {
                 if solo || *reads == 0 {
                     return None;
                 }
-                let cost = match &query {
-                    tools::Query::Parallel { calls } => calls.len().max(1),
-                    _ => 1,
-                };
-                *reads = reads.checked_sub(cost)?;
-                let request = json!(query);
-                let call_id = answer.call_id;
-                let name = request["name"].as_str()?;
-                {
-                    let mut r = lock(&self.room);
-                    if r.state.epoch != epoch {
-                        break;
-                    }
-                    if r.state.guidance != guidance {
-                        continue;
-                    }
-                    r.operation(name, None).ok()?;
-                    r.data.active_tool = name.into();
-                }
                 let started = Instant::now();
-                let value = self.step(&mut catalog, epoch, &query, &policy);
-                deadline += started.elapsed();
-                let mut room = lock(&self.room);
-                room.reset_gate();
-                room.data.active_tool.clear();
-                if room.data.phase == "approval" {
-                    room.data.phase = "thinking".into();
-                }
-                if room.state.epoch != epoch {
-                    break;
-                }
-                let role = if value
-                    .as_ref()
-                    .is_ok_and(|v| agent_state::successful(name, v))
-                {
-                    "tool"
-                } else {
-                    "tool_error"
+                let turn = batch::Turn {
+                    epoch,
+                    guidance,
+                    policy: &policy,
                 };
-                room.state.outcome.record(name, role == "tool");
-                room.operation(name, Some(role == "tool")).ok()?;
-                room.line(role, name.into());
-                drop(room);
-                let request =
-                    if matches!(name, "edit" | "write" | "shell" | "send_agent" | "mcp_call") {
-                        json!({"name":name})
-                    } else {
-                        request
-                    };
-                let mut row = json!({"tool_call":request,"result":value.unwrap_or_else(|error|json!({"error":error}))});
-                if let Some(id) = call_id {
-                    row["call_id"] = json!(id);
-                    row["error"] = json!(role == "tool_error");
+                let row = self.run_batch(&mut catalog, turn, answer.batch, reads)?;
+                deadline += started.elapsed();
+                if !row.is_null() {
+                    results.recent.push(row);
                 }
-                results.recent.push(row);
             }
         }
         None
@@ -690,7 +654,7 @@ impl Worker {
     fn run(self, solo: bool, selected: Option<serde_json::Value>) {
         let mut remaining = 3;
         let legacy = lock(&self.room).data.tool_policy.is_empty();
-        let mut reads = if legacy { 8 } else { 20 };
+        let mut reads = if legacy { 8 } else { batch::MAX_CALLS };
         // 仅本轮规划和汇总可用。正文不进入对话、推荐、记忆或重连快照。
         let available = if !solo && !legacy && selected.is_none() {
             let catalog = skills::Catalog::discover(&self.cwd);

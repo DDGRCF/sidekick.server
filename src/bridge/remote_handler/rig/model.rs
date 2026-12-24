@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Answer {
     #[serde(skip)]
     pub(super) call_id: Option<String>,
+    #[serde(skip)]
+    pub(super) batch: Vec<super::batch::Call>,
     pub(super) tool_call: Option<super::tools::Query>,
     pub(super) reply: String,
     pub(super) memory: String,

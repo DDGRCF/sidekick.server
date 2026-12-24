@@ -73,30 +73,39 @@ fn local(root: &str, q: &Query) -> Result<Value> {
     }
 }
 
-fn parallel(root: &str, calls: &[Query]) -> Result<Value> {
-    if !(1..=3).contains(&calls.len()) {
-        return Err("expected 1-3 calls");
-    }
+// 原有 parallel 工具和 Pi 批次共用本地读取入口，单组最多三个工作线程。
+pub(super) const READ_CONCURRENCY: usize = 3;
+pub(super) fn local_reads(root: &str, calls: &[&Query]) -> Vec<Result<Value>> {
     std::thread::scope(|scope| {
-        let mut jobs = Vec::new();
-        for q in calls {
-            jobs.push(
+        let jobs: Vec<_> = calls
+            .iter()
+            .map(|q| {
                 std::thread::Builder::new()
                     .name("rig-query".into())
                     .spawn_scoped(scope, move || local(root, q))
-                    .map_err(|_| "worker busy")?,
-            );
-        }
-        let mut results = Vec::new();
-        for job in jobs {
-            results.push(
-                job.join()
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|job| {
+                job.map_err(|_| "worker busy")?
+                    .join()
                     .map_err(|_| "read failed")?
-                    .unwrap_or_else(|e| json!({"error":e})),
-            );
-        }
-        Ok(json!(results))
+            })
+            .collect()
     })
+}
+
+fn parallel(root: &str, calls: &[Query]) -> Result<Value> {
+    if !(1..=READ_CONCURRENCY).contains(&calls.len()) {
+        return Err("expected 1-3 calls");
+    }
+    let refs: Vec<_> = calls.iter().collect();
+    Ok(Value::Array(
+        local_reads(root, &refs)
+            .into_iter()
+            .map(|v| v.unwrap_or_else(|e| json!({"error":e})))
+            .collect(),
+    ))
 }
 
 impl Worker {

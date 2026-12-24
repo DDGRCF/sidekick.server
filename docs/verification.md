@@ -4,6 +4,8 @@
 
 原生工具回归用模拟的模型响应，覆盖只读筛选、并行夹带写入、参数嵌套、多余字段、调用编号、纠错上限、派工与 MCP 白名单和失败回执。默认构建另运行五组 Rig 上游 JSON 校验测试。测试不需要 Pi、真实账户或外部网络。
 
+批次回归对照 [Pi 1.10.0](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656)。pi_three_reads_do_not_trigger_a_format_retry 要求三项读取只触发一次推理。tests::batches 通过实际工作线程和临时目录验证读写顺序、失败项不打乱编号、截断时无副作用、重复编号拒绝、预算耗尽、审批不可复用、拒绝后只读、停止与追加指令。compacted_batch_keeps_every_call_and_error 检查超大结果裁剪后仍保留每项编号与成败。
+
 可选实测会使用指定 Pi 服务商的额度。只在已获授权时运行，测试用例以临时工作区、随机构建编号和临时文件检查读取、拒绝和批准，校验旧审批已失效。通过 RemoteConnection 调用真实处理器，不读生产会话，不启动 Relay。授权样本仅允许编辑 flag.txt 的单处文字，其他审批会中止测试。
 
 ```sh
