@@ -1,6 +1,7 @@
 //! 只在测试构建中回放冻结的合成事实。目录容量以内走真实记忆文件，超限语料只测索引。
-use super::super::memory::Bank;
 use super::*;
+use crate::{MemoryBank, Recall};
+use serde::Deserialize;
 use std::{error::Error, fs, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -97,7 +98,8 @@ fn replay(
             &path,
             serde_json::to_vec(&json!({"facts":texts,"stamps":stamps}))?,
         )?;
-        Bank::load(&path)?.evidence(&c.query, opts)
+        let bank: MemoryBank = serde_json::from_slice(&fs::read(&path)?)?;
+        bank.recall(&request)?
     } else {
         let index = Index::build(&texts);
         // 300 条压测背景在多道题中完全相同。仅在本次公开语料回放内复用向量，不复用排名。
@@ -131,12 +133,12 @@ fn pools(reference: Option<&Path>) -> Result<Value> {
     let mut results = json!({});
     let groups: Vec<Pool> = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/rig-eval/pools.json"
+        "/fixtures/pools.json"
     )))?;
     for p in groups {
-        let mut bank = Bank::default();
+        let mut bank = MemoryBank::default();
         for t in &p.texts {
-            bank.edit("remember", t, false)?;
+            bank.remember(t, false)?;
         }
         let stored: Vec<String>;
         let returned: Vec<&str> = if let Some(root) = reference {
@@ -144,7 +146,7 @@ fn pools(reference: Option<&Path>) -> Result<Value> {
             stored.iter().map(String::as_str).collect()
         } else {
             stored = bank
-                .evidence(&p.query, Search::default())
+                .recall(&Recall::new(&p.query))?
                 .into_iter()
                 .map(|row| {
                     row["text"]
@@ -238,7 +240,7 @@ fn scifact(dir: &Path, reference: Option<&Path>) -> Result<Value> {
 fn recall_benchmark() -> Result<()> {
     let suite: Suite = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/rig-eval/suite.json"
+        "/fixtures/suite.json"
     )))?;
     let mut results = json!({"pools":pools(None)?,"recall":{}});
     assert_eq!(suite.cases.len(), 19);

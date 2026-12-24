@@ -4,6 +4,8 @@ Docklet 主仓库使用 `main`，Android 与服务端使用 `rust` 分支和 V3 
 
 下一位 Agent 请从[剩余任务与接手顺序](docs/agent-handoff.md)开始，先核对工作树。
 
+[docklet-hindsight](crates/hindsight/README.md) 是工作区内独立维护的本地记忆库，可通过 `make rig-eval` 单独测试。
+
 Bridge 默认独立管理会话，不需要 Neovim。需要编辑器联动时在 Bridge 配置顶层设置 `nvim_enabled = true`，并确保服务能找到 nvim。
 
 ## 实验连接

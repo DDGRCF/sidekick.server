@@ -9,10 +9,7 @@ use std::{
 };
 
 const DIR: &str = "bge-small-en-v1.5-5c38ec7c";
-const DIGESTS: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/assets/rig/bge.sha256"
-));
+const DIGESTS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/bge.sha256"));
 
 fn directory() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("DOCKLET_RIG_BGE_DIR") {
@@ -29,7 +26,7 @@ fn directory() -> Option<PathBuf> {
     }
     // 在源码树内使用 make 构建的二进制与隔离测试都从同一份已验证的资源读取。
     if let Some(target) = parent.ancestors().find(|p| p.ends_with("target")) {
-        return Some(target.parent()?.join("assets/rig").join(DIR));
+        return Some(target.parent()?.join("crates/hindsight/assets").join(DIR));
     }
     None
 }
@@ -64,7 +61,7 @@ fn model() -> Option<&'static Bert> {
         .get_or_init(|| {
             let result = load();
             if result.is_none() {
-                eprintln!("Rig BGE assets missing or invalid; semantic retrieval unavailable");
+                eprintln!("docklet-hindsight: BGE assets missing or invalid, semantic retrieval unavailable");
             }
             result
         })
@@ -98,7 +95,7 @@ mod tests {
     fn sentence_transformer_reference() -> Result<(), Box<dyn std::error::Error>> {
         let cases: Vec<Example> = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/fixtures/rig-eval/bge.json"
+            "/fixtures/bge.json"
         )))?;
         let mut actual = Vec::new();
         let mut max_error = 0.0f32;
@@ -107,7 +104,7 @@ mod tests {
             let vector = embedding
                 .0
                 .as_ref()
-                .ok_or("BGE unavailable, run deploy/rig-model")?;
+                .ok_or("BGE unavailable, run ./scripts/rig-model from Docklet root")?;
             assert_eq!(vector.len(), 384);
             assert_eq!(row.vector.len(), 384);
             max_error = vector

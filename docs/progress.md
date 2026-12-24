@@ -1,12 +1,20 @@
 # 进度与交接
 
+## 2026-12-24　拆出 docklet-hindsight
+
+基线 be09896。独立的 [Rust 记忆库](../crates/hindsight/README.md) 持有事实、时间类型、检索索引、反思引用校验和评测。Bridge 只负责按工作区加载和保存、权限控制、工具调用及请求生成模型。记忆 JSON 不需要迁移。主仓 Linux、macOS 和测试脚本按新路径获取模型，模型权重不随 Git 分发。未更改上游模型修订、排序参数、题库、评分规则或协议。
+
+先将受限的 make rig-eval 指向 docklet-hindsight，复现未注册工作区包的失败。注册并迁移后首次独立验证 16 项通过，随后加入 UTC 边界及旧格式读写测试。锁文件复核保留已有第三方依赖的版本。首次 make verify 824 项、隔离容器 813 项通过。记录在 /tmp/docklet-bge.uNW3fWVE 的 packageRed.log、pkgtest.log 和 pkgFull.log。
+
+`./scripts/update bridge --build-only` 的发布构建和启动检查、主仓 `./scripts/check` 均通过。将独立包测试缺失资源的提示改为主仓入口，文档示例增加 Window 与 reflection。随后 `./scripts/rig-eval --json` 通过 17 项测试，10 组向量分量与相似度误差不变。三档分别为 12、12、10 题，SciFact 首位 36/50、nDCG@5 约 0.8286、Recall@5 为 0.894。对比拆分前后 bge-report.json 和 package-report.json，完整报告逐字节相同。最后一次 make verify 824 项通过，包括公开接口示例。详见 pkgcheck.log、packageEval.log 和 pkgFinal.log。默认对照仍是冻结 E5，本轮未跑实时 Hindsight 或 macOS 打包。未部署、推送或发布。
+
 ## 2026-12-24　Rig 同步 Hindsight 默认嵌入模型
 
-基线 ad2a25c。将 Potion 子集替换为 [BAAI/bge-small-en-v1.5](../assets/rig/README.md)，首个非空查询在本地加载，模型不可用时停止语义检索并保留其他候选来源。向量不落盘，项目内按确认原文复用。CPU 计算在房间锁外执行，推理结束时复核轮次。原有自动提示对无关记忆的限制保留，自动带入要求词法、可追溯的查询实体关系或明确日期命中。工具仍可返回纯语义候选。没有安装、推送、部署或发布。
+基线 ad2a25c。将 Potion 子集替换为 [BAAI/bge-small-en-v1.5](../crates/hindsight/assets/README.md)，首个非空查询在本地加载，模型不可用时停止语义检索并保留其他候选来源。向量不落盘，项目内按确认原文复用。CPU 计算在房间锁外执行，推理结束时复核轮次。原有自动提示对无关记忆的限制保留，自动带入要求词法、可追溯的查询实体关系或明确日期命中。工具仍可返回纯语义候选。没有安装、推送、部署或发布。
 
 复现步骤为先向旧版加入专名查询的单位向量断言，再运行 make rig-eval，13 项通过、1 项失败。首次编译遇到 ndarray 的 s 宏包含 allow(unsafe_code) 以及摘要不支持直接十六进制格式化，改为安全的 slice_axis 和逐字节格式化。第二轮中文图谱返回额外语义候选，调整为核对直接路径、过滤后的中间证据和自动提示内容。之后修正评测器中 Vec 的类型标注。首轮完整库测试 106 项通过、1 项失败，已遗忘的 Rust builds 没有返回，另一个 Rust preference 仍被 BGE 召回。改为逐条检查编号、正文和磁盘事实，遗忘所有记录后确认反思证据为空。记录在 /tmp/docklet-bge.uNW3fWVE 下的 bgeRed.log、bge1.log、bge2.log、bge3.log 和 bgeFull.log。
 
-同一固定修订的上游 SentenceTransformers 查询与文档输出一致。十组参考输入的 Rust 结果逐维、两两相似度绝对误差均低于 1e-5。完整 `./scripts/rig-eval --json` 用单核调试构建约 298 秒，三档通过 12、12、10 题，SciFact 首位命中 36/50，详见[对照与局限](../fixtures/rig-eval/README.md)。这是 Rust 复测，并未用更新后的在线对照重算原有 E5 参考。随后把小写转换移入官方分词器的归一化阶段以保留特殊标记识别，加入同项目未变原文的向量复用。
+同一固定修订的上游 SentenceTransformers 查询与文档输出一致。十组参考输入的 Rust 结果逐维、两两相似度绝对误差均低于 1e-5。完整 `./scripts/rig-eval --json` 用单核调试构建约 298 秒，三档通过 12、12、10 题，SciFact 首位命中 36/50，详见[对照与局限](../crates/hindsight/fixtures/README.md)。这是 Rust 复测，并未用更新后的在线对照重算原有 E5 参考。随后把小写转换移入官方分词器的归一化阶段以保留特殊标记识别，加入同项目未变原文的向量复用。
 
 最终 BGE 向量分量最大绝对误差 1.90e-7，相似度最大绝对误差 6.56e-7。对照用的上游 ONNX 文件首次临时校验遇到 Python tokenizers 接口变化，改用 Hindsight 采用的 AutoTokenizer，向量对 SentenceTransformers 最大绝对误差 2.39e-7。最终离线复测三档结果与全量评测完全相同。make verify 820 项通过，隔离容器 810 项通过，`./scripts/update bridge --build-only` 构建和启动通过，主仓 `./scripts/check` 通过。见 bgeFull2.log、bgeCheck2.log、onnxFixed.log、offlineFinal.log。未运行 macOS 打包和完整的 `--live`，未测生产对话。
 
@@ -16,13 +24,13 @@
 
 先以成本 10、2、3 和预算 5 复现旧实现选择首条的失败，官方选择后两条。首轮移植后库测试 102 项通过、1 项失败。旧测试期望时间窗口总能把 Orion 提至第一，实际三个相似度都是 0，低于上游 0.1 门槛。保留时间入口筛选，改为分别断言 Orion 的原始顺序、严格范围只返回 Atlas、Project 的时间偏好提升 Atlas。记录在 /tmp/docklet-rig-rank.OrofWDlh/officialRed.log、verifyFirst.log。
 
-临时对照仅使用公开冻结语料和合成输入，在相同候选、时间戳与成本下，124 组 Rust 和上游函数的排序、预算选择一致。详见[结果和限制](../fixtures/rig-eval/README.md)。端到端检索仍使用本地 BM25、Potion 子集、规则实体图和估计 Token。没有复测整套外部服务。300 条压力测试从 8/19 降至 6/19，SciFact 首位从 29/50 降至 25/50。下一步应对比融合前各路候选，分别评估向量模型、数据库文本检索和交叉编码器的影响。
+临时对照仅使用公开冻结语料和合成输入，在相同候选、时间戳与成本下，124 组 Rust 和上游函数的排序、预算选择一致。详见[结果和限制](../crates/hindsight/fixtures/README.md)。端到端检索仍使用本地 BM25、Potion 子集、规则实体图和估计 Token。没有复测整套外部服务。300 条压力测试从 8/19 降至 6/19，SciFact 首位从 29/50 降至 25/50。下一步应对比融合前各路候选，分别评估向量模型、数据库文本检索和交叉编码器的影响。
 
 `./scripts/rig-eval --json` 通过 13 项模块测试并完整出分。`./scripts/update bridge --build-only` 通过，make verify 本地 818 项、隔离容器 808 项通过，发布构建与启动检查成功。主仓 `./scripts/check` 通过。见同一临时目录的 final.json、allVerify.log、checkPort.log。未部署、推送或发布。
 
 ## 2026-12-24　Rig 与 Hindsight 召回评测
 
-基线 a62fa83。按上游固定修订的 19 个合成用例和 50 个 SciFact 查询对跑，附[逐题结果和复现条件](../fixtures/rig-eval/README.md)。使用上游冻结事实、pg0、本地量化 ONNX 嵌入和重排。Rust 在三档干扰记忆下通过 9、9、8 题。本机 Hindsight 各通过 6 题。SciFact 首位命中分别为 29 和 41 题。多跳三题都未通过，下一步应检查实体抽取和跨句路径，再测相对时间及新旧事实排序。未采集真实对话，未连接生产服务。
+基线 a62fa83。按上游固定修订的 19 个合成用例和 50 个 SciFact 查询对跑，附[逐题结果和复现条件](../crates/hindsight/fixtures/README.md)。使用上游冻结事实、pg0、本地量化 ONNX 嵌入和重排。Rust 在三档干扰记忆下通过 9、9、8 题。本机 Hindsight 各通过 6 题。SciFact 首位命中分别为 29 和 41 题。多跳三题都未通过，下一步应检查实体抽取和跨句路径，再测相对时间及新旧事实排序。未采集真实对话，未连接生产服务。
 
 外部对照服务首次把两个工作槽都预留给归纳，导入等待。禁用该预留后，运行到第 13 题时临时数据库与推理进程合计触及 1536 MiB，独立评测 scope 被系统终止，退出 137。没有提高限额。保留前 12 题完整结果，减少池连接、推理和写入批量，另建临时库完成其余 7 题和 SciFact。脚本每 7 题轮换 pg0。首次 Rust 评测解析 4 条早于 Unix 纪元的时间失败，改为按时间未知处理。记录见 /tmp/docklet-rig-eval.Lqv3qYfh/rigFirst.log、grade2.log 和 scriptTest.log。
 

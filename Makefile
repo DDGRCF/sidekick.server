@@ -20,7 +20,7 @@ macos-bridge = { test -d "$$SDKROOT/System/Library/Frameworks" && test -n "$$CC_
 lab-build = cargo build --bins --example oms_lab --example oms_pi $(preview_flags) --frozen
 docker-prepare = cargo test --workspace --tests --lib --bins --no-run $(preview_flags) --frozen --message-format=json >target/docker-tests.jsonl
 gen-frames = cargo run --frozen --example gen_frames && cargo fmt --all
-rig-eval = cargo test --frozen --lib hindsight:: -- --nocapture
+rig-eval = cargo test --frozen -p docklet-hindsight --lib -- --nocapture
 lint = cargo clippy --workspace --all-targets $(preview_flags) --frozen -- -D warnings
 test = cargo test --workspace $(preview_flags) --frozen
 docs = cargo doc --workspace --no-deps --document-private-items $(preview_flags) --frozen

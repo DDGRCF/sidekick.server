@@ -232,9 +232,8 @@ impl Catalog {
                 return Some(json!(agents));
             }
             Query::RecallMemory(request) => {
-                let search = request.search()?;
                 let bank = lock(&worker.room).bank.clone();
-                let facts = bank.evidence(&request.query, search);
+                let facts = bank.query(request).ok()?;
                 if lock(&worker.room).state.epoch != epoch {
                     return None;
                 }

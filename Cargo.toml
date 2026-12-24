@@ -1,6 +1,13 @@
 [workspace]
-members = ["."]
+members = [".", "crates/hindsight"]
 resolver = "3"
+
+[workspace.dependencies]
+sha2 = { version = "=0.11.3", default-features = false }
+regex = { version = "=1.13.2", default-features = false, features = ["std", "perf"] }
+base64 = "=0.22.1"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.157"
 
 [workspace.package]
 edition = "2024"
@@ -15,10 +22,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-ndarray = { version = "=0.17.2", default-features = false, features = ["std"] }
-libm = { version = "=0.2.16", default-features = false }
-tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
-safetensors = { version = "=0.8.0", default-features = false, features = ["alloc"] }
+docklet-hindsight = { path = "crates/hindsight" }
 tokio = { version = "=1.54.2", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "ws"] }
 hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
@@ -29,17 +33,17 @@ sha1 = "0.10.7"
 flate2 = "1.1.9"
 qrcode = "0.14.1"
 argon2 = "0.5.3"
-sha2 = { version = "=0.11.3", default-features = false }
+sha2.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 snow = { version = "=0.9.6", default-features = false, features = ["default-resolver"] }
-regex = { version = "=1.13.2", default-features = false, features = ["std", "perf"] }
-base64 = "=0.22.1"
+regex.workspace = true
+base64.workspace = true
 getrandom = "=0.3.4"
 x25519-dalek = { version = "=3.0.0-rc.1", default-features = false, features = ["static_secrets"] }
 ed25519 = { version = "=2.2.3", default-features = false, features = ["pkcs8", "pem"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["pkcs8", "rand_core"] }
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.157"
+serde.workspace = true
+serde_json.workspace = true
 toml = "=1.2.3"
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std", "pty", "termios", "event", "system"] }
 sqlx = { version = "=0.9.0", default-features = false, features = ["sqlite-bundled"] }
@@ -79,6 +83,9 @@ codegen-units = 1
 codegen-units = 16
 
 # 单核 CPU 上按发布优化矩阵内核，使调试回放也可使用完整 BGE。
+[profile.dev.package.docklet-hindsight]
+opt-level = 2
+codegen-units = 8
 [profile.dev.package.matrixmultiply]
 opt-level = 3
 [profile.dev.package.ndarray]

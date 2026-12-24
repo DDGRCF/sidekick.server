@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- 将 Rig 长期记忆拆为独立 Rust 包 docklet-hindsight，可单独测试本地检索和向量模型，兼容原有记忆文件。
 - Rig 记忆改用 Hindsight 默认的 BGE-small-en-v1.5，Bridge 在本地执行 384 维向量检索并复用未变化的事实向量。
 - Rig 长期记忆移植 Hindsight 1.4.1 的等权倒数排名融合、RRF 重排、时间窗口候选选择与事实预算裁剪。
 - 新增受限的 make rig-eval 入口和 Rust 评分器，按相同规则统计 Rig 与 Hindsight 的召回、排序和文档命中。

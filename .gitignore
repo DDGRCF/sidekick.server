@@ -5,4 +5,4 @@
 *.db
 *.db-*
 *.sqlite*
-/assets/rig/bge-small-en-v1.5-5c38ec7c/
+/crates/hindsight/assets/bge-small-en-v1.5-5c38ec7c/

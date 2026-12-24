@@ -612,6 +612,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "docklet-hindsight"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libm",
+ "ndarray",
+ "regex",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokenizers",
+]
+
+[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2123,6 +2138,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "docklet-hindsight",
  "ed25519",
  "ed25519-dalek",
  "flate2",
@@ -2136,12 +2152,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
- "libm",
- "ndarray",
  "qrcode",
  "regex",
  "rustix",
- "safetensors",
  "serde",
  "serde_json",
  "sha1",
@@ -2149,7 +2162,6 @@ dependencies = [
  "signal-hook",
  "snow",
  "sqlx",
- "tokenizers",
  "tokio",
  "tokio-tungstenite",
  "toml",

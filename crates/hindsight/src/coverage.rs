@@ -1,4 +1,4 @@
-//! Hindsight 1.4.1 engine/memories/pg/recall.py 的时间入口选择，许可见 fixtures/rig-eval/LICENSE。
+//! Hindsight 1.4.1 engine/memories/pg/recall.py 的时间入口选择，许可见 fixtures/LICENSE。
 use super::{Stamp, temporal::DAY};
 
 fn proximity(when: u64, start: u64, end: u64) -> f64 {

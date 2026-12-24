@@ -1,6 +1,6 @@
 //! 本机工作区记忆库。只留用户确认的事实与旧版移交标识，正文和工具输出不入库。
-use super::hindsight::{self, Stamp};
 use crate::local_rpc::LocalError;
+use docklet_hindsight::{MemoryBank, MemoryError, Recall};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,15 +10,12 @@ use std::{
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Bank {
-    facts: Vec<String>,
+    #[serde(flatten)]
+    memory: MemoryBank,
     #[serde(default)]
     transfers: Vec<String>,
-    #[serde(default)]
-    stamps: Vec<Stamp>,
     #[serde(skip)]
     offline: bool,
-    #[serde(skip)]
-    index: std::sync::Arc<hindsight::Index>,
 }
 
 pub(super) fn path(root: &Path, cwd: &str) -> PathBuf {
@@ -45,19 +42,11 @@ impl Bank {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(_) => return Err(unavailable()),
         }
-        let mut bank: Self = serde_json::from_slice(&data).map_err(|_| unavailable())?;
-        if bank.facts.len() > 64
-            || bank.facts.iter().any(|s| s.is_empty() || s.len() > 768)
-            || bank.transfers.len() > 64
-        {
+        let bank: Self = serde_json::from_slice(&data).map_err(|_| unavailable())?;
+        if bank.transfers.len() > 64 {
             return Err(unavailable());
         }
-        bank.stamps.resize_with(bank.facts.len(), Stamp::default);
-        bank.rebuild();
         Ok(bank)
-    }
-    fn rebuild(&mut self) {
-        self.index = std::sync::Arc::new(hindsight::Index::build(&self.facts));
     }
     pub(super) fn offline() -> Self {
         Self {
@@ -65,13 +54,8 @@ impl Bank {
             ..Self::default()
         }
     }
-    pub(super) fn evidence(
-        &self,
-        query: &str,
-        search: hindsight::Search,
-    ) -> Vec<serde_json::Value> {
-        self.index
-            .evidence(&self.facts, &self.stamps, query, search)
+    pub(super) fn query(&self, request: &Recall) -> Result<Vec<serde_json::Value>, MemoryError> {
+        self.memory.recall(request)
     }
     pub(super) fn save(&self, file: &Path) -> Result<(), LocalError> {
         if self.offline {
@@ -87,7 +71,7 @@ impl Bank {
         &self.transfers
     }
     pub(super) fn facts(&self) -> &[String] {
-        &self.facts
+        self.memory.facts()
     }
     pub(super) fn edit(
         &mut self,
@@ -95,32 +79,36 @@ impl Bank {
         text: &str,
         experience: bool,
     ) -> Result<(), LocalError> {
-        let text = text.trim();
-        if text.is_empty() || text.len() > 768 {
-            return Err(LocalError::invalid("invalid memory length"));
+        match action {
+            "remember" => self.memory.remember(text, experience),
+            "forget" => self.memory.forget(text),
+            _ => return Err(LocalError::invalid("invalid memory action")),
         }
-        let previous = self.facts.clone();
-        if let Some(i) = self.facts.iter().position(|f| f == text) {
-            self.facts.remove(i);
-            self.stamps.remove(i);
-        }
-        if action == "remember" {
-            if self.facts.len() >= 64 {
-                return Err(LocalError::invalid("Rig memory is full"));
-            }
-            self.facts.push(text.into());
-            self.stamps.push(Stamp::confirmed(experience));
-        }
-        self.index = std::sync::Arc::new(self.index.rebuild(&previous, &self.facts));
-        Ok(())
+        .map_err(|e| {
+            LocalError::invalid(match e {
+                MemoryError::Full => "Rig memory is full",
+                MemoryError::InvalidLength => "invalid memory length",
+                MemoryError::InvalidQuery => "invalid memory query",
+            })
+        })
     }
     pub(super) fn recall(&self, query: &str) -> Vec<&str> {
-        self.index.prompt(&self.facts, &self.stamps, query)
+        self.memory.prompt(query)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_snapshot_keeps_legacy_keys() -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = serde_json::json!({"facts":["entry"],"stamps":[{"at":123,"experience":true}],"transfers":["call"]});
+        let bank: Bank = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(&bank)?, legacy);
+        assert!(serde_json::from_str::<Bank>(r#"{"transfers":[]}"#).is_err());
+        assert!(serde_json::from_str::<Bank>(r#"{"facts":[""]}"#).is_err());
+        Ok(())
+    }
+
     #[test]
     fn recall_is_scoped_and_deletable() -> Result<(), Box<dyn std::error::Error>> {
         let mut bank = Bank::default();

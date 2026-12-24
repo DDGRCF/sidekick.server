@@ -1,4 +1,4 @@
-//! Hindsight 1.4.1 的 RRF、直通重排和事实预算。上游 MIT 许可见 fixtures/rig-eval/LICENSE。
+//! Hindsight 1.4.1 的 RRF、直通重排和事实预算。上游 MIT 许可见 fixtures/LICENSE。
 use super::temporal::DAY;
 
 // engine/search/fusion.py::reciprocal_rank_fusion。

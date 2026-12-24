@@ -1,8 +1,14 @@
 # Rust 后端技术栈
 
+## 2026-12-24　独立的 docklet-hindsight
+
+[记忆库](../crates/hindsight/README.md) 是独立 Cargo 工作区成员。sidekick-core 单向依赖该库。分词、权重解析和矩阵计算只由库直接依赖，库不依赖 RPC、Tokio、会话或生成模型。原有 serde、serde_json、regex、base64 与 sha2 改用工作区统一版本。沿用下文列出的依赖审查与资源边界，锁文件仅增加本地包并调整依赖归属。开发构建保留记忆库和数值计算的优化设置，避免逐句推理在调试配置下占用过多时间。
+
+库对外提供 MemoryBank、MemoryError、Recall、Window 与 reflection，向量、图、排序与索引在包内维护。调用方不能单独更新事实列表或索引，加载快照时重新校验容量和字节限制。模型文件、许可、固定输入输出和评分器在同一包内维护。权重由外部脚本校验和分发。
+
 ## 2026-12-24　Rig 的 BGE 编码器
 
-按 Hindsight 1.4.1 的 config.py 与 engine/embeddings.py 中 LocalSTEmbeddings 的默认模型实现。模型、结构配置与分词器见[固定修订与校验步骤](../assets/rig/README.md)。测试使用官方模型生成的公开合成样本，运行时无 Python、ONNX 服务或额外模型进程。每个 Bridge 进程只有一个只读模型，按需加载。权重约 127 MiB，加载时同时存在输入缓冲和解码权重，逐句计算，注意力矩阵最多 512×512 个浮点值并逐头复用空间。
+按 Hindsight 1.4.1 的 config.py 与 engine/embeddings.py 中 LocalSTEmbeddings 的默认模型实现。模型、结构配置与分词器见[固定修订与校验步骤](../crates/hindsight/assets/README.md)。测试使用官方模型生成的公开合成样本，运行时无 Python、ONNX 服务或额外模型进程。每个 Bridge 进程只有一个只读模型，按需加载。权重约 127 MiB，加载时同时存在输入缓冲和解码权重，逐句计算，注意力矩阵最多 512×512 个浮点值并逐头复用空间。
 
 | 直接依赖 | 特性、用途和成本 | 许可与边界 |
 |---|---|---|
@@ -20,19 +26,19 @@
 
 ## 2026-12-24　Rig 离线召回排序
 
-移植自 [hindsight-api-slim 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 发布包，wheel 的 SHA-256 为 `adcb80f7d28a234daa027c2b308b9200ad6b665b67d83d2b8600a95692160ebb`。保留 [Vectorize AI 的 MIT 许可](../fixtures/rig-eval/LICENSE)。排序、时间分桶、预算裁剪只用 Rust 标准库，无新增运行时、构建脚本、第三方依赖或协议字段。
+移植自 [hindsight-api-slim 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 发布包，wheel 的 SHA-256 为 `adcb80f7d28a234daa027c2b308b9200ad6b665b67d83d2b8600a95692160ebb`。保留 [Vectorize AI 的 MIT 许可](../crates/hindsight/fixtures/LICENSE)。排序、时间分桶、预算裁剪只用 Rust 标准库，无新增运行时、构建脚本、第三方依赖或协议字段。
 
 | Rust 模块 | 上游 engine 内的实现 | 边界 |
 |---|---|---|
-| hindsight/ranking.rs | search/fusion.py 的 reciprocal_rank_fusion、search/reranking.py 的 apply_combined_scoring 和 memory_engine.py 的 rrf 路径 | 使用默认线性衰减和单个时间点。没有交叉编码器、区间事实和自动归纳的观察 |
-| hindsight/coverage.rs | memories/pg/recall.py 的 _window_proximity、_select_with_temporal_coverage 和时间入口筛选 | 使用项目已有的向量及时间戳，不含 PostgreSQL 查询与因果边传播 |
-| hindsight/ranking.rs | fact_budget.py 的 select_facts_within_budget | 保留本地 Token 估计，按同等成本比较选取结果 |
+| crates/hindsight/src/ranking.rs | search/fusion.py 的 reciprocal_rank_fusion、search/reranking.py 的 apply_combined_scoring 和 memory_engine.py 的 rrf 路径 | 使用默认线性衰减和单个时间点。没有交叉编码器、区间事实和自动归纳的观察 |
+| crates/hindsight/src/coverage.rs | memories/pg/recall.py 的 _window_proximity、_select_with_temporal_coverage 和时间入口筛选 | 使用项目已有的向量及时间戳，不含 PostgreSQL 查询与因果边传播 |
+| crates/hindsight/src/ranking.rs | fact_budget.py 的 select_facts_within_budget | 保留本地 Token 估计，按同等成本比较选取结果 |
 
 上游的候选检索依赖、分词和模型仍与本地不同。服务端只在现有项目索引快照上同步处理，最多 64 条，不引入队列或后台任务。
 
 ## 2026-12-24　Rig 评测
 
-评分器只进入测试构建，复用 serde、serde_json 与现有索引，未改变依赖或生产协议。合成用例取自 [Hindsight 固定修订](../fixtures/rig-eval/README.md)，随附上游 MIT 许可。主仓的实时对照模式把第三方 Hindsight、pg0、ONNX Runtime 与两个模型放在临时目录，只接收公开语料。该模式运行上游 Python 包和原生推理组件，uv 只装二进制发行包，模型和输入归档按 SHA-256 核验。外部依赖的传递版本没有锁定，不保证跨机器分数完全相同。默认对照读已记录的指标，无需启动第三方程序。
+评分器只进入测试构建，复用 serde、serde_json 与现有索引，未改变依赖或生产协议。合成用例取自 [Hindsight 固定修订](../crates/hindsight/fixtures/README.md)，随附上游 MIT 许可。主仓的实时对照模式把第三方 Hindsight、pg0、ONNX Runtime 与两个模型放在临时目录，只接收公开语料。该模式运行上游 Python 包和原生推理组件，uv 只装二进制发行包，模型和输入归档按 SHA-256 核验。外部依赖的传递版本没有锁定，不保证跨机器分数完全相同。默认对照读已记录的指标，无需启动第三方程序。
 
 ## 2026-12-24　Rig 离线向量与实体图
 

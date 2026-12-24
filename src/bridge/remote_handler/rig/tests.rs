@@ -711,7 +711,7 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
     let loaded = Bank::load(&path)?;
     assert_eq!(loaded.transfers(), ["old"]);
     assert_eq!(
-        loaded.evidence("Rust builds", Default::default())[0]["kind"],
+        loaded.query(&hindsight::Recall::new("Rust builds"))?[0]["kind"],
         "experience"
     );
     req.action = "forget".into();
@@ -769,12 +769,12 @@ fn semantic_recall_survives_reload_and_forget() -> Result<(), Box<dyn std::error
     bank.edit("remember", "汽车", false)?;
     bank.save(&path)?;
     let mut bank = Bank::load(&path)?;
-    let found = bank.evidence("car", Default::default());
+    let found = bank.query(&hindsight::Recall::new("car"))?;
     assert_eq!(found[0]["text"], "汽车");
     assert_eq!(found[0]["lexical"], false);
     assert_eq!(
         found[0]["id"],
-        Bank::load(&path)?.evidence("汽车", Default::default())[0]["id"]
+        Bank::load(&path)?.query(&hindsight::Recall::new("汽车"))?[0]["id"]
     );
     assert!(found[0]["cosine"].is_number());
     assert!(

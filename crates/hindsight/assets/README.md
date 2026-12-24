@@ -12,4 +12,4 @@ Linux 安装时模型目录和 Bridge 可执行文件同级，macOS 调试包位
 
 使用上游 BertNormalizer 和 WordPiece，按 sentence_bert_config.json 在分词器中启用小写。最长 512 个 Token，含 CLS 与 SEP。BERT 的 12 层各有 12 个注意力头，隐藏层宽度 384，中间层宽度 1536。取最后一层首个 Token，按 modules.json 中的 Normalize 进行 L2 归一化。逐句推理无需补齐。模型主要面向英语，对中文与不常见概念可能给出偏高的相似度。检索按 Hindsight 默认门槛 0.3 选择语义候选，时间入口门槛仍为 0.1。
 
-[固定输出](../../fixtures/rig-eval/bge.json) 使用同一修订的 SentenceTransformers 6.3.0、Transformers 5.27.1、PyTorch 2.15.0 CPU。对合成文本分别运行 encode_query 与 encode_document，确认输出相同后记录 FP32 数值。Rust 测试检查每一维和两两点积。该校验不需要 Python 或网络。
+[固定输出](../fixtures/bge.json) 使用同一修订的 SentenceTransformers 6.3.0、Transformers 5.27.1、PyTorch 2.15.0 CPU。对合成文本分别运行 encode_query 与 encode_document，确认输出相同后记录 FP32 数值。Rust 测试检查每一维和两两点积。该校验不需要 Python 或网络。
