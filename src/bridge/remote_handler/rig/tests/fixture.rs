@@ -35,10 +35,37 @@ pub(in crate::bridge::remote_handler::rig) fn send(
     timeout: Duration,
     cancelled: &impl Fn() -> bool,
     update: &mut impl FnMut(&str),
-) -> Option<CompletionResponse> {
-    if timeout.is_zero() || cancelled() {
-        return None;
+) -> crate::bridge::rig_provider::Reply {
+    use crate::bridge::rig_provider::Failure;
+    if cancelled() {
+        return Err(Failure::Cancelled);
     }
+    if timeout.is_zero() {
+        return Err(Failure::Timeout);
+    }
+    let query = body
+        .input
+        .get("dialogue")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().rev().find(|r| r[0] == "user"))
+        .and_then(|r| r[1].as_str())
+        .unwrap_or_default();
+    if let Some(status) = query.strip_prefix("synthetic-status-") {
+        return crate::bridge::rig_provider::tests::status_reply(
+            body,
+            status.parse().map_err(|_| Failure::Invalid)?,
+            update,
+            cancelled,
+        );
+    }
+    if query == "synthetic-loopback" {
+        return crate::bridge::rig_provider::tests::read_then_reply(body, update, cancelled);
+    }
+
+    simulated(body).ok_or(Failure::Invalid)
+}
+
+fn simulated(body: &crate::bridge::rig_provider::Prompt) -> Option<CompletionResponse> {
     let input = &body.input;
     let history = &body.history;
     let data = json!([
@@ -94,9 +121,6 @@ pub(in crate::bridge::remote_handler::rig) fn send(
         .rev()
         .find(|row| row[0] == "user")?[1]
         .as_str()?;
-    if query == "synthetic-loopback" {
-        return crate::bridge::rig_provider::tests::read_then_reply(body, update, cancelled);
-    }
     let last = history.last().and_then(|g| match g.as_ref() {
         rig_core::message::Message::User { content } => content.first()?.as_tool_result(),
         _ => None,

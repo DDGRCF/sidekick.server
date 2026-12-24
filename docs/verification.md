@@ -8,6 +8,10 @@ native_stream_reads_once_and_replays_one_result 从 RigRequest 进入工作线�
 
 compaction_accepts_only_bounded_summary_text 检查 Rig 摘要不会接纳空输出、超长文本、工具请求或 JSON 派工。context::tests 用中文、表情和嵌套 JSON 对照 rig-memory 的消息估算，核对官方阈值、短对话、恰好满预算、临界组超限、首份摘要和增量摘要。compacted_dialogue_and_tool_pairs_preserve_control_state 在 8192 Token 窗口下使用长合成消息触发压缩，要求旧摘要随请求传入、保留最新轮次和工具回执、错误派工转成受限摘录且无执行副作用。
 
+failed_inference_reports_only_the_category_to_the_phone 通过回环服务产生 401、403、408、429、503 和 400，检查手机收到固定错误码，错误正文不进入聊天，也不启动工具。timeout_and_cancel_have_distinct_notices 使用零时限和显式取消核对不同失败分支。
+
+every_tool_has_a_unique_name_and_decodable_schema 从每个模型声明生成最小参数及完整参数，分别执行 Rig 校验和 Rust 解码，核对名称唯一且路由回原工具。read_policy_and_parallel_contract_share_the_runtime_access_rules 比较只读可见性、执行权限与并行子工具列表。新增执行工具时，在 registry.rs 声明参数和分类，并按编译器报告补齐 runtime.rs 的分派和专用测试。
+
 原生工具回归用模拟的模型响应，覆盖只读筛选、并行夹带写入、参数嵌套、多余字段、调用编号、纠错上限、派工与 MCP 白名单和失败回执。tests::sdk 直接调用 rig-core 的公开 validate 运行五组上游校验用例，并对实际 read 定义做 JSON 往返、合法参数和多余字段检查。私有 compare_literals 的任意精度字面量用例留在上游。测试不需要 Pi、真实账户或外部网络。
 
 批次回归对照 [Pi 1.10.0](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656)。three_reads_do_not_trigger_a_format_retry 要求三项读取只触发一次推理。tests::batches 通过实际工作线程和临时目录验证读写顺序、失败项不打乱编号、截断时无副作用、重复编号拒绝、预算耗尽、审批不可复用、拒绝后只读、停止与追加指令。compacted_batch_keeps_every_call_and_error 检查超大结果裁剪后仍保留每项编号与成败。

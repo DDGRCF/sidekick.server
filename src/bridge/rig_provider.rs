@@ -46,6 +46,62 @@ impl Prompt {
     }
 }
 
+/// 工作区仅转发固定分类，不传递服务商原文、认证信息或请求头。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    Config,
+    Auth,
+    Timeout,
+    RateLimit,
+    Request,
+    Unavailable,
+    Network,
+    Refused,
+    Invalid,
+    Cancelled,
+}
+
+impl Failure {
+    pub(super) fn notice(self) -> &'static str {
+        match self {
+            Self::Config => "model_config",
+            Self::Auth => "model_auth",
+            Self::Timeout => "model_timeout",
+            Self::RateLimit => "model_rate_limit",
+            Self::Request => "model_request",
+            Self::Unavailable => "model_unavailable",
+            Self::Network => "model_network",
+            Self::Refused => "model_refused",
+            Self::Invalid => "inference_failed",
+            Self::Cancelled => "stopped",
+        }
+    }
+}
+
+impl From<rig_core::ProviderError> for Failure {
+    fn from(error: rig_core::ProviderError) -> Self {
+        use rig_core::ErrorKind;
+        match error.provider_response_status().map(|s| s.as_u16()) {
+            Some(401 | 403) => Self::Auth,
+            Some(408 | 504) => Self::Timeout,
+            Some(429) => Self::RateLimit,
+            Some(500..=599) => Self::Unavailable,
+            Some(400..=499) => Self::Request,
+            _ => match error.kind() {
+                ErrorKind::Http => Self::Network,
+                ErrorKind::Timeout => Self::Timeout,
+                ErrorKind::Cancelled => Self::Cancelled,
+                ErrorKind::Request | ErrorKind::Url => Self::Request,
+                ErrorKind::Denied => Self::Refused,
+                _ if error.report().refusal => Self::Refused,
+                _ => Self::Invalid,
+            },
+        }
+    }
+}
+
+pub(super) type Reply = Result<CompletionResponse, Failure>;
+
 struct Provider {
     config: ProviderConfig,
     model: String,
@@ -112,11 +168,7 @@ impl Provider {
         })
     }
 
-    async fn stream(
-        &self,
-        body: &Prompt,
-        update: &mut impl FnMut(&str),
-    ) -> Option<CompletionResponse> {
+    async fn stream(&self, body: &Prompt, update: &mut impl FnMut(&str)) -> Reply {
         let client = DynHttpClient::new(http::Transport(self.origin.clone()));
         let model = self
             .config
@@ -126,32 +178,41 @@ impl Provider {
         if matches!(self.config, ProviderConfig::Anthropic(_)) {
             input = input.max_tokens(8192);
         }
-        let mut stream = model.stream(input).ok()?;
+        let mut stream = model.stream(input)?;
         let mut text = String::new();
         let mut argument_bytes = 0usize;
         while let Some(item) = stream.next().await {
-            match item.ok()? {
+            match item? {
                 Item::Event(StreamEvent::Text { text: delta, .. }) => {
                     if text.len() + delta.len() > 8192 {
-                        return None;
+                        return Err(Failure::Invalid);
                     }
                     text.push_str(&delta);
                     update(&text);
                 }
                 Item::Event(StreamEvent::Arguments { json, .. }) => {
-                    argument_bytes = argument_bytes.checked_add(json.len())?;
+                    argument_bytes = argument_bytes
+                        .checked_add(json.len())
+                        .ok_or(Failure::Invalid)?;
                     if argument_bytes > 64 * 1024 {
-                        return None;
+                        return Err(Failure::Invalid);
                     }
                 }
                 _ => {}
             }
         }
-        let response = stream.finish().await.ok()?;
+        let response = stream.finish().await?;
         match response.stop() {
-            StopReason::Stop | StopReason::ToolUse => Some(response),
-            StopReason::Length if response.tool_calls().next().is_some() => Some(response),
-            _ => None,
+            StopReason::Stop | StopReason::ToolUse => Ok(response),
+            StopReason::Length if response.tool_calls().next().is_some() => Ok(response),
+            StopReason::Aborted(_) => Err(Failure::Cancelled),
+            StopReason::Error(_)
+                if response.finish_reason()
+                    == Some(rig_core::completion::FinishReason::ContentFilter) =>
+            {
+                Err(Failure::Refused)
+            }
+            _ => Err(Failure::Invalid),
         }
     }
 
@@ -161,14 +222,20 @@ impl Provider {
         timeout: Duration,
         cancelled: &impl Fn() -> bool,
         update: &mut impl FnMut(&str),
-    ) -> Option<CompletionResponse> {
-        if timeout.is_zero() || cancelled() || tokio::runtime::Handle::try_current().is_ok() {
-            return None;
+    ) -> Reply {
+        if cancelled() {
+            return Err(Failure::Cancelled);
+        }
+        if timeout.is_zero() {
+            return Err(Failure::Timeout);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Failure::Unavailable);
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .ok()?;
+            .map_err(|_| Failure::Unavailable)?;
         rt.block_on(async {
             let future = self.stream(body, update);
             tokio::pin!(future);
@@ -177,9 +244,9 @@ impl Provider {
             loop {
                 tokio::select! {
                     biased;
-                    _=&mut limit=>return None,
-                    result=&mut future=>return result.filter(|_|!cancelled()),
-                    _=tokio::time::sleep(Duration::from_millis(50))=>if cancelled(){return None;},
+                    _=&mut limit=>return Err(Failure::Timeout),
+                    result=&mut future=>return if cancelled(){Err(Failure::Cancelled)}else{result},
+                    _=tokio::time::sleep(Duration::from_millis(50))=>if cancelled(){return Err(Failure::Cancelled);},
                 }
             }
         })
@@ -199,8 +266,10 @@ pub(super) fn send(
     timeout: Duration,
     cancelled: &impl Fn() -> bool,
     update: &mut impl FnMut(&str),
-) -> Option<CompletionResponse> {
-    Provider::load()?.run(body, timeout, cancelled, update)
+) -> Reply {
+    Provider::load()
+        .ok_or(Failure::Config)?
+        .run(body, timeout, cancelled, update)
 }
 
 // 历史只使用 Bridge 已经脱敏的回执，不把原始写入参数、思考过程带入下一轮。

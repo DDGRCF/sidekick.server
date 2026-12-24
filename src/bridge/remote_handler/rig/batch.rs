@@ -1,5 +1,6 @@
 //! Pi 1.10.0 agent-loop.ts 的批次调度。先校验，独立读取并行，其余整批串行，结果按模型顺序提交。
 //! 审批和任务记录仍由唯一的工作线程持有，读取线程不接触 Room 或会话目录。
+use super::registry::{self, Access};
 use super::{
     Room, Worker, agent_state, lock, runtime,
     tools::{Catalog, Query},
@@ -17,16 +18,10 @@ pub(super) struct Call {
 
 impl Call {
     fn parallel_safe(&self) -> bool {
-        matches!(
-            self.query,
-            Err(_)
-                | Ok(Query::Read { .. }
-                    | Query::ListDir { .. }
-                    | Query::Find { .. }
-                    | Query::Grep { .. }
-                    | Query::ListSkills {}
-                    | Query::ReadSkill { .. })
-        )
+        match &self.query {
+            Err(_) => true,
+            Ok(query) => query.tool().access() == Access::LocalRead,
+        }
     }
 
     fn charge(&mut self, left: &mut usize) {
@@ -51,9 +46,7 @@ impl Call {
         room.state.outcome.record(name, ok);
         room.line(if ok { "tool" } else { "tool_error" }, name.to_owned());
         // 拒绝的提案与有副作用的参数均不进入模型历史。
-        if self.query.is_err()
-            || matches!(name, "edit" | "write" | "shell" | "send_agent" | "mcp_call")
-        {
+        if self.query.is_err() || registry::effect(name) {
             self.call.function.arguments.clear();
             self.call.function.invalid_arguments = None;
         }

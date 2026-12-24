@@ -40,7 +40,7 @@ fn execute(
 ) -> Option<Vec<Receipt>> {
     let input = json!({"tool_policy":policy,"reads_left":*left,"tasks_left":1,"tools":["pi"]});
     let mut catalog = tools::Catalog::new(&lock(&w.room));
-    let answer = native::decide(native::prepare(input)?, |_| Some(response.clone()))?;
+    let answer = native::decide(native::prepare(input)?, |_| Ok(response.clone())).ok()?;
     w.run_batch(
         &mut catalog,
         batch::Turn {

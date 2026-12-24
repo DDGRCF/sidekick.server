@@ -111,10 +111,16 @@ impl HttpClientExt for Transport {
             if let httparse::Status::Complete(end) =
                 parsed.parse(&buffer[..filled]).map_err(|_| failed())?
             {
-                let status = parsed
-                    .code
-                    .filter(|s| (200..300).contains(s))
-                    .ok_or_else(failed)?;
+                let status = parsed.code.ok_or_else(failed)?;
+                if !(200..300).contains(&status) {
+                    // 只保留 HTTP 状态。服务商正文和头可能含用户内容或账户标识。
+                    return Err(Error::non_success_with_details(
+                        rig_core::http_client::StatusCode::from_u16(status)
+                            .map_err(|_| failed())?,
+                        Default::default(),
+                        String::new(),
+                    ));
+                }
                 let kind = parsed
                     .headers
                     .iter()

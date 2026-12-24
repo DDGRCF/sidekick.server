@@ -241,11 +241,8 @@ impl Worker {
         q: &Query,
         policy: &str,
     ) -> Result<Value> {
-        if !matches!(policy, "read" | "review" | "edit") {
-            return Err("invalid tool policy");
-        }
-        if let Some(value) = catalog.query(self, epoch, q) {
-            return Ok(value);
+        if !q.tool().access().allowed(policy) {
+            return Err(DENIED);
         }
         let root = &self.cwd;
         match q {
@@ -264,18 +261,6 @@ impl Worker {
                 *include_facts,
             ),
             Query::Parallel { calls } => parallel(root, calls),
-            Query::Write { .. }
-            | Query::Edit { .. }
-            | Query::Shell { .. }
-            | Query::GitStatus {}
-            | Query::McpList { .. }
-            | Query::McpCall { .. }
-            | Query::GitDiff { .. }
-            | Query::SendAgent { .. }
-                if policy == "read" =>
-            {
-                Err(DENIED)
-            }
             Query::Write { path, content }
             | Query::Edit {
                 path, new: content, ..
@@ -300,7 +285,20 @@ impl Worker {
             Query::Shell { .. } | Query::GitStatus {} | Query::GitDiff { .. } => {
                 self.command(epoch, q)
             }
-            _ => local(root, q),
+            Query::Read { .. }
+            | Query::Grep { .. }
+            | Query::Find { .. }
+            | Query::ListDir { .. }
+            | Query::ListSkills {}
+            | Query::ReadSkill { .. } => local(root, q),
+            Query::ListAgents {}
+            | Query::ReadConversation { .. }
+            | Query::ReadMessage { .. }
+            | Query::ReadArtifact { .. }
+            | Query::ListArtifacts { .. }
+            | Query::RecallMemory(_) => catalog
+                .query(self, epoch, q)
+                .ok_or("unavailable or outside delegated scope"),
         }
     }
 }

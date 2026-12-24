@@ -8,6 +8,12 @@ Bridge 从 DOCKLET_RIG_MODEL 与 DOCKLET_RIG_API_KEY_FILE 读取服务商、模�
 
 rig.rs 处理手机请求和工作区状态，worker.rs 持有单轮预算并管理模型与原生会话的调度。每次决策只生成一次工具定义，供预算估计、请求和参数校验使用。native.rs 直接消费 CompletionResponse，batch.rs 执行校验后的操作。Receipt 带有脱敏的原生 ToolCall、执行结果和错误标记，按批进入工作记忆并配对回放。消息按用户提示、助手调用、工具回执的顺序排列。运行时只把文本增量合并到当前轮次和指令版本的快照，草稿不入史、不写入记忆。模型完成前不执行工具，纯文本内容不触发动作。摘要、推荐和记忆反思均不提供执行工具。
 
+工作线程按会话归属版本维护 Scope，包含受管成员的临时编号、工具消息和记忆召回缓存。Step 只持有单次推理的版本、追加指令序号、当前权限和可委派数量。追加指令使单步结果失效，移交使整个 Scope 失效，均不补充本轮工具预算。模型失败通过 Result 传回，停止和版本变化优先于错误提示。
+
+registry.rs 的 tools! 声明同时生成 Query、Tool、模型名称和工具定义。Access 决定可用权限、并行读取资格和副作用标记。parallel 的子工具名称与字段从本地读取工具中提取。执行前再次按同一分类复核权限，runtime.rs 对 Query 穷尽匹配。delegate、propose_memory 是单独的结束决策，不进入通用执行分支。
+
+服务商错误通过 RigResponse.notice 传递。HTTP 401 和 403 对应 model_auth，408 和 504 对应 model_timeout，429 对应 model_rate_limit，其余 4xx 对应 model_request，其他 5xx 对应 model_unavailable。配置、网络、拒绝和无效回复分别使用 model_config、model_network、model_refused 和 inference_failed。HTTP 失败只保留状态码，不传递响应头或正文。连接故障不会触发格式纠错或重放动作。
+
 工具列表按只读、逐次确认、自动编辑、独立回答和剩余预算筛选。参考 [Pi 1.10.0 的 agent-loop.ts](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656) 实现批次处理。Bridge 直接用 rig-core 0.47.2 的 ToolName 和 ToolDefinition 构建工具目录，每条模型消息中的请求逐项经过官方 tool::validate::validate 和 Rust 类型解码，错误项返回带原编号的失败回执。正常项继续执行。输出截断时整批不执行，可配对的调用全部标记失败。无法配对、编号重复或超过整轮上限的批次在执行前拒绝，格式纠错最多再请求两次，沿用原截止时间。
 
 Docklet 沿用每轮工具预算，parallel 按子调用计费。只含独立本地读取的批次沿用三个读取线程的上限。涉及审批、会话目录或其他操作时整批串行。拒绝审批后同批剩余调用也按只读处理，停止或移交时放弃旧决策，追加指令会跳过尚未开始的调用。委派和记忆提案作为结束决策须单独提交。回放采用一条助手消息和依次对应的多条工具结果，压缩时整批切分。写入参数、未通过校验的参数不进入回放。模型建议的记忆仍需手机确认。

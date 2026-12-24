@@ -76,7 +76,7 @@ fn exercise(
     status: u16,
     payload: String,
     mut update: impl FnMut(&str),
-) -> Result<Option<CompletionResponse>, Box<dyn std::error::Error>> {
+) -> Result<Reply, Box<dyn std::error::Error>> {
     exchange("deepseek", status, payload, &mut update, &|| false)
 }
 
@@ -86,7 +86,7 @@ fn exchange(
     payload: String,
     update: &mut impl FnMut(&str),
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<CompletionResponse>, Box<dyn std::error::Error>> {
+) -> Result<Reply, Box<dyn std::error::Error>> {
     let history = super::exchange(vec![Receipt {
         call: ToolCall::from_wire(
             "call0",
@@ -110,7 +110,7 @@ pub(in crate::bridge) fn read_then_reply(
     prompt: &Prompt,
     update: &mut impl FnMut(&str),
     cancelled: &impl Fn() -> bool,
-) -> Option<CompletionResponse> {
+) -> Reply {
     let payload = if prompt.history.is_empty() {
         event(
             json!({"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"wire-7","function":{"name":"read","arguments":r#"{"path":"sample.txt"}"#}}]}),
@@ -122,7 +122,24 @@ pub(in crate::bridge) fn read_then_reply(
             None,
         ) + &event(json!({}), Some("stop"))
     } + "data: [DONE]\n\n";
-    roundtrip("deepseek", 200, payload, prompt, update, cancelled).ok()?
+    roundtrip("deepseek", 200, payload, prompt, update, cancelled).map_err(|_| Failure::Invalid)?
+}
+
+pub(in crate::bridge) fn status_reply(
+    prompt: &Prompt,
+    status: u16,
+    update: &mut impl FnMut(&str),
+    cancelled: &impl Fn() -> bool,
+) -> Reply {
+    roundtrip(
+        "deepseek",
+        status,
+        "synthetic-private-error".into(),
+        prompt,
+        update,
+        cancelled,
+    )
+    .map_err(|_| Failure::Invalid)?
 }
 
 fn roundtrip(
@@ -132,7 +149,7 @@ fn roundtrip(
     prompt: &Prompt,
     update: &mut impl FnMut(&str),
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<CompletionResponse>, Box<dyn std::error::Error>> {
+) -> Result<Reply, Box<dyn std::error::Error>> {
     let worker = prompt.input.get("operation").is_some();
     let replay = !prompt.history.is_empty();
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -227,7 +244,8 @@ fn streamed_text_distinguishes_drafts_from_final_answer() -> TestResult {
         + &event(json!({}), Some("stop"))
         + "data: [DONE]\n\n";
     let mut drafts = vec![];
-    let raw = exercise(200, data, |s| drafts.push(s.to_owned()))?.ok_or("no final response")?;
+    let raw =
+        exercise(200, data, |s| drafts.push(s.to_owned()))?.map_err(|_| "no final response")?;
     assert_eq!(raw.text(), "你好");
     assert_eq!(drafts, ["你", "你好"]);
     Ok(())
@@ -244,14 +262,14 @@ fn tool_fragments_only_reach_dispatch_after_finish() -> TestResult {
     );
     let data = chunks.clone() + &event(json!({}), Some("tool_calls")) + "data: [DONE]\n\n";
     let mut draft = false;
-    let raw = exercise(200, data, |_| draft = true)?.ok_or("missing call")?;
+    let raw = exercise(200, data, |_| draft = true)?.map_err(|_| "missing call")?;
     assert!(!draft);
     let call = raw.tool_calls().next().ok_or("missing native call")?;
     assert_eq!(call.id.wire(), "next");
     assert_eq!(call.function.name.as_str(), "read");
     assert_eq!(call.function.arguments["path"], "a");
-    assert!(exercise(200, chunks.clone(), |_| {})?.is_none());
-    assert!(exercise(401, chunks, |_| {})?.is_none());
+    assert!(exercise(200, chunks.clone(), |_| {})?.is_err());
+    assert!(exercise(401, chunks, |_| {})?.is_err());
     Ok(())
 }
 
@@ -287,7 +305,7 @@ fn official_dialects_stream_offline() -> TestResult {
     ] {
         let result = exchange(vendor, 200, data, &mut |_| {}, &|| false)
             .map_err(|e| format!("{vendor}: {e}"))?;
-        assert_eq!(result.ok_or(vendor)?.text(), "ok", "{vendor}");
+        assert_eq!(result.map_err(|_| vendor)?.text(), "ok", "{vendor}");
     }
     Ok(())
 }
@@ -305,6 +323,22 @@ fn cancellation_discards_already_streaming_text() -> TestResult {
         &mut |_| cancelled.set(true),
         &|| cancelled.get(),
     )?;
-    assert!(cancelled.get() && out.is_none());
+    assert!(cancelled.get() && matches!(out, Err(Failure::Cancelled)));
+    Ok(())
+}
+
+#[test]
+fn timeout_and_cancel_have_distinct_notices() -> TestResult {
+    let p = Provider::new("deepseek/test", "synthetic".into()).ok_or("provider")?;
+    let prompt = body(vec![])?;
+    assert!(matches!(
+        p.run(&prompt, Duration::ZERO, &|| false, &mut |_| {}),
+        Err(Failure::Timeout)
+    ));
+    assert!(matches!(
+        p.run(&prompt, Duration::from_secs(1), &|| true, &mut |_| {}),
+        Err(Failure::Cancelled)
+    ));
+    assert_eq!(Failure::Config.notice(), "model_config");
     Ok(())
 }

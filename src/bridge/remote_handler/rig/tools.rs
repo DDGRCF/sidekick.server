@@ -1,100 +1,10 @@
 //! 工具契约与托管会话访问。模型只持有本次决策的短编号，真实会话和附件句柄不接受模型输入。
 use super::{RigCall, Room, Worker, lock, short};
 use crate::frames::{GetMediaRequest, MediaPart, Message, Part, Role};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Component, Path};
 
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Query {
-    ListDir {
-        #[serde(default)]
-        path: String,
-    },
-    Find {
-        #[serde(default)]
-        path: String,
-        query: String,
-    },
-    Grep {
-        #[serde(default)]
-        path: String,
-        query: String,
-    },
-    Read {
-        path: String,
-        #[serde(default)]
-        offset: usize,
-    },
-    Write {
-        path: String,
-        content: String,
-    },
-    Edit {
-        path: String,
-        old: String,
-        new: String,
-    },
-    Shell {
-        command: String,
-    },
-    GitStatus {},
-    McpList {
-        server: String,
-    },
-    McpCall {
-        server: String,
-        tool: String,
-        arguments: Value,
-    },
-    GitDiff {
-        path: String,
-    },
-    ListSkills {},
-    ReadSkill {
-        skill: String,
-        #[serde(default)]
-        offset: usize,
-    },
-    Parallel {
-        calls: Vec<Query>,
-    },
-    SendAgent {
-        agent: usize,
-        text: String,
-    },
-    ListAgents {},
-    ReflectMemory {
-        query: String,
-        since: Option<u64>,
-        until: Option<u64>,
-        #[serde(default)]
-        include_facts: bool,
-    },
-    RecallMemory(super::hindsight::Recall),
-    ReadConversation {
-        agent: usize,
-        #[serde(default)]
-        before: u64,
-    },
-    ReadMessage {
-        agent: usize,
-        seq: u64,
-        #[serde(default)]
-        offset: usize,
-    },
-    ListArtifacts {
-        agent: usize,
-        #[serde(default)]
-        before: u64,
-    },
-    ReadArtifact {
-        artifact: usize,
-        #[serde(default)]
-        offset: u64,
-    },
-}
+pub(super) use super::registry::Query;
 
 struct Artifact {
     agent: usize,

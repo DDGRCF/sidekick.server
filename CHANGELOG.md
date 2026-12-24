@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Rig 集中定义工具参数、权限和回放规则，拆分调度循环的会话范围与单步状态，并向手机返回脱敏的模型故障类别。
 - Rig 改用内置的服务商接口流式回复，移除 Pi 模型通道和 Rig CLI。工作站须设置 `DOCKLET_RIG_MODEL` 与 `DOCKLET_RIG_API_KEY_FILE`。
 - Rig 工作记忆直接使用官方 rig-memory 的 Pi 压缩策略，短对话不再固定在第 17 轮生成摘要。
 - Bridge 默认使用官方 rig-core 0.47.2 定义和校验工具，移除独立维护的校验器副本。Rust 构建与文档生成统一采用 2 GiB 软阈值、3 GiB 硬上限。

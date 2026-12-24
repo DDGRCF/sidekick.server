@@ -91,7 +91,7 @@ pub(super) struct Outcome {
 }
 impl Outcome {
     pub(super) fn record(&mut self, name: &str, ok: bool) {
-        if matches!(name, "edit" | "write" | "shell" | "send_agent" | "mcp_call") {
+        if super::registry::effect(name) {
             self.effect |= ok;
             self.failed |= !ok;
         } else {

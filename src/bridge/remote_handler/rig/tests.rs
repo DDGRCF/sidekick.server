@@ -336,6 +336,46 @@ fn reads_scoped_artifacts_and_delegates_again() -> Result<(), Box<dyn std::error
 }
 
 #[test]
+fn failed_inference_reports_only_the_category_to_the_phone()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let backend: Arc<dyn LocalBackend> = fake.clone();
+    let manager = Manager::default();
+    for (status, notice) in [
+        (401, "model_auth"),
+        (403, "model_auth"),
+        (408, "model_timeout"),
+        (429, "model_rate_limit"),
+        (503, "model_unavailable"),
+        (400, "model_request"),
+    ] {
+        let mut req = RigRequest {
+            action: "send".into(),
+            mode: "auto".into(),
+            tool_policy: "read".into(),
+            cwd: fake.root.to_string_lossy().into_owned(),
+            turn_id: format!("status-{status}"),
+            text: format!("synthetic-status-{status}"),
+            ..Default::default()
+        };
+        manager.handle(&backend, req.clone())?;
+        req.action = "state".into();
+        let result = until(
+            || manager.handle(&backend, req.clone()),
+            |r| r.phase == "idle",
+        )?;
+        assert_eq!(result.notice, notice, "HTTP {status}");
+        assert!(
+            !result
+                .lines
+                .iter()
+                .any(|l| l.text.contains("synthetic-private-error") || l.role == "tool")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn native_stream_reads_once_and_replays_one_result() -> Result<(), Box<dyn std::error::Error>> {
     let fake = setup()?;
     std::fs::write(fake.root.join("sample.txt"), "local-evidence-71")?;

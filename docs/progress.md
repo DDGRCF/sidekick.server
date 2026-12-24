@@ -1,5 +1,13 @@
 # 进度与交接
 
+## 2026-12-24　统一 Rig 工具注册、调度和模型失败提示
+
+基线 eb6014d，主仓 386b6b1。先用回环服务复现 HTTP 401 在手机上被归为 inference_failed 的问题。首次 make rig-test 中该用例期望 model_auth，其余 59 项通过。现在服务商错误通过 Failure 和 Result 传递。非成功的 HTTP 响应只取状态码。用 401、403、408、429、503 和 400 验证分类，另测超时和取消。手机沿用 RigResponse.notice。
+
+Worker 按归属版本保存工具目录、回执与召回缓存，追加指令只让当前推理失效。决策只有一层重算循环。工具参数、名称、定义和权限集中声明，执行器按 Query 穷尽匹配。对 22 个常规工具逐项验证最小和完整参数、名称唯一、只读权限和并行范围。派工和记忆提案单独处理。
+
+失败分类和调度重构后 make rig-test 通过 61 项，加入注册表测试后通过 63 项。./scripts/update bridge --build-only 通过，宿主 881 项、容器 869 项，分别含 139 项核心测试。发布构建与启动检查、主仓 ./scripts/check 通过。服务商均为回环服务，未使用真实凭据、会话或生产连接，未部署。后续需在隔离账户和 Android 真机上复核弱网恢复及真实服务商的错误返回。
+
 ## 2026-12-24　Rig 原生服务商与工作区执行循环
 
 基线 308e1b0，主仓 841afe1。初次草稿测试期望看到 partial，实际没有草稿。回环请求随后暴露了历史消息顺序、Gemini 注册名和 Anthropic 输出上限问题。改用 rig-core 0.47.2 的 ProviderId、CompletionResponse 和 ToolCall，修复请求构造。移除 Pi 模型适配脚本、Rig CLI、可执行文件选择和文本单工具协议。保留独立 Pi 会话。升级后须明确设置 DOCKLET_RIG_MODEL 和 DOCKLET_RIG_API_KEY_FILE。手机发送须带工具策略。没有自动导入或回退通道。

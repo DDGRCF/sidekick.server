@@ -4,7 +4,7 @@ use super::{
     registry,
     tools::Query,
 };
-use crate::bridge::rig_provider::Prompt;
+use crate::bridge::rig_provider::{Failure, Prompt, Reply};
 use rig_core::{
     completion::{CompletionResponse, ToolDefinition},
     message::{AssistantContent, StopReason, ToolCall},
@@ -31,7 +31,8 @@ pub(super) fn compact(
         timeout,
         &cancelled,
         &mut |_| {},
-    )?;
+    )
+    .ok()?;
     let text = plain_text(raw)?;
     compact_text(&text).map(str::to_owned)
 }
@@ -56,7 +57,8 @@ pub(super) fn auxiliary(
         timeout,
         &cancelled,
         &mut |_| {},
-    )?;
+    )
+    .ok()?;
     plain_text(raw)
 }
 
@@ -181,16 +183,16 @@ fn decode_response(
 // 纠错只重试尚未执行的模型输出。网络错误、取消和审批拒绝不在此处重试。
 pub(super) fn decide(
     mut body: Prompt,
-    mut send: impl FnMut(&Prompt) -> Option<CompletionResponse>,
-) -> Option<Answer> {
+    mut send: impl FnMut(&Prompt) -> Reply,
+) -> Result<Answer, Failure> {
     for _ in 0..3 {
         let raw = send(&body)?;
         match decode_response(raw, &body.tools) {
-            Ok(answer) => return Some(answer),
+            Ok(answer) => return Ok(answer),
             Err(reason) => body.input["correction"] = json!(reason),
         }
     }
-    None
+    Err(Failure::Invalid)
 }
 
 pub(super) fn infer(
@@ -198,13 +200,15 @@ pub(super) fn infer(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
     mut update: impl FnMut(&str),
-) -> Option<Answer> {
+) -> Result<Answer, Failure> {
     let until = Instant::now() + timeout;
     decide(prompt, |body| {
         update("");
         send(
             body,
-            until.checked_duration_since(Instant::now())?,
+            until
+                .checked_duration_since(Instant::now())
+                .ok_or(Failure::Timeout)?,
             &cancelled,
             &mut update,
         )
@@ -236,7 +240,8 @@ mod tests {
         input: Value,
         send: impl FnMut(&Prompt) -> Option<CompletionResponse>,
     ) -> Option<Answer> {
-        super::decide(prepare(input)?, send)
+        let mut send = send;
+        super::decide(prepare(input)?, |p| send(p).ok_or(Failure::Invalid)).ok()
     }
     fn decode(
         raw: Option<AssistantContent>,
