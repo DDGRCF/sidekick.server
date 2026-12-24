@@ -6,6 +6,8 @@ stage=$(mktemp -d /tmp/oms-tests.XXXXXXXX)
 trap 'rm -r -- "$stage"' EXIT
 mkdir -p "$stage/target/debug"
 cp -r fixtures proto tests "$stage/"
+mkdir -p "$stage/assets/rig"
+cp -r assets/rig/bge-small-en-v1.5-5c38ec7c "$stage/assets/rig/"
 cp target/debug/sidekick-{bridge,relay} "$stage/target/debug/"
 jq -r 'select(.executable != null and .profile.test == true) | .executable' \
     target/docker-tests.jsonl > "$stage/suites"

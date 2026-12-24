@@ -149,7 +149,7 @@ impl Window {
 
 #[derive(Default)]
 pub(super) struct Index {
-    vectors: Vec<embedding::Embedding>,
+    vectors: Vec<std::sync::OnceLock<embedding::Embedding>>,
     graph: graph::Graph,
     events: Vec<Option<u64>>,
 }
@@ -158,18 +158,29 @@ struct Match {
     cosine: f32,
     path: Option<graph::Path>,
     lexical: bool,
+    anchored: bool,
 }
 
 impl Index {
     pub(super) fn build(facts: &[String]) -> Self {
         Self {
-            vectors: facts
-                .iter()
-                .map(|s| embedding::Embedding::encode(s))
-                .collect(),
+            vectors: facts.iter().map(|_| std::sync::OnceLock::new()).collect(),
             graph: graph::Graph::build(facts),
             events: facts.iter().map(|v| temporal::date(v)).collect(),
         }
+    }
+
+    // 编辑时只复用同一项目且原文不变的向量，不等待仍在计算中的旧快照。
+    pub(super) fn rebuild(&self, old: &[String], facts: &[String]) -> Self {
+        let next = Self::build(facts);
+        for (text, slot) in facts.iter().zip(&next.vectors) {
+            if let Some(id) = old.iter().position(|previous| previous == text)
+                && let Some(vector) = self.vectors.get(id).and_then(std::sync::OnceLock::get)
+            {
+                let _ = slot.set(vector.clone());
+            }
+        }
+        next
     }
 
     fn search(
@@ -209,25 +220,33 @@ impl Index {
             .into_iter()
             .filter(|&i| allowed[i])
             .collect();
-        let encoded = embedding::Embedding::encode(query);
-        let similarities: Vec<_> = self
-            .vectors
-            .iter()
-            .map(|v| v.similarity(&encoded))
-            .collect();
+        // 不在读盘和确认记忆时推理。只给符合本次范围的事实填充当前快照的向量。
+        let mut similarities = vec![0.0; facts.len()];
+        if !query.trim().is_empty() && allowed.iter().any(|ok| *ok) {
+            let encoded = embedding::Embedding::encode(query);
+            for (id, v) in self.vectors.iter().enumerate() {
+                if allowed[id] {
+                    similarities[id] = v
+                        .get_or_init(|| embedding::Embedding::encode(&facts[id]))
+                        .similarity(&encoded);
+                }
+            }
+        }
         let mut semantic: Vec<_> = similarities
             .iter()
             .copied()
             .enumerate()
-            .filter(|(i, score)| allowed[*i] && *score >= 0.52)
+            .filter(|(i, score)| allowed[*i] && *score >= 0.3)
             .collect();
         semantic.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
         let seeds: Vec<_> = words
             .iter()
             .copied()
-            .chain(semantic.iter().filter(|(_, s)| *s >= 0.73).map(|p| p.0))
+            .chain(semantic.iter().map(|p| p.0))
             .collect();
         let mut graph = self.graph.traverse(query, &allowed, &seeds);
+        // 向量入口也可能直接命中第二跳，单独保留从查询实体出发的可追溯路径。
+        let mut direct = self.graph.traverse(query, &allowed, &[]);
         let mut links: Vec<_> = graph.keys().copied().collect();
         links.sort_by_key(|i| (graph[i].via.len(), std::cmp::Reverse(*i)));
         let mut proximity = vec![None; facts.len()];
@@ -260,13 +279,16 @@ impl Index {
             } else {
                 0.0
             },
-            path: graph.remove(&id),
+            anchored: day.is_some() || words.contains(&id) || direct.contains_key(&id),
+            path: direct
+                .remove(&id)
+                .or_else(|| graph.remove(&id).filter(|p| !p.via.is_empty())),
             lexical: words.contains(&id),
         })
         .collect()
     }
 
-    pub(super) fn recall<'a>(
+    pub(super) fn prompt<'a>(
         &self,
         facts: &'a [String],
         stamps: &[Stamp],
@@ -274,6 +296,7 @@ impl Index {
     ) -> Vec<&'a str> {
         self.search(facts, stamps, query, Search::default())
             .into_iter()
+            .filter(|m| m.anchored)
             .map(|m| facts[m.id].as_str())
             .collect()
     }
@@ -325,19 +348,23 @@ impl Worker {
         {
             return Err("invalid memory query");
         }
-        let (facts, guidance) = {
+        let (bank, guidance) = {
             let r = lock(&self.room);
-            (
-                r.bank.evidence(
-                    query,
-                    Search {
-                        bounds: window,
-                        ..Default::default()
-                    },
-                ),
-                r.state.guidance,
-            )
+            (r.bank.clone(), r.state.guidance)
         };
+        let facts = bank.evidence(
+            query,
+            Search {
+                bounds: window,
+                ..Search::default()
+            },
+        );
+        {
+            let r = lock(&self.room);
+            if r.state.epoch != epoch || r.state.guidance != guidance {
+                return Err("stale memory query");
+            }
+        }
         if facts.is_empty() {
             return Ok(io::reflection(facts, None, include_facts));
         }
@@ -375,6 +402,18 @@ mod tests {
 mod retrieval_tests {
     use super::*;
     #[test]
+    fn cached_vectors_follow_text_after_forget() -> Result<(), Box<dyn std::error::Error>> {
+        let old = vec!["remove".into(), "keep".into()];
+        let idx = Index::build(&old);
+        assert!(idx.vectors.iter().all(|v| v.get().is_none()));
+        let keep = idx.vectors[1].get_or_init(|| embedding::Embedding::encode(&old[1]));
+        let next = idx.rebuild(&old, &["keep".into(), "new".into()]);
+        let cached = next.vectors[0].get().ok_or("missing cached embedding")?;
+        assert!((cached.similarity(keep) - 1.0).abs() < 1e-5);
+        assert!(next.vectors[1].get().is_none());
+        Ok(())
+    }
+    #[test]
     fn event_date_precedes_confirmation_time() {
         let facts = vec![
             "2025-04-02 项目转交".into(),
@@ -390,17 +429,18 @@ mod retrieval_tests {
         ];
         let index = Index::build(&facts);
         assert_eq!(
-            index.recall(&facts, &stamps, "2025年4月2日发生了什么？"),
+            index.prompt(&facts, &stamps, "2025年4月2日发生了什么？"),
             [facts[0].as_str()]
         );
         assert_eq!(
-            index.recall(&facts, &stamps, "2025-04-04"),
+            index.prompt(&facts, &stamps, "2025-04-04"),
             [facts[2].as_str()]
         );
-        assert!(index.recall(&facts, &stamps, "2025-04-01").is_empty());
+        assert!(index.prompt(&facts, &stamps, "2025-04-01").is_empty());
     }
     #[test]
-    fn evidence_preserves_sources_and_filters_intermediate_nodes() {
+    fn evidence_preserves_sources_and_filters_intermediate_nodes()
+    -> Result<(), Box<dyn std::error::Error>> {
         let facts = vec![
             "星舟使用青云".into(),
             "青云依赖天河".into(),
@@ -416,18 +456,26 @@ mod retrieval_tests {
             .collect();
         let index = Index::build(&facts);
         let found = index.evidence(&facts, &stamps, "星舟", Search::default());
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.len(), 4);
+        assert_eq!(index.prompt(&facts, &stamps, "星舟").len(), 3);
+        let linked = found
+            .iter()
+            .find(|row| row["text"] == facts[2])
+            .ok_or("second hop")?;
         assert_eq!(found[0]["relations"][0]["predicate"], "使用");
-        assert_eq!(found[2]["relations"][0]["object"], "小林");
-        assert_eq!(found[2]["path"]["via"], json!(["青云", "天河"]));
-        assert_eq!(found[2]["path"]["sources"], json!([facts[0], facts[1]]));
+        assert_eq!(linked["relations"][0]["object"], "小林");
+        assert_eq!(linked["path"]["via"], json!(["青云", "天河"]));
+        assert_eq!(linked["path"]["sources"], json!([facts[0], facts[1]]));
         let mut tagged = stamps.clone();
         tagged[1].experience = true;
         let world = Search {
             exclude_experience: true,
             ..Default::default()
         };
-        assert_eq!(index.evidence(&facts, &tagged, "星舟", world).len(), 1);
+        let filtered = index.evidence(&facts, &tagged, "星舟", world);
+        assert_eq!(filtered.len(), 3);
+        assert!(filtered.iter().all(|row| row["text"] != facts[1]
+            && row["path"]["sources"].as_array().is_none_or(Vec::is_empty)));
         let range = Search {
             bounds: Window {
                 since: Some(20),
@@ -436,10 +484,16 @@ mod retrieval_tests {
             ..Default::default()
         };
         let recent = index.evidence(&facts, &stamps, "星舟", range);
-        assert_eq!(recent.len(), 1);
+        assert_eq!(recent.len(), 2);
+        assert!(
+            recent
+                .iter()
+                .all(|row| row["path"]["sources"].as_array().is_none_or(Vec::is_empty))
+        );
         let all = index.evidence(&facts, &stamps, "", range);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0]["confirmed_at"], 25);
         assert!(index.evidence(&facts, &[], "", range).is_empty());
+        Ok(())
     }
 }

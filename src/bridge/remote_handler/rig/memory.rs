@@ -99,6 +99,7 @@ impl Bank {
         if text.is_empty() || text.len() > 768 {
             return Err(LocalError::invalid("invalid memory length"));
         }
+        let previous = self.facts.clone();
         if let Some(i) = self.facts.iter().position(|f| f == text) {
             self.facts.remove(i);
             self.stamps.remove(i);
@@ -110,11 +111,11 @@ impl Bank {
             self.facts.push(text.into());
             self.stamps.push(Stamp::confirmed(experience));
         }
-        self.rebuild();
+        self.index = std::sync::Arc::new(self.index.rebuild(&previous, &self.facts));
         Ok(())
     }
     pub(super) fn recall(&self, query: &str) -> Vec<&str> {
-        self.index.recall(&self.facts, &self.stamps, query)
+        self.index.prompt(&self.facts, &self.stamps, query)
     }
 }
 #[cfg(test)]

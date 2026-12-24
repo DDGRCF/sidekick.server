@@ -73,7 +73,13 @@ fn grade(case: &Case, texts: &[String]) -> Value {
     json!({"pass":pass,"present":present,"ranks":ranks})
 }
 
-fn replay(s: &Suite, c: &Case, n: usize, dir: Option<&Path>) -> Result<Value> {
+fn replay(
+    s: &Suite,
+    c: &Case,
+    n: usize,
+    dir: Option<&Path>,
+    cache: &mut BTreeMap<String, embedding::Embedding>,
+) -> Result<Value> {
     let (texts, stamps) = materialize(
         s.facts[&c.id]
             .iter()
@@ -93,7 +99,17 @@ fn replay(s: &Suite, c: &Case, n: usize, dir: Option<&Path>) -> Result<Value> {
         )?;
         Bank::load(&path)?.evidence(&c.query, opts)
     } else {
-        Index::build(&texts).evidence(&texts, &stamps, &c.query, opts)
+        let index = Index::build(&texts);
+        // 300 条压测背景在多道题中完全相同。仅在本次公开语料回放内复用向量，不复用排名。
+        if n == 300 {
+            for (slot, text) in index.vectors.iter().zip(&texts) {
+                let vector = cache
+                    .entry(text.clone())
+                    .or_insert_with(|| embedding::Embedding::encode(text));
+                let _ = slot.set(vector.clone());
+            }
+        }
+        index.evidence(&texts, &stamps, &c.query, opts)
     };
     let mut found = Vec::new();
     for row in rows {
@@ -123,11 +139,21 @@ fn pools(reference: Option<&Path>) -> Result<Value> {
             bank.edit("remember", t, false)?;
         }
         let stored: Vec<String>;
-        let returned = if let Some(root) = reference {
+        let returned: Vec<&str> = if let Some(root) = reference {
             stored = serde_json::from_slice(&fs::read(root.join(format!("{}.results", p.id)))?)?;
             stored.iter().map(String::as_str).collect()
         } else {
-            bank.recall(&p.query)
+            stored = bank
+                .evidence(&p.query, Search::default())
+                .into_iter()
+                .map(|row| {
+                    row["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or("missing evidence")
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            stored.iter().map(String::as_str).collect()
         };
         let covered = p
             .groups
@@ -218,6 +244,7 @@ fn recall_benchmark() -> Result<()> {
     assert_eq!(suite.cases.len(), 19);
     assert_eq!(suite.pool.len(), 300);
     let dir = std::env::var_os("DOCKLET_RIG_EVAL_DIR").map(std::path::PathBuf::from);
+    let mut cache = BTreeMap::new();
     for n in [0, 50, 300] {
         if dir.is_none() && n != 0 {
             continue;
@@ -225,7 +252,7 @@ fn recall_benchmark() -> Result<()> {
         let mut passed = 0;
         for c in &suite.cases {
             assert!(c.found.is_some() || c.ranked.is_some());
-            let row = replay(&suite, c, n, dir.as_deref())?;
+            let row = replay(&suite, c, n, dir.as_deref(), &mut cache)?;
             passed += usize::from(row["pass"] == true);
             if dir.is_none() && c.category == "keyword" {
                 assert_eq!(row["pass"], true, "{}", c.id);
@@ -313,5 +340,15 @@ fn recall_benchmark_temporal_window() -> Result<()> {
     assert_eq!(plain[0]["text"], facts[2]);
     assert_eq!(shifted.len(), 3);
     assert_eq!(shifted[0]["text"], facts[0]);
+    Ok(())
+}
+
+#[test]
+fn recall_benchmark_bge_query() -> Result<()> {
+    let query = embedding::Embedding::encode("Orion");
+    assert!(
+        (query.similarity(&query) - 1.0).abs() < 1e-5,
+        "BGE 对专名应生成单位向量"
+    );
     Ok(())
 }

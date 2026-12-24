@@ -1,5 +1,15 @@
 # 进度与交接
 
+## 2026-12-24　Rig 同步 Hindsight 默认嵌入模型
+
+基线 ad2a25c。将 Potion 子集替换为 [BAAI/bge-small-en-v1.5](../assets/rig/README.md)，首个非空查询在本地加载，模型不可用时停止语义检索并保留其他候选来源。向量不落盘，项目内按确认原文复用。CPU 计算在房间锁外执行，推理结束时复核轮次。原有自动提示对无关记忆的限制保留，自动带入要求词法、可追溯的查询实体关系或明确日期命中。工具仍可返回纯语义候选。没有安装、推送、部署或发布。
+
+复现步骤为先向旧版加入专名查询的单位向量断言，再运行 make rig-eval，13 项通过、1 项失败。首次编译遇到 ndarray 的 s 宏包含 allow(unsafe_code) 以及摘要不支持直接十六进制格式化，改为安全的 slice_axis 和逐字节格式化。第二轮中文图谱返回额外语义候选，调整为核对直接路径、过滤后的中间证据和自动提示内容。之后修正评测器中 Vec 的类型标注。首轮完整库测试 106 项通过、1 项失败，已遗忘的 Rust builds 没有返回，另一个 Rust preference 仍被 BGE 召回。改为逐条检查编号、正文和磁盘事实，遗忘所有记录后确认反思证据为空。记录在 /tmp/docklet-bge.uNW3fWVE 下的 bgeRed.log、bge1.log、bge2.log、bge3.log 和 bgeFull.log。
+
+同一固定修订的上游 SentenceTransformers 查询与文档输出一致。十组参考输入的 Rust 结果逐维、两两相似度绝对误差均低于 1e-5。完整 `./scripts/rig-eval --json` 用单核调试构建约 298 秒，三档通过 12、12、10 题，SciFact 首位命中 36/50，详见[对照与局限](../fixtures/rig-eval/README.md)。这是 Rust 复测，并未用更新后的在线对照重算原有 E5 参考。随后把小写转换移入官方分词器的归一化阶段以保留特殊标记识别，加入同项目未变原文的向量复用。
+
+最终 BGE 向量分量最大绝对误差 1.90e-7，相似度最大绝对误差 6.56e-7。对照用的上游 ONNX 文件首次临时校验遇到 Python tokenizers 接口变化，改用 Hindsight 采用的 AutoTokenizer，向量对 SentenceTransformers 最大绝对误差 2.39e-7。最终离线复测三档结果与全量评测完全相同。make verify 820 项通过，隔离容器 810 项通过，`./scripts/update bridge --build-only` 构建和启动通过，主仓 `./scripts/check` 通过。见 bgeFull2.log、bgeCheck2.log、onnxFixed.log、offlineFinal.log。未运行 macOS 打包和完整的 `--live`，未测生产对话。
+
 ## 2026-12-24　Rig 移植 Hindsight 的 RRF 排序
 
 基线 74e1ef7。对照 [1.4.1 发布包与源码位置](tech-stack.md) 移植融合、RRF 直通重排、显式时间窗的入口选择与预算裁剪。移除关键词、短语、相似度、图谱距离与最近记录的自定义融合加分。未修改评测题、判定规则、冻结参考、存储格式或项目上限。无新增依赖。

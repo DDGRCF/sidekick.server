@@ -1,5 +1,23 @@
 # Rust 后端技术栈
 
+## 2026-12-24　Rig 的 BGE 编码器
+
+按 Hindsight 1.4.1 的 config.py 与 engine/embeddings.py 中 LocalSTEmbeddings 的默认模型实现。模型、结构配置与分词器见[固定修订与校验步骤](../assets/rig/README.md)。测试使用官方模型生成的公开合成样本，运行时无 Python、ONNX 服务或额外模型进程。每个 Bridge 进程只有一个只读模型，按需加载。权重约 127 MiB，加载时同时存在输入缓冲和解码权重，逐句计算，注意力矩阵最多 512×512 个浮点值并逐头复用空间。
+
+| 直接依赖 | 特性、用途和成本 | 许可与边界 |
+|---|---|---|
+| tokenizers 0.23.2 | 关闭默认功能，仅 fancy-regex，复用官方 WordPiece、归一化、特殊符号与截断。新增依赖主要来自分词器通用实现 | Apache-2.0。只接收摘要固定的本地 JSON，不启用 hf-hub、Oniguruma、esaxx 的 C++ 或训练入口 |
+| safetensors 0.8.0 | 仅 alloc，经安全接口解析只读字节并校验每个张量的维度和类型 | Apache-2.0。不映射文件，不加载可执行模型或 pickle |
+| ndarray 0.17.2 | 仅 std，通过 matrixmultiply 的 CPU 内核完成线性层和注意力。未启用 BLAS、GPU 或并行矩阵运算 | MIT 或 Apache-2.0。通用数组和向量化内核增加编译量，矩阵切片使用安全接口 |
+| libm 0.2.16 | 关闭默认功能，用 erff 实现配置指定的精确 GELU，未改用 tanh 近似 | MIT。与上两项数学内核在调试配置也做优化，以限制单核回放成本 |
+
+离线生成锁后保持原有包版本，新增 56 个版本，按 make tree 复核目标与功能。以下按新增依赖的作用和审查边界记录，允许 MIT、Apache-2.0 或其双许可选项。
+
+- 分词与容器涉及 ahash、base64、bit-set、bit-vec、castaway、compact_str、daachorse、dary_heap、esaxx-rs、fancy-regex、fnv、itertools、minimal-lexical、nom、once_cell、ryu、spm_precompiled、unicode-normalization-alignments、unicode-segmentation、unicode_categories。注意哈希探测、位图、UTF-8 切片和紧凑字符串的内部 unsafe。esaxx-rs 的构建脚本未启用 cpp，分词单句调用，不训练模型。
+- 派生与宏涉及 darling 系列、derive_builder 系列、ident_case、macro_rules_attribute 及其过程宏、monostate 及其实现、paste、rustversion、strsim。过程宏在编译机执行，处理构建器、反序列化、属性和标识符，paste、rustversion 探测编译器特性。
+- 数值、并发与平台支持含 matrixmultiply、num-complex、rawpointer、crossbeam-deque、crossbeam-epoch、rayon、rayon-cond、rayon-core、getrandom、portable-atomic 及 util、r-efi。底层向量化、原子操作、内存回收和指针步进含 unsafe。检查了 libm、matrixmultiply、ahash、getrandom、portable-atomic 系列及 rayon-core 构建脚本的目标探测与配置。未新增项目构建脚本。
+- bumpalo、js-sys 和 wasm-bindgen 系列属于锁中的平台依赖，含生成绑定的宏及构建脚本，未进入 Linux 运行链。项目仍禁止 unsafe，第三方实现另有安全边界。
+
 ## 2026-12-24　Rig 离线召回排序
 
 移植自 [hindsight-api-slim 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 发布包，wheel 的 SHA-256 为 `adcb80f7d28a234daa027c2b308b9200ad6b665b67d83d2b8600a95692160ebb`。保留 [Vectorize AI 的 MIT 许可](../fixtures/rig-eval/LICENSE)。排序、时间分桶、预算裁剪只用 Rust 标准库，无新增运行时、构建脚本、第三方依赖或协议字段。
@@ -18,7 +36,7 @@
 
 ## 2026-12-24　Rig 离线向量与实体图
 
-Bridge 通过 `include_bytes!` 内置 [potion-multilingual-128M 的中英文子集](../assets/rig/README.md)，上游标注 MIT。41,786 个词项各 256 维，逐行四位量化后约 5.52 MiB。编译时嵌入静态数据，运行时首次查表建立只读索引。Rust 生成器校验上游文件摘要，仅复现资源时使用。项目记忆向量和实体倒排表按目录保留在内存，用户内容不参与生成词表。复用现有 sha2 和 regex，未修改 Cargo 依赖、构建脚本或引入原生推理库。量化和裁剪会影响语义匹配，关系抽取仅覆盖有限句式。
+历史实现（已由 BGE 替换）通过 `include_bytes!` 内置 [potion-multilingual-128M 的中英文子集](https://huggingface.co/minishlab/potion-multilingual-128M)，上游标注 MIT。41,786 个词项各 256 维，逐行四位量化后约 5.52 MiB。编译时嵌入静态数据，运行时首次查表建立只读索引。Rust 生成器校验上游文件摘要，仅复现资源时使用。项目记忆向量和实体倒排表按目录保留在内存，用户内容不参与生成词表。复用现有 sha2 和 regex，未修改 Cargo 依赖、构建脚本或引入原生推理库。量化和裁剪会影响语义匹配，关系抽取仅覆盖有限句式。
 
 ## 2026-12-24　Rig 工作记忆算法
 

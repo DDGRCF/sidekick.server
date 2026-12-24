@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Rig 记忆改用 Hindsight 默认的 BGE-small-en-v1.5，Bridge 在本地执行 384 维向量检索并复用未变化的事实向量。
 - Rig 长期记忆移植 Hindsight 1.4.1 的等权倒数排名融合、RRF 重排、时间窗口候选选择与事实预算裁剪。
 - 新增受限的 make rig-eval 入口和 Rust 评分器，按相同规则统计 Rig 与 Hindsight 的召回、排序和文档命中。
 - Rig 记忆工具对齐 Hindsight 部分查询与返回字段，支持事实类型、正文预算、时间锚点和来源编号校验。

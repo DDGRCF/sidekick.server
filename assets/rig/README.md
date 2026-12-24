@@ -1,22 +1,15 @@
-# Rig 离线词向量
+# Rig 离线向量模型
 
-`potion.q4` 是 [MinishLab 的 potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M/tree/73908c3438cf03b6a01bcb9611d62b23d0726f08) 的裁剪量化版本。原模型标注 MIT，保留 [Model2Vec 许可](LICENSE)。本仓库只分发 41,786 个词项的子集。模型只读，运行时不联网，生成过程不使用 Docklet 工作区和对话数据。
+Bridge 使用 [BAAI/bge-small-en-v1.5 固定修订](https://huggingface.co/BAAI/bge-small-en-v1.5/tree/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a) 的 FP32 权重，模型标注 MIT。[许可证](LICENSE) 来自 [FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding/blob/master/LICENSE)。对应 [Hindsight 1.4.1](https://pypi.org/project/hindsight-api-slim/1.4.1/) 的 `local` 嵌入配置。查询与事实共用同一编码器，两者均无附加前缀。
 
-## 复现
+## 准备与校验
 
-从上面的固定修订将 `vocab.txt` 和 `model.safetensors` 放入同一临时目录。进入 server，在安装好对应 Rust 工具链的机器上运行下列命令，将环境变量指向该临时目录。
+在 Docklet 主仓库运行 `./scripts/rig-model`，或由 `./scripts/rig-eval` 和 `./scripts/update bridge --build-only` 自动准备。脚本从固定修订获取 `tokenizer.json` 和 `model.safetensors`，使用 [SHA-256 清单](bge.sha256) 校验，保存在本目录的 `bge-small-en-v1.5-5c38ec7c/`。两份资源合计约 128 MiB，未纳入 Git。离线机可复制整份目录，执行 `./scripts/rig-model --offline` 校验。单独检出 server 时，将相同文件放入该目录并在目录内运行 `sha256sum -c ../bge.sha256`，再从 server 根目录运行 `make rig-eval`。
 
-```sh
-POTION_DIR=/tmp/potion-input make gen-rig-vectors
-sha256sum assets/rig/potion.q4
-```
+Linux 安装时模型目录和 Bridge 可执行文件同级，macOS 调试包位于 Contents/Resources 下。独立运行可用 `DOCKLET_RIG_BGE_DIR` 指定包含这两个文件的目录。该变量只覆盖位置，版本与摘要必须相同。源码树内 target 下的开发构建直接使用本目录。首次非空语义查询在本地读取一次，校验大小、哈希与张量形状。资源不可用时写入无正文的诊断，继续支持词法、图谱与日期范围检索。修复资源后需要重启 Bridge。手机无需保存权重。
 
-生成器核对两个输入的 SHA-256，按原模型的词表顺序筛选。保留 2 至 24 字节的汉字词，以及前 120000 行和补充软件术语表内带词首标记的 ASCII 小写词。相同拼写只保留首项。各行沿用原模型 256 维，按该行绝对值峰值缩放到有符号的 -7 至 7，量化误差及词表裁剪会改变相似度。每条记录依次为 1 字节的词长、UTF-8 词、4 字节小端浮点缩放系数和 128 字节向量。每个量化值加 7 后存入四位，低位在前。
+## 输入与输出
 
-| 文件 | SHA-256 |
-|---|---|
-| vocab.txt | `090a91cb4ec3969e9dd3bf9f0fb4bd88006a857737f4144c64acc03ed13db53b` |
-| model.safetensors | `14b5eb39cb4ce5666da8ad1f3dc6be4346e9b2d601c073302fa0a31bf7943397` |
-| potion.q4 | `b8a3ff0b05a4b1350bb46961a91a3d08ee494a64aba088c1ddcfc64e3bbd72f6` |
+使用上游 BertNormalizer 和 WordPiece，按 sentence_bert_config.json 在分词器中启用小写。最长 512 个 Token，含 CLS 与 SEP。BERT 的 12 层各有 12 个注意力头，隐藏层宽度 384，中间层宽度 1536。取最后一层首个 Token，按 modules.json 中的 Normalize 进行 L2 归一化。逐句推理无需补齐。模型主要面向英语，对中文与不常见概念可能给出偏高的相似度。检索按 Hindsight 默认门槛 0.3 选择语义候选，时间入口门槛仍为 0.1。
 
-运行时使用中文最长匹配和英文整词查表。这里没有完整的上游分词器和所有语言的词表。不要套用原模型的公开基准结果。
+[固定输出](../../fixtures/rig-eval/bge.json) 使用同一修订的 SentenceTransformers 6.3.0、Transformers 5.27.1、PyTorch 2.15.0 CPU。对合成文本分别运行 encode_query 与 encode_document，确认输出相同后记录 FP32 数值。Rust 测试检查每一维和两两点积。该校验不需要 Python 或网络。

@@ -233,7 +233,11 @@ impl Catalog {
             }
             Query::RecallMemory(request) => {
                 let search = request.search()?;
-                let facts = lock(&worker.room).bank.evidence(&request.query, search);
+                let bank = lock(&worker.room).bank.clone();
+                let facts = bank.evidence(&request.query, search);
+                if lock(&worker.room).state.epoch != epoch {
+                    return None;
+                }
                 return Some(json!({"results":facts}));
             }
             Query::ReadArtifact { artifact, .. } => self.artifacts.get(*artifact)?.agent,

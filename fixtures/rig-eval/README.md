@@ -1,6 +1,6 @@
 # Rig 召回评测
 
-在 Docklet 主仓库运行 `./scripts/rig-eval`，默认重新跑 Rust 实现并对照 `reference.json` 中的历史测量。用 `--offline` 跳过联网获取的 SciFact，用 `--live` 重新测量临时 Hindsight。可加 `--json` 输出完整报告。正常退出仅表示完成评分。开发机需满足 [Rust 构建约定](../../docs/build.md)，实时测量还需要 uv、Python 3.12、systemd 用户会话和约 3 GiB 临时空间。所有操作都使用独立测试目录，模型仅用于检索和重排。不会调用生产 LLM。
+在 Docklet 主仓库运行 `./scripts/rig-eval`，默认重新跑 Rust 实现并对照 `reference.json` 中的历史测量。首次需要约 128 MiB 的[本地模型](../../assets/rig/README.md)。已缓存模型时用 `--offline` 跳过联网获取的 SciFact，用 `--live` 重新测量临时 Hindsight。可加 `--json` 输出完整报告。正常退出仅表示完成评分。开发机需满足 [Rust 构建约定](../../docs/build.md)，实时测量还需要 uv、Python 3.12、systemd 用户会话和约 3 GiB 临时空间。所有操作都使用独立测试目录，模型仅用于检索和重排。不会调用生产 LLM。
 
 ## 数据与方法
 
@@ -11,7 +11,26 @@
 - 对于 found，指定范围内出现任一可接受词即通过。对于 ranked，较优项必须出现，且排在仅含较差项的记录之前。两个条件同时存在时要全部满足。说法相近的三个场景检查每一组是否至少召回一条。相同正文写入四次只统计返回条数，未运行上游生成模型和裁判模型。
 - 使用 [SciFact 切片](https://github.com/hindsightai/hindsight/blob/fc7ea87f381ddba852e4038da6d8fb1539415ec7/hindsight-system-evals/hindsight_system_evals/beir.py) 的 500 篇文档、1,812 条冻结事实和 50 个问题。按首次命中的文档编号去重。nDCG 使用线性增益，Recall 取各题召回率的宏平均。Hindsight 使用 high 和 131072 Token。Rig 仍限制最多 8 条事实，前 10 名相关指标受这一限制影响，摘要优先展示前 5 名。
 - 0 和 50 两档走 Rig 的记忆文件加载路径。300 档和 SciFact 直接调用同一 Rust 索引，仅作压力测试。线上每个项目仍以 64 条为限。
-- 参考配置为 hindsight-api-slim 1.4.1、内嵌 pg0、[多语 E5 small](https://huggingface.co/Xenova/multilingual-e5-small) 和 [MiniLM 交叉编码器](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2) 的 ONNX 量化版，文件摘要见 models.sha256。Rig 使用项目自带的 Potion 子集。这里的 Hindsight 得分只代表这次本机配置。两端的模型、实体元数据、时间回退及最大返回条数均有差异。
+- 冻结的 Hindsight 参考配置为 hindsight-api-slim 1.4.1、内嵌 pg0、[多语 E5 small](https://huggingface.co/Xenova/multilingual-e5-small) 和 [MiniLM 交叉编码器](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2) 的 ONNX 量化版，历史文件摘要见 models-e5.sha256。这里的 Hindsight 得分只代表这次本机配置。两端的模型、实体元数据、时间回退及最大返回条数均有差异。
+
+- `--live` 使用上游 BGE 的 FP32 ONNX 文件、CLS 池化、L2 归一化和空前缀，重排仍为 MiniLM 量化版，摘要见 models.sha256。JSON 报告的 embeddings 字段区分两端模型。实时结果与冻结的 E5 参考不应混用。
+
+## 2026-12-24　BGE 向量模型复测
+
+同一组冻结题、干扰项与判定规则。原版是 ad2a25c 的 Potion 子集。新版本使用 [BGE-small-en-v1.5](../../assets/rig/README.md)，配套上游 0.3 语义及图谱种子门槛。下表两列均为 Rust 实测。相似事实覆盖按显式工具返回统计，三个档位均按相同的时间和事实类型规则检索。300 条的各题共用本次回放的文本向量，只有完全相同的输入才能复用。每题独立构建图谱并重新排名。
+
+| 项目 | Potion | BGE |
+|---|---:|---:|
+| 额外 0 条 | 9/19 | 12/19 |
+| 额外 50 条 | 9/19 | 12/19 |
+| 额外 300 条 | 6/19 | 10/19 |
+| 相似事实覆盖 | 3/3 | 3/3 |
+| 同一正文写入四次后的返回条数 | 1 | 1 |
+| SciFact 首位命中 | 25/50 | 36/50 |
+| SciFact nDCG@5 | 0.6610 | 0.8286 |
+| SciFact Recall@5 | 0.7790 | 0.8940 |
+
+300 条下，因果链、昨天、新决定和罕见姓氏通过。中文上周、金额和亲属关系等仍未通过。单独使用 `sentence_transformer_reference` 对比模型原始向量及两两点积。该测试和上表均未运行官方默认交叉编码器。
 
 ## 2026-12-24　Rust 移植 RRF 后复测
 

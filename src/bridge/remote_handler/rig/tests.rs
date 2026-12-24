@@ -716,10 +716,18 @@ fn legacy_memory_reflection_and_offline_mode() -> Result<(), Box<dyn std::error:
     );
     req.action = "forget".into();
     manager.handle(&backend, req.clone())?;
-    assert!(
-        worker.reflect_memory("builds", 2, Default::default(), false)?["evidence"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
+    // BGE 仍可能命中另一条未遗忘的 Rust 事实。核对原文和编号，删除最后一条后必须为空。
+    let after = worker.reflect_memory("builds", 2, Default::default(), false)?;
+    let rows = after["evidence"].as_array().ok_or("missing evidence")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "Rust preference");
+    assert_eq!(rows[0]["id"], result["evidence"][0]["id"]);
+    assert_eq!(Bank::load(&path)?.facts(), ["Rust preference"]);
+    req.text = "Rust preference".into();
+    manager.handle(&backend, req.clone())?;
+    assert_eq!(
+        worker.reflect_memory("builds", 3, Default::default(), false)?["evidence"],
+        json!([])
     );
     std::fs::write(&path, "corrupt")?;
     let fresh = Manager::default();
@@ -860,9 +868,9 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
     let shifted = run(
         json!({"name":"recall_memory","query":"Orion","temporal_window":{"start":"2025-03-10T00:00:00Z","end":"2025-03-10T00:00:00Z"}}),
     )?;
-    // 裁剪词表不包含 Orion，未过官方时间入口的 0.1 门槛，仍有词法和图谱命中。
-    assert!(rows.iter().all(|row| row["cosine"].is_null()));
-    assert_eq!(shifted["results"], result["results"]);
+    assert!(rows.iter().all(|row| row["cosine"].is_number()));
+    assert_eq!(shifted["results"][0]["text"], "2025-03-10 Orion uses Atlas");
+    assert_eq!(shifted["results"].as_array().map(Vec::len), Some(3));
     let strict =
         run(json!({"name":"recall_memory","query":"Orion","since":1741564800,"until":1741651200}))?;
     assert_eq!(strict["results"][0]["text"], "2025-03-10 Orion uses Atlas");
