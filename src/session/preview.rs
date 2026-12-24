@@ -8,114 +8,80 @@ pub fn message_reply_preview(message: &Message, max_runes: usize) -> String {
         return String::new();
     }
     let limit = if max_runes == 0 { 180 } else { max_runes };
-    let mut raw_parts: Vec<String> = Vec::new();
+    // 先处理可跨行、跨部件的链接。之后逐行折叠空白，最多保留 limit 个字符。
+    let mut joined = String::new();
     for part in &message.parts {
         if let Part::Text(text) = part {
-            let trimmed = text.text.trim();
-            if !trimmed.is_empty() {
-                raw_parts.push(trimmed.to_owned());
+            for line in text.text.trim().lines() {
+                let trimmed = line.trim_start();
+                let fence = trimmed.starts_with("```")
+                    && trimmed[3..]
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '+' | '-'));
+                if !fence {
+                    joined.push_str(line);
+                }
+                joined.push('\n');
             }
         }
     }
-    if raw_parts.is_empty() {
-        return String::new();
+    let mut plain = replace_markdown_links(joined);
+    plain.retain(|c| c != '`');
+    let mut preview = String::new();
+    let mut count = 0;
+    for line in plain.lines() {
+        let mut line = std::borrow::Cow::Borrowed(strip_line_prefixes(line));
+        for marker in ["**", "__", "~~"] {
+            if line.contains(marker) {
+                line = std::borrow::Cow::Owned(line.replace(marker, ""));
+            }
+        }
+        for word in line.split_whitespace() {
+            let separator = (!preview.is_empty()).then_some(' ');
+            for ch in separator.into_iter().chain(word.chars()) {
+                if count == limit {
+                    preview.pop();
+                    preview.truncate(preview.trim_end().len());
+                    preview.push('…');
+                    return preview;
+                }
+                preview.push(ch);
+                count += 1;
+            }
+        }
     }
-    let joined = raw_parts.join("\n");
-    let without_fences = strip_code_fences(&joined);
-    let without_links = replace_markdown_links(&without_fences);
-    let without_inline = strip_inline_code(&without_links);
-    let mut cleaned = String::new();
-    for line in without_inline.lines() {
-        cleaned.push_str(&strip_line_prefixes(line));
-        cleaned.push('\n');
-    }
-    let emphasis_removed = cleaned
-        .replace("**", "")
-        .replace("__", "")
-        .replace("~~", "");
-    let collapsed = emphasis_removed
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let collapsed = collapsed.trim();
-    if collapsed.is_empty() {
-        return String::new();
-    }
-    let runes: Vec<char> = collapsed.chars().collect();
-    if runes.len() <= limit {
-        return collapsed.to_owned();
-    }
-    if limit <= 1 {
-        return "…".to_owned();
-    }
-    let head: String = runes[..limit - 1].iter().collect();
-    format!("{}…", head.trim_end())
+    preview
 }
 
-fn strip_code_fences(text: &str) -> String {
+fn replace_markdown_links(text: String) -> String {
+    if !text.contains("](") {
+        return text;
+    }
     let mut out = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let is_fence = trimmed.starts_with("```")
-            && trimmed[3..]
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '+' || c == '-');
-        if is_fence {
-            out.push(' ');
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
+    let mut rest = text.as_str();
+    // 只在 ASCII 分隔符处分片，避免整段 UTF-8 展开成字符数组。
+    while let Some(start) = rest.find('[') {
+        let Some((label, after)) = rest[start + 1..].split_once(']') else {
+            break;
+        };
+        let Some(url) = after.strip_prefix('(') else {
+            out.push_str(&rest[..rest.len() - after.len()]);
+            rest = after;
+            continue;
+        };
+        let Some((_, tail)) = url.split_once(')') else {
+            break;
+        };
+        let prefix = &rest[..start];
+        out.push_str(prefix.strip_suffix('!').unwrap_or(prefix));
+        out.push_str(label);
+        rest = tail;
     }
+    out.push_str(rest);
     out
 }
 
-fn replace_markdown_links(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '!' || chars[i] == '[' {
-            let start = if chars[i] == '!' { i + 1 } else { i };
-            let close = if start < chars.len() && chars[start] == '[' {
-                (start + 1..chars.len()).find(|&j| chars[j] == ']')
-            } else {
-                None
-            };
-            let end = match close {
-                Some(close_pos) if close_pos + 1 < chars.len() && chars[close_pos + 1] == '(' => {
-                    (close_pos + 2..chars.len()).find(|&j| chars[j] == ')')
-                }
-                _ => None,
-            };
-            if let (Some(close_pos), Some(end_pos)) = (close, end) {
-                for c in &chars[start + 1..close_pos] {
-                    out.push(*c);
-                }
-                i = end_pos + 1;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-fn strip_inline_code(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_code = false;
-    for c in text.chars() {
-        if c == '`' {
-            in_code = !in_code;
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn strip_line_prefixes(line: &str) -> String {
+fn strip_line_prefixes(line: &str) -> &str {
     let mut rest = line;
     // 至多 3 个前导空格后判断行首标记（基线正则语义近似）。
     let mut spaces = 0usize;
@@ -136,14 +102,13 @@ fn strip_line_prefixes(line: &str) -> String {
             let after = &rest[hashes..];
             if after.starts_with(|c: char| c.is_whitespace()) {
                 rest = after.trim_start();
-                return rest.to_owned();
+                return rest;
             }
         }
     }
     // quote: > 后可选一个空格
     if let Some(after) = rest.strip_prefix('>') {
-        let after = after.strip_prefix(' ').unwrap_or(after);
-        return after.to_owned();
+        return after.strip_prefix(' ').unwrap_or(after);
     }
     // list: -/*/+ 或 数字. 后跟空白
     let bytes = rest.as_bytes();
@@ -152,11 +117,11 @@ fn strip_line_prefixes(line: &str) -> String {
         && bytes.len() > 1
         && (bytes[1] as char).is_whitespace()
     {
-        return rest[1..].trim_start().to_owned();
+        return rest[1..].trim_start();
     }
     let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
     if digit_len > 0 && rest[digit_len..].starts_with(". ") {
-        return rest[digit_len + 2..].to_owned();
+        return &rest[digit_len + 2..];
     }
-    rest.to_owned()
+    rest
 }

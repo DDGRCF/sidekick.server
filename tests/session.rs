@@ -979,3 +979,21 @@ fn request_title_does_not_replace_manual_title_or_survive_rebinding() {
     append_text(&manual, Role::User, "4", "检查登录");
     assert_eq!(manual.proto_session().title, "手动");
 }
+
+#[test]
+fn preview_long_reply_preserves_unicode_and_markup_boundaries() {
+    let mut m = Message {
+        role: Role::Assistant,
+        parts: vec![text_part(&format!(
+            "## 你好  👋\n> **abc** ![图](a) [链](b)\n{}",
+            "word ".repeat(400_000)
+        ))],
+        ..Default::default()
+    };
+    assert_eq!(message_reply_preview(&m, 12), "你好 👋 abc 图…");
+    m.parts = vec![text_part("  1. hello "), text_part("世界")];
+    assert_eq!(message_reply_preview(&m, 8), "hello 世界");
+    assert_eq!(message_reply_preview(&m, 1), "…");
+    m.parts = vec![text_part("起 [跨\n行](url) \n```rs\n`甲`\n```")];
+    assert_eq!(message_reply_preview(&m, 180), "起 跨 行 甲");
+}

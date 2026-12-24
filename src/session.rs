@@ -529,7 +529,7 @@ fn replace_locked(
     index: usize,
     updated: Message,
     now_ms: i64,
-) -> Option<Message> {
+) -> Option<&Message> {
     let bytes = inner
         .message_bytes
         .saturating_sub(message_bytes(&inner.messages[index]))
@@ -537,14 +537,12 @@ fn replace_locked(
     if bytes > SESSION_MESSAGE_BYTES_BUDGET {
         return None;
     }
-    inner.messages[index] = updated.clone();
+    inner.messages[index] = updated;
     inner.message_bytes = bytes;
     inner.last_activity_ms = now_ms;
     flush_pending_draft_locked(inner);
-    if !inner.subscribers.is_empty() {
-        emit_locked(inner, Event::Message(updated.clone()));
-    }
-    Some(updated)
+    publish_message(inner, index);
+    Some(&inner.messages[index])
 }
 
 fn first_request(inner: &mut Inner, message: &Message) {
@@ -565,15 +563,26 @@ fn first_request(inner: &mut Inner, message: &Message) {
     }
 }
 
-fn append_locked(
-    inner: &mut Inner,
+// 历史拥有原始正文。仅在有正文订阅时额外生成一份共享事件。
+fn publish_message(inner: &mut Inner, index: usize) {
+    if inner
+        .subscribers
+        .iter()
+        .any(|sub| !sub.notify_only && sub.is_active())
+    {
+        emit_locked(inner, Event::Message(inner.messages[index].clone()));
+    }
+}
+
+fn append_locked<'a>(
+    inner: &'a mut Inner,
     role: Role,
     id: &str,
     model: &str,
     parts: Vec<Part>,
     now_ms: i64,
     include_preview: bool,
-) -> Option<Message> {
+) -> Option<&'a Message> {
     if inner.history_cursor.is_some() || parts.is_empty() {
         return None;
     }
@@ -607,12 +616,11 @@ fn append_locked(
         }
     }
     inner.message_bytes = inner.message_bytes.saturating_add(bytes);
-    inner.messages.push(message.clone());
+    let index = inner.messages.len();
+    inner.messages.push(message);
     flush_pending_draft_locked(inner);
-    if !inner.subscribers.is_empty() {
-        emit_locked(inner, Event::Message(message.clone()));
-    }
-    Some(message)
+    publish_message(inner, index);
+    inner.messages.last()
 }
 
 fn after_index(messages: &[Message], seq: u64) -> usize {

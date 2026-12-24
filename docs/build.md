@@ -16,7 +16,7 @@
 | 依赖审查 | `make tree` | 显示本机构建的依赖与功能开关，不联网 |
 | 质量 | `make lint` | Clippy，警告即失败 |
 | 测试 | `make test` | 串行测试与 doctest |
-| 文档 | `make docs` | 构建本项目文档，不生成依赖文档；rustdoc 峰值约 1.47 GiB，单独在构建 guard 外运行（见下） |
+| 文档 | `make docs` | 构建本项目文档，不生成依赖文档；与其他阶段共用硬上限，单独免除软阈值（见下） |
 | 交接 | `make verify` | 依次检查格式、编译、Clippy、测试和文档，首个失败即停止 |
 | 依赖 | `make lock`、`make fetch` | 仅在有意改依赖时离线生成锁并审查差异，再按锁下载 |
 | 定向锁更新 | `make lock-update` | 仅当本地索引缺新包时，在同一 scope 内定向更新 `sidekick-core` 并刷新索引，禁止无差别升级已有依赖 |
@@ -38,7 +38,7 @@ rustc --version   # 必须是 1.100.1
 
 - 启动前 MemAvailable 至少 3 GiB。不足就暂停。每次只启动一个 make，固定 scope 名防止第二次并发。
 - CPUQuota 为单核总量，nice 15，最多 96 个任务。Cargo 作业、测试线程、Rayon、CMake 并行为 1。开发构建关闭调试信息与增量编译，依赖使用单代码生成单元。sidekick-core 开发和测试按 16 个代码生成单元拆分，降低 LLVM 单次处理量，仍限制单 Cargo 作业和单核总量。关闭发布 LTO。Linux x86_64 使用工具链默认 LLD 的单线程链接选项。
-- MemoryHigh 为 1 GiB，MemoryMax 为 1536 MiB，MemorySwapMax 为 0。限制覆盖本次命令和其子进程。超限可能结束构建。任务在编译前读取实际 cgroup 限值，不满足就退出。
+- 除文档外 MemoryHigh 为 1 GiB，MemoryMax 为 1536 MiB，MemorySwapMax 为 0。限制覆盖本次命令和其子进程。超限可能结束构建。任务在编译前读取实际 cgroup 限值，不满足就退出。
 - 这些限制只作用于 Make 入口。裸 Cargo、IDE、另开终端运行的服务不会自动继承。测试时不同时运行 Android 构建、Go 基准或其他大型任务。
 
 ## 观察和处理
@@ -67,9 +67,8 @@ wait "$job"
 
 `cargo doc --workspace --no-deps --document-private-items` 的 rustdoc 峰值常驻内存实测约 1.47 GiB（/usr/bin/time 记录 Maximum resident set size：1473800 KiB）。它超过本仓库构建 scope 的 `MemoryHigh=1 GiB`，内核会在达到 soft limit 后持续回收并节流，受限 scope 内 90 分钟仍停在 `Documenting sidekick-core`；同一命令在 scope 外 8 秒完成（墙钟 7.77 s，User 5.59 s）。
 
-- `make docs` 因此不进入 systemd-run guard，只保留 `MemAvailable >= 3 GiB` 的前置检查。文档构建不执行项目代码，也不影响产物。
-- 其余阶段（fmt/check/lint/test/生成器）继续受 `MemoryHigh=1G`、`MemoryMax=1536M`、`CPUQuota=100%` 约束。
-- 这是已知技术债：拆分 `src/frames.rs`（约 8600 行生成代码）到独立 crate 可降低单次 rustdoc 峰值，届时可让 docs 回到 guard 内。拆 crate 前不要提高 scope 上限，也不要跳过文档阶段。
+- `make docs` 与编译阶段共用 `sidekick-rust-build.scope` 和可用内存检查。这样即使在 Agent 内启动验证，rustdoc 也在独立的构建组中运行。文档阶段保留软阈值例外，核对 `memory.high=max`，并执行与其他阶段相同的 1536 MiB 硬上限、零交换、单核 CPU 和 96 个任务限制。
+- 如果文档生成超限，停止验证并保留证据。不要调高硬上限、绕过 scope 或跳过文档阶段。优先拆分生成代码或缩小单次文档编译的范围。
 
 ## Linux 桌面预览（可选）
 

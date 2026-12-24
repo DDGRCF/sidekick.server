@@ -3,8 +3,9 @@
 .PHONY: check verify fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames release-build macos-bridge lab-build docker-prepare docker-test
 .DEFAULT_GOAL := check
 
+# rustdoc 过去在 1 GiB 软阈值处持续回收。仅文档阶段免软阈值，硬上限与其他阶段一致。
 guard = systemd-run --user --scope --quiet --unit=sidekick-rust-build \
-	-p MemoryHigh=1G -p MemoryMax=1536M -p MemorySwapMax=0 \
+	$(if $(filter docs,$@),,-p MemoryHigh=1G) -p MemoryMax=1536M -p MemorySwapMax=0 \
 	-p CPUQuota=100% -p TasksMax=96 \
 	nice -n 15 env CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 \
 	RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1 CMAKE_BUILD_PARALLEL_LEVEL=1
@@ -29,28 +30,19 @@ fetch = cargo fetch --locked
 tree = cargo tree --workspace --frozen -e features
 verify = $(fmt) && $(check) && $(lint) && $(test)
 
-check fetch lock lock-update test fmt fmt-fix lint tree gen-frames release-build macos-bridge lab-build docker-prepare:
+check fetch lock lock-update test docs fmt fmt-fix lint tree gen-frames release-build macos-bridge lab-build docker-prepare:
 	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
 		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
 	@$(guard) sh -ec '\
 		cg=/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup); \
 		test "$$(cat "$$cg/memory.max")" = 1610612736; \
-		test "$$(cat "$$cg/memory.high")" = 1073741824; \
+		test "$$(cat "$$cg/memory.high")" = $(if $(filter docs,$@),max,1073741824); \
 		test "$$(cat "$$cg/memory.swap.max")" = 0; \
 		test "$$(cat "$$cg/cpu.max")" = "100000 100000"; \
 		test "$$(cat "$$cg/pids.max")" = 96; \
 		$(strip $($@)) || exit $$?; \
 		echo "构建峰值（字节）"; cat "$$cg/memory.peak"'
 
-# 文档阶段单独运行：rustdoc 峰值 RSS 约 1.47 GiB（实测，见 docs/build.md），
-# 超过 MemoryHigh=1 GiB 后会被内核持续节流，在受限 scope 内 90 分钟也无法完成。
-# 文档构建不执行项目代码，因此只保留 MemAvailable 检查，不使用构建 guard。
-docs:
-	@awk '/^MemAvailable:/ {ok=($$2 >= 3145728)} END {exit !ok}' /proc/meminfo || \
-		{ echo "可用内存不足 3 GiB 或无法读取，已停止"; exit 1; }
-	$(docs)
-
-# 串行跑各受限阶段；docs 由上面不带 guard 的目标承担。
 verify:
 	@$(MAKE) --no-print-directory fmt
 	@$(MAKE) --no-print-directory check

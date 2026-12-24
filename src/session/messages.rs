@@ -43,12 +43,12 @@ impl SingleSession {
             if !preview.is_empty() {
                 inner.last_reply_preview = preview;
             }
-            if !inner.subscribers.is_empty() {
-                emit_locked(&mut inner, Event::Message(message.clone()));
-            }
         }
         inner.message_bytes = total;
         inner.messages = seed;
+        for index in 0..inner.messages.len() {
+            super::publish_message(&mut inner, index);
+        }
     }
 
     /// 追加一条已提交消息并广播。`parts` 为空时返回 None 且不广播。
@@ -65,7 +65,7 @@ impl SingleSession {
         if inner.closed {
             return None;
         }
-        append_locked(&mut inner, role, id, model, parts, now_ms, true)
+        append_locked(&mut inner, role, id, model, parts, now_ms, true).cloned()
     }
 
     /// Agent 单工具快照按当前轮次合并。只在同一会话锁下查找和更新。
@@ -74,7 +74,7 @@ impl SingleSession {
     }
 
     /// 按提供方的消息阶段决定是否刷新列表预览。
-    pub(crate) fn apply_message(&self, message: Message, now_ms: i64, include_preview: bool) {
+    pub(crate) fn apply_message(&self, mut message: Message, now_ms: i64, include_preview: bool) {
         let mut inner = lock(&self.inner);
         if inner.closed || message.parts.is_empty() {
             return;
@@ -111,7 +111,7 @@ impl SingleSession {
                 })
                 .find(|(_, old)| old.id == message.id && old.role == message.role);
             if let Some((index, old)) = current {
-                let part = match (old.parts.as_slice(), message.parts.as_slice()) {
+                let parts = match (old.parts.as_slice(), message.parts.as_slice()) {
                     ([Part::ToolCall(existing)], [Part::ToolCall(update)])
                         if existing.call_id == update.call_id =>
                     {
@@ -122,21 +122,21 @@ impl SingleSession {
                         {
                             merged.status = existing.status;
                         }
-                        Some(Part::ToolCall(merged))
+                        Some(vec![Part::ToolCall(merged)])
                     }
                     ([Part::ToolResult(existing)], [Part::ToolResult(update)])
                         if existing.call_id == update.call_id =>
                     {
-                        Some(Part::ToolResult(update.clone()))
+                        Some(std::mem::take(&mut message.parts))
                     }
                     _ => None,
                 };
-                if let Some(part) = part {
-                    if old.parts.first() == Some(&part) {
+                if let Some(parts) = parts {
+                    if old.parts == parts {
                         return;
                     }
 
-                    let updated = with_parts(old, vec![part]);
+                    let updated = with_parts(old, parts);
                     if replace_locked(&mut inner, index, updated, now_ms).is_none() {
                         require_history(&mut inner);
                     }
@@ -177,7 +177,7 @@ impl SingleSession {
         let index = inner.messages.binary_search_by_key(&seq, |m| m.seq).ok()?;
         let current = &inner.messages[index];
         if !id.is_empty() && !current.id.is_empty() && current.id != id {
-            return append_locked(&mut inner, role, id, model, parts, now_ms, true);
+            return append_locked(&mut inner, role, id, model, parts, now_ms, true).cloned();
         }
         let mut current = with_parts(current, parts);
         if !id.is_empty() {
@@ -192,7 +192,7 @@ impl SingleSession {
         if current.conversation_id.is_empty() {
             current.conversation_id.clone_from(&inner.conversation_id);
         }
-        let updated = replace_locked(&mut inner, index, current, now_ms)?;
+        let updated = replace_locked(&mut inner, index, current, now_ms).cloned()?;
         let preview = message_reply_preview(&updated, 180);
         if !preview.is_empty() {
             inner.last_reply_preview = preview;
@@ -229,7 +229,7 @@ impl SingleSession {
             return None;
         }
         updated.created_unix_ms = now_ms;
-        replace_locked(&mut inner, index, updated, now_ms)
+        replace_locked(&mut inner, index, updated, now_ms).cloned()
     }
 
     /// 正向增量读：seq > after_seq 起取至多 limit 条（0/>500 按 500）。
@@ -439,6 +439,36 @@ pub fn merge_tool_call(existing: &ToolCallPart, update: &ToolCallPart) -> ToolCa
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+    #[test]
+    fn runtime_moves_message_parts_into_history() {
+        let s = SingleSession::new(crate::session::SessionSpec::default(), 0);
+        let _notify = s.subscribe_window(0, 0, true);
+        for text in ["first", "updated"] {
+            let parts = vec![Part::ToolResult(crate::frames::ToolResultPart {
+                call_id: "call".into(),
+                output: text.into(),
+                ..Default::default()
+            })];
+            let ptr = parts.as_ptr();
+            s.apply_runtime_message(
+                Message {
+                    id: "tool".into(),
+                    role: Role::Tool,
+                    parts,
+                    ..Default::default()
+                },
+                1,
+            );
+            let inner = lock(&s.inner);
+            assert_eq!(inner.messages.len(), 1);
+            assert_eq!(
+                inner.messages[0].parts.as_ptr(),
+                ptr,
+                "应直接保留传入的工具结果"
+            );
+        }
+    }
+
     #[test]
     fn resumed_tail_keeps_sequence_and_pages_across_boundary() {
         let s = SingleSession::new(crate::session::SessionSpec::default(), 0);

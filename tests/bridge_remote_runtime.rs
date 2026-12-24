@@ -21,6 +21,7 @@ type TResult = Result<(), Box<dyn std::error::Error>>;
 #[derive(Default)]
 struct RuntimeBackend {
     calls: Mutex<Vec<String>>,
+    session: Option<Arc<sidekick_core::session::SingleSession>>,
 }
 
 impl RuntimeBackend {
@@ -32,6 +33,23 @@ impl RuntimeBackend {
 }
 
 impl SessionBackend for RuntimeBackend {
+    fn rpc_session(&self, id: &str) -> Option<Arc<dyn sidekick_core::local_rpc::RpcSessionHandle>> {
+        let session = self.session.as_ref().filter(|s| s.sid() == id)?;
+        Some(Arc::new(sidekick_core::local_rpc::SessionRpcHandle::new(
+            Arc::clone(session),
+        )))
+    }
+
+    fn stop_session(&self, _id: &str) -> Result<(), LocalError> {
+        self.record("stop");
+        Ok(())
+    }
+
+    fn interrupt_session(&self, _id: &str, _conv: Option<&str>) -> Result<(), LocalError> {
+        self.record("interrupt");
+        Ok(())
+    }
+
     fn list_sessions(&self) -> Result<Vec<sidekick_core::frames::Session>, LocalError> {
         Ok(Vec::new())
     }
@@ -702,5 +720,86 @@ fn desktop_poll_requires_hello_and_never_restarts_a_capture() -> TResult {
         return Err("重连后不得恢复预览".into());
     };
     assert_eq!(after.code, sidekick_core::frames::ErrorCode::Unavailable);
+    Ok(())
+}
+
+#[test]
+fn reconnect_releases_queue_and_recovers_running_turn() -> TResult {
+    use sidekick_core::frames::{
+        Part, Role, RuntimeRequest, SessionEventKind, Stream, SubscribeRequest, TextPart,
+    };
+    use sidekick_core::session::{SessionSpec, SingleSession};
+    use std::time::Duration;
+
+    let session = Arc::new(SingleSession::new(
+        SessionSpec {
+            sid: "s1".into(),
+            conversation_id: "thread".into(),
+            tool: "codex".into(),
+            ..Default::default()
+        },
+        1,
+    ));
+    let backend = Arc::new(RuntimeBackend {
+        session: Some(session.clone()),
+        ..Default::default()
+    });
+    let handler = Arc::new(RemoteHandler::new("test", backend.clone()));
+    let connect = |after_seq| -> Result<RemoteConnection, Box<dyn std::error::Error>> {
+        let mut conn = RemoteConnection::new(handler.clone(), "device");
+        conn.process_request(hello()).ok_or("缺少握手响应")?;
+        let request = frame(
+            2,
+            FrameBody::Subscribe(SubscribeRequest {
+                session_id: "s1".into(),
+                streams: vec![Stream::Messages],
+                after_seq,
+                initial_tail_limit: 40,
+            }),
+        );
+        assert!(matches!(
+            body_of(conn.process_request(request))?,
+            FrameBody::Ack(_)
+        ));
+        Ok(conn)
+    };
+    let text = |s: &str| vec![Part::Text(TextPart { text: s.into() })];
+    session
+        .append_message(Role::User, "q", "", text("mock"), 2)
+        .ok_or("缺少首条消息")?;
+    session.set_running(true, 3);
+    let conn = connect(0)?;
+    assert!(session.memory_usage().subscriber_queue_bytes > 0);
+    drop(conn);
+    assert_eq!(session.subscriber_count(), 0);
+    assert_eq!(session.memory_usage().subscriber_queue_bytes, 0);
+    assert!(!session.is_closed() && session.config().is_running);
+    session
+        .append_message(Role::Assistant, "r", "", text("offline"), 4)
+        .ok_or("断网中应继续提交")?;
+    session.open_request(
+        RuntimeRequest {
+            request_id: "pending".into(),
+            ..Default::default()
+        },
+        5,
+    );
+    let mut conn = connect(1)?;
+    let mut next = || -> Result<SessionEventKind, Box<dyn std::error::Error>> {
+        let FrameBody::Event(ev) = body_of(conn.next_event(Duration::ZERO)?)? else {
+            return Err("缺少事件".into());
+        };
+        assert_eq!(ev.session_id, "s1");
+        ev.kind.ok_or_else(|| "缺少事件类型".into())
+    };
+    assert!(matches!(next()?, SessionEventKind::ConfigUpdated(c) if c.is_running));
+    assert!(
+        matches!(next()?, SessionEventKind::Message(m) if m.seq == 2 && m.conversation_id == "thread" && m.parts == text("offline"))
+    );
+    assert!(
+        matches!(next()?, SessionEventKind::RuntimeRequest(r) if r.request_id == "pending" && !r.resolved)
+    );
+    assert!(conn.next_event(Duration::ZERO)?.is_none());
+    assert!(backend.calls.lock().map_err(|_| "记录不可用")?.is_empty());
     Ok(())
 }

@@ -1,5 +1,11 @@
 # 验证手册
 
+## 短暂断线与临时内存
+
+`make verify` 中的 `reconnect_releases_queue_and_recovers_running_turn` 在仍有积压时丢弃连接，检查队列归零、会话仍运行、离线消息和待答请求可在原会话补发，且没有触发停止或中断。主仓库 `python3 tests/standalone.py` 用模拟 Pi 在提问中断开订阅，离线答复后重新订阅并处理审批。
+
+`runtime_moves_message_parts_into_history` 和 `media_cache_moves_payload_and_bounds_reads` 核对缓存接收原始分配及读取边界。`preview_long_reply_preserves_unicode_and_markup_boundaries` 使用约 2 MB 的合成文本，覆盖多字节字符、跨行链接和截断。比较峰值时用相同构建配置在受限 Make 入口内单独测量该测试进程，不包含编译器或生产进程。
+
 ## 本地 CLI 与附件传输
 
 执行 `make verify`，核对离线命令表、非法参数、会话身份、上传交错提交、停止保护、超限输入和事件断线。主仓库执行 `python3 tests/standalone.py`。模拟 Pi 应收到带附件引用的文本、选项 B、拒绝审批和中断。重复答复和旧对话必须报错。校验三个分块的上传、下载、卡片回读、私有文件权限及拒绝覆盖。可指定 `DOCKLET_BRIDGE_BIN` 复测正式构建。均使用独立临时目录和 socket。

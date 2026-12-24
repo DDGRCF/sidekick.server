@@ -124,50 +124,72 @@ impl MediaStore {
         if media_id.is_empty() {
             return Err("media_id required".to_owned());
         }
-        let entry = lock(&self.items).get(media_id).cloned();
-        let Some(mut entry) = entry else {
-            return Ok(None);
+        let chunk_len = if limit == 0 {
+            DEFAULT_MEDIA_CHUNK_BYTES
+        } else {
+            u64::from(limit).min(MAX_MEDIA_CHUNK_BYTES)
         };
-        let mut total = entry.size_bytes;
-        if total == 0 {
-            total = entry.data.len() as u64;
-        }
-        if offset > total {
-            return Err("offset exceeds media size".to_owned());
-        }
-        let mut chunk_len = u64::from(limit);
-        if chunk_len == 0 {
-            chunk_len = DEFAULT_MEDIA_CHUNK_BYTES;
-        }
-        if chunk_len > MAX_MEDIA_CHUNK_BYTES {
-            chunk_len = MAX_MEDIA_CHUNK_BYTES;
-        }
+        // 内存型只复制请求的窗口。文件型在锁内只取元数据，打开、哈希和读取均在锁外。
+        let (total, mime_type, mut sha256, file_path) = {
+            let items = lock(&self.items);
+            let Some(entry) = items.get(media_id) else {
+                return Ok(None);
+            };
+            let total = if entry.size_bytes == 0 {
+                entry.data.len() as u64
+            } else {
+                entry.size_bytes
+            };
+            if offset > total {
+                return Err("offset exceeds media size".to_owned());
+            }
+            if !entry.data.is_empty() {
+                let end = offset.saturating_add(chunk_len).min(total);
+                let start = usize::try_from(offset).map_err(|_| "invalid media offset")?;
+                let stop = usize::try_from(end).map_err(|_| "invalid media end")?;
+                let data = entry.data.get(start..stop).ok_or("附件长度已变化")?;
+                return Ok(Some(GetMediaResponse {
+                    media_id: media_id.to_owned(),
+                    mime_type: entry.mime_type.clone(),
+                    data: data.to_vec(),
+                    total_size: total,
+                    next_offset: end,
+                    eof: end >= total,
+                    sha256_plain: entry.sha256.clone(),
+                }));
+            }
+            (
+                total,
+                entry.mime_type.clone(),
+                entry.sha256.clone(),
+                entry.file_path.clone(),
+            )
+        };
         let mut end = offset.saturating_add(chunk_len).min(total);
         let mut chunk = vec![0u8; (end - offset) as usize];
-        if !entry.data.is_empty() {
-            let start = offset as usize;
-            let stop = end as usize;
-            chunk.copy_from_slice(&entry.data[start..stop]);
-        } else if !entry.file_path.is_empty() && !chunk.is_empty() {
-            let mut file = super::workspace_browse::open_regular(Path::new(&entry.file_path))
+        if !file_path.is_empty() && !chunk.is_empty() {
+            let mut file = super::workspace_browse::open_regular(Path::new(&file_path))
                 .map_err(|_| "media file unavailable".to_owned())?;
             if media_id.starts_with("file-") {
                 let metadata = file
                     .metadata()
                     .map_err(|_| "media metadata unavailable".to_owned())?;
-                if attachments::file_id(&entry.file_path, &metadata) != media_id {
+                if attachments::file_id(&file_path, &metadata) != media_id {
                     return Err("文件已变化，请刷新会话".to_owned());
                 }
             }
             // 只有手机真正请求首块时才计算内容摘要，历史分页和消息推送不读取正文。
-            if offset == 0 && entry.sha256.is_empty() {
+            if offset == 0 && sha256.is_empty() {
                 let mut limited = file.by_ref().take(total);
-                entry.sha256 = hash_reader(&mut limited)?;
+                sha256 = hash_reader(&mut limited)?;
                 if limited.limit() != 0 {
                     return Err("附件长度已变化".to_owned());
                 }
-                if let Some(saved) = lock(&self.items).get_mut(media_id) {
-                    saved.sha256.clone_from(&entry.sha256);
+                if let Some(saved) = lock(&self.items).get_mut(media_id)
+                    && saved.file_path == file_path
+                    && saved.size_bytes == total
+                {
+                    saved.sha256.clone_from(&sha256);
                 }
             }
             file.seek(SeekFrom::Start(offset))
@@ -185,12 +207,12 @@ impl MediaStore {
         }
         Ok(Some(GetMediaResponse {
             media_id: media_id.to_owned(),
-            mime_type: entry.mime_type.clone(),
+            mime_type,
             data: chunk,
             total_size: total,
             next_offset: end,
             eof: end >= total,
-            sha256_plain: entry.sha256.clone(),
+            sha256_plain: sha256,
         }))
     }
 
@@ -233,7 +255,7 @@ impl MediaStore {
         if items.contains_key(id) {
             order.retain(|existing| existing != id);
         }
-        items.insert(id.to_owned(), entry.clone());
+        items.insert(id.to_owned(), entry);
         order.push(id.to_owned());
 
         let mut cached_bytes: u64 = items
@@ -683,4 +705,41 @@ fn encode_jpeg(image: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
         .encode_image(&image::DynamicImage::ImageRgb8(rgb))
         .ok()?;
     Some(buffer)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn media_cache_moves_payload_and_bounds_reads() -> Result<(), String> {
+        let store = MediaStore::default();
+        let data = vec![42; 1024 * 1024];
+        let ptr = data.as_ptr();
+        store.put_item(
+            "memory",
+            MediaEntry {
+                data,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lock(&store.items)["memory"].data.as_ptr(),
+            ptr,
+            "入库应复用所有权"
+        );
+        let chunk = store.get_chunk("memory", 42, 8)?.ok_or("missing chunk")?;
+        assert_eq!(chunk.data, [42; 8]);
+        assert_eq!(chunk.next_offset, 50);
+        store.put_item(
+            "short",
+            MediaEntry {
+                data: vec![1],
+                size_bytes: 2,
+                ..Default::default()
+            },
+        );
+        assert!(store.get_chunk("short", 0, 2).is_err());
+        Ok(())
+    }
 }
