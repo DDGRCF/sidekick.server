@@ -15,20 +15,37 @@ const MAX_WIRE: usize = 2 * 1024 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
 pub(super) struct Transport(pub(super) Uri);
 
+#[derive(Debug)]
+struct LocalFailure(Failure);
+impl std::fmt::Display for LocalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.notice())
+    }
+}
+impl std::error::Error for LocalFailure {}
 fn failed() -> Error {
-    Error::Permanent("Rig transport unavailable".into())
+    Error::permanent(LocalFailure(Failure::Config))
+}
+fn invalid() -> Error {
+    Error::permanent(LocalFailure(Failure::Invalid))
 }
 
 fn exit_failure(code: Option<i32>) -> Error {
-    if code == Some(28) {
-        Error::transient(std::io::Error::from(std::io::ErrorKind::TimedOut))
-    } else {
-        failed()
+    // 只记录数字类别，不采集 curl 的诊断正文、请求或响应。
+    eprintln!("rig transport curl_exit={}", code.unwrap_or(-1));
+    match code {
+        Some(6 | 7 | 35 | 52 | 55 | 56) => Error::transient("model transport interrupted"),
+        Some(18) => Error::StreamEnded,
+        Some(28) => Error::transient(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        _ => failed(),
     }
 }
 
 pub(super) fn classify(error: &Error) -> Failure {
     match error {
+        Error::Permanent(source) => source
+            .downcast_ref::<LocalFailure>()
+            .map_or(Failure::Config, |e| e.0),
         Error::Transient(source)
             if source
                 .downcast_ref::<std::io::Error>()
@@ -41,76 +58,56 @@ pub(super) fn classify(error: &Error) -> Failure {
     }
 }
 
-// curl 的 DNS、建连、超时、TLS 握手错误。计数缺失、非零或包含其他输出均拒绝重放。
-fn before_post(code: Option<i32>, counters: &[u8]) -> bool {
-    matches!(code, Some(6 | 7 | 28 | 35)) && counters == b"0:0"
-}
-
-// 只在收到首字节前允许重新建连。两次尝试共享外层推理截止时间和取消信号。
+// 每次只做一次传输。重试、退避、取消及总时限统一由模型调用层控制。
 async fn connect(
     url: &str,
     protocol: &str,
     config: &[u8],
     buffer: &mut [u8],
 ) -> Result<(Child, ChildStdout, usize)> {
-    let mut first = true;
-    loop {
-        let mut command = Command::new("/usr/bin/curl");
-        command
-            .env_clear()
-            .args([
-                "--disable",
-                "--http1.1",
-                "--silent",
-                "--globoff",
-                "--no-buffer",
-                "--include",
-                "--suppress-connect-headers",
-                "--proto",
-                protocol,
-                "--write-out",
-                "%{stderr}%{size_request}:%{size_upload}",
-                "--connect-timeout",
-                if first { "10" } else { "90" },
-                "--max-time",
-                "90",
-                "--header",
-                "Expect:",
-                "--config",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|_| failed())?;
-        let mut stdin = child.stdin.take().ok_or_else(failed)?;
-        stdin
-            .write_all(format!("url = \"{url}\"\n").as_bytes())
-            .await
-            .map_err(|_| failed())?;
-        stdin.write_all(config).await.map_err(|_| failed())?;
-        drop(stdin);
-        let mut stdout = child.stdout.take().ok_or_else(failed)?;
-        let n = stdout.read(buffer).await.map_err(|_| failed())?;
-        if n > 0 {
-            return Ok((child, stdout, n));
-        }
-        let code = child.wait().await.map_err(|_| failed())?.code();
-        let mut counters = Vec::new();
-        if first && let Some(stderr) = child.stderr.take() {
-            stderr
-                .take(4)
-                .read_to_end(&mut counters)
-                .await
-                .map_err(|_| failed())?;
-            if before_post(code, &counters) {
-                first = false;
-                continue;
-            }
-        }
-        return Err(exit_failure(code));
+    let mut child = Command::new("/usr/bin/curl")
+        .env_clear()
+        .args([
+            "--disable",
+            "--http1.1",
+            "--silent",
+            "--globoff",
+            "--no-buffer",
+            "--include",
+            "--suppress-connect-headers",
+            "--proto",
+            protocol,
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "90",
+            "--header",
+            "Expect:",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| failed())?;
+    let mut stdin = child.stdin.take().ok_or_else(failed)?;
+    let url_line = format!("url = \"{url}\"\n");
+    let wrote =
+        stdin.write_all(url_line.as_bytes()).await.is_ok() && stdin.write_all(config).await.is_ok();
+    drop(stdin);
+    let mut stdout = child.stdout.take().ok_or_else(failed)?;
+    let n = stdout.read(buffer).await.map_err(Error::transient)?;
+    if n == 0 {
+        return Err(exit_failure(
+            child.wait().await.map_err(|_| failed())?.code(),
+        ));
     }
+    if !wrote {
+        return Err(failed());
+    }
+    Ok((child, stdout, n))
 }
 
 impl HttpClientExt for Transport {
@@ -128,8 +125,10 @@ impl HttpClientExt for Transport {
     }
     async fn send_streaming(&self, req: Request<Bytes>) -> Result<StreamingResponse> {
         let (parts, body) = req.into_parts();
+        if body.len() > MAX_WIRE {
+            return Err(Error::permanent(LocalFailure(Failure::Request)));
+        }
         if parts.method != Method::POST
-            || body.len() > MAX_WIRE
             || parts.uri.authority() != self.0.authority()
             || parts.uri.scheme() != self.0.scheme()
         {
@@ -163,15 +162,27 @@ impl HttpClientExt for Transport {
             let mut headers = [httparse::EMPTY_HEADER; 64];
             let mut parsed = httparse::Response::new(&mut headers);
             if let httparse::Status::Complete(end) =
-                parsed.parse(&buffer[..filled]).map_err(|_| failed())?
+                parsed.parse(&buffer[..filled]).map_err(|_| invalid())?
             {
-                let status = parsed.code.ok_or_else(failed)?;
+                let status = parsed.code.ok_or_else(invalid)?;
                 if !(200..300).contains(&status) {
-                    // 只保留 HTTP 状态。服务商正文和头可能含用户内容或账户标识。
+                    // 只保留状态和重试时间。服务商正文和其他头可能含身份信息。
+                    let mut hints = rig_core::http_client::HeaderMap::new();
+                    for name in ["retry-after", "retry-after-ms"] {
+                        if let Some(value) = parsed
+                            .headers
+                            .iter()
+                            .find(|h| h.name.eq_ignore_ascii_case(name) && h.value.len() <= 128)
+                            && let Ok(v) =
+                                rig_core::http_client::HeaderValue::from_bytes(value.value)
+                        {
+                            hints.insert(name, v);
+                        }
+                    }
                     return Err(Error::non_success_with_details(
                         rig_core::http_client::StatusCode::from_u16(status)
                             .map_err(|_| failed())?,
-                        Default::default(),
+                        hints,
                         String::new(),
                     ));
                 }
@@ -179,18 +190,18 @@ impl HttpClientExt for Transport {
                     .headers
                     .iter()
                     .find(|h| h.name.eq_ignore_ascii_case("content-type"))
-                    .ok_or_else(failed)?;
+                    .ok_or_else(invalid)?;
                 break (end, status, kind.value.to_vec());
             }
             if filled == MAX_HEAD {
-                return Err(failed());
+                return Err(invalid());
             }
             let n = stdout
                 .read(&mut buffer[filled..])
                 .await
-                .map_err(|_| failed())?;
+                .map_err(Error::transient)?;
             if n == 0 {
-                return Err(failed());
+                return Err(Error::StreamEnded);
             }
             filled += n;
         };
@@ -201,7 +212,7 @@ impl HttpClientExt for Transport {
             |(mut child, mut stdout, mut chunk, left)| async move {
                 if chunk.is_empty() {
                     let mut bytes = vec![0; 8192];
-                    let n = stdout.read(&mut bytes).await.map_err(|_| failed())?;
+                    let n = stdout.read(&mut bytes).await.map_err(Error::transient)?;
                     if n == 0 {
                         let status = child.wait().await.map_err(|_| failed())?;
                         if !status.success() {
@@ -212,7 +223,7 @@ impl HttpClientExt for Transport {
                     bytes.truncate(n);
                     chunk = Bytes::from(bytes);
                 }
-                let left = left.checked_sub(chunk.len()).ok_or_else(failed)?;
+                let left = left.checked_sub(chunk.len()).ok_or_else(invalid)?;
                 Ok(Some((chunk, (child, stdout, Bytes::new(), left))))
             },
         ));
@@ -223,22 +234,8 @@ impl HttpClientExt for Transport {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reconnect_requires_positive_proof_of_no_request() {
-        for code in [6, 7, 28, 35] {
-            assert!(before_post(Some(code), b"0:0"));
-            for counters in ["", "0", "0:1", "1:0", "0:00", "0:0\n"] {
-                assert!(!before_post(Some(code), counters.as_bytes()));
-            }
-        }
-        for code in [None, Some(0), Some(52), Some(56), Some(60)] {
-            assert!(!before_post(code, b"0:0"));
-        }
-        let timeout = rig_core::ProviderError::from(exit_failure(Some(28)));
-        assert_eq!(Failure::from(timeout), Failure::Timeout);
-    }
+#[test]
+fn interrupted_stream_is_not_a_connect_failure() {
+    assert_eq!(classify(&exit_failure(Some(18))), Failure::Invalid);
+    assert_eq!(classify(&exit_failure(Some(60))), Failure::Config);
 }

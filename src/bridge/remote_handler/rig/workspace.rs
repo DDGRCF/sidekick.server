@@ -107,7 +107,7 @@ fn source(parent: &File, name: &str) -> Result<Option<Source>> {
     }))
 }
 
-fn read_text(root: &str, path: &str) -> Result<String> {
+pub(super) fn read_text(root: &str, path: &str) -> Result<String> {
     let (dir, name) = parent(root, path)?;
     Ok(source(&dir, name)?.ok_or("file not found")?.text)
 }

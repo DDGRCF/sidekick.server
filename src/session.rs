@@ -283,6 +283,8 @@ struct Inner {
     message_bytes: usize,
     history_cursor: Option<HistoryCursor>,
     last_reply_preview: String,
+    reply_seq: u64,
+    settled_runs: u64,
     pending: Vec<RuntimeRequest>,
     approved_keys: Vec<String>,
     subscribers: Vec<Arc<SubscriberInner>>,
@@ -337,6 +339,22 @@ fn persist_locked(inner: &Inner) -> Result<(), state::StateError> {
         ..Default::default()
     };
     state::save(dir, &record)
+}
+
+/// 同一时刻的会话进度，供派工方核对本次执行的回执。
+pub struct AgentProgress {
+    /// 当前运行或等待状态。
+    pub activity: crate::frames::SessionActivity,
+    /// 消息尾序号，发送前作为本次派工的下界。
+    pub latest: u64,
+    /// 最近一次有效回复的序号，不含草稿、进度和工具事件。
+    pub reply_seq: u64,
+    /// 最近一条消息是否明确报告该轮失败或取消。
+    pub turn_error: bool,
+    /// 忙转闲次数，用于检测两次轮询之间结束的无正文执行。
+    pub settled_runs: u64,
+    /// 仅提供有界的回复预览。
+    pub preview: String,
 }
 
 fn activity_locked(inner: &Inner) -> (crate::frames::SessionActivity, String, i64) {
@@ -612,6 +630,7 @@ fn append_locked<'a>(
     if include_preview {
         let preview = message_reply_preview(&message, 180);
         if !preview.is_empty() {
+            inner.reply_seq = seq;
             inner.last_reply_preview = preview;
         }
     }
@@ -677,6 +696,8 @@ impl SingleSession {
                 message_bytes: 0,
                 history_cursor: None,
                 last_reply_preview: String::new(),
+                reply_seq: 0,
+                settled_runs: 0,
                 pending: Vec::new(),
                 approved_keys: Vec::new(),
                 subscribers: Vec::new(),
@@ -788,6 +809,21 @@ impl SingleSession {
     /// 标记是否正在停止：停止期间的新激活草稿被丢弃（基线 stopping 语义）。
     pub fn set_stopping(&self, stopping: bool) {
         lock(&self.inner).stopping = stopping;
+    }
+
+    pub(crate) fn agent_progress(&self, conversation: &str) -> Option<AgentProgress> {
+        let inner = lock(&self.inner);
+        if inner.closed || inner.conversation_id != conversation || inner.history_cursor.is_some() {
+            return None;
+        }
+        Some(AgentProgress {
+            activity: activity_locked(&inner).0,
+            latest: inner.messages.last().map_or(0, |m| m.seq),
+            reply_seq: inner.reply_seq,
+            settled_runs:inner.settled_runs,
+            turn_error:inner.messages.last().is_some_and(|m|m.parts.iter().any(|p|matches!(p,crate::frames::Part::SystemEvent(ev) if matches!(ev.kind.as_str(),"turn_error"|"turn_aborted")))),
+            preview: inner.last_reply_preview.clone(),
+        })
     }
 
     /// 最新消息 seq（无消息时 0）。
@@ -1064,6 +1100,9 @@ impl SingleSession {
             return;
         }
         inner.activity_since_ms = now_ms;
+        if !running {
+            inner.settled_runs = inner.settled_runs.saturating_add(1);
+        }
         inner.config.is_running = running;
         if running {
             if inner.turn_started_ms == 0 {
@@ -1137,6 +1176,7 @@ impl SingleSession {
                 inner.title = default_title(&inner.tool, &inner.cwd);
             }
             inner.last_reply_preview.clear();
+            inner.reply_seq = 0;
         }
         inner.conversation_id = conversation_id.to_owned();
         if persist_locked(&inner).is_err() {

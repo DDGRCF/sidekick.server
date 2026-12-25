@@ -112,7 +112,7 @@ impl Worker {
                 runtime::local_reads(self, &queries).into_iter()
             } else {
                 let result = match &group[0].query {
-                    Ok(q) => self.step(catalog, turn.epoch, q, policy),
+                    Ok(q) => self.step(catalog, turn.epoch, q, policy, &group[0].call.id.wire()),
                     Err(e) => Err(*e),
                 };
                 vec![result].into_iter()

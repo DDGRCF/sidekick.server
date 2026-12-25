@@ -245,7 +245,16 @@ fn roundtrip(
         write!(stream,"HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{payload}").ok()?;
         Some(())
     });
-    let out = provider.run(prompt, Duration::from_secs(5), cancelled, update);
+    let out = provider.run_policy(
+        prompt,
+        Duration::from_secs(5),
+        cancelled,
+        update,
+        retry::Policy {
+            retries: 0,
+            base: Duration::ZERO,
+        },
+    );
     let _ = std::net::TcpStream::connect(addr);
     server
         .join()
@@ -362,13 +371,13 @@ fn timeout_and_cancel_have_distinct_notices() -> TestResult {
 }
 
 #[test]
-fn failed_tls_handshake_reconnects_once_before_post() -> TestResult {
-    check_attempts("https", 2)
+fn failed_tls_handshake_has_one_bounded_retry_budget() -> TestResult {
+    check_attempts("https", 4)
 }
 
 #[test]
-fn post_without_reply_is_never_replayed() -> TestResult {
-    check_attempts("http", 1)
+fn lost_model_reply_retries_only_sampling() -> TestResult {
+    check_attempts("http", 4)
 }
 
 fn check_attempts(scheme: &'static str, expected: usize) -> TestResult {
@@ -398,15 +407,165 @@ fn check_attempts(scheme: &'static str, expected: usize) -> TestResult {
         }
         Ok(attempts)
     });
-    let reply = provider.run(
+    let reply = provider.run_policy(
         &body(vec![])?,
         Duration::from_secs(5),
         &|| false,
         &mut |_| {},
+        retry::Policy {
+            base: Duration::ZERO,
+            ..retry::DEFAULT
+        },
     );
     let _ = std::net::TcpStream::connect(addr);
     let attempts = server.join().map_err(|_| "server failed")??;
     assert!(matches!(reply, Err(Failure::Network)));
     assert_eq!(attempts, expected);
+    Ok(())
+}
+
+// 每次重连都必须重用同一份模型输入。失败采样的草稿和半个工具调用不得进入下一次请求。
+fn recover_stream(
+    responses: Vec<String>,
+    cancel_on_backoff: bool,
+) -> Result<(Reply, usize, Vec<String>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let mut provider = Provider::new("deepseek/test", "fixture".into()).ok_or("config")?;
+    let base = format!("http://{addr}/v1");
+    provider.config = provider.config.with_base_url(&base);
+    provider.origin = base.parse()?;
+    let server = std::thread::spawn(move || -> std::io::Result<usize> {
+        let mut first = Vec::new();
+        let mut n = 0;
+        for response in responses {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader = BufReader::new(&socket);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 {
+                    return Ok(n);
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = len.trim().parse().unwrap_or_default();
+                }
+            }
+            assert!(size > 0);
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes)?;
+            if n == 0 {
+                first = bytes;
+            } else {
+                assert!(bytes == first, "retry changed the request");
+            }
+            n += 1;
+            socket.write_all(response.as_bytes())?;
+        }
+        Ok(n)
+    });
+    let mut drafts = Vec::new();
+    let cancel = std::cell::Cell::new(false);
+    let history = super::exchange(vec![Receipt {
+        call: ToolCall::from_wire(
+            "already-executed",
+            ToolFunction::new(ToolName::new("write")?, json!({})),
+        ),
+        result: json!({"written":5}),
+        error: false,
+    }]);
+    let reply = provider.run_policy(
+        &body(history.to_vec())?,
+        Duration::from_secs(5),
+        &|| cancel.get(),
+        &mut |v| {
+            if cancel_on_backoff && v.contains("重新连接") {
+                cancel.set(true);
+            }
+            drafts.push(v.to_owned())
+        },
+        retry::Policy {
+            base: if cancel_on_backoff {
+                Duration::from_secs(2)
+            } else {
+                Duration::ZERO
+            },
+            ..retry::DEFAULT
+        },
+    );
+    let _ = std::net::TcpStream::connect(addr);
+    Ok((
+        reply,
+        server.join().map_err(|_| "fake provider failed")??,
+        drafts,
+    ))
+}
+fn sse(payload: String) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{payload}"
+    )
+}
+fn recovered() -> String {
+    sse(
+        event(json!({"role":"assistant","content":"recovered"}), None)
+            + &event(json!({}), Some("stop"))
+            + "data: [DONE]\n\n",
+    )
+}
+#[test]
+fn interrupted_sampling_keeps_history_and_discards_partial_calls() -> TestResult {
+    let partial = sse(event(json!({"role":"assistant","content":"draft"}), None)
+        + &event(
+            json!({"tool_calls":[{"index":0,"type":"function","id":"partial","function":{"name":"write","arguments":"{"}}]}),
+            None,
+        ));
+    let (result, n, updates) = recover_stream(
+        vec![
+            partial,
+            "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".into(),
+            "HTTP/1.1 429 Slow\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n".into(),
+            recovered(),
+        ],
+        false,
+    )?;
+    assert_eq!(n, 4, "{result:?}");
+    let answer = result.map_err(|_| "no answer")?;
+    assert_eq!(answer.text(), "recovered");
+    assert_eq!(answer.tool_calls().count(), 0);
+    assert!(updates.iter().any(|s| s == "draft"));
+    assert_eq!(updates.iter().filter(|s| s.is_empty()).count(), 3);
+    Ok(())
+}
+#[test]
+fn retry_respects_server_delay_credentials_and_stop() -> TestResult {
+    for (status, expected) in [
+        ("401 Unauthorized", Failure::Auth),
+        ("429 Slow\r\nRetry-After: 120", Failure::RateLimit),
+        ("403 Denied", Failure::Auth),
+        ("400 Bad", Failure::Request),
+    ] {
+        let (result, n, _) = recover_stream(
+            vec![
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"),
+                recovered(),
+            ],
+            false,
+        )?;
+        assert_eq!(n, 1, "{status}");
+        assert_eq!(result.err(), Some(expected));
+    }
+    let (result, n, _) = recover_stream(
+        vec![
+            "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".into(),
+            recovered(),
+        ],
+        true,
+    )?;
+    assert_eq!(result.err(), Some(Failure::Cancelled));
+    assert_eq!(n, 1);
     Ok(())
 }

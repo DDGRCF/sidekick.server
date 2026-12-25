@@ -41,6 +41,7 @@ impl SingleSession {
             super::first_request(&mut inner, message);
             let preview = message_reply_preview(message, 180);
             if !preview.is_empty() {
+                inner.reply_seq = message.seq;
                 inner.last_reply_preview = preview;
             }
         }
@@ -195,7 +196,11 @@ impl SingleSession {
         let updated = replace_locked(&mut inner, index, current, now_ms).cloned()?;
         let preview = message_reply_preview(&updated, 180);
         if !preview.is_empty() {
+            inner.reply_seq = seq;
             inner.last_reply_preview = preview;
+        } else if inner.reply_seq == seq {
+            inner.reply_seq = 0;
+            inner.last_reply_preview.clear();
         }
         Some(updated)
     }

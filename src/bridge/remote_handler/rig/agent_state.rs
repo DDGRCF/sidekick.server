@@ -44,6 +44,8 @@ impl Transfers {
 #[derive(Default)]
 pub(super) struct AgentState {
     pub(super) outcome: Outcome,
+    pub(super) proofs: Vec<super::verifier::Proof>,
+    pub(super) dispatch: super::dispatch::Dispatch,
     pub(super) transfers: Transfers,
     pub(super) calls: Vec<RigCall>,
     pub(super) epoch: u64,

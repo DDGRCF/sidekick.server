@@ -388,6 +388,32 @@ impl Driver for PiDriver {
                 }
                 events
             }
+            "agent_end" if value["willRetry"] == true => {
+                // Pi 的一次采样结束，下一次仍归同一轮所有。
+                self.status = "正在等待模型重连…".into();
+                vec![
+                    DriverEvent::Running(true),
+                    DriverEvent::Draft(self.draft(true)),
+                ]
+            }
+            "auto_retry_start" => {
+                self.status = format!(
+                    "模型重连中（{}/{}）",
+                    value["attempt"].as_u64().unwrap_or_default(),
+                    value["maxAttempts"].as_u64().unwrap_or_default()
+                );
+                vec![
+                    DriverEvent::Running(true),
+                    DriverEvent::Draft(self.draft(true)),
+                ]
+            }
+            "auto_retry_end" if value["success"] == false => {
+                self.status.clear();
+                vec![
+                    DriverEvent::Draft(self.draft(false)),
+                    DriverEvent::Running(false),
+                ]
+            }
             "agent_end" => {
                 self.batch_echo.clear();
                 self.status.clear();
@@ -933,5 +959,33 @@ impl PiSession {
     /// 关闭会话与子进程。
     pub fn close(&self, reason: &str) {
         self.agent.close(reason);
+    }
+}
+
+#[test]
+fn pi_retry_gap_is_owned_until_final_end_or_cancellation() {
+    let mut driver = PiDriver::new();
+    for value in [
+        json!({"type":"agent_end","willRetry":true}),
+        json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3}),
+        json!({"type":"auto_retry_end","success":true}),
+    ] {
+        assert!(
+            !driver
+                .on_json(value, 1)
+                .iter()
+                .any(|ev| matches!(ev, DriverEvent::Running(false)))
+        );
+    }
+    for value in [
+        json!({"type":"agent_end","willRetry":false}),
+        json!({"type":"auto_retry_end","success":false}),
+    ] {
+        assert!(
+            driver
+                .on_json(value, 2)
+                .iter()
+                .any(|ev| matches!(ev, DriverEvent::Running(false)))
+        );
     }
 }

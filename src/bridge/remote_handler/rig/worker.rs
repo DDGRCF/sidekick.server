@@ -1,13 +1,8 @@
 //! 单个工作区的后台执行循环。调度模型与工具，持有本轮预算并管理原生会话。
 use super::{
-    Worker, active, batch, context, lock, mcp, model, native, retention, short, skills, stale,
-    tools,
+    Worker, active, batch, context, lock, mcp, model, native, retention, short, skills, tools,
 };
-use crate::{
-    bridge::rig_provider::{Failure, Prompt},
-    frames::{RigCall, SessionActivity},
-    local_rpc::LocalError,
-};
+use crate::bridge::rig_provider::{Failure, Prompt};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -57,16 +52,21 @@ struct Step {
     guidance: u8,
     policy: String,
     available: usize,
+    rework: bool,
 }
 
 impl Step {
     fn snapshot(room: &super::Room, solo: bool, remaining: usize) -> Self {
-        let policy = if room.state.denied {
+        let rework = matches!(
+            room.state.dispatch,
+            super::dispatch::Dispatch::Rework { .. }
+        ) && !room.state.denied;
+        let policy = if room.state.denied || (!room.state.dispatch.ready() && !rework) {
             "read".to_owned()
         } else {
             room.data.tool_policy.clone()
         };
-        let available = if solo || policy == "read" {
+        let available = if solo || policy == "read" || rework {
             0
         } else {
             remaining
@@ -76,6 +76,7 @@ impl Step {
             guidance: room.state.guidance,
             policy,
             available,
+            rework,
         }
     }
     fn current(&self, room: &super::Room) -> bool {
@@ -86,6 +87,11 @@ impl Step {
     fn offer(&self, input: &mut Value, reads: usize, skill: Option<(&str, &Value)>) {
         if let Some((key, value)) = skill {
             input[key] = value.clone();
+        }
+        if self.rework {
+            input["rework"] = json!(
+                "Delivery not accepted. Use list_agents and send_agent only to follow up the same member, or report the blocker."
+            );
         }
         input["tool_policy"] = json!(self.policy);
         if self.policy == "read" {
@@ -199,7 +205,8 @@ impl Worker {
             }
             let answer = response?;
             if answer.batch.is_empty() {
-                if answer.reply.trim().is_empty() || answer.tasks.len() > step.available {
+                if answer.reply.trim().is_empty() || (answer.task.is_some() && step.available == 0)
+                {
                     return Err(Failure::Invalid);
                 }
                 let view = scope.recall.as_ref().ok_or(Failure::Invalid)?;
@@ -228,6 +235,14 @@ impl Worker {
     }
 
     pub(super) fn run(self, solo: bool, selected: Option<serde_json::Value>) {
+        if !solo && lock(&self.room).data.tool_policy != "read" && !self.reconcile() {
+            let mut r = lock(&self.room);
+            r.reset_gate();
+            r.state.dispatch = super::dispatch::Dispatch::Blocked;
+            r.state.denied = true;
+            r.data.phase = "thinking".into();
+            r.line("tool_error", "previous delegation unresolved".into());
+        }
         let mut remaining = MAX_DELEGATES;
         let mut reads = batch::MAX_CALLS;
         // 仅本轮规划和汇总可用。正文不进入对话、推荐、记忆或重连快照。
@@ -260,8 +275,8 @@ impl Worker {
                     continue;
                 }
                 if r.state.stopped
-                    || answer.tasks.iter().any(|t| !r.data.tools.contains(&t.tool))
-                    || (!answer.tasks.is_empty() && Instant::now() >= deadline)
+                    || answer.task.iter().any(|t| !r.data.tools.contains(&t.tool))
+                    || (answer.task.is_some() && Instant::now() >= deadline)
                 {
                     drop(r);
                     return self.fail(Failure::Invalid);
@@ -269,112 +284,38 @@ impl Worker {
                 r.line("assistant", answer.reply);
                 r.propose(proposals);
                 r.state.epoch += 1;
-                if answer.tasks.is_empty() {
+                let Some(task) = answer.task else {
                     let status = r
                         .state
                         .outcome
                         .status(r.state.calls.iter().filter(|c| c.turn_id == r.data.turn_id));
+                    let verified = r.check_proofs(&self.cwd);
+                    let status = if !verified
+                        || matches!(r.state.dispatch, super::dispatch::Dispatch::Rework { .. })
+                        || (!r.state.dispatch.ready() && status == "done")
+                    {
+                        "failed"
+                    } else {
+                        status
+                    };
                     r.finish(status);
                     return;
-                }
-                let steps = answer
-                    .tasks
-                    .iter()
-                    .map(|t| format!("{} · {}", t.tool, short(&t.instruction)))
-                    .collect();
+                };
+                let steps = vec![format!("{} · {}", task.tool, short(&task.instruction))];
                 if r.checkpoint(steps).is_err() {
                     drop(r);
                     return self.fail(Failure::Invalid);
                 }
                 r.data.phase = "working".into();
-            }
-            remaining -= answer.tasks.len();
-            self.execute(answer.tasks, deadline);
-        }
-    }
-
-    fn execute(&self, tasks: Vec<model::Task>, deadline: Instant) {
-        for task in tasks {
-            if lock(&self.room).state.stopped {
-                return;
-            }
-            let mut c = RigCall {
-                tool: task.tool,
-                instruction: task.instruction,
-                status: "failed".into(),
-                ..Default::default()
-            };
-            if self.launch(&mut c).is_ok() {
-                c.status = "starting".into();
-            }
-            let mut r = lock(&self.room);
-            c.turn_id = r.data.turn_id.clone();
-            r.state.record(c);
-        }
-        loop {
-            {
-                let mut r = lock(&self.room);
-                if r.state.stopped {
-                    return;
+                remaining -= 1;
+                let current = r.state.epoch;
+                drop(r);
+                let ticket = self.delegate(task, current, guidance);
+                if let Some(ticket) = ticket {
+                    self.wait_for_agent(ticket, deadline);
                 }
-                let turn = r.data.turn_id.clone();
-                for call in r
-                    .state
-                    .calls
-                    .iter_mut()
-                    .filter(|c| c.turn_id == turn && active(c))
-                {
-                    self.observe(call);
-                    if Instant::now() >= deadline && active(call) {
-                        call.status = "timeout".into();
-                    }
-                }
-                if !r.state.calls.iter().any(active) {
-                    r.data.phase = "summarizing".into();
-                    break;
-                }
+                lock(&self.room).data.phase = "summarizing".into();
             }
-            std::thread::sleep(Duration::from_millis(550));
         }
-    }
-    fn launch(&self, c: &mut RigCall) -> Result<(), LocalError> {
-        let instance = crate::bridge::service::random_instance_hex();
-        let session = self
-            .backend
-            .start_session(&c.tool, &self.cwd, "", &instance)?;
-        c.session_id = session.id;
-        c.conversation_id = session.conversation.map(|v| v.id).unwrap_or_default();
-        if c.conversation_id.is_empty() {
-            let _ = self.backend.stop_session(&c.session_id);
-            return Err(stale());
-        }
-        self.backend
-            .send_prompt_to(&c.session_id, &c.conversation_id, &c.instruction)
-    }
-    pub(super) fn observe(&self, c: &mut RigCall) {
-        let Some(s) = self
-            .backend
-            .rpc_session(&c.session_id)
-            .filter(|s| s.is_live() && s.conversation_id() == c.conversation_id)
-        else {
-            c.status = "closed".into();
-            return;
-        };
-        let p = s.proto_session();
-        c.status = match p.activity {
-            SessionActivity::WaitingInput => "question",
-            SessionActivity::WaitingApproval => "approval",
-            SessionActivity::Working => "working",
-            SessionActivity::Error => "failed",
-            SessionActivity::Idle if !p.last_reply_preview.is_empty() => "done",
-            SessionActivity::Idle if c.status == "working" => "finished",
-            _ => "starting",
-        }
-        .into();
-        c.preview = if c.status == "done" {
-            short(&p.last_reply_preview)
-        } else {
-            String::new()
-        };
     }
 }

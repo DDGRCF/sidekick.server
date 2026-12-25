@@ -1,5 +1,6 @@
 //! 通过隔离的假模型和内存会话核对委派、重连、转出与召回。
 mod batches;
+mod delivery;
 pub(super) mod fixture;
 mod sdk;
 use super::*;
@@ -120,10 +121,10 @@ impl SessionBackend for Fake {
     }
     fn send_prompt_to(&self, id: &str, conv: &str, text: &str) -> Result<(), LocalError> {
         assert_eq!((id, conv), ("sid-pi", "conv-pi"));
-        if text == "follow" {
+        if text == "follow" || self.session.messages_page(0, 0, 1).2 > 0 {
             self.session.append_message(
                 Role::Assistant,
-                "fresh",
+                &format!("fresh-{}", self.sends.load(Ordering::Relaxed)),
                 "",
                 vec![Part::Text(TextPart {
                     text: "fresh reply".into(),
@@ -812,7 +813,7 @@ fn parallel_reads_keep_order_and_never_mutate() -> Result<(), Box<dyn std::error
             },
         ],
     };
-    let output = worker.step(&mut catalog, 0, &query, "edit")?;
+    let output = worker.step(&mut catalog, 0, &query, "edit", "test")?;
     assert_eq!(output[0]["matches"][0]["path"], "skills/example/SKILL.md");
     assert_eq!(output[1]["text"], "synthetic skill");
     assert!(output[2]["error"].is_string());
@@ -900,6 +901,7 @@ fn follow_up_requires_live_approval_and_new_evidence() -> Result<(), Box<dyn std
                     text: "follow".into(),
                 },
                 "review",
+                "test",
             )
         });
         let mut req = RigRequest {
@@ -1154,6 +1156,7 @@ fn recall_tool_matches_documented_io() -> Result<(), Box<dyn std::error::Error>>
                 epoch,
                 &serde_json::from_value(request)?,
                 "read",
+                "test",
             )?)
         };
     for (text, experience) in [
@@ -1712,5 +1715,145 @@ fn model_import_requires_confirmation_and_persists_by_workspace()
     req.action = "state".into();
     let after = Manager::default().handle(&backend, req)?;
     assert!(after.model_id.is_empty() && catalog(&after)?.models.is_empty());
+    Ok(())
+}
+
+#[test]
+fn dispatch_waits_for_current_final_reply_and_blocks_overlap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let worker = Worker {
+        model_id: String::new(),
+        cwd: "test".into(),
+        backend: fake.clone(),
+        room: Manager::default().room("test", &fake.root, fake.as_ref())?,
+    };
+    let task = || model::Task {
+        request: "dispatch-test".into(),
+        artifact: String::new(),
+        tool: "pi".into(),
+        instruction: "inspect".into(),
+    };
+    let ticket = worker.delegate(task(), 0, 0).ok_or("first dispatch")?;
+    let mut call = lock(&worker.room).state.calls[0].clone();
+    let message = |text: &str| Message {
+        role: Role::Assistant,
+        parts: vec![Part::Text(TextPart { text: text.into() })],
+        ..Default::default()
+    };
+    fake.session.apply_message(message("progress"), 2, false);
+    worker.observe(&mut call, 0, 0);
+    assert_eq!(call.status, "starting");
+    fake.session.set_running(true, 3);
+    fake.session.apply_runtime_message(message("delivered"), 4);
+    worker.observe(&mut call, 0, 0);
+    assert_eq!(call.status, "working");
+    assert!(worker.delegate(task(), 0, 0).is_none());
+    assert!(
+        worker
+            .dispatch(&mut lock(&worker.room), 0, "other", String::new())
+            .is_err()
+    );
+    assert_eq!(fake.sends.load(Ordering::Relaxed), 1);
+    fake.session.set_running(false, 5);
+    let result = worker
+        .wait_for_agent(ticket, Instant::now() + Duration::from_secs(1))
+        .ok_or("missing receipt")?;
+    assert_eq!(
+        (result.status.as_str(), result.preview.as_str()),
+        ("done", "delivered")
+    );
+    assert!(lock(&worker.room).state.dispatch.ready());
+    call.status = "starting".into();
+    worker.observe(&mut call, fake.session.latest_seq(), 1);
+    assert_eq!(
+        call.status, "starting",
+        "previous answer cannot release next dispatch"
+    );
+    Ok(())
+}
+
+#[test]
+fn dispatch_timeout_blocks_replacement_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let worker = Worker {
+        model_id: String::new(),
+        cwd: "test".into(),
+        backend: fake.clone(),
+        room: Manager::default().room("test", &fake.root, fake.as_ref())?,
+    };
+    let ticket = worker
+        .delegate(
+            model::Task {
+                request: "dispatch-test".into(),
+                artifact: String::new(),
+                tool: "pi".into(),
+                instruction: "inspect".into(),
+            },
+            0,
+            0,
+        )
+        .ok_or("first dispatch")?;
+    let result = worker
+        .wait_for_agent(ticket, Instant::now())
+        .ok_or("timeout")?;
+    assert_eq!(result.status, "timeout");
+    let mut r = lock(&worker.room);
+    assert!(!r.state.dispatch.ready());
+    assert!(worker.dispatch(&mut r, 0, "other", String::new()).is_err());
+    assert_eq!(fake.sends.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn partial_delivery_cannot_release_the_next_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let fake = setup()?;
+    let worker = Worker {
+        model_id: String::new(),
+        cwd: "test".into(),
+        backend: fake.clone(),
+        room: Manager::default().room("test", &fake.root, fake.as_ref())?,
+    };
+    let task = || model::Task {
+        request: "dispatch-test".into(),
+        artifact: String::new(),
+        tool: "pi".into(),
+        instruction: "inspect".into(),
+    };
+    let ticket = worker.delegate(task(), 0, 0).ok_or("dispatch")?;
+    fake.session.append_message(
+        Role::Assistant,
+        "half",
+        "",
+        vec![Part::Text(TextPart {
+            text: "only half complete".into(),
+        })],
+        4,
+    );
+    let result = worker
+        .wait_for_agent(ticket, Instant::now() + Duration::from_secs(5))
+        .ok_or("receipt")?;
+    assert_ne!(result.status, "done");
+    assert!(worker.delegate(task(), 0, 0).is_none());
+    assert_eq!(fake.sends.load(Ordering::Relaxed), 1);
+    let mut r = lock(&worker.room);
+    let prior = r.ledger.last().ok_or("missing receipt")?.id.clone();
+    assert!(
+        !r.ledger
+            .permits(&r.data.turn_id, "wrong-agent", Some(&RigCall::default()))
+    );
+    r.state.calls[0].instruction = "follow".into();
+    let retry = worker.dispatch(&mut r, 0, "correction", String::new())?;
+    drop(r);
+    let result = worker
+        .wait_for_agent(retry, Instant::now() + Duration::from_secs(5))
+        .ok_or("retry receipt")?;
+    assert_eq!(result.status, "done");
+    let r = lock(&worker.room);
+    assert_eq!(
+        r.ledger.last().ok_or("retry")?.retry_of.as_ref(),
+        Some(&prior)
+    );
+    assert!(r.ledger.permits(&r.data.turn_id, "next", None));
     Ok(())
 }

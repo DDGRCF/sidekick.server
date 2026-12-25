@@ -187,6 +187,12 @@ pub(super) fn definitions(input: &Value) -> Option<Vec<ToolDefinition>> {
             .as_array()
             .is_some_and(|s| !s.is_empty());
         for tool in Tool::ALL {
+            if input.get("rework").is_some()
+                && !tool.access().allowed("read")
+                && *tool != Tool::SendAgent
+            {
+                continue;
+            }
             if !tool.access().allowed(policy) {
                 continue;
             }
@@ -212,14 +218,14 @@ pub(super) fn definitions(input: &Value) -> Option<Vec<ToolDefinition>> {
         && let Some(names) = input["tools"].as_array().filter(|a| !a.is_empty())
     {
         let item = object(
-            json!({"tool":{"type":"string","enum":names},"instruction":text}),
+            json!({"tool":{"type":"string","enum":names},"instruction":text,"artifact":{"type":"string","description":"For a file delivery give its workspace-relative text file path for independent verification. Omit for an answer."}}),
             &["tool", "instruction"],
         );
         add(
             "delegate",
-            "Start independent sessions for the requested tasks. Give a brief user-facing introduction in reply.",
-            json!({"reply":text,"tasks":{"type":"array","items":item,"minItems":1,"maxItems":left.min(3)}}),
-            &["reply", "tasks"],
+            "Delegate one step to one agent. State concrete acceptance criteria in instruction and identify the artifact for file work. Wait for its result and verify it before choosing the next step. Follow up with the same agent for unfinished work. Explain the step in reply.",
+            json!({"reply":text,"task":item}),
+            &["reply", "task"],
         )?;
     }
     if input.get("tasks_left").is_some() {

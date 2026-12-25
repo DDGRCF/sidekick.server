@@ -149,6 +149,7 @@ impl Worker {
         catalog: &mut Catalog,
         index: usize,
         text: &str,
+        request: &str,
     ) -> Result<Value> {
         let c = catalog
             .target(self, epoch, index)
@@ -156,89 +157,36 @@ impl Worker {
         if text.trim().is_empty() || text.len() > 4096 {
             return Err("invalid prompt");
         }
+        {
+            let r = lock(&self.room);
+            if !r.ledger.permits(&r.data.turn_id, request, Some(&c)) {
+                return Err("unverified dependency or duplicate request");
+            }
+        }
         self.approve(epoch, format!("{} · {}\n\n{text}", c.tool, c.session_id))?;
         let mut r = lock(&self.room);
         if r.state.epoch != epoch || r.state.stopped {
             return Err(CANCELLED);
         }
-        let call = r
+        let slot = r
             .state
             .calls
-            .iter_mut()
-            .find(|v| **v == c)
+            .iter()
+            .position(|v| *v == c)
             .ok_or(CANCELLED)?;
-        let handle = self.backend.rpc_session(&c.session_id).ok_or(CANCELLED)?;
-        if !handle.is_live()
-            || handle.conversation_id() != c.conversation_id
-            || handle.proto_session().activity != crate::frames::SessionActivity::Idle
-        {
-            return Err("agent busy");
-        }
-        let (_, _, prior) = self
-            .backend
-            .get_messages_page(&c.tool, &c.conversation_id, 0, 0, 1)
-            .map_err(|_| "cannot verify agent history")?;
-        self.backend
-            .send_prompt_to(&c.session_id, &c.conversation_id, text)
+        r.state.calls[slot].instruction = text.into();
+        let ticket = self
+            .dispatch(&mut r, slot, request, String::new())
             .map_err(|_| "send failed")?;
-        call.status = "starting".into();
-        call.preview.clear();
-        call.instruction = text.into();
         drop(r);
-        let until = Instant::now() + Duration::from_secs(300);
-        loop {
-            std::thread::sleep(Duration::from_millis(550));
-            let mut r = lock(&self.room);
-            let valid = r.state.epoch == epoch && !r.state.stopped;
-            let call = r
-                .state
-                .calls
-                .iter_mut()
-                .find(|v| {
-                    v.session_id == c.session_id
-                        && v.conversation_id == c.conversation_id
-                        && super::active(v)
-                })
-                .ok_or(CANCELLED)?;
-            if !valid || Instant::now() >= until {
-                call.status = "timeout".into();
-                return Err("no longer waiting for agent");
-            }
-            let previous = call.status.clone();
-            self.observe(call);
-            if call.status == "done" {
-                // 空闲状态可能早于新一轮的工作事件，不能把上一次预览当作本次答复。
-                let fresh = self
-                    .backend
-                    .get_messages_page(&c.tool, &c.conversation_id, 0, 0, 8)
-                    .ok()
-                    .and_then(|(page, _, _)| {
-                        page.into_iter().rev().find(|m| {
-                            m.seq > prior
-                                && m.conversation_id == c.conversation_id
-                                && m.role == crate::frames::Role::Assistant
-                        })
-                    });
-                if let Some(message) = fresh {
-                    call.preview = super::tools::text(&message, 0, 512)["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                } else {
-                    call.preview.clear();
-                    call.status = if previous == "starting" {
-                        "starting"
-                    } else {
-                        "finished"
-                    }
-                    .into();
-                }
-            }
-            if !super::active(call) {
-                catalog.refresh(index, call);
-                return Ok(json!({"status":call.status,"reply":call.preview}));
-            }
+        let call = self
+            .wait_for_agent(ticket, Instant::now() + Duration::from_secs(300))
+            .ok_or(CANCELLED)?;
+        if lock(&self.room).state.epoch != epoch {
+            return Err(CANCELLED);
         }
+        catalog.refresh(index, &call);
+        Ok(json!({"status":call.status,"reply":call.preview}))
     }
 
     pub(super) fn step(
@@ -247,6 +195,7 @@ impl Worker {
         epoch: u64,
         q: &Query,
         policy: &str,
+        request: &str,
     ) -> Result<Value> {
         if !q.tool().access().allowed(policy) {
             return Err(DENIED);
@@ -288,7 +237,9 @@ impl Worker {
                 change.apply(root)
             }
             Query::McpList { server } | Query::McpCall { server, .. } => self.mcp(epoch, server, q),
-            Query::SendAgent { agent, text } => self.follow_up(epoch, catalog, *agent, text),
+            Query::SendAgent { agent, text } => {
+                self.follow_up(epoch, catalog, *agent, text, request)
+            }
             Query::Shell { .. } | Query::GitStatus {} | Query::GitDiff { .. } => {
                 self.command(epoch, q)
             }

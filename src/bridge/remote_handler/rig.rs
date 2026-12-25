@@ -4,8 +4,10 @@ mod agent_state;
 mod batch;
 mod command;
 mod context;
+mod dispatch;
 mod hindsight;
 mod imports;
+mod ledger;
 mod mcp;
 mod memory;
 mod model;
@@ -15,6 +17,7 @@ mod retention;
 mod runtime;
 pub(super) mod tasks;
 mod tools;
+mod verifier;
 mod worker;
 mod workspace;
 use super::lock;
@@ -36,6 +39,7 @@ pub(super) struct Manager {
 }
 
 struct Room {
+    ledger: ledger::Ledger,
     imports: imports::Imports,
     book: tasks::Book,
     data: RigResponse,
@@ -272,6 +276,7 @@ impl Manager {
             .collect();
         let room = Arc::new(Mutex::new(Room {
             imports,
+            ledger: ledger::Ledger::load(&file)?,
             book: tasks::Book::load(&file, self.feed.clone())?,
             file,
             bank,
@@ -459,7 +464,9 @@ impl Manager {
                     return Err(LocalError::invalid("invalid Rig prompt"));
                 }
                 if origin.is_none()
-                    && (r.state.seen.contains(&req.turn_id) || r.book.seen(&req.turn_id))
+                    && (r.state.seen.contains(&req.turn_id)
+                        || r.book.seen(&req.turn_id)
+                        || r.ledger.seen(&req.turn_id))
                 {
                     return Ok(r.snapshot());
                 }
@@ -474,7 +481,9 @@ impl Manager {
                     let page = skills::page(&req.cwd, backend.rig_skill_home(), &req.skill, 0);
                     r = lock(&room);
                     if origin.is_none()
-                        && (r.state.seen.contains(&req.turn_id) || r.book.seen(&req.turn_id))
+                        && (r.state.seen.contains(&req.turn_id)
+                            || r.book.seen(&req.turn_id)
+                            || r.ledger.seen(&req.turn_id))
                     {
                         return Ok(r.snapshot());
                     }
@@ -517,6 +526,8 @@ impl Manager {
                 }
                 r.state.stopped = false;
                 r.state.denied = false;
+                r.state.dispatch = Default::default();
+                r.state.proofs.clear();
                 r.state.guidance = 0;
                 r.state.outcome = Default::default();
                 r.reset_gate();

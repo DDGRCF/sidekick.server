@@ -210,7 +210,7 @@ fn mixed_terminal_decisions_and_new_guidance_do_not_launch_effects() -> TestResu
             fixture::tool(
                 "1",
                 "delegate",
-                json!({"reply":"go","tasks":[{"tool":"pi","instruction":"work"}]}),
+                json!({"reply":"go","task":{"tool":"pi","instruction":"work"}}),
             )
             .ok_or("missing delegate")?,
             read("2", "a")?,

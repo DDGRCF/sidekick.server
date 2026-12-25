@@ -68,6 +68,14 @@ pub(in crate::bridge::remote_handler::rig) fn send(
 
 fn simulated(body: &crate::bridge::rig_provider::Prompt) -> Option<CompletionResponse> {
     let input = &body.input;
+    if input["operation"] == "verify_delivery" {
+        assert!(body.tools.is_empty() && body.history.is_empty());
+        return Some(text(match input["reply"].as_str()? {
+            "fresh reply" | "delivered" => "ACCEPT",
+            "only half complete" => "REWORK",
+            _ => "BLOCKED",
+        }));
+    }
     let history = &body.history;
     let data = json!([
         input,
@@ -87,7 +95,7 @@ fn simulated(body: &crate::bridge::rig_provider::Prompt) -> Option<CompletionRes
     let object = |value: Value| text(&value.to_string());
     let call = |name: &str, args: Value| {
         Some(response(vec![tool(
-            &format!("test-{}", history.len()),
+            &format!("test-{}-{}", input["tasks_left"], history.len()),
             name,
             args,
         )?]))
@@ -95,7 +103,7 @@ fn simulated(body: &crate::bridge::rig_provider::Prompt) -> Option<CompletionRes
     if input.is_string() {
         assert!(body.tools.is_empty());
         if data.contains("bad-summary") {
-            return object(json!({"tasks":[{"tool":"pi","instruction":"inspect"}]}));
+            return object(json!({"task":{"tool":"pi","instruction":"inspect"}}));
         }
         return text(if data.contains("prior-note") {
             "## Goal\nupdated note"
@@ -185,7 +193,7 @@ fn simulated(body: &crate::bridge::rig_provider::Prompt) -> Option<CompletionRes
     let delegate = |reply: &str| {
         call(
             "delegate",
-            json!({"reply":reply,"tasks":[{"tool":"pi","instruction":"inspect"}]}),
+            json!({"reply":reply,"task":{"tool":"pi","instruction":"inspect"}}),
         )
     };
     if operation == "reflect" {

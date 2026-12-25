@@ -1,6 +1,7 @@
 //! Rig 官方模型。只从 Bridge 的受信任配置选择服务商，手机和模型均不能改地址或凭据。
 mod catalog;
 mod http;
+mod retry;
 #[cfg(test)]
 pub(super) mod tests;
 use futures_util::StreamExt;
@@ -179,7 +180,11 @@ impl Provider {
         })
     }
 
-    async fn stream(&self, body: &Prompt, update: &mut impl FnMut(&str)) -> Reply {
+    async fn stream(
+        &self,
+        body: &Prompt,
+        update: &mut impl FnMut(&str),
+    ) -> Result<CompletionResponse, retry::AttemptError> {
         let client = DynHttpClient::new(http::Transport(self.origin.clone()));
         let model = self
             .config
@@ -196,7 +201,7 @@ impl Provider {
             match item? {
                 Item::Event(StreamEvent::Text { text: delta, .. }) => {
                     if text.len() + delta.len() > 8192 {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     }
                     text.push_str(&delta);
                     update(&text);
@@ -206,7 +211,7 @@ impl Provider {
                         .checked_add(json.len())
                         .ok_or(Failure::Invalid)?;
                     if argument_bytes > 64 * 1024 {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     }
                 }
                 _ => {}
@@ -216,14 +221,14 @@ impl Provider {
         match response.stop() {
             StopReason::Stop | StopReason::ToolUse => Ok(response),
             StopReason::Length if response.tool_calls().next().is_some() => Ok(response),
-            StopReason::Aborted(_) => Err(Failure::Cancelled),
+            StopReason::Aborted(_) => Err(Failure::Cancelled.into()),
             StopReason::Error(_)
                 if response.finish_reason()
                     == Some(rig_core::completion::FinishReason::ContentFilter) =>
             {
-                Err(Failure::Refused)
+                Err(Failure::Refused.into())
             }
-            _ => Err(Failure::Invalid),
+            _ => Err(Failure::Invalid.into()),
         }
     }
 
@@ -233,6 +238,17 @@ impl Provider {
         timeout: Duration,
         cancelled: &impl Fn() -> bool,
         update: &mut impl FnMut(&str),
+    ) -> Reply {
+        self.run_policy(body, timeout, cancelled, update, retry::DEFAULT)
+    }
+
+    fn run_policy(
+        &self,
+        body: &Prompt,
+        timeout: Duration,
+        cancelled: &impl Fn() -> bool,
+        update: &mut impl FnMut(&str),
+        policy: retry::Policy,
     ) -> Reply {
         if cancelled() {
             return Err(Failure::Cancelled);
@@ -248,9 +264,10 @@ impl Provider {
             .build()
             .map_err(|_| Failure::Unavailable)?;
         rt.block_on(async {
-            let future = self.stream(body, update);
+            let deadline=tokio::time::Instant::now()+timeout;
+            let future=self.sample(body,policy,deadline,cancelled,update);
             tokio::pin!(future);
-            let limit = tokio::time::sleep(timeout);
+            let limit = tokio::time::sleep_until(deadline);
             tokio::pin!(limit);
             loop {
                 tokio::select! {

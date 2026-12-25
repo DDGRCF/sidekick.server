@@ -6,6 +6,8 @@ use super::{
 
 /// RPC 会话的只读句柄（watch/锚点/列表用）；发送动作走后端接口。
 pub trait RpcSessionHandle: Send + Sync {
+    /// 原子读取绑定会话的运行状态和回复序号，关闭或换绑时返回空。
+    fn agent_progress(&self, conversation: &str) -> Option<crate::session::AgentProgress>;
     /// 会话 proto 视图。
     fn proto_session(&self) -> Session;
     /// 当前 conversation id。
@@ -42,6 +44,9 @@ impl SessionRpcHandle {
 }
 
 impl RpcSessionHandle for SessionRpcHandle {
+    fn agent_progress(&self, conversation: &str) -> Option<crate::session::AgentProgress> {
+        self.session.agent_progress(conversation)
+    }
     fn proto_session(&self) -> Session {
         self.session.proto_session()
     }

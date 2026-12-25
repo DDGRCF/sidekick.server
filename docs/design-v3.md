@@ -2,6 +2,12 @@
 
 ## Rig 的委派与移交
 
+当前实现与待补齐的验收边界见 [Rig 委派与验收](rig-delegation.md)。
+
+一次 delegate 只接受单个 task。每轮最多三个新会话，每次都由 Worker 接收上一步的回执后重新决定。send_agent 同样必须单独提交。独立本地读取仍可并行。参考 [Hermes 的委派指南](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/guides/delegation-patterns.md)，本地对共享工作目录采用串行委派，不让模型预先启动多名成员。
+
+dispatch.rs 将派工状态绑定到当前轮次。Ready 可以接单，Starting 在启动进程前占用名额，启动后复核停止、归属和追加指令。Waiting 只跟踪当前成员。新派工与跟进都在发送前记录消息尾序号，等待时从同一个会话锁内取活动状态、消息尾序号和可用回复序号。会话仍匹配、已空闲且最新消息是发送后的新回复时，进入独立验收。通过后才重新开放派工。需要返工时仅可跟进原成员。失败、转出、中断、超时或运行结束却没有回执时进入 Blocked，本轮只能只读收尾。超时不保证原生进程已结束。验收用同一模型的单独请求，原工作线程持有放行权。
+
 ### Rig 原生模型与工具调用
 
 Bridge 从 DOCKLET_RIG_MODEL 与 DOCKLET_RIG_API_KEY_FILE 读取服务商、模型编号和独立的密钥文件。显式配置使用 Rig 注册表中支持 API 密钥且基地址为 HTTPS 的服务商预设。rig_provider 模块使用 rig-core 的注册表、原生请求编码和流式解码，HTTPS 传输由工作站的 /usr/bin/curl 提供。模型请求与流式响应正文各限 2 MiB，响应头限 16 KiB，工具参数增量合计限 64 KiB。密钥文件必须是绝对路径指向的私有普通文件，最多 4096 字节。推理全部经过 Rig。
@@ -16,9 +22,9 @@ rig.rs 处理手机请求和工作区状态，worker.rs 持有单轮预算并管
 
 registry.rs 的 tools! 声明同时生成 Query、Tool、模型名称和工具定义。Access 决定可用权限、并行读取资格和副作用标记。parallel 的子工具名称与字段从本地读取工具中提取。执行前再次按同一分类复核权限，runtime.rs 对 Query 穷尽匹配。delegate、propose_memory 是单独的结束决策，不进入通用执行分支。
 
-服务商错误通过 RigResponse.notice 传递。HTTP 401 和 403 对应 model_auth，408 和 504 对应 model_timeout，429 对应 model_rate_limit，其余 4xx 对应 model_request，其他 5xx 对应 model_unavailable。配置、网络、拒绝和无效回复分别使用 model_config、model_network、model_refused 和 inference_failed。HTTP 失败只保留状态码，不传递响应头或正文。连接故障不会触发格式纠错或重放动作。
+服务商错误通过 RigResponse.notice 传递。HTTP 401 和 403 对应 model_auth，408 和 504 对应 model_timeout，429 对应 model_rate_limit，其余 4xx 对应 model_request，其他 5xx 对应 model_unavailable。配置、网络、拒绝和无效回复分别使用 model_config、model_network、model_refused 和 inference_failed。HTTP 失败只在本地保留状态码与 Retry-After、Retry-After-Ms，不向手机传递响应头或正文。连接故障不会触发格式纠错或重放动作。
 
-首次连接采用 [Undici 默认的 10 秒连接时限](https://github.com/nodejs/undici/blob/main/lib/core/connect.js)。curl 未收到任何响应字节，退出码为 6、7、28 或 35，且 [size_request 和 size_upload](https://curl.se/docs/manpage.html#-w) 都为零时，才允许在同一推理期限内重连一次。第二次使用原来的 90 秒上限，外层截止时间和取消仍优先。只在出错时检查最多四字节的计数，不保留 curl 输出。计数异常、证书校验失败、已发送或收到数据均不会触发重连。
+Rig 0.47.2 的 ProviderError::is_retryable 判断能否重试，报告中的 retry_after 提供服务端等待下限。参照 Pi 的 settings-defaults 与 agent-session，每次模型采样最多重试三次，基础间隔为 2、4、8 秒。采用 [Codex 客户端的退避方式](https://github.com/openai/codex/blob/e5704dc1557174665ce8721e68004e06707ae34c/codex-rs/codex-client/src/retry.rs#L43-L52) 加入上下 10% 的抖动，并按 [Responses 重试策略](https://github.com/openai/codex/blob/e5704dc1557174665ce8721e68004e06707ae34c/codex-rs/core/src/responses_retry.rs) 将等待限制在剩余时限内。每次 curl 建连上限 10 秒。采样层复用原模型和 Prompt，不会重复调用执行器。取消和超时覆盖请求及等待过程。日志只记录退出码、分类、次数和等待毫秒数。Pi 驱动保留 agent_end 的 willRetry 状态，auto_retry_start 期间仍忙，auto_retry_end 成功等待最终 agent_end，失败释放。
 
 工具列表按只读、逐次确认、自动编辑、独立回答和剩余预算筛选。参考 [Pi 1.10.0 的 agent-loop.ts](https://github.com/earendil-works/pi/blob/v1.10.0/packages/agent/src/agent-loop.ts#L496-L656) 实现批次处理。Bridge 直接用 rig-core 0.47.2 的 ToolName 和 ToolDefinition 构建工具目录，每条模型消息中的请求逐项经过官方 tool::validate::validate 和 Rust 类型解码，错误项返回带原编号的失败回执。正常项继续执行。输出截断时整批不执行，可配对的调用全部标记失败。无法配对、编号重复或超过整轮上限的批次在执行前拒绝，格式纠错最多再请求两次，沿用原截止时间。
 
