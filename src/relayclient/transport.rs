@@ -110,26 +110,9 @@ impl RelayClient {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let (shutdown, stop_tasks) = std::sync::mpsc::sync_channel::<()>(1);
-        let handler = self.handler.clone();
-        let scheduler = std::thread::Builder::new()
-            .name("rig-clock".into())
-            .spawn(move || {
-                handler.schedule_rig(true);
-                while matches!(
-                    stop_tasks.recv_timeout(Duration::from_secs(5)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    handler.schedule_rig(false);
-                }
-            })?;
         rt.block_on(async {
             tokio::select! {_=stop=>{},_=self.reconnect()=>{}}
         });
-        drop(shutdown);
-        scheduler
-            .join()
-            .map_err(|_| io::Error::other("Rig scheduler stopped"))?;
         Ok(())
     }
 
@@ -219,7 +202,6 @@ impl RelayClient {
             // 有积压时让出执行权，允许读侧接收控制帧，不为每批插入固定睡眠。
             tokio::select! {
                 _=dispatcher.ready.notified()=>{},
-                _=self.handler.rig_changed()=>{},
                 _=tokio::task::yield_now(),if backlog=>{},
                 _=sleep_until(next.into())=>{},
                 message=read(&mut ws)=>{

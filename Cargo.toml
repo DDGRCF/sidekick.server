@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/hindsight"]
+members = ["."]
 resolver = "3"
 
 [workspace.dependencies]
@@ -22,10 +22,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-docklet-hindsight = { path = "crates/hindsight" }
-rig-core = { version = "=0.47.2", default-features = false }
-rig-memory = { version = "=0.47.2", default-features = false }
-jiff = { version = "=0.2.38", default-features = false, features = ["std", "tzdb-zoneinfo"] }
 tokio = { version = "=1.54.2", default-features = false, features = ["rt", "net", "time", "sync", "macros", "process", "io-util"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "ws"] }
 httparse = "=1.10.1"
@@ -82,31 +78,12 @@ debug = 0
 incremental = false
 codegen-units = 1
 
-# Split the large core crate to bound LLVM memory within the one-job build.
-[profile.dev.package.rig-core]
-codegen-units = 64
-
 # 只裁剪发布程序的符号表，保留开发构建的诊断信息。
 [profile.release.package.sidekick-core]
 strip = "symbols"
 
-[profile.release.package.rig-core]
-codegen-units = 64
-opt-level = 1
-
 [profile.dev.package.sidekick-core]
 codegen-units = 16
-
-# 单核 CPU 上按发布优化矩阵内核，使调试回放也可使用完整 BGE。
-[profile.dev.package.docklet-hindsight]
-opt-level = 2
-codegen-units = 8
-[profile.dev.package.matrixmultiply]
-opt-level = 3
-[profile.dev.package.ndarray]
-opt-level = 3
-[profile.dev.package.libm]
-opt-level = 3
 
 [profile.release]
 debug = 0

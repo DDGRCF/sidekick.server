@@ -18,7 +18,6 @@ const MAX_REMOTE_SUBSCRIPTIONS: usize = 32;
 mod connection;
 mod dispatch;
 mod preview;
-mod rig;
 mod subscription;
 pub use connection::RemoteConnection;
 pub use dispatch::Dispatcher;
@@ -28,7 +27,6 @@ use subscription::{RemoteReceive, RemoteSubscription};
 /// 同步处理请求帧的分发器。
 pub struct RemoteHandler {
     backend: Arc<dyn LocalBackend>,
-    rig: rig::Manager,
     preview_busy: Arc<std::sync::atomic::AtomicBool>,
     agent_name: String,
     next_event_id: AtomicU64,
@@ -41,7 +39,6 @@ impl RemoteHandler {
     /// 创建远端帧分发器。
     pub fn new(agent_name: impl Into<String>, backend: Arc<dyn LocalBackend>) -> Self {
         Self {
-            rig: rig::Manager::new(backend.as_ref()),
             backend,
             preview_busy: Arc::default(),
             agent_name: agent_name.into(),
@@ -50,14 +47,6 @@ impl RemoteHandler {
             subscription_count: Arc::new(AtomicUsize::new(0)),
             dispatcher: OnceLock::new(),
         }
-    }
-
-    // 调度器由 RelayClient 的运行期持有。掉线时继续推进，退出时停止取新任务。
-    pub(crate) fn schedule_rig(&self, restore: bool) {
-        self.rig.tick(&self.backend, rig::tasks::now(), restore);
-    }
-    pub(crate) async fn rig_changed(&self) {
-        self.rig.feed.wake.notified().await;
     }
 
     /// 返回共享的慢请求分发器，首次调用时创建固定 worker 池。
@@ -288,11 +277,9 @@ impl RemoteHandler {
                     )
                 }))
             }
-            FrameBody::Rig(request) => {
-                Some(self.rig.handle(&self.backend, request).map(|response| {
-                    reply_frame(reply_to, self.next_event_id(), FrameBody::RigResp(response))
-                }))
-            }
+            FrameBody::Rig(_) => Some(Err(crate::local_rpc::LocalError::unsupported(
+                "rig feature has been removed",
+            ))),
             FrameBody::BtwQuery(request) => {
                 Some(self.backend.btw_query(&request).map(|response| {
                     reply_frame(

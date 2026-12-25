@@ -145,7 +145,6 @@ impl ManagedAgent {
 
 /// 本地 Bridge Service 的首个可运行切片。
 pub struct BridgeService {
-    home: String,
     config: BridgeConfig,
     history: Registry,
     quotas: crate::runtime::quota_providers::ProviderQuotas,
@@ -188,7 +187,6 @@ impl BridgeService {
         let media = crate::bridge::media::MediaStore::new(&home);
         let workspace_list = config.workspaces.clone();
         Ok(Self {
-            home,
             state_dir: state_dir.clone(),
             mux: Tmux::new(&config.tmux_socket, Arc::new(ProcessRunner::default())),
             config,
@@ -344,18 +342,6 @@ impl BridgeService {
 }
 
 impl SessionBackend for BridgeService {
-    fn rig_skill_home(&self) -> &str {
-        &self.home
-    }
-
-    fn rig_models(&self) -> Option<Vec<crate::frames::ModelOption>> {
-        Some(super::rig_provider::options())
-    }
-
-    fn rig_dir(&self) -> Option<PathBuf> {
-        super::rig_provider::configured().then(|| self.state_dir.join("rig"))
-    }
-
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
         let quotas = self.quota_snapshots(false);
         let workspaces =
@@ -384,9 +370,6 @@ impl SessionBackend for BridgeService {
             "agent_maintenance".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
         ];
-        if self.rig_dir().is_some() {
-            capabilities.push("rig_v1".into());
-        }
         if self.editor_available() {
             capabilities.push("open_in_nvim".to_owned());
         }
@@ -407,13 +390,7 @@ impl SessionBackend for BridgeService {
         }
     }
     fn status_fields(&self) -> Vec<(String, serde_json::Value)> {
-        let models = super::rig_provider::options();
         vec![
-            ("rig_model_count".into(), models.len().into()),
-            (
-                "rig_has_default".into(),
-                models.iter().any(|m| m.current).into(),
-            ),
             (
                 "tools".to_owned(),
                 serde_json::Value::Array(

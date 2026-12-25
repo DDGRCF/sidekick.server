@@ -75,18 +75,6 @@ impl RpcSessionHandle for SessionRpcHandle {
 
 /// 会话身份、生命周期、输入与交互。未实现的操作显式返回不支持。
 pub trait SessionBackend: Send + Sync {
-    /// 返回已配置的 Rig 工作站状态目录，禁止从手机传入。
-    fn rig_dir(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-    /// 返回工作站用户技能的基目录。默认仅使用当前项目，不访问运行账户的个人目录。
-    fn rig_skill_home(&self) -> &str {
-        ""
-    }
-    /// 当前账户实际配置的候选模型。只允许返回公开标识，不含端点和凭据。
-    fn rig_models(&self) -> Option<Vec<crate::frames::ModelOption>> {
-        None
-    }
     /// 按协议字段组装 Hello 能力；默认只暴露身份协商。
     fn hello_info(&self, agent: &str) -> crate::frames::Hello {
         crate::frames::Hello {

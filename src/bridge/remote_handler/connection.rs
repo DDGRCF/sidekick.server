@@ -42,7 +42,6 @@ pub struct RemoteConnection {
     /// 异步慢请求的已完成响应（读循环转成写帧）。
     outbox: VecDeque<Frame>,
     last_request: u64,
-    rig_cursor: Option<u64>,
     preview: super::preview::Preview,
     preview_wait: Option<(u64, crate::frames::DesktopPreviewRequest, Instant)>,
 }
@@ -63,7 +62,6 @@ impl RemoteConnection {
             ptys: VecDeque::new(),
             outbox: VecDeque::new(),
             last_request: 0,
-            rig_cursor: None,
             preview: super::preview::Preview::default(),
             preview_wait: None,
         }
@@ -97,11 +95,6 @@ impl RemoteConnection {
                 ErrorCode::InvalidArgument,
                 "expected exactly one initial Hello",
             ));
-        }
-        if let FrameBody::Hello(h) = body
-            && h.capabilities.iter().any(|c| c == "rig_alerts_v1")
-        {
-            self.rig_cursor = Some(0);
         }
         match body {
             FrameBody::DesktopPreview(req) => {
@@ -351,19 +344,6 @@ impl RemoteConnection {
         }
         if let Some(frame) = self.outbox.pop_front() {
             return Ok(Some(frame));
-        }
-        if let Some(cursor) = &mut self.rig_cursor
-            && self.handler.supports_chat_identity(&self.peer_id)
-            && let Some(alert) = self.handler.rig.feed.next(cursor)
-        {
-            return Ok(Some(crate::bridge::remote_frames::reply_frame(
-                0,
-                0,
-                FrameBody::RigResp(crate::frames::RigResponse {
-                    alert: Some(Box::new(alert)),
-                    ..Default::default()
-                }),
-            )));
         }
         if let Some(frame) = self.next_pty_frame()? {
             return Ok(Some(frame));

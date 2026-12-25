@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- 移除 Bridge 的 Rig 协调模块、`rig_provider`、`rig-clock` 调度线程、`rig_v1` 能力发布，以及 `docklet-hindsight`、`rig-core`、`rig-memory`、`jiff` 依赖和 `crates/hindsight`；对旧版 `RigRequest` 显式返回不支持错误。
 - Rig 在派工前保存调用凭证，按前置步骤的验收结论放行，支持原成员返工、产物变更检查和重启后核对。
 - Bridge 为已启用的 Rig 自动建立个人技能目录，同名技能按项目、Rig 专用、用户通用的顺序选取。
 - 自动识别的 Rig 模型需要手机确认导入方可使用，移除只撤销当前工作目录的引用。
