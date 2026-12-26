@@ -32,6 +32,7 @@ pub use crate::session::compact;
 mod compact_input;
 mod draft_timer;
 pub mod driver;
+pub(crate) mod followups;
 mod handshake;
 mod question_timer;
 mod tasks;
@@ -206,6 +207,7 @@ pub struct AgentSession {
     surface: Mutex<Option<a2ui::Surface>>,
     pub(crate) ui_binding: std::sync::OnceLock<String>,
     input_gate: Mutex<()>,
+    followups: Mutex<std::collections::VecDeque<(String, followups::Target)>>,
     compact_batch: Mutex<Option<compact_input::Batch>>,
     /// 等待 JSON-RPC 响应的调用方（id → 结果通道）。
     pending: Mutex<
@@ -245,6 +247,7 @@ impl AgentSession {
             surface: Mutex::new(None),
             ui_binding: Default::default(),
             input_gate: Mutex::new(()),
+            followups: Default::default(),
             compact_batch: Mutex::new(None),
             pending: Mutex::new(std::collections::HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
@@ -349,7 +352,13 @@ impl AgentSession {
                         _ => None,
                     })
                     .collect();
+                let ended = events
+                    .iter()
+                    .any(|e| matches!(e, DriverEvent::Config(cfg) if !cfg.is_running));
                 agent_thread.apply(events, event_ms);
+                if ended && !fatal {
+                    agent_thread.advance_followups();
+                }
                 for (id, end) in timed {
                     question_timer::schedule(&agent_thread, id, end, event_ms);
                 }
@@ -622,6 +631,7 @@ impl AgentSession {
             return;
         }
         self.fail_pending(reason);
+        self.cancel_followups();
         if let Some(mut child) = lock(&self.writer).take() {
             let _ = child.kill();
         }

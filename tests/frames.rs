@@ -300,6 +300,7 @@ fn all_frames() -> Vec<(u32, Frame)> {
                 session_id: "pi abc".to_owned(),
                 text: "hello".to_owned(),
                 submit: true,
+                delivery: String::new(),
             })),
         ),
         (
@@ -1218,6 +1219,22 @@ fn desktop_preview_signals_round_trip() -> TResult {
     ] {
         let original = frame(body);
         assert_eq!(Frame::decode(&original.encode())?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_input_delivery_roundtrips() -> TResult {
+    for delivery in ["steer", "queue"] {
+        let request = InputRequest {
+            session_id: "s".into(),
+            text: "message".into(),
+            submit: true,
+            delivery: delivery.into(),
+        };
+        let bytes = request.encode();
+        assert_eq!(bytes.len(), request.encoded_len());
+        assert_eq!(InputRequest::decode(&bytes)?, request);
     }
     Ok(())
 }

@@ -62,7 +62,11 @@ impl AcpDriver {
         self.usage = Some((used, size));
         // 会话层可能在本轮从主链补过更新的计数，单独的窗口通知不能重放驱动旧值。
         let count = reported.filter(|n| *n > 0).unwrap_or_default();
-        events.push(DriverEvent::Context(Box::new(usage::context(count, size))));
+        let mut snapshot = usage::context(count, size);
+        if reported.is_none() {
+            snapshot.percent = -1;
+        }
+        events.push(DriverEvent::Context(Box::new(snapshot)));
     }
 
     pub(super) fn bind_usage(&mut self, result: &Value) -> Vec<DriverEvent> {
@@ -77,6 +81,7 @@ impl AcpDriver {
             if let Some(size) = result["contextWindow"]
                 .as_u64()
                 .or_else(|| selected?["contextWindow"].as_u64())
+                .or_else(|| self.windows.get(&self.model).copied())
                 .filter(|n| *n > 0)
             {
                 self.observe_usage(&serde_json::json!({"size":size}), &mut events);

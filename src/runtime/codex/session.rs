@@ -152,7 +152,10 @@ impl CodexSession {
         self.agent.submit(text, || self.send_now(text))
     }
 
-    fn send_now(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
+    pub(in crate::runtime) fn send_now(
+        &self,
+        text: &str,
+    ) -> Result<(), crate::runtime::RuntimeError> {
         self.agent.stop_batch();
         let id = self.agent.next_request_id();
         let line = self

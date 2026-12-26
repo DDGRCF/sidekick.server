@@ -199,7 +199,7 @@ impl RemoteHandler {
             }
             FrameBody::Input(request) => Some(
                 self.backend
-                    .input(&request.session_id, &request.text, request.submit)
+                    .remote_input(&request)
                     .map(|()| ack_frame(reply_to, self.next_event_id())),
             ),
             FrameBody::Keys(request) => Some(

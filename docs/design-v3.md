@@ -243,7 +243,11 @@ ACP 切换过程中同步收到 config_option_update，明确推送目标模型�
 
 停止在输入锁内发出一次 `session/cancel` 并撤销待答请求。等待期间不接受新输入。匹配的回合结束会解除计时并保留进程。2 秒后仍没有该轮的结束回执时，Bridge 核对回合编号和取消状态，关闭该会话的 ACP 进程组。终止进程仍需时间，用户可从历史恢复。超时从 Bridge 处理停止请求时起算，不包含手机网络耗时。
 
-Agy、OpenCode、Devin 和 Grok 复用同一接收路径。一次只下发一个 session/prompt，因为流式更新只标识会话。当前请求尚未完成时，成功应答仅表示 Bridge 已将追加输入放入内存队列，最多 16 条且合计不超过 256 KiB。队列按提交顺序推进，停止期间拒绝新增。不会为插话取消当前工具，也不保证进程重启后保留未发送的输入。
+Bridge 的 Hello 能力 `input_delivery_v1` 表示原生会话支持 InputRequest.delivery（字段 4）。空字符串保留旧行为，steer 请求原生插话，queue 等轮末。终端不接受这两个值。SessionConfig.supports_steer 表示当前驱动有明确的插话接口。Codex 使用 turn/steer，Pi 与 OMP 通过 streamingBehavior 区分 steer 和 followUp。Claude 直接写入普通 user 消息，处理时机由 CLI 决定。Codex 与 Claude 的显式队列由 AgentSession 持有，收到轮末后在输入锁内逐条交接，读线程不等待 RPC。停止和关闭时退还待发原文，未知送达不自动重发。
+
+ACP 初始化显式声明 `_meta.steering.supported=true` 时使用 `_session/steering`。扩展回执不推进队列，非 injected 结果提示用户核对。未声明该字段的 [Agy](https://antigravity.google/docs/ide/extensions/acp/) 在 agentInfo.version 为 1.5 及以上的 1.x 版本时使用重叠 session/prompt。按请求编号等待整组回执，保留工具记录，忽略重复回执。插话的位置代表提交顺序，不表示模型已读。最多 16 条在途插话。审批、表单或停止期间拒绝插话，不发 session/cancel 模拟插话。
+
+未确认原生插话能力的 ACP、旧客户端和显式排队请求继续串行发送。Bridge 每个会话的待发队列最多 16 条、合计 256 KiB，停止期间拒绝新增，进程重启不保留队列。Pi 与 OMP 使用原生队列，由 CLI 管理。
 
 首次请求成功写入管道后，Bridge 在释放输入锁前推送运行状态和开始时间。此时不提交用户消息，仍等有效更新、审批或匹配的请求结果。排队输入不重置计时，队列清空时回到空闲。进程关闭后丢弃迟到的活动更新。
 

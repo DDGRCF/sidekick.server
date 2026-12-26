@@ -316,7 +316,7 @@ fn acp_session_orchestrates_session_new_and_prompt() -> TResult {
         .ok_or("window missing")?;
     assert_eq!(
         (ctx.used_tokens, ctx.max_tokens, ctx.percent),
-        (0, 32000, 0)
+        (0, 32000, -1)
     );
     session.send_prompt("do it")?;
     // 本轮结束后必须落「未在运行」。
@@ -632,7 +632,7 @@ fn acp_first_window_and_partial_updates() {
         let mut driver = AcpDriver::new(spec);
         let events = driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","size":40000}}}"#);
         assert!(
-            matches!(events.as_slice(), [DriverEvent::Context(u)] if u.max_tokens == 40000 && u.percent == 0),
+            matches!(events.as_slice(), [DriverEvent::Context(u)] if u.max_tokens == 40000 && u.percent == -1),
             "{spec:?}"
         );
         driver.on_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":5000}}}"#);
@@ -649,12 +649,18 @@ fn acp_followups_wait_for_matching_completion() -> TResult {
         AcpSpec::DEVIN,
         AcpSpec::GROK,
     ] {
-        check_followup_order(spec)?;
+        check_followup_order(spec, false)?;
     }
     Ok(())
 }
 
-fn check_followup_order(spec: AcpSpec) -> TResult {
+#[test]
+fn acp_steering_is_advertised_only_with_native_support() -> TResult {
+    check_followup_order(AcpSpec::ANTIGRAVITY, true)?;
+    check_followup_order(AcpSpec::OPENCODE, true)
+}
+
+fn check_followup_order(spec: AcpSpec, native: bool) -> TResult {
     use std::io::Write;
     use std::time::Duration;
     let (reader, mut writer) = std::io::pipe()?;
@@ -676,7 +682,15 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
             timeout,
         )
     });
-    let mut handshake = vec![("initialize", serde_json::json!({"protocolVersion":1}))];
+    let mut init = serde_json::json!({"protocolVersion":1});
+    if native {
+        if spec == AcpSpec::ANTIGRAVITY {
+            init["agentInfo"] = serde_json::json!({"name":"agy","version":"1.5.13"});
+        } else {
+            init["_meta"] = serde_json::json!({"steering":{"supported":true}});
+        }
+    }
+    let mut handshake = vec![("initialize", init)];
     if spec.authenticate {
         handshake.push(("authenticate", serde_json::json!({})));
     }
@@ -714,6 +728,7 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
         spec.tool
     );
     assert!(started.turn_started_unix_ms > 0);
+    assert_eq!(started.supports_steer, native, "握手决定插话能力");
     loop {
         match sub.recv_timeout(timeout) {
             SubscriptionRecv::Event(Event::Config(cfg)) if cfg.is_running => {
@@ -736,6 +751,7 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
         "排队不能重置当前轮次计时"
     );
     session.submit_prompt("three")?;
+    let expected = if native { 4 } else { 3 };
     for text in ["one", "two", "three"] {
         let request = read()?;
         assert_eq!(request["params"]["prompt"][0]["text"], text);
@@ -744,14 +760,51 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
             "不能并发发出多个 prompt"
         );
         let done = serde_json::json!({"id":request["id"],"result":{"stopReason":"end_turn","usage":{"used":400,"size":4000}}});
-        writeln!(writer, "{done}")?;
-        writeln!(writer, "{done}")?;
+        if native && text == "one" {
+            session.submit_input("now", true)?;
+            let steer = read()?;
+            assert_eq!(steer["params"]["prompt"][0]["text"], "now");
+            assert_ne!(steer["id"], request["id"]);
+            let ack = serde_json::json!({"id":steer["id"],"result":{"outcome":"injected","stopReason":"end_turn"}});
+            let (first, last) = if spec == AcpSpec::ANTIGRAVITY {
+                assert_eq!(steer["method"], "session/prompt");
+                (&done, &ack)
+            } else {
+                assert_eq!(steer["method"], "_session/steering");
+                (&ack, &done)
+            };
+            writeln!(writer, "{first}")?;
+            writeln!(writer, "{first}")?;
+            let sync = serde_json::json!({"method":"session/update","params":{"sessionId":"test",
+                "update":{"sessionUpdate":"usage_update","used":500,"size":4000}}});
+            writeln!(writer, "{sync}")?;
+            loop {
+                match sub.recv_timeout(timeout) {
+                    SubscriptionRecv::Event(Event::Config(cfg))
+                        if cfg
+                            .context_usage
+                            .as_ref()
+                            .is_some_and(|u| u.used_tokens == 500) =>
+                    {
+                        assert!(cfg.is_running);
+                        break;
+                    }
+                    SubscriptionRecv::Event(_) => {}
+                    _ => return Err("missing steering sync".into()),
+                }
+            }
+            assert!(rx.try_recv().is_err(), "不能提前释放显式排队输入");
+            writeln!(writer, "{last}")?;
+        } else {
+            writeln!(writer, "{done}")?;
+            writeln!(writer, "{done}")?;
+        }
     }
     use sidekick_core::session::{Event, SubscriptionRecv};
     loop {
         match sub.recv_timeout(timeout) {
             SubscriptionRecv::Event(Event::Config(cfg))
-                if !cfg.is_running && session.agent().session().latest_seq() == 3 =>
+                if !cfg.is_running && session.agent().session().latest_seq() == expected =>
             {
                 break;
             }
@@ -759,7 +812,7 @@ fn check_followup_order(spec: AcpSpec) -> TResult {
             _ => return Err("missing idle event".into()),
         }
     }
-    assert_eq!(session.agent().session().latest_seq(), 3);
+    assert_eq!(session.agent().session().latest_seq(), expected);
     assert!(!session.agent().session().config().is_running);
     let ctx = session
         .agent()

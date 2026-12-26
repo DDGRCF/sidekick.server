@@ -5925,6 +5925,8 @@ pub struct InputRequest {
     pub text: String,
     /// 字段 `submit`（3）。
     pub submit: bool,
+    /// 字段 `delivery`（4）。
+    pub delivery: String,
 }
 
 impl InputRequest {
@@ -5952,6 +5954,9 @@ impl InputRequest {
             encode_tag(out, 3, 0);
             encode_varint(out, u64::from(self.submit));
         }
+        if !self.delivery.is_empty() {
+            put_len_field(out, 4, self.delivery.as_bytes());
+        }
     }
 
     /// 从 protobuf wire 字节解码；未知字段跳过，未知枚举保留数值。
@@ -5973,6 +5978,10 @@ impl InputRequest {
                 3 => match value {
                     FieldValue::Varint(raw) => out.submit = raw != 0,
                     _ => return Err(wrong_wire_type(3, 0, value)),
+                },
+                4 => match value {
+                    FieldValue::Len(bytes) => out.delivery = decode_string(bytes)?,
+                    _ => return Err(wrong_wire_type(4, 2, value)),
                 },
                 _ => {}
             }

@@ -179,6 +179,13 @@ pub trait SessionBackend: Send + Sync {
             "input is not available in this backend",
         ))
     }
+    /// 远程输入可指定原生插话或排队，旧请求沿用 input。
+    fn remote_input(&self, request: &crate::frames::InputRequest) -> Result<(), LocalError> {
+        if !request.delivery.is_empty() {
+            return Err(LocalError::unsupported("input delivery unavailable"));
+        }
+        self.input(&request.session_id, &request.text, request.submit)
+    }
     /// 发送允许列表按键（keys 命令）。
     fn keys(&self, _id: &str, _keys: &[Key]) -> Result<(), LocalError> {
         Err(LocalError::unsupported(

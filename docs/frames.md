@@ -16,7 +16,7 @@
 | 30 | `subscribe` | `SubscribeRequest` | 待 V3 联调 |
 | 31 | `unsubscribe` | `UnsubscribeRequest` | 待 V3 联调 |
 | 32 | `event` | `SessionEvent` | 待 V3 联调 |
-| 40 | `input` | `InputRequest` | 待 V3 联调 |
+| 40 | `input` | `InputRequest` | delivery 字段 4 由 input_delivery_v1 协商。tests/frames.rs 验证旧字节及 steer、queue 往返 |
 | 41 | `keys` | `KeysRequest` | 待 V3 联调 |
 | 42 | `start_session` | `StartSessionRequest` | 待 V3 联调 |
 | 43 | `session_started` | `StartSessionResponse` | 待 V3 联调 |

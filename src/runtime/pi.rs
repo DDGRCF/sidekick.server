@@ -947,6 +947,21 @@ impl PiSession {
         self.agent.submit(text, || self.agent.send_prompt(text))
     }
 
+    /// 提交原生 followUp，等待所有工具和插话处理完。
+    ///
+    /// # Errors
+    /// 会话已关闭、正在停止或管道写入失败。
+    pub fn queue_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
+        self.agent.submit(text, || {
+            self.agent.write_raw(
+                &json!({
+                    "type":"prompt", "message":text, "streamingBehavior":"followUp"
+                })
+                .to_string(),
+            )
+        })
+    }
+
     /// 中断当前轮次（写 `abort`）。
     ///
     /// # Errors

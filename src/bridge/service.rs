@@ -132,6 +132,7 @@ impl ManagedAgent {
     }
 
     fn interrupt(&self) -> Result<(), RuntimeError> {
+        self.agent().cancel_followups();
         self.agent().cancel_ui(BridgeService::now_ms());
         match self {
             Self::Ui(_) => Ok(()),
@@ -366,6 +367,7 @@ impl SessionBackend for BridgeService {
             "workspace_context".to_owned(),
             "rpc_runtime".to_owned(),
             "session_config".to_owned(),
+            "input_delivery_v1".to_owned(),
             "native_access_v1".to_owned(),
             "agent_maintenance".to_owned(),
             crate::session::CHAT_IDENTITY_CAPABILITY.to_owned(),
@@ -420,6 +422,33 @@ impl SessionBackend for BridgeService {
             self.raw_sessions()?,
         ))
     }
+    fn remote_input(&self, request: &crate::frames::InputRequest) -> Result<(), LocalError> {
+        use crate::runtime::followups::Target;
+        let id = &request.session_id;
+        let text = &request.text;
+        if request.delivery.is_empty() {
+            return self.input(id, text, request.submit);
+        }
+        if !request.submit || text.len() > self.max_input_bytes() {
+            return Err(LocalError::invalid("invalid native input"));
+        }
+        let agent = lock(&self.agents)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| LocalError::not_found("runtime session not found"))?;
+        match (request.delivery.as_str(), &agent) {
+            ("steer", ManagedAgent::Acp(s)) => s.submit_input(text, true),
+            ("steer", _) | ("queue", ManagedAgent::Acp(_)) => agent.send_prompt(text),
+            ("queue", ManagedAgent::Pi(s)) => s.queue_prompt(text),
+            ("queue", ManagedAgent::Codex(s)) => s
+                .agent()
+                .queue_input(text, Target::Codex(Arc::downgrade(s))),
+            ("queue", ManagedAgent::Claude(s)) => s.queue_prompt(text),
+            _ => return Err(LocalError::invalid("invalid delivery")),
+        }
+        .map_err(Self::map_runtime_error)
+    }
+
     fn input(&self, id: &str, text: &str, submit: bool) -> Result<(), LocalError> {
         if text.len() > self.max_input_bytes() {
             return Err(LocalError::invalid("input exceeds configured byte limit"));

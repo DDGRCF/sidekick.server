@@ -1,5 +1,9 @@
 # 验证手册
 
+## 运行中发送
+
+使用 make verify 的合成管道用例。runtime_acp 的 acp_steering_is_advertised_only_with_native_support 检查 Agy 的重叠 prompt、扩展请求、重复和提前到达的回执不会释放显式队列。acp_followups_wait_for_matching_completion 继续覆盖没有握手能力的四种驱动。runtime_pi 覆盖 steer 与 followUp，runtime_claude 覆盖两次轮末依次释放。frames 保留原始输入样本，并新增显式 delivery 往返。不得用真实会话压测。
+
 ## Rig 工具循环
 
 dispatch_waits_for_current_final_reply_and_blocks_overlap 核对旧回复、进度、运行中正文、重复委派、重复跟进和空闲后的新回复。dispatch_timeout_blocks_replacement_agent 使用已到期的截止时间验证本轮停止派工。reads_scoped_artifacts_and_delegates_again 覆盖先收回执、再查产物和再次派工。

@@ -16,6 +16,7 @@ pub(super) struct Followups {
 
 impl AcpDriver {
     fn begin_prompt(&mut self, id: String, text: String) -> String {
+        self.steering.begin();
         self.tool_messages.clear();
         let line = self.prompt_line(&id, &text);
         self.active_prompt = Some(ActivePrompt {
@@ -98,6 +99,14 @@ impl AcpSession {
     /// # Errors
     /// 会话已关闭、正在停止、队列已满或写入失败。
     pub fn submit_prompt(&self, text: &str) -> Result<(), RuntimeError> {
+        self.submit_input(text, false)
+    }
+
+    /// 有原生能力时按请求插话，否则沿用串行队列。
+    ///
+    /// # Errors
+    /// 正在审批或停止、队列已满、会话关闭或写入失败。
+    pub fn submit_input(&self, text: &str, steer: bool) -> Result<(), RuntimeError> {
         let agent = &self.agent;
         let _gate = lock(&agent.input_gate);
         let line = agent.with_driver(|driver| {
@@ -109,6 +118,13 @@ impl AcpSession {
                 .and_then(|any| any.downcast_mut::<AcpDriver>())
                 .ok_or(RuntimeError::Closed)?;
             if driver.active_prompt.is_some() {
+                if steer
+                    && let Some((line, events)) =
+                        driver.steer_line(agent.next_request_id().to_string(), text)?
+                {
+                    agent.apply(events, crate::runtime::usage::unix_ms_now());
+                    return Ok(Some(line));
+                }
                 driver.enqueue(text)?;
                 return Ok(None);
             }
@@ -222,30 +238,34 @@ impl AgentSession {
             })
             .unwrap_or_default();
         if let Some(text) = unknown {
-            self.inner.append_message(
-                Role::User,
-                "",
-                "",
-                vec![Part::Text(TextPart { text })],
-                now_ms,
-            );
-            self.inner.append_message(
-                Role::System,
-                "",
-                "",
-                vec![Part::SystemEvent(SystemEventPart {
-                    kind: "queued_input_unknown".into(),
-                    title: "连接已关闭，上条消息的送达状态未知".into(),
-                    detail: "请先核对历史记录，避免重复发送".into(),
-                    is_error: true,
-                })],
-                now_ms,
-            );
+            self.note_unknown(text, now_ms);
         }
         self.note_cancelled(cancelled, now_ms);
     }
 
-    pub(super) fn note_cancelled(&self, pending: VecDeque<String>, now_ms: i64) {
+    pub(in crate::runtime) fn note_unknown(&self, text: String, now_ms: i64) {
+        self.inner.append_message(
+            Role::User,
+            "",
+            "",
+            vec![Part::Text(TextPart { text })],
+            now_ms,
+        );
+        self.inner.append_message(
+            Role::System,
+            "",
+            "",
+            vec![Part::SystemEvent(SystemEventPart {
+                kind: "queued_input_unknown".into(),
+                title: "上条消息的送达状态未知".into(),
+                detail: "请先核对历史记录，避免重复发送".into(),
+                is_error: true,
+            })],
+            now_ms,
+        );
+    }
+
+    pub(in crate::runtime) fn note_cancelled(&self, pending: VecDeque<String>, now_ms: i64) {
         let count = pending.len();
         if count == 0 {
             return;

@@ -162,6 +162,10 @@ fn pi_writes_prompt_interrupt_and_parses_commands_and_ui() -> TResult {
     assert_eq!(value["type"], "prompt");
     assert_eq!(value["message"], "hi");
     assert_eq!(value["streamingBehavior"], "steer");
+    session.queue_prompt("later")?;
+    let queued = next_of(&receiver, "prompt");
+    assert_eq!(queued["streamingBehavior"], "followUp");
+    assert_eq!(queued["message"], "later");
 
     session.interrupt()?;
     let value = next_of(&receiver, "abort");

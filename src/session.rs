@@ -670,6 +670,7 @@ impl SingleSession {
             runtime_mode: spec.runtime_mode,
             // 驱动确认原生能力后再开放切换。
             supported_runtime_modes: Vec::new(),
+            supports_steer: matches!(spec.tool.as_str(), "codex" | "pi" | "omp"),
             supports_interrupt: true,
             ..Default::default()
         };
@@ -872,7 +873,11 @@ impl SingleSession {
         }
         let usage = inner.config.context_usage.get_or_insert_with(Box::default);
         usage.max_tokens = window;
-        usage.percent = compute_context_percent(usage.used_tokens, window);
+        usage.percent = if usage.used_tokens == 0 {
+            -1
+        } else {
+            compute_context_percent(usage.used_tokens, window)
+        };
         let snapshot = inner.config.clone();
         emit_locked(&mut inner, Event::Config(Box::new(snapshot)));
     }
@@ -902,8 +907,10 @@ impl SingleSession {
         {
             let size = usage.max_tokens;
             usage.clone_from(current);
-            usage.max_tokens = size;
-            usage.percent = compute_context_percent(usage.used_tokens, size);
+            if size > 0 {
+                usage.max_tokens = size;
+                usage.percent = compute_context_percent(usage.used_tokens, size);
+            }
         }
         if usage.max_tokens == 0
             && matches!(
@@ -947,6 +954,7 @@ impl SingleSession {
             }
         }
         let cfg = &mut inner.config;
+        cfg.supports_steer |= options.supports_steer;
         if !options.thinking_level.is_empty() {
             cfg.thinking_level = options.thinking_level;
         }

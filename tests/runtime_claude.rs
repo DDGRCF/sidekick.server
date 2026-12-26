@@ -253,6 +253,8 @@ fn launch() -> sidekick_core::runtime::LaunchSpec {
 fn claude_session_sends_prompt_and_reports_usage() -> TResult {
     let (reader, mut writer) = std::io::pipe()?;
     let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let mut completion = writer.try_clone()?;
+    let (sent, seen) = std::sync::mpsc::channel();
     // 只回 initialize 与 interrupt 的控制响应，其余（user 行）不需要响应。
     let responder = std::thread::spawn(move || -> Result<(), String> {
         use std::io::Write;
@@ -260,6 +262,10 @@ fn claude_session_sends_prompt_and_reports_usage() -> TResult {
             let Some(value) = serde_json::from_str::<serde_json::Value>(&line).ok() else {
                 continue;
             };
+            if value["type"] == "user" {
+                sent.send(value["message"]["content"][0]["text"].clone())
+                    .map_err(|_| "closed")?;
+            }
             if value["type"] == "control_request" {
                 let request_id = value["request_id"].as_str().unwrap_or("").to_owned();
                 writer
@@ -290,6 +296,18 @@ fn claude_session_sends_prompt_and_reports_usage() -> TResult {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].role, Role::User);
     assert_eq!(rows[0].conversation_id, "resume-c");
+    let wait = std::time::Duration::from_secs(2);
+    assert_eq!(seen.recv_timeout(wait)?, "hello");
+    session.queue_prompt("later")?;
+    session.queue_prompt("last")?;
+    for expected in ["later", "last"] {
+        assert!(seen.try_recv().is_err(), "轮末前不得写入");
+        std::io::Write::write_all(
+            &mut completion,
+            b"{\"type\":\"result\",\"subtype\":\"success\"}\n",
+        )?;
+        assert_eq!(seen.recv_timeout(wait)?, expected);
+    }
     session.interrupt()?;
     assert_eq!(session.usage().total(), 0, "还没收到 result 行");
     session.close("done");

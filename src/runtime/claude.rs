@@ -583,6 +583,24 @@ impl ClaudeSession {
     /// 会话已关闭或写入失败时返回错误。
     pub fn send_prompt(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
         let _guard = super::lock(&self.agent.input_gate);
+        self.send_now(text)
+    }
+
+    /// 等当前轮结束后再写入，空闲时直接提交。
+    ///
+    /// # Errors
+    /// 会话关闭、队列已满或写入失败。
+    pub fn queue_prompt(
+        self: &std::sync::Arc<Self>,
+        text: &str,
+    ) -> Result<(), super::RuntimeError> {
+        self.agent.queue_input(
+            text,
+            super::followups::Target::Claude(std::sync::Arc::downgrade(self)),
+        )
+    }
+
+    pub(super) fn send_now(&self, text: &str) -> Result<(), crate::runtime::RuntimeError> {
         let line = self
             .agent
             .with_driver(|driver| {

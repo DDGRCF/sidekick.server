@@ -17,6 +17,7 @@ pub(super) mod context;
 mod elicitation;
 mod followups;
 mod options;
+mod steering;
 
 use serde_json::{Value, json};
 
@@ -108,6 +109,7 @@ pub struct AcpDriver {
     // 迟到的分片和工具通知不得重新激活主会话。
     between_prompts: bool,
     followups: followups::Followups,
+    steering: steering::Steering,
     active_prompt: Option<ActivePrompt>,
     session_id: String,
     model: String,
@@ -198,6 +200,7 @@ impl AcpDriver {
             between_prompts: false,
             active_prompt: None,
             followups: Default::default(),
+            steering: Default::default(),
             session_id: String::new(),
             model: String::new(),
             windows: Default::default(),
@@ -746,7 +749,7 @@ impl AcpSession {
         let agent = crate::runtime::AgentSession::start(spec, Box::new(driver), child, stdout);
         let handshake = crate::runtime::handshake::Handshake::new(&agent, acp.tool, timeout);
         let initialize_id = agent.next_request_id();
-        handshake.request(
+        let init = handshake.request(
             "初始化",
             &AcpDriver::initialize_line(&initialize_id.to_string()),
             initialize_id,
@@ -785,6 +788,7 @@ impl AcpSession {
             let result = response.get("result")?;
             let id = driver.bind_result(result)?;
             let mut options = driver.options(result);
+            options.supports_steer = driver.negotiate_steering(&init["result"]);
             if let Some((model, level)) = history {
                 let current = agent.session().config();
                 if driver.model.is_empty() && current.model.is_empty() && !model.is_empty() {
@@ -969,7 +973,7 @@ impl Driver for AcpDriver {
             Value::Number(number) => Some(number.to_string()),
             _ => None,
         })?;
-        (!self.active_prompt.as_ref().is_some_and(|p| p.id == key)).then_some(key)
+        (!self.owns_prompt(&key)).then_some(key)
     }
 
     fn take_deferred(&mut self) -> Option<u64> {
@@ -983,12 +987,8 @@ impl Driver for AcpDriver {
     fn on_json(&mut self, value: Value, now_ms: i64) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         let Some(method) = value.get("method").and_then(Value::as_str) else {
-            if self.active_prompt.as_ref().is_some_and(|turn| {
-                value["id"] == turn.id
-                    || value["id"]
-                        .as_u64()
-                        .is_some_and(|n| n.to_string() == turn.id)
-            }) && (value.get("result").is_some() || value.get("error").is_some())
+            if (value.get("result").is_some() || value.get("error").is_some())
+                && self.finishes_turn(&value, &mut events)
             {
                 self.accept_input(&mut events);
                 // agy 可能把失效的模型键作为正常分片返回。允许用户显式重选，

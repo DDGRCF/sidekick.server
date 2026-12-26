@@ -656,6 +656,8 @@ message InputRequest {
   string text = 2;
   // Press Enter after pasting.
   bool submit = 3;
+  // Native RPC only. Empty preserves legacy behavior. "steer" requests native steering, "queue" waits for turn end.
+  string delivery = 4;
 }
 
 // Allow-listed special keys; arbitrary key names are never accepted.

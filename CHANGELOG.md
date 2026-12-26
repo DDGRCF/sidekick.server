@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- Bridge 根据 ACP 握手接入原生插话，并为 RPC 输入增加显式排队选项。
 - 移除 Bridge 的 Rig 协调模块、`rig_provider`、`rig-clock` 调度线程、`rig_v1` 能力发布，以及 `docklet-hindsight`、`rig-core`、`rig-memory`、`jiff` 依赖和 `crates/hindsight`；对旧版 `RigRequest` 显式返回不支持错误。
 - Rig 在派工前保存调用凭证，按前置步骤的验收结论放行，支持原成员返工、产物变更检查和重启后核对。
 - Bridge 为已启用的 Rig 自动建立个人技能目录，同名技能按项目、Rig 专用、用户通用的顺序选取。
@@ -70,6 +71,7 @@
 - 记录八个 Agent 访问模式的实际请求、生效时机与后续验证要求，见 docs/access-mode-audit.md。
 
 ### Bug Fixes
+- ACP 只上报窗口时把占用标为未知，保留同模型已观测的用量与容量。
 - Rig 每次只派一个成员，等本次有效回复再决策。旧回复、运行中的消息和进度说明不再触发下一次派工。
 - Rig 对可恢复的断流、限流和服务故障按剩余时限重试当前推理，不重新执行工具。Pi 等待自动重试时保持运行状态。
 - Bridge 为手机新建的原生会话分配独立编号，修复同一目录关闭空 Codex 后立即重建报冲突、迟到的关闭请求可能误停新会话的问题。
