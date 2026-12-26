@@ -248,6 +248,23 @@ fn omp_provider_labels() {
 }
 
 #[test]
+fn agy_transcript_keeps_model_boundaries_and_large_tool_results() -> TResult {
+    let root = temp_dir("agy-late")?;
+    let path = root.join("transcript.jsonl");
+    let old = r#"{"type":"PLANNER_RESPONSE","model":"old","input_tokens":42}"#;
+    let new = r#"{"type":"PLANNER_RESPONSE","model":"new"}"#;
+    std::fs::write(&path, format!("{old}\n{new}\n"))?;
+    let snapshot = read_transcript_snapshot("antigravity", &path);
+    assert_eq!(snapshot.model, "new");
+    assert!(snapshot.usage.is_none(), "旧模型的计数不能移给新模型");
+    std::fs::write(&path, format!("{old}\n{}\n", "x".repeat(300_000)))?;
+    let snapshot = read_transcript_snapshot("antigravity", &path);
+    assert_eq!(snapshot.usage.ok_or("工具输出遮挡了用量")?.used_tokens, 42);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn antigravity_transcript_snapshot() -> TResult {
     let root = temp_dir("agy-transcript")?;
     let path = antigravity_transcript_path(&root, "conv-1").ok_or("路径应合法")?;

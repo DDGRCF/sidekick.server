@@ -20,7 +20,14 @@ struct State {
 
 impl Catalog {
     pub(crate) fn ensure(self: &Arc<Self>, agent: &Arc<AgentSession>) {
-        if agent.is_closed() || !agent.session().config().available_models.is_empty() {
+        if agent.is_closed()
+            || agent.with_driver(|driver| {
+                driver
+                    .as_any_mut()
+                    .and_then(|d| d.downcast_mut::<AcpDriver>())
+                    .is_none_or(|d| d.native_catalog)
+            })
+        {
             return;
         }
         let mut state = lock(&self.0);
@@ -69,7 +76,7 @@ impl Catalog {
     }
 }
 
-fn publish(agent: &AgentSession, models: &[ModelOption]) {
+pub(super) fn publish(agent: &AgentSession, models: &[ModelOption]) {
     if models.is_empty() || agent.is_closed() {
         return;
     }
@@ -80,18 +87,22 @@ fn publish(agent: &AgentSession, models: &[ModelOption]) {
         else {
             return;
         };
-        if acp.spec != super::AcpSpec::ANTIGRAVITY {
+        if acp.spec != super::AcpSpec::ANTIGRAVITY || acp.native_catalog {
             return;
         }
         let session = agent.session();
         let config = session.config();
-        if !config.available_models.is_empty() {
-            return;
-        }
         let grouped = !acp.model_option.is_empty();
         let entries = options(models, grouped, &config.model, &config.thinking_level);
-        session.fill_missing_models(entries);
-        acp.model = session.config().model;
+        if config.available_models.is_empty() {
+            session.fill_missing_models(entries);
+            acp.model = session.config().model;
+        } else {
+            session.apply_options(crate::frames::SessionConfig {
+                available_models: entries,
+                ..Default::default()
+            });
+        }
     });
 }
 

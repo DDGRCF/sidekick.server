@@ -11,6 +11,34 @@ pub struct TranscriptSnapshot {
     pub usage: Option<ContextUsage>,
 }
 
+impl TranscriptSnapshot {
+    pub(crate) fn opencode((provider, model, usage): (String, String, ContextUsage)) -> Self {
+        let id = if provider.is_empty() || model.is_empty() {
+            model
+        } else {
+            format!("{provider}/{model}")
+        };
+        Self {
+            model: id,
+            usage: Some(usage),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn matches_model(&self, tool: &str, model: &str) -> bool {
+        if model.is_empty() || self.model.is_empty() || model == self.model {
+            return true;
+        }
+        match tool {
+            "antigravity" => {
+                !self.thinking.is_empty() && model == format!("{}-{}", self.model, self.thinking)
+            }
+            "opencode" => false,
+            _ => true,
+        }
+    }
+}
+
 /// 按工具读取转录快照；不支持的工具有空快照。
 pub fn read_transcript_snapshot(tool: &str, path: &Path) -> TranscriptSnapshot {
     match crate::runtime::local_thinking::canonical_tool(tool).as_str() {
@@ -54,7 +82,16 @@ pub fn read_antigravity_transcript_snapshot_from_path(path: &Path) -> Transcript
     let Some(raw) = read_file_tail(path, TRANSCRIPT_TAIL_BYTES) else {
         return TranscriptSnapshot::default();
     };
-    let text = String::from_utf8_lossy(&raw);
+    let snapshot = antigravity_snapshot(&raw);
+    if snapshot.usage.is_some() || (raw.len() as u64) < TRANSCRIPT_TAIL_BYTES {
+        return snapshot;
+    }
+    read_file_tail(path, 8 * TRANSCRIPT_TAIL_BYTES)
+        .map_or(snapshot, |bytes| antigravity_snapshot(&bytes))
+}
+
+fn antigravity_snapshot(raw: &[u8]) -> TranscriptSnapshot {
+    let text = String::from_utf8_lossy(raw);
     let mut latest_raw_model = String::new();
     let mut usage: Option<ContextUsage> = None;
     for line in text.lines().rev() {
@@ -69,6 +106,9 @@ pub fn read_antigravity_transcript_snapshot_from_path(path: &Path) -> Transcript
             continue;
         }
         let model = text_of(record.get("model"));
+        if !model.is_empty() && !latest_raw_model.is_empty() && model != latest_raw_model {
+            break;
+        }
         if latest_raw_model.is_empty() && !model.is_empty() {
             latest_raw_model = model.clone();
         }

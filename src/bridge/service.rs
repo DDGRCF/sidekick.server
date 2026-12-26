@@ -648,6 +648,9 @@ impl AgentBackend for BridgeService {
                 if runtime.session().tool() == "antigravity" {
                     self.agy_catalog.ensure(&runtime);
                 }
+                if matches!(agent, ManagedAgent::Acp(_)) {
+                    runtime.refresh_acp_context(false);
+                }
                 self.refresh_quota(&runtime);
                 Ok(runtime.session().config())
             }

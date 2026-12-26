@@ -116,9 +116,12 @@ pub struct AcpDriver {
     windows: std::collections::HashMap<String, u64>,
     // 历史回填和已被执行器拒绝的模型都不能作为本次会话的选择确认。
     model_needs_confirmation: bool,
+    native_catalog: bool,
     model_option: String,
     thinking_option: String,
     usage_seen: bool,
+    reported_window: bool,
+    recovery: context::Recovery,
     thinking: String,
     text: String,
     status: String,
@@ -205,9 +208,12 @@ impl AcpDriver {
             model: String::new(),
             windows: Default::default(),
             model_needs_confirmation: false,
+            native_catalog: false,
             model_option: String::new(),
             thinking_option: String::new(),
             usage_seen: false,
+            reported_window: false,
+            recovery: Default::default(),
             thinking: String::new(),
             text: String::new(),
             status: String::new(),
@@ -332,6 +338,7 @@ impl AcpDriver {
     pub fn prompt_line(&mut self, id: &str, text: &str) -> String {
         self.between_prompts = false;
         self.usage_seen = false;
+        self.recovery.invalidate();
         self.thinking.clear();
         self.text.clear();
         self.status.clear();
@@ -565,7 +572,13 @@ impl AcpDriver {
                 );
             }
             "config_option_update" => {
-                events.push(DriverEvent::Options(Box::new(self.options(update))));
+                let parsed = self.options(update);
+                let options = parsed.config;
+                let switched = options.context_usage.is_some();
+                events.push(DriverEvent::Options(Box::new(options)));
+                if !switched && !parsed.placeholder {
+                    events.extend(self.bind_usage(update));
+                }
             }
             "usage_update" => self.observe_usage(update, events),
             "available_commands_update" => {
@@ -736,7 +749,11 @@ impl AcpSession {
             spec.initial_messages
                 .iter()
                 .rev()
-                .find(|m| m.role == Role::Assistant && !m.model.trim().is_empty())
+                .find(|m| {
+                    m.role == Role::Assistant
+                        && !m.model.trim().is_empty()
+                        && !m.model.starts_with("MODEL_PLACEHOLDER_")
+                })
                 .map(|m| super::usage::split_antigravity_model_and_thinking(&m.model))
         } else {
             None
@@ -787,7 +804,8 @@ impl AcpSession {
             driver.between_prompts = true;
             let result = response.get("result")?;
             let id = driver.bind_result(result)?;
-            let mut options = driver.options(result);
+            let parsed = driver.options(result);
+            let mut options = parsed.config;
             options.supports_steer = driver.negotiate_steering(&init["result"]);
             if let Some((model, level)) = history {
                 let current = agent.session().config();
@@ -808,7 +826,9 @@ impl AcpSession {
                 }
             }
             agent.session().apply_options(options);
-            agent.apply(driver.bind_usage(result), 0);
+            if !parsed.placeholder {
+                agent.apply(driver.bind_usage(result), 0);
+            }
             Some(id)
         });
         let bound = handshake.bind(bound, &resume)?;
@@ -1033,7 +1053,8 @@ impl Driver for AcpDriver {
                         AcpSpec::ANTIGRAVITY | AcpSpec::OPENCODE | AcpSpec::DEVIN
                     )
                 {
-                    events.push(DriverEvent::ReadAcpUsage);
+                    self.recovery.invalidate();
+                    self.recovery.pending = true;
                 }
                 self.between_prompts = true;
                 self.status.clear();
@@ -1109,7 +1130,7 @@ impl Driver for AcpDriver {
                     .as_str()
                     .is_none_or(|sid| self.session_id.is_empty() || sid == self.session_id)
                 {
-                    let cfg = self.options(&json!({"models":params}));
+                    let cfg = self.options(&json!({"models":params})).config;
                     events.push(DriverEvent::Options(Box::new(cfg)));
                 }
             }

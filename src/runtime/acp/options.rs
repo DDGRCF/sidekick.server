@@ -27,8 +27,13 @@ fn model(item: &Value, field: &str) -> Option<ModelOption> {
     })
 }
 
+pub(super) struct ParsedOptions {
+    pub(super) config: SessionConfig,
+    pub(super) placeholder: bool,
+}
+
 impl AcpDriver {
-    pub(super) fn options(&mut self, result: &Value) -> SessionConfig {
+    pub(super) fn options(&mut self, result: &Value) -> ParsedOptions {
         let mut cfg = SessionConfig::default();
         for option in result["configOptions"].as_array().into_iter().flatten() {
             let id = text(option, "id");
@@ -70,6 +75,18 @@ impl AcpDriver {
                 .filter_map(|v| model(v, "modelId"))
                 .collect();
         }
+        self.native_catalog |= !cfg.available_models.is_empty();
+        // Agy 加载期间可能只给内部占位键。只有目录明确列出时才将其视为可选 ID。
+        let placeholder = self.spec == super::AcpSpec::ANTIGRAVITY
+            && cfg.model.starts_with("MODEL_PLACEHOLDER_")
+            && !cfg
+                .available_models
+                .iter()
+                .any(|model| model.id == cfg.model);
+        if placeholder {
+            cfg.model.clear();
+            self.model_needs_confirmation = true;
+        }
         for (item, key) in models["availableModels"]
             .as_array()
             .into_iter()
@@ -95,13 +112,19 @@ impl AcpDriver {
             }
         }
         if !cfg.model.is_empty() {
+            if self.model != cfg.model {
+                self.recovery.invalidate();
+            }
             if !self.model.is_empty() && self.model != cfg.model {
                 cfg.context_usage = self.switched_usage(result, &cfg.model);
             }
             self.model_needs_confirmation = false;
             self.model.clone_from(&cfg.model);
         }
-        cfg
+        ParsedOptions {
+            config: cfg,
+            placeholder,
+        }
     }
 }
 
@@ -197,7 +220,11 @@ impl super::AcpSession {
                         return;
                     }
                     let was_unknown = driver.model.is_empty();
-                    let mut options = driver.options(result);
+                    let parsed = driver.options(result);
+                    if parsed.placeholder {
+                        return;
+                    }
+                    let mut options = parsed.config;
                     if method == "session/set_model" && options.model.is_empty() {
                         if driver.model != current && driver.model != value {
                             return;
@@ -210,7 +237,7 @@ impl super::AcpSession {
                             return;
                         }
                         confirmed["model"] = Value::String(value.into());
-                        options = driver.options(&confirmed);
+                        options = driver.options(&confirmed).config;
                     }
                     if is_model && was_unknown && !options.model.is_empty() {
                         options.context_usage = driver.switched_usage(result, &options.model);
@@ -318,6 +345,97 @@ mod tests {
             Duration::from_secs(2),
         )
         .map_err(Into::into)
+    }
+
+    #[test]
+    fn late_catalog_fills_window_without_resetting_count() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let session = start_fake(
+            json!({"model":"custom","usage":{"used":321}}),
+            json!({}),
+            "",
+            Vec::new(),
+        )?;
+        let agent = session.agent();
+        let update = json!({"sessionUpdate":"config_option_update","configOptions":[
+            {"id":"model","currentValue":"custom","options":[{"value":"custom","contextWindow":4096}]}
+        ]});
+        let events = agent.with_driver(|d| {
+            d.on_json(
+                json!({"method":"session/update","params":{"update":update}}),
+                1,
+            )
+        });
+        agent.apply(events, 1);
+        let usage = agent
+            .session()
+            .config()
+            .context_usage
+            .ok_or("missing usage")?;
+        session.close("test");
+        assert_eq!((usage.used_tokens, usage.max_tokens), (321, 4096));
+        Ok(())
+    }
+
+    #[test]
+    fn agy_placeholder_cannot_replace_confirmed_model() -> Result<(), Box<dyn std::error::Error>> {
+        let session = start_fake(
+            json!({"model":"custom","usage":{"used":321,"size":4096}}),
+            json!({}),
+            "",
+            Vec::new(),
+        )?;
+        let agent = session.agent();
+        let update = json!({"sessionUpdate":"config_option_update","usage":{"used":999,"size":1024},"configOptions":[
+            {"id":"model","currentValue":"MODEL_PLACEHOLDER_M532","options":[]}
+        ]});
+        let events = agent.with_driver(|d| {
+            d.on_json(
+                json!({"method":"session/update","params":{"update":update}}),
+                1,
+            )
+        });
+        agent.apply(events, 1);
+        let cfg = agent.session().config();
+        session.close("test");
+        assert_eq!(cfg.model, "custom");
+        assert_eq!(cfg.context_usage.ok_or("missing usage")?.used_tokens, 321);
+        Ok(())
+    }
+
+    #[test]
+    fn live_catalog_supersedes_fallback_and_survives_late_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = start_fake(json!({"model":"custom"}), json!({}), "", Vec::new())?;
+        let agent = session.agent();
+        let publish = |id: &str| {
+            super::super::agy_catalog::publish(
+                &agent,
+                &[crate::frames::ModelOption {
+                    id: id.into(),
+                    ..Default::default()
+                }],
+            )
+        };
+        publish("first");
+        publish("second");
+        assert_eq!(agent.session().config().available_models[0].id, "second");
+        let update = json!({"sessionUpdate":"config_option_update","configOptions":[
+            {"id":"model","currentValue":"custom","options":[{"value":"custom"}]}
+        ]});
+        agent.apply(
+            agent.with_driver(|d| {
+                d.on_json(
+                    json!({"method":"session/update","params":{"update":update}}),
+                    1,
+                )
+            }),
+            1,
+        );
+        publish("stale");
+        assert_eq!(agent.session().config().available_models[0].id, "custom");
+        session.close("test");
+        Ok(())
     }
 
     #[test]

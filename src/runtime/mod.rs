@@ -172,8 +172,6 @@ pub enum DriverEvent {
     Context(Box<crate::frames::ContextUsage>),
     /// 已确认的模型与选项，独立于工具运行状态。
     Options(Box<SessionConfig>),
-    /// ACP 本轮没有上报用量，释放驱动锁后读取有界的转录尾部。
-    ReadAcpUsage,
     /// 当前工具的账户额度观测。
     Quota(Box<crate::frames::QuotaInfo>),
     /// 驱动只报告当前模型和运行状态。
@@ -355,7 +353,13 @@ impl AgentSession {
                 let ended = events
                     .iter()
                     .any(|e| matches!(e, DriverEvent::Config(cfg) if !cfg.is_running));
+                let acp_done = events
+                    .iter()
+                    .any(|e| matches!(e, DriverEvent::AcpTurnEnded(true)));
                 agent_thread.apply(events, event_ms);
+                if acp_done && !fatal {
+                    agent_thread.refresh_acp_context(true);
+                }
                 if ended && !fatal {
                     agent_thread.advance_followups();
                 }
@@ -438,13 +442,6 @@ impl AgentSession {
                     self.inner.set_quota(*quota);
                 }
                 DriverEvent::Options(options) => self.inner.apply_options(*options),
-                DriverEvent::ReadAcpUsage => {
-                    if let Some(usage) =
-                        acp::context::local_usage(&self.inner.tool(), &self.inner.conversation_id())
-                    {
-                        self.inner.update_context(Box::new(usage), false);
-                    }
-                }
                 DriverEvent::Context(usage) => self.inner.update_context(usage, false),
                 DriverEvent::Config(config) => {
                     self.inner

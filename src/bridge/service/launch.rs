@@ -8,7 +8,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct ResumeSeed {
     pub(super) messages: Vec<Message>,
-    pub(super) usage: Option<crate::frames::ContextUsage>,
+    pub(super) usage: crate::runtime::usage::TranscriptSnapshot,
     pub(super) rollout: Option<std::path::PathBuf>,
 }
 
@@ -117,11 +117,16 @@ impl BridgeService {
             tail.to_vec()
         };
         let usage = if tool == "opencode" {
-            crate::history::opencode::context_usage(&handle.path, conv).map(|(_, _, usage)| usage)
+            crate::history::opencode::context_usage(&handle.path, conv)
+                .map(crate::runtime::usage::TranscriptSnapshot::opencode)
+                .unwrap_or_default()
         } else if tool == "devin" {
-            crate::history::devin::context_usage(&handle.path, conv)
+            crate::runtime::usage::TranscriptSnapshot {
+                usage: crate::history::devin::context_usage(&handle.path, conv),
+                ..Default::default()
+            }
         } else {
-            crate::runtime::usage::read_transcript_snapshot(tool, &handle.path).usage
+            crate::runtime::usage::read_transcript_snapshot(tool, &handle.path)
         };
         // 文件来自已校验编号、工具和工作区的本机历史句柄，拒绝客户端路径。
         let rollout =
@@ -147,7 +152,7 @@ impl BridgeService {
         &self,
         launch: LaunchSpec,
         mode: crate::frames::RuntimeMode,
-        initial_usage: Option<crate::frames::ContextUsage>,
+        initial_usage: crate::runtime::usage::TranscriptSnapshot,
         rollout: Option<std::path::PathBuf>,
         fork: Option<&str>,
     ) -> Result<Session, LocalError> {
@@ -243,17 +248,21 @@ impl BridgeService {
             };
             managed.agent().session().publish_access(applied, &[]);
         }
-        if let Some(usage) = initial_usage {
-            managed
-                .agent()
-                .session()
-                .update_context(Box::new(usage), true);
+        let runtime = managed.agent();
+        if initial_usage.usage.is_some() {
+            runtime.with_driver(|_| {
+                let session = runtime.session();
+                if initial_usage.matches_model(&tool, &session.config().model)
+                    && let Some(usage) = initial_usage.usage
+                {
+                    session.update_context(Box::new(usage), true);
+                }
+            });
         }
         if let ManagedAgent::Codex(codex) = &managed {
             codex.ensure_catalog();
         }
         let session = Self::runtime_session(&managed);
-        let runtime = managed.agent();
         if let Some(binding) = ui.binding {
             let _ = runtime.ui_binding.set(binding);
         }
